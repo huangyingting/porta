@@ -84,20 +84,32 @@ same limits under **Your access**. Fail-closed protection behaves as for any
 other permanent rejection: disconnect, or run `--cleanup-network` on Linux, to
 use the network without the tunnel.
 
-## Multi-gateway profiles
+## Multi-gateway and decentralized profiles
 
-A profile can list several gateways that share accounts (see
-[federation](deployment.md#several-gateways-for-one-account-federation)).
-Linux and Windows CLIs take `--server` more than once; the Windows app and
-Android take **Backup gateways**, one per line. Before connecting, clients
-measure how quickly each gateway endpoint accepts a TCP connection, finishing
-a browser's TLS handshake on it before closing so the probe looks like a
-browser's preconnect, and try the fastest first; on any retryable failure, including a replica that does
-not know the device yet, they move to the next endpoint. Fail-closed
-protection stays on while they fail over: only the profile's gateway endpoints are
-reachable outside the tunnel. While protection is active the order is not
-re-measured and DNS is unavailable, so failover uses the endpoints resolved
-when the client started.
+A single profile (`porta://profile?...`) can list backup gateways directly or
+subscribe to a signed, optionally AES-256-GCM encrypted gateway manifest
+(`GET /v1/manifest`, a static mirror on R2/GitHub/Pages, or a `dns:<domain>` TXT
+record resolved over RFC 8484 DNS-over-HTTPS) so endpoints, weights, dial IPs,
+and transports can rotate centrally without re-importing profiles (see
+[federation and global load balancing](deployment.md#several-gateways-for-one-account-federation)).
+
+Linux and Windows CLIs accept `--profile-file` (`PORTA_PROFILE`), repeatable
+`--server`, and `--transport` (`auto`, `prefer-h2`, `h3`, `h2`, `ws`), while
+the Linux CLI also accepts repeatable `--manifest`, `--manifest-key`,
+`--manifest-secret-file` (`PORTA_MANIFEST_SECRET`), `--doh` (`auto` uses
+built-in numeric-IP DoH resolvers to avoid DNS poisoning), and `--relay`.
+Desktop, Android, and Apple clients support the same fields in saved profiles
+and `porta://profile` URIs.
+
+Before connecting, clients resolve hostnames via DoH when configured (or use
+manifest-supplied clean dial IPs directly without DNS), probe candidates with a
+browser-impersonated TLS preconnect, and score healthy gateways by RTT and
+manifest weight (`effective_rtt_ms = rtt_ms * 100 / weight`, plus jitter within
+near-ties) to spread load across regions while preferring nearby nodes. When a
+gateway returns `503` (`server-overloaded` from `--max-tunnels`, or an unknown
+device on a non-proxying replica), clients immediately fail over to the next
+candidate without waiting for backoff, keeping fail-closed leak protection on
+throughout.
 
 ## Hardware-protected keys
 

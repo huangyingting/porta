@@ -84,6 +84,9 @@ impl Http2Handler {
         if is_masque_path(request.uri().path()) {
             return self.handle_masque(request, peer).await;
         }
+        if request.uri().path() == porta_wire::ws::WS_TUNNEL_PATH {
+            return self.handle_websocket(request, peer).await;
+        }
         if request.uri().path() != TUNNEL_PATH {
             return Ok(plain_response(StatusCode::NOT_FOUND, "not found\n"));
         }
@@ -292,6 +295,167 @@ impl Http2Handler {
                 }
                 Err(error) => {
                     tracing::debug!(%peer, %error, "HTTP/2 CONNECT-IP upgrade failed");
+                }
+            }
+        });
+        Ok(response)
+    }
+
+    async fn handle_websocket(
+        self: Arc<Self>,
+        mut request: Request<Incoming>,
+        peer: SocketAddr,
+    ) -> Result<Response<ResponseBody>> {
+        if request.method() != http::Method::GET {
+            let mut response =
+                plain_response(StatusCode::METHOD_NOT_ALLOWED, "Method Not Allowed\n");
+            response
+                .headers_mut()
+                .insert(http::header::ALLOW, http::HeaderValue::from_static("GET"));
+            return Ok(response);
+        }
+        if request.version() != Version::HTTP_11 {
+            return Ok(plain_response(
+                StatusCode::HTTP_VERSION_NOT_SUPPORTED,
+                "WebSocket tunnel requires HTTP/1.1 Upgrade\n",
+            ));
+        }
+        let connection_ok = request
+            .headers()
+            .get(http::header::CONNECTION)
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|value| {
+                value
+                    .split(',')
+                    .any(|token| token.trim().eq_ignore_ascii_case("upgrade"))
+            });
+        let upgrade_ok = request
+            .headers()
+            .get(http::header::UPGRADE)
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|value| value.trim().eq_ignore_ascii_case("websocket"));
+        let ws_version_ok = request
+            .headers()
+            .get("sec-websocket-version")
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|value| value.trim() == "13");
+        let ws_key = request
+            .headers()
+            .get("sec-websocket-key")
+            .and_then(|value| value.to_str().ok())
+            .map(str::trim)
+            .filter(|key| {
+                base64::Engine::decode(&base64::engine::general_purpose::STANDARD, *key)
+                    .is_ok_and(|decoded| decoded.len() == 16)
+            })
+            .map(str::to_owned);
+        let Some(ws_key) = ws_key.filter(|_| connection_ok && upgrade_ok && ws_version_ok) else {
+            return Ok(plain_response(
+                StatusCode::BAD_REQUEST,
+                "invalid WebSocket upgrade headers\n",
+            ));
+        };
+        if !protocol_version_supported(request.headers()) {
+            return Ok(version_error_response());
+        }
+        let token = match bearer_token(request.headers()) {
+            Ok(token) => token,
+            Err(_) => {
+                self.services.metrics.authentication_failed();
+                return Ok(unauthorized_response());
+            }
+        };
+        let authentication = AuthenticationRequest {
+            bearer_token: token,
+            proof: DeviceProof::from_headers(request.headers()),
+            method: request.method().clone(),
+            path: porta_wire::ws::WS_TUNNEL_PATH.to_owned(),
+            peer: request
+                .extensions()
+                .get::<EffectiveClientAddress>()
+                .map_or(peer, |address| SocketAddr::new(address.0, peer.port())),
+            standard: false,
+            client_version: client_version(request.headers()),
+        };
+        let session = match self
+            .services
+            .open(OpenSessionRequest {
+                authentication,
+                group_id: None,
+                route: RouteKind::ConnectIp,
+                transport: "websocket".to_owned(),
+            })
+            .await
+        {
+            Ok(session) => session,
+            Err(error) => return Ok(open_error_response(error)),
+        };
+
+        let accept = porta_client::tunnel::ws::ws_accept_key(&ws_key);
+        let upgrade = hyper::upgrade::on(&mut request);
+        let lifetime = request.extensions_mut().remove::<RequestLifetime>();
+        let mut response = Response::new(
+            Full::new(Bytes::new())
+                .map_err(|never| -> BoxError { match never {} })
+                .boxed(),
+        );
+        *response.status_mut() = StatusCode::SWITCHING_PROTOCOLS;
+        {
+            let headers = response.headers_mut();
+            headers.insert(
+                http::header::UPGRADE,
+                http::HeaderValue::from_static("websocket"),
+            );
+            headers.insert(
+                http::header::CONNECTION,
+                http::HeaderValue::from_static("Upgrade"),
+            );
+            headers.insert("Sec-WebSocket-Accept", accept.parse().unwrap());
+            headers.insert(
+                http::header::CACHE_CONTROL,
+                http::HeaderValue::from_static("no-store"),
+            );
+            headers.insert(
+                "X-Content-Type-Options",
+                http::HeaderValue::from_static("nosniff"),
+            );
+            headers.insert(
+                "Referrer-Policy",
+                http::HeaderValue::from_static("no-referrer"),
+            );
+            set_version_headers(headers);
+            headers.insert("X-Porta-Address", session.lease.prefix().parse().unwrap());
+            headers.insert(
+                "X-Porta-Gateway",
+                session.lease.gateway.to_string().parse().unwrap(),
+            );
+            if let Some(ipv6) = session.lease.ipv6 {
+                headers.insert(
+                    HEADER_ADDRESS6,
+                    format!("{}/128", ipv6.address).parse().unwrap(),
+                );
+            }
+            headers.insert("X-Porta-MTU", self.config.mtu.to_string().parse().unwrap());
+            if let Some(dns) = self.config.dns {
+                headers.insert("X-Porta-DNS", dns.to_string().parse().unwrap());
+            }
+            set_account_headers(headers, &session.account);
+            session.routing.set_headers(headers);
+        }
+        let mtu = self.config.mtu;
+        let keepalive = self.config.keepalive_interval;
+        tokio::spawn(async move {
+            let _lifetime = lifetime;
+            match upgrade.await {
+                Ok(stream) => {
+                    if let Err(error) =
+                        run_ws_tunnel(TokioIo::new(stream), session, mtu, keepalive).await
+                    {
+                        tracing::debug!(%peer, %error, "WebSocket tunnel stopped");
+                    }
+                }
+                Err(error) => {
+                    tracing::debug!(%peer, %error, "WebSocket upgrade failed");
                 }
             }
         });
@@ -650,6 +814,206 @@ where
     Ok(())
 }
 
+async fn run_ws_tunnel<I>(
+    io: I,
+    session: Session,
+    mtu: u16,
+    keepalive_interval: Duration,
+) -> Result<()>
+where
+    I: AsyncRead + AsyncWrite + Unpin,
+{
+    use porta_wire::ws::{decode_frame, encode_frame, Opcode, MAX_WS_FRAME_PAYLOAD};
+
+    let (mut reader, mut writer) = tokio::io::split(io);
+    let mut input = BytesMut::with_capacity(usize::from(mtu) * 2 + 256);
+    let mut read_buffer = vec![0_u8; usize::from(mtu) * 2 + 256];
+    let mut out_buffer = Vec::with_capacity(BATCH_BYTES + 512);
+    let mut icmp_after = Instant::now();
+    let mut ping_timer = tokio::time::interval_at(
+        tokio::time::Instant::now() + keepalive_interval,
+        keepalive_interval,
+    );
+    ping_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+
+    let result: Result<()> = async {
+        loop {
+            tokio::select! {
+                biased;
+                _ = session.cancellation.cancelled() => {
+                    out_buffer.clear();
+                    let _ = encode_frame(Opcode::Close, &[], None, &mut out_buffer);
+                    let _ = writer.write_all(&out_buffer).await;
+                    let _ = writer.flush().await;
+                    return Ok(());
+                }
+                size = reader.read(&mut read_buffer) => {
+                    let size = size?;
+                    if size == 0 {
+                        return Ok(());
+                    }
+                    input.extend_from_slice(&read_buffer[..size]);
+                    loop {
+                        match decode_frame(&input, true) {
+                            Ok(Some((frame, consumed))) => {
+                                input.advance(consumed);
+                                match frame.opcode {
+                                    Opcode::Binary => {
+                                        if frame.payload.is_empty() {
+                                            session.services().metrics.dropped_from_client();
+                                            continue;
+                                        }
+                                        inject_packet(&session, Bytes::from(frame.payload), mtu).await?;
+                                    }
+                                    Opcode::Ping => {
+                                        out_buffer.clear();
+                                        encode_frame(Opcode::Pong, &frame.payload, None, &mut out_buffer)
+                                            .map_err(anyhow::Error::new)?;
+                                        write_masque_output(&mut writer, &out_buffer, &session).await?;
+                                    }
+                                    Opcode::Pong => {}
+                                    Opcode::Close => {
+                                        out_buffer.clear();
+                                        let _ = encode_frame(Opcode::Close, &[], None, &mut out_buffer);
+                                        let _ = writer.write_all(&out_buffer).await;
+                                        let _ = writer.flush().await;
+                                        return Ok(());
+                                    }
+                                    Opcode::Continuation | Opcode::Text => {
+                                        anyhow::bail!("unexpected non-binary WebSocket frame");
+                                    }
+                                }
+                            }
+                            Ok(None) => break,
+                            Err(err) => anyhow::bail!("WebSocket protocol error: {err}"),
+                        }
+                    }
+                    if input.len() > MAX_WS_FRAME_PAYLOAD + 32 {
+                        anyhow::bail!("WebSocket input buffer exceeded limit");
+                    }
+                }
+                packet = session.downlink.next_packet() => {
+                    let packet = packet.ok_or_else(|| anyhow::anyhow!("packet router closed"))?;
+                    send_ws_downlink(
+                        &session,
+                        packet,
+                        mtu,
+                        &mut writer,
+                        &mut out_buffer,
+                        &mut icmp_after,
+                    )
+                    .await?;
+                }
+                _ = ping_timer.tick() => {
+                    out_buffer.clear();
+                    encode_frame(Opcode::Ping, b"porta", None, &mut out_buffer)
+                        .map_err(anyhow::Error::new)?;
+                    write_masque_output(&mut writer, &out_buffer, &session).await?;
+                }
+            }
+        }
+    }
+    .await;
+    session.close();
+    result
+}
+
+async fn send_ws_downlink<W>(
+    session: &Session,
+    packet: Bytes,
+    mtu: u16,
+    output: &mut W,
+    out_buffer: &mut Vec<u8>,
+    icmp_after: &mut Instant,
+) -> Result<()>
+where
+    W: AsyncWrite + Unpin,
+{
+    use porta_wire::ws::{encode_frame, Opcode};
+
+    out_buffer.clear();
+    let append_one =
+        |pkt: &Bytes, out: &mut Vec<u8>, icmp_after: &mut Instant| -> Result<Option<Bytes>> {
+            if pkt.len() > usize::from(mtu) {
+                match fragment_ipv4(pkt, usize::from(mtu)) {
+                    Ok(fragments) => {
+                        session.services().metrics.mtu_fragmented();
+                        for fragment in fragments {
+                            encode_frame(Opcode::Binary, &fragment, None, out)
+                                .map_err(anyhow::Error::new)?;
+                            session.services().metrics.sent_to_client();
+                            session.usage.downloaded(fragment.len() as u64, 1);
+                        }
+                        return Ok(None);
+                    }
+                    Err(MtuError::FragmentationNeeded) => {
+                        let now = Instant::now();
+                        if now < *icmp_after {
+                            session.services().metrics.mtu_icmp_rate_limited();
+                            return Ok(None);
+                        }
+                        match icmp_fragmentation_needed(
+                            pkt,
+                            &session.lease,
+                            usize::from(mtu),
+                            ICMP_IDENTIFICATION.fetch_add(1, Ordering::Relaxed) as u16,
+                        ) {
+                            Ok(reply) => {
+                                *icmp_after = now + Duration::from_millis(100);
+                                return Ok(Some(reply));
+                            }
+                            Err(MtuError::IcmpSuppressed) => {
+                                session.services().metrics.mtu_icmp_suppressed();
+                            }
+                            Err(_) => session.services().metrics.invalid_tun_packet(),
+                        }
+                        return Ok(None);
+                    }
+                    Err(_) => {
+                        session.services().metrics.invalid_tun_packet();
+                        return Ok(None);
+                    }
+                }
+            }
+            encode_frame(Opcode::Binary, pkt, None, out).map_err(anyhow::Error::new)?;
+            session.services().metrics.sent_to_client();
+            session.usage.downloaded(pkt.len() as u64, 1);
+            Ok(None)
+        };
+
+    if let Some(reply) = append_one(&packet, out_buffer, icmp_after)? {
+        session
+            .services()
+            .router
+            .inject_validated(session.cancellation.clone(), reply)
+            .await
+            .map_err(anyhow::Error::new)?;
+        session.services().metrics.mtu_icmp_sent();
+    }
+    let mut count = 1;
+    let mut bytes = packet.len();
+    while count < PACKET_BATCH && bytes < BATCH_BYTES {
+        let Some(next) = session.downlink.try_packet() else {
+            break;
+        };
+        count += 1;
+        bytes += next.len();
+        if let Some(reply) = append_one(&next, out_buffer, icmp_after)? {
+            session
+                .services()
+                .router
+                .inject_validated(session.cancellation.clone(), reply)
+                .await
+                .map_err(anyhow::Error::new)?;
+            session.services().metrics.mtu_icmp_sent();
+        }
+    }
+    if !out_buffer.is_empty() {
+        write_masque_output(output, out_buffer, session).await?;
+    }
+    Ok(())
+}
+
 async fn run_tunnel<B>(
     mut body: B,
     session: Session,
@@ -970,6 +1334,7 @@ mod tests {
             usage: Arc::new(NoopUsage),
             metrics: Arc::new(NoopMetrics),
             routing: Default::default(),
+            capacity: Default::default(),
             shutdown: tokio_util::sync::CancellationToken::new(),
         });
         let session = services
@@ -1045,6 +1410,7 @@ mod tests {
             usage: Arc::new(NoopUsage),
             metrics: Arc::new(NoopMetrics),
             routing: Default::default(),
+            capacity: Default::default(),
             shutdown: tokio_util::sync::CancellationToken::new(),
         });
         let session = services
@@ -1134,6 +1500,7 @@ mod tests {
             usage: Arc::new(NoopUsage),
             metrics: Arc::new(NoopMetrics),
             routing: Default::default(),
+            capacity: Default::default(),
             shutdown: tokio_util::sync::CancellationToken::new(),
         });
         let handler = Arc::new(
@@ -1281,6 +1648,7 @@ mod tests {
             usage: Arc::new(NoopUsage),
             metrics: Arc::new(NoopMetrics),
             routing: Default::default(),
+            capacity: Default::default(),
             shutdown: tokio_util::sync::CancellationToken::new(),
         });
         let handler = Arc::new(
@@ -1549,6 +1917,233 @@ mod tests {
             .unwrap()
             .unwrap();
         tokio::time::timeout(Duration::from_secs(1), server)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    struct DynamicFakeAuthenticator;
+
+    impl Authenticator for DynamicFakeAuthenticator {
+        fn authenticate(
+            &self,
+            request: AuthenticationRequest,
+        ) -> BoxFuture<'static, Result<Authenticated, AuthenticationError>> {
+            Box::pin(async move {
+                let token = CancellationToken::new();
+                Ok(Authenticated {
+                    account: Default::default(),
+                    identity: ClientIdentity {
+                        account_id: format!("acct-{}", request.proof.device_id),
+                        lease_id: format!("lease-{}", request.proof.device_id),
+                    },
+                    cancellation: Arc::new(TokenCancellation::new(token)),
+                    cleanup: Arc::new(NoopCleanup),
+                    network: Default::default(),
+                })
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn tunnel_capacity_shares_multilane_lease_and_sheds_distinct_overload() {
+        use crate::transport::session::{OpenSessionError, TunnelCapacity};
+
+        let downlink = PacketQueue::new(QueueConfig::HTTP2, 0, Arc::new(NoopMetrics));
+        let services = Arc::new(Services {
+            authenticator: Arc::new(DynamicFakeAuthenticator),
+            leases: Arc::new(FakeLeases),
+            router: Arc::new(FakeRouter {
+                uploads: Arc::new(Mutex::new(Vec::new())),
+                downlink,
+            }),
+            usage: Arc::new(NoopUsage),
+            metrics: Arc::new(NoopMetrics),
+            routing: Default::default(),
+            capacity: TunnelCapacity::limited(1),
+            shutdown: CancellationToken::new(),
+        });
+
+        let make_req = |device_id: &str, lane: u8| OpenSessionRequest {
+            authentication: AuthenticationRequest {
+                bearer_token: "0123456789abcdef".into(),
+                proof: DeviceProof {
+                    device_id: device_id.into(),
+                    ..DeviceProof::default()
+                },
+                method: http::Method::POST,
+                path: TUNNEL_PATH.into(),
+                peer: "127.0.0.1:1234".parse().unwrap(),
+                standard: false,
+                client_version: None,
+            },
+            group_id: Some(format!("grp-{device_id}")),
+            route: RouteKind::Http2Lane {
+                session_id: format!("grp-{device_id}"),
+                lane,
+                lanes: 2,
+                backend_connection: "peer".into(),
+            },
+            transport: "HTTP/2".into(),
+        };
+
+        let lane0 = services.open(make_req("dev-1", 0)).await.unwrap();
+        let lane1 = services.open(make_req("dev-1", 1)).await.unwrap();
+        assert_eq!(services.capacity.active_tunnels(), 1);
+
+        let overloaded = services.open(make_req("dev-2", 0)).await.err().unwrap();
+        assert!(matches!(
+            overloaded,
+            OpenSessionError::Unavailable("server-overloaded")
+        ));
+        let resp = open_error_response(overloaded);
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(resp.headers()[http::header::RETRY_AFTER], "5");
+        assert_eq!(resp.headers()["x-porta-reason"], "server-overloaded");
+
+        drop(lane0);
+        assert_eq!(services.capacity.active_tunnels(), 1);
+        drop(lane1);
+        assert_eq!(services.capacity.active_tunnels(), 0);
+
+        let after_release = services.open(make_req("dev-2", 0)).await.unwrap();
+        assert_eq!(services.capacity.active_tunnels(), 1);
+        drop(after_release);
+    }
+
+    #[tokio::test]
+    async fn websocket_upgrade_tunnel_exchanges_packets_and_pongs() {
+        use porta_wire::ws::{decode_frame, encode_frame, Opcode, WS_TUNNEL_PATH};
+
+        let uploads = Arc::new(Mutex::new(Vec::new()));
+        let downlink = PacketQueue::new(QueueConfig::HTTP2, 0, Arc::new(NoopMetrics));
+        let services = Arc::new(Services {
+            authenticator: Arc::new(FakeAuthenticator),
+            leases: Arc::new(FakeLeases),
+            router: Arc::new(FakeRouter {
+                uploads: uploads.clone(),
+                downlink,
+            }),
+            usage: Arc::new(NoopUsage),
+            metrics: Arc::new(NoopMetrics),
+            routing: Default::default(),
+            capacity: Default::default(),
+            shutdown: CancellationToken::new(),
+        });
+        let handler = Arc::new(
+            Http2Handler::new(
+                services,
+                Http2Config {
+                    mtu: 1400,
+                    dns: None,
+                    keepalive_interval: Duration::from_secs(30),
+                    response_queue_chunks: 4,
+                },
+            )
+            .unwrap(),
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, peer) = listener.accept().await.unwrap();
+            let service = service_fn(move |request| handler.clone().call(request, peer));
+            hyper::server::conn::http1::Builder::new()
+                .serve_connection(TokioIo::new(stream), service)
+                .with_upgrades()
+                .await
+                .unwrap();
+        });
+
+        let mut client = TcpStream::connect(address).await.unwrap();
+        let ws_key = "dGhlIHNhbXBsZSBub25jZQ==";
+        let expected_accept = porta_client::tunnel::ws::ws_accept_key(ws_key);
+        let handshake = format!(
+            "GET {WS_TUNNEL_PATH} HTTP/1.1\r\n\
+             Host: localhost\r\n\
+             Connection: Upgrade\r\n\
+             Upgrade: websocket\r\n\
+             Sec-WebSocket-Version: 13\r\n\
+             Sec-WebSocket-Key: {ws_key}\r\n\
+             {HEADER_VERSION}: {PROTOCOL_VERSION}\r\n\
+             Authorization: Bearer 0123456789abcdef\r\n\
+             X-Porta-Client-ID: d-test\r\n\r\n"
+        );
+        client.write_all(handshake.as_bytes()).await.unwrap();
+
+        let mut buf = BytesMut::with_capacity(4096);
+        let head_end = loop {
+            let n = client.read_buf(&mut buf).await.unwrap();
+            assert!(n > 0);
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                break pos + 4;
+            }
+        };
+        let head = String::from_utf8(buf.split_to(head_end).to_vec()).unwrap();
+        assert!(head.starts_with("HTTP/1.1 101 "), "{head}");
+        assert!(
+            head.to_ascii_lowercase().contains(&format!(
+                "sec-websocket-accept: {}",
+                expected_accept.to_ascii_lowercase()
+            )),
+            "{head}"
+        );
+        assert!(
+            head.to_ascii_lowercase()
+                .contains("x-porta-address: 10.66.0.2/24"),
+            "{head}"
+        );
+
+        let mut packet = vec![0_u8; 28];
+        packet[0] = 0x45;
+        packet[2..4].copy_from_slice(&28_u16.to_be_bytes());
+        packet[9] = 17;
+        packet[12..16].copy_from_slice(&[10, 66, 0, 2]);
+        packet[16..20].copy_from_slice(&[1, 1, 1, 1]);
+
+        let mut wire_out = Vec::new();
+        encode_frame(
+            Opcode::Ping,
+            b"keepalive",
+            Some([1, 2, 3, 4]),
+            &mut wire_out,
+        )
+        .unwrap();
+        encode_frame(Opcode::Binary, &packet, Some([5, 6, 7, 8]), &mut wire_out).unwrap();
+        client.write_all(&wire_out).await.unwrap();
+
+        let mut got_pong = false;
+        let mut got_echo = false;
+        while !(got_pong && got_echo) {
+            while let Some((frame, consumed)) = decode_frame(&buf, false).unwrap() {
+                buf.advance(consumed);
+                match frame.opcode {
+                    Opcode::Pong => {
+                        assert_eq!(&frame.payload[..], b"keepalive");
+                        got_pong = true;
+                    }
+                    Opcode::Binary => {
+                        assert_eq!(&frame.payload[..], &packet[..]);
+                        got_echo = true;
+                    }
+                    other => panic!("unexpected frame opcode {other:?}"),
+                }
+            }
+            if !(got_pong && got_echo) {
+                let n = tokio::time::timeout(Duration::from_secs(2), client.read_buf(&mut buf))
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert!(n > 0);
+            }
+        }
+        assert_eq!(uploads.lock().unwrap().len(), 1);
+
+        let mut close_out = Vec::new();
+        encode_frame(Opcode::Close, &[], Some([9, 9, 9, 9]), &mut close_out).unwrap();
+        client.write_all(&close_out).await.unwrap();
+        drop(client);
+        tokio::time::timeout(Duration::from_secs(2), server)
             .await
             .unwrap()
             .unwrap();

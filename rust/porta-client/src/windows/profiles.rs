@@ -377,25 +377,15 @@ mod transport_serde {
     where
         S: Serializer,
     {
-        serializer.serialize_str(match value {
-            Transport::Auto => "auto",
-            Transport::Http2 => "h2",
-            Transport::Http3 => "h3",
-        })
+        serializer.serialize_str(value.as_str())
     }
 
     pub fn deserialize<'de, D>(deserializer: D) -> Result<Transport, D::Error>
     where
         D: Deserializer<'de>,
     {
-        match String::deserialize(deserializer)?.as_str() {
-            "auto" => Ok(Transport::Auto),
-            "h2" => Ok(Transport::Http2),
-            "h3" => Ok(Transport::Http3),
-            value => Err(serde::de::Error::custom(format!(
-                "unsupported transport {value}"
-            ))),
-        }
+        let raw = String::deserialize(deserializer)?;
+        Transport::parse_setting(&raw).map_err(serde::de::Error::custom)
     }
 }
 

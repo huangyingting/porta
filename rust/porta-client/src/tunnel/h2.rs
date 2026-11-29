@@ -532,7 +532,7 @@ fn lane_request(group: &Group, index: usize) -> Result<Request<()>, ClientError>
     Ok(request)
 }
 
-fn insert_proof(
+pub(super) fn insert_proof(
     headers: &mut HeaderMap,
     proof: porta_wire::device_auth::Proof,
 ) -> Result<(), ClientError> {
@@ -664,7 +664,7 @@ pub(super) async fn post_signed(
     }
 }
 
-async fn dial_tcp(
+pub(super) async fn dial_tcp(
     host: &str,
     port: u16,
     pinned: Option<SocketAddr>,
@@ -787,7 +787,7 @@ fn tcp_socket_descriptor(socket: &TcpSocket) -> i64 {
     socket.as_raw_socket() as i64
 }
 
-fn classify_tls_error(error: std::io::Error) -> ClientError {
+pub(super) fn classify_tls_error(error: std::io::Error) -> ClientError {
     if error
         .get_ref()
         .and_then(|cause| cause.downcast_ref::<rustls::Error>())
@@ -884,7 +884,7 @@ fn validate_response(
     Ok(())
 }
 
-fn lease_from_headers(headers: &HeaderMap) -> Result<Lease, ClientError> {
+pub(super) fn lease_from_headers(headers: &HeaderMap) -> Result<Lease, ClientError> {
     let address = header(headers, "x-porta-address")
         .ok_or_else(|| ClientError::permanent("gateway returned no IPv4 tunnel address"))?
         .parse::<Ipv4Net>()

@@ -8,6 +8,15 @@ final class ProfileTests: XCTestCase {
         XCTAssertEqual(profile, Profile(server: "https://porta.example.com:8443", token: "example-not-a-secret", name: "My Phone"))
         let minimal = try Profile(setupLink: "porta://profile?token=t0ken&v=1&server=https%3A%2F%2Fvpn.example.com")
         XCTAssertNil(minimal.name)
+
+        let key = "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE" + String(repeating: "A", count: 86)
+        let enriched = try Profile(setupLink: "porta://profile?v=1&server=https%3A%2F%2Fhk.example.com&backup=https%3A%2F%2Fjp.example.com&manifest=https%3A%2F%2Fm.example.com%2Fv1%2Fmanifest&manifest=dns%3A_porta.example.com&manifest_key=\(key)&manifest_secret=s3cr3t&doh=auto&transport=prefer-h2&token=t0ken")
+        XCTAssertEqual(enriched.backupServers, ["https://jp.example.com"])
+        XCTAssertEqual(enriched.manifestUrls, ["https://m.example.com/v1/manifest", "dns:_porta.example.com"])
+        XCTAssertEqual(enriched.manifestPublicKey, key)
+        XCTAssertEqual(enriched.manifestSecret, "s3cr3t")
+        XCTAssertEqual(enriched.dohUrls, ["auto"])
+        XCTAssertEqual(enriched.transport, "prefer-h2")
     }
 
     func testRejectsMalformedSetupLinks() {

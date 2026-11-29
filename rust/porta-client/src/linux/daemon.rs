@@ -70,6 +70,16 @@ struct StoredProfile {
     /// `IP[:PORT]` of a relay that forwards to the gateway.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     relay: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    relays: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    doh_urls: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    manifest_sources: Vec<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    manifest_key: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    manifest_secret: String,
     /// The browser whose handshakes connections copy; empty for the default.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     browser: String,
@@ -474,37 +484,91 @@ impl Daemon {
         if name.is_empty() || name.chars().count() > 80 {
             return Err("profile name must contain 1 to 80 characters".to_owned());
         }
-        let server_url = input.server_url.trim().to_owned();
-        parse_origin(&server_url)?;
-        let backup_servers = input
-            .backup_servers
-            .iter()
-            .map(|server| server.trim())
-            .filter(|server| !server.is_empty())
-            .map(|server| parse_origin(server).map(|_| server.to_owned()))
-            .collect::<Result<Vec<_>, _>>()?;
-        if backup_servers.len() > 7 {
-            return Err("a profile lists at most 7 backup gateways".to_owned());
-        }
-        let relay = input.relay.trim().to_owned();
-        crate::failover::relay_candidate(
-            &std::iter::once(parse_origin(&server_url)?)
-                .chain(
-                    backup_servers
-                        .iter()
-                        .map(|server| parse_origin(server))
-                        .collect::<Result<Vec<_>, _>>()?,
-                )
-                .collect::<Vec<_>>(),
-            Some(&relay),
-        )?;
-        let transport = match input.transport.trim() {
-            "" | "auto" => "auto",
-            "h3" => "h3",
-            "h2" => "h2",
-            _ => return Err("transport must be auto, h2, or h3".to_owned()),
-        }
-        .to_owned();
+        let raw_server_url = input.server_url.trim().to_owned();
+        let (
+            server_url,
+            backup_servers,
+            relay,
+            relays,
+            doh_urls,
+            manifest_sources,
+            manifest_key,
+            manifest_secret,
+            uri_transport,
+            uri_token,
+        ) = if raw_server_url.starts_with("porta://") {
+            let parsed = porta_wire::profile::ProfileUri::parse(&raw_server_url)
+                .map_err(|error| error.to_string())?;
+            let mut single_relay = String::new();
+            let mut mapped_relays = Vec::new();
+            for item in parsed.relays {
+                if item.contains('=') {
+                    mapped_relays.push(item);
+                } else if single_relay.is_empty() {
+                    single_relay = item;
+                }
+            }
+            (
+                parsed.server,
+                parsed.backup_servers,
+                if input.relay.trim().is_empty() {
+                    single_relay
+                } else {
+                    input.relay.trim().to_owned()
+                },
+                mapped_relays,
+                parsed.doh_urls,
+                parsed.manifest_urls,
+                parsed.manifest_key,
+                parsed.manifest_secret,
+                Some(parsed.transport.as_str().to_owned()),
+                Some(parsed.token),
+            )
+        } else {
+            parse_origin(&raw_server_url)?;
+            let backup_servers = input
+                .backup_servers
+                .iter()
+                .map(|server| server.trim())
+                .filter(|server| !server.is_empty())
+                .map(|server| parse_origin(server).map(|_| server.to_owned()))
+                .collect::<Result<Vec<_>, _>>()?;
+            if backup_servers.len() > 7 {
+                return Err("a profile lists at most 7 backup gateways".to_owned());
+            }
+            let relay = input.relay.trim().to_owned();
+            crate::failover::relay_candidate(
+                &std::iter::once(parse_origin(&raw_server_url)?)
+                    .chain(
+                        backup_servers
+                            .iter()
+                            .map(|server| parse_origin(server))
+                            .collect::<Result<Vec<_>, _>>()?,
+                    )
+                    .collect::<Vec<_>>(),
+                Some(&relay),
+            )?;
+            (
+                raw_server_url,
+                backup_servers,
+                relay,
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                String::new(),
+                String::new(),
+                None,
+                None,
+            )
+        };
+        let effective_transport_str = if input.transport.trim().is_empty() {
+            uri_transport.as_deref().unwrap_or("auto")
+        } else {
+            input.transport.trim()
+        };
+        let transport = Transport::parse_setting(effective_transport_str)?
+            .as_str()
+            .to_owned();
         let browser = match input.browser.as_deref().map(str::trim) {
             None => None,
             Some("" | "auto") => Some(String::new()),
@@ -516,7 +580,12 @@ impl Daemon {
                     .to_owned(),
             ),
         };
-        let token = Zeroizing::new(input.token.trim().to_owned());
+        let raw_token = if input.token.trim().is_empty() {
+            uri_token.as_deref().unwrap_or("").trim().to_owned()
+        } else {
+            input.token.trim().to_owned()
+        };
+        let token = Zeroizing::new(raw_token);
         if !token.is_empty()
             && (token.len() > 512 || !token.bytes().all(|byte| byte.is_ascii_graphic()))
         {
@@ -555,6 +624,11 @@ impl Daemon {
             allow_lan: input.allow_lan,
             connect_at_login: input.connect_at_login,
             relay,
+            relays,
+            doh_urls,
+            manifest_sources,
+            manifest_key,
+            manifest_secret,
             browser,
         };
         let previous_profiles = store.profiles.clone();
@@ -669,17 +743,15 @@ impl Daemon {
             let daemon = Arc::clone(&self);
             move |event: Event| daemon.handle_event(event)
         };
+        let server_urls: Vec<String> = std::iter::once(profile.server_url.clone())
+            .chain(profile.backup_servers.iter().cloned())
+            .filter(|url| !url.trim().is_empty())
+            .collect();
         let result = client::run(
             client::Config {
-                server_urls: std::iter::once(profile.server_url.clone())
-                    .chain(profile.backup_servers.iter().cloned())
-                    .collect(),
+                server_urls,
                 token: profile.token.clone(),
-                transport: match profile.transport.as_str() {
-                    "h3" => Transport::Http3,
-                    "h2" => Transport::Http2,
-                    _ => Transport::Auto,
-                },
+                transport: Transport::parse_setting(&profile.transport).unwrap_or(Transport::Auto),
                 browser: self.browser(&profile),
                 interface_name: self.config.interface_name.clone(),
                 identity_path: self.config.identity_path.clone(),
@@ -693,6 +765,15 @@ impl Daemon {
                 subnet_router: false,
                 allow_lan: profile.allow_lan,
                 relay: (!profile.relay.is_empty()).then(|| profile.relay.clone()),
+                relays: profile.relays.clone(),
+                doh_urls: profile.doh_urls.clone(),
+                manifest_sources: profile.manifest_sources.clone(),
+                manifest_key: (!profile.manifest_key.is_empty())
+                    .then(|| profile.manifest_key.clone()),
+                manifest_secret: (!profile.manifest_secret.is_empty())
+                    .then(|| profile.manifest_secret.clone()),
+                gateway_weights: Vec::new(),
+                gateway_transports: Vec::new(),
                 hardware_key: self.config.hardware_key,
             },
             &cancellation,
@@ -742,11 +823,7 @@ impl Daemon {
         let mut status = self.lock_status();
         match event.state {
             State::Connected => {
-                let transport = match event.transport {
-                    Transport::Http3 => "h3",
-                    Transport::Http2 => "h2",
-                    Transport::Auto => "auto",
-                };
+                let transport = event.transport.as_str();
                 if !status.connected {
                     add_activity(&mut status.activity, &format!("Connected over {transport}"));
                 }
@@ -761,7 +838,15 @@ impl Daemon {
                         Transport::Http2 => {
                             format!("4-lane HTTP/2 fallback - encrypted - MTU {}", lease.mtu)
                         }
-                        Transport::Auto => format!("Encrypted tunnel active - MTU {}", lease.mtu),
+                        Transport::WebSocket => {
+                            format!(
+                                "WebSocket rescue tunnel - CDN-compatible - MTU {}",
+                                lease.mtu
+                            )
+                        }
+                        Transport::Auto | Transport::PreferHttp2 => {
+                            format!("Encrypted tunnel active - MTU {}", lease.mtu)
+                        }
                     };
                     status.address = match lease.ipv6() {
                         Some(ipv6) => format!("{} · {}", lease.address.addr(), ipv6.addr()),

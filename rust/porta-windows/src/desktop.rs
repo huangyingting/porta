@@ -723,7 +723,11 @@ impl Controller {
                             "4-lane HTTP/2 fallback - encrypted - MTU {}",
                             info.lease.mtu
                         ),
-                        Transport::Auto => {
+                        Transport::WebSocket => format!(
+                            "WebSocket rescue tunnel - CDN-compatible - MTU {}",
+                            info.lease.mtu
+                        ),
+                        Transport::Auto | Transport::PreferHttp2 => {
                             format!("Encrypted tunnel active - MTU {}", info.lease.mtu)
                         }
                     };
@@ -1632,20 +1636,11 @@ fn uses_chinese_locale() -> bool {
 }
 
 fn parse_transport(value: &str) -> Result<Transport, String> {
-    match value {
-        "" | "auto" => Ok(Transport::Auto),
-        "h2" => Ok(Transport::Http2),
-        "h3" => Ok(Transport::Http3),
-        _ => Err("transport must be auto, h2, or h3".to_owned()),
-    }
+    Transport::parse_setting(value)
 }
 
 fn transport_name(value: Transport) -> &'static str {
-    match value {
-        Transport::Auto => "auto",
-        Transport::Http2 => "h2",
-        Transport::Http3 => "h3",
-    }
+    value.as_str()
 }
 
 fn parse_origin(value: &str) -> Result<Url, String> {

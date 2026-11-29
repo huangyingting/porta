@@ -6,11 +6,36 @@ public struct Profile: Equatable {
     public var server: String
     public var token: String
     public var name: String?
+    public var backupServers: [String]
+    public var relayAddress: String?
+    public var manifestUrls: [String]
+    public var manifestPublicKey: String?
+    public var manifestSecret: String?
+    public var dohUrls: [String]
+    public var transport: String?
 
-    public init(server: String, token: String, name: String? = nil) {
+    public init(
+        server: String,
+        token: String,
+        name: String? = nil,
+        backupServers: [String] = [],
+        relayAddress: String? = nil,
+        manifestUrls: [String] = [],
+        manifestPublicKey: String? = nil,
+        manifestSecret: String? = nil,
+        dohUrls: [String] = [],
+        transport: String? = nil
+    ) {
         self.server = server
         self.token = token
         self.name = name
+        self.backupServers = backupServers
+        self.relayAddress = relayAddress
+        self.manifestUrls = manifestUrls
+        self.manifestPublicKey = manifestPublicKey
+        self.manifestSecret = manifestSecret
+        self.dohUrls = dohUrls
+        self.transport = transport
     }
 
     /// Parses a setup link, rejecting anything the Android app rejects.
@@ -18,22 +43,37 @@ public struct Profile: Equatable {
         func invalid(_ reason: String) -> PortaError {
             .permanent("invalid setup link: \(reason)")
         }
-        guard setupLink.utf8.count <= 2048 else { throw invalid("too long") }
+        guard setupLink.utf8.count <= 4096 else { throw invalid("too long") }
         guard setupLink == setupLink.trimmingCharacters(in: .whitespacesAndNewlines),
               !setupLink.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) })
         else { throw invalid("surrounding whitespace or control characters") }
         let prefix = "porta://profile?"
         guard setupLink.hasPrefix(prefix) else { throw invalid("not a Porta profile") }
+        let singleFields: Set<String> = ["v", "server", "token", "name", "relay", "manifest_key", "manifest_secret", "transport"]
+        let repeatableFields: Set<String> = ["backup", "manifest", "doh"]
         var fields: [String: String] = [:]
+        var backups: [String] = []
+        var manifests: [String] = []
+        var dohs: [String] = []
         for pair in setupLink.dropFirst(prefix.count).split(separator: "&", omittingEmptySubsequences: false) {
             let parts = pair.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false)
             guard parts.count == 2,
                   let key = Profile.formDecode(String(parts[0])),
                   let value = Profile.formDecode(String(parts[1]))
             else { throw invalid("malformed encoding") }
-            guard ["v", "server", "token", "name"].contains(key) else { throw invalid("unknown field \(key)") }
-            guard fields[key] == nil else { throw invalid("duplicate field \(key)") }
-            fields[key] = value
+            if singleFields.contains(key) {
+                guard fields[key] == nil else { throw invalid("duplicate field \(key)") }
+                fields[key] = value
+            } else if repeatableFields.contains(key) {
+                switch key {
+                case "backup": backups.append(value)
+                case "manifest": manifests.append(value)
+                case "doh": dohs.append(value)
+                default: break
+                }
+            } else {
+                throw invalid("unknown field \(key)")
+            }
         }
         guard fields["v"] == "1" else { throw invalid("unsupported version") }
         guard let server = fields["server"], let token = fields["token"] else {
@@ -42,13 +82,60 @@ public struct Profile: Equatable {
         guard server.utf8.count <= 512, Profile.isHTTPSOrigin(server) else {
             throw invalid("the server must be an HTTPS origin")
         }
+        for backup in backups {
+            guard backup.utf8.count <= 512, Profile.isHTTPSOrigin(backup) else {
+                throw invalid("backup servers must be HTTPS origins")
+            }
+        }
+        if let relay = fields["relay"] {
+            guard !relay.isEmpty, relay.utf8.count <= 128 else { throw invalid("invalid relay") }
+            guard backups.isEmpty else { throw invalid("relay and backup servers cannot both be set") }
+        }
+        if !manifests.isEmpty {
+            guard let key = fields["manifest_key"], (32 ... 256).contains(key.utf8.count),
+                  key.unicodeScalars.allSatisfy({
+                      ("0"..."9").contains($0) || ("a"..."z").contains($0) || ("A"..."Z").contains($0) || $0 == "-" || $0 == "_"
+                  })
+            else { throw invalid("manifest URLs require a base64url manifest_key") }
+            for manifest in manifests {
+                guard !manifest.isEmpty, manifest.utf8.count <= 512,
+                      manifest.hasPrefix("https://") || manifest.hasPrefix("dns:")
+                else { throw invalid("manifest must be an https:// URL or dns: domain") }
+            }
+        } else if fields["manifest_key"] != nil || fields["manifest_secret"] != nil {
+            throw invalid("manifest_key and manifest_secret require a manifest URL")
+        }
+        for doh in dohs {
+            guard doh == "auto" || (doh.utf8.count <= 512 && doh.hasPrefix("https://")) else {
+                throw invalid("doh must be auto or an https:// URL")
+            }
+        }
+        var normalizedTransport: String?
+        if let transport = fields["transport"] {
+            switch transport {
+            case "auto", "h3", "h2", "ws": normalizedTransport = transport
+            case "prefer-h2", "prefer_h2": normalizedTransport = "prefer-h2"
+            default: throw invalid("unsupported transport \(transport)")
+            }
+        }
         guard !token.isEmpty, token.utf8.count <= 512,
               token.unicodeScalars.allSatisfy({ $0.value > 0x20 && $0.value < 0x7F })
         else { throw invalid("the token must be printable ASCII") }
         if let name = fields["name"], name.utf8.count > 80 {
             throw invalid("the name is too long")
         }
-        self.init(server: server, token: token, name: fields["name"])
+        self.init(
+            server: server,
+            token: token,
+            name: fields["name"],
+            backupServers: backups,
+            relayAddress: fields["relay"],
+            manifestUrls: manifests,
+            manifestPublicKey: fields["manifest_key"],
+            manifestSecret: fields["manifest_secret"],
+            dohUrls: dohs,
+            transport: normalizedTransport
+        )
     }
 
     /// Form decoding: `+` is a space, then percent escapes.

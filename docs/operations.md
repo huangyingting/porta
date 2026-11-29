@@ -8,13 +8,16 @@ is in [deployment.md](deployment.md).
 
 | Path | Contents | In backups |
 |---|---|---|
-| `/etc/porta/porta.env` | Admin, client, metrics and federation tokens | yes |
+| `/etc/porta/porta.env` | Admin, client, metrics, federation and manifest secrets | yes |
 | `/etc/porta/tls/` | Certificate and key from `--cert`/`--key` | yes |
+| `/etc/porta/manifest-signing.key` | P-256 private key for `GET /v1/manifest` | yes |
 | `/etc/porta/deploy.conf` | Options `deploy.sh` reuses on upgrades | yes |
 | `/etc/porta/landing/` | Landing page templates | yes |
 | `/var/lib/porta/clients.json` | Accounts, devices, limits and access policies | yes |
 | `/var/lib/porta/leases.json` | Stable tunnel addresses per device | yes |
 | `/var/lib/porta/usage.json` | Monthly data usage per account | yes |
+| `/var/lib/porta/federation-usage.json` | Replica usage snapshots aggregated on a primary | yes |
+| `/var/lib/porta/replica.id` | Persistent replica identifier reported to a primary | yes |
 | `/var/lib/porta/admins.json` | Named administrators, roles and TOTP secrets | yes |
 | `/var/lib/porta/sso-users.json` | Accounts of users who sign in with single sign-on | yes |
 | `/var/lib/porta/audit.log*` | Administrative changes, sign-ins and connections | yes |

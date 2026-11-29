@@ -35,6 +35,8 @@ internal data class VpnProfile(
     val apps: List<String> = emptyList(),
     /** `IP[:PORT]` of a relay that forwards to the gateway, or empty. */
     val relay: String = "",
+    /** `auto`, `prefer-h2`, `h3`, `h2` or `ws`. */
+    val transport: String = "auto",
 )
 
 internal class VpnProfileStore(private val context: Context) {
@@ -160,6 +162,7 @@ internal class VpnProfileStore(private val context: Context) {
             .put(KEY_APP_MODE, profile.appMode.code)
             .put(KEY_APPS, org.json.JSONArray(profile.apps))
             .put(KEY_RELAY, profile.relay)
+            .put(KEY_TRANSPORT, profile.transport)
             .put(KEY_IV, Base64.encodeToString(cipher.iv, Base64.NO_WRAP))
             .put(KEY_TOKEN, Base64.encodeToString(encrypted, Base64.NO_WRAP))
     }
@@ -184,6 +187,7 @@ internal class VpnProfileStore(private val context: Context) {
                     (0 until array.length()).map { array.getString(it) }.filter(::isPackageName)
                 }.orEmpty().take(MAX_PROFILE_APPS),
                 relay = entry.optString(KEY_RELAY).takeIf(::isRelayAddress)?.trim().orEmpty(),
+                transport = normalizeProfileTransport(entry.optString(KEY_TRANSPORT)),
             )
             val cipher = Cipher.getInstance(TRANSFORMATION)
             cipher.init(
@@ -249,11 +253,20 @@ internal class VpnProfileStore(private val context: Context) {
         private const val KEY_APP_MODE = "appMode"
         private const val KEY_APPS = "apps"
         private const val KEY_RELAY = "relay"
+        private const val KEY_TRANSPORT = "transport"
         private const val KEY_VERSION = "version"
         private const val KEY_AUTO_CONNECT = "auto_connect"
         private const val KEY_IV = "iv"
         private const val KEY_TOKEN = "token"
     }
+}
+
+internal fun normalizeProfileTransport(value: String?): String = when (value?.trim()) {
+    "prefer-h2", "prefer_h2" -> "prefer-h2"
+    "h3" -> "h3"
+    "h2" -> "h2"
+    "ws" -> "ws"
+    else -> "auto"
 }
 
 internal fun profileName(server: String): String = try {

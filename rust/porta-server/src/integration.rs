@@ -47,6 +47,9 @@ pub struct NativeAuthenticator {
     usage: Option<Arc<usage::Store>>,
     /// Native clients older than this are refused (`--min-client-version`).
     min_client_version: Option<(u64, u64, u64)>,
+    /// Optional federation client used to proxy first-time enrollments on a
+    /// replica gateway when `--federation-proxy-enrollment` is enabled.
+    federation_proxy: Option<crate::ops::federation::FederationClient>,
 }
 
 impl NativeAuthenticator {
@@ -56,6 +59,7 @@ impl NativeAuthenticator {
             abuse,
             usage: None,
             min_client_version: None,
+            federation_proxy: None,
         })
     }
 
@@ -71,6 +75,25 @@ impl NativeAuthenticator {
             abuse,
             usage: Some(usage),
             min_client_version,
+            federation_proxy: None,
+        })
+    }
+
+    /// Also proxies first-time device enrollments through `federation_proxy`
+    /// when a replica receives an unknown device.
+    pub fn with_federation_proxy(
+        registry: Arc<StateRegistry>,
+        abuse: Arc<AbuseGuard>,
+        usage: Arc<usage::Store>,
+        min_client_version: Option<(u64, u64, u64)>,
+        federation_proxy: Option<crate::ops::federation::FederationClient>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            registry,
+            abuse,
+            usage: Some(usage),
+            min_client_version,
+            federation_proxy,
         })
     }
 
@@ -95,14 +118,18 @@ pub fn account_status(
     let Some(policy) = registry.account_policy(account_id) else {
         return AccountStatus::default();
     };
-    let quota_used_bytes = policy
-        .limits
-        .monthly_quota_bytes
-        .and(policy.usage_period.as_ref())
-        .zip(usage)
-        .map(|(period, usage)| {
-            account_usage_bytes(&usage.snapshot(), account_id).saturating_sub(period.baseline_bytes)
-        });
+    let quota_used_bytes = policy.limits.monthly_quota_bytes.and_then(|_| {
+        registry.federated_quota_used(account_id).or_else(|| {
+            policy
+                .usage_period
+                .as_ref()
+                .zip(usage)
+                .map(|(period, usage)| {
+                    account_usage_bytes(&usage.snapshot(), account_id)
+                        .saturating_sub(period.baseline_bytes)
+                })
+        })
+    });
     AccountStatus {
         expires_at: policy
             .limits
@@ -122,6 +149,7 @@ impl Authenticator for NativeAuthenticator {
         let registry = self.registry.clone();
         let abuse = self.abuse.clone();
         let usage = self.usage.clone();
+        let federation_proxy = self.federation_proxy.clone();
         // Standard CONNECT-IP clients are not Porta apps and have no version.
         let outdated = !request.standard && self.outdated(request.client_version.as_deref());
         Box::pin(async move {
@@ -152,7 +180,7 @@ impl Authenticator for NativeAuthenticator {
                         .authenticate_standard_session(&request.bearer_token)
                         .await
                 } else {
-                    registry
+                    match registry
                         .authenticate_device_session(
                             &request.bearer_token,
                             &proof,
@@ -160,6 +188,28 @@ impl Authenticator for NativeAuthenticator {
                             &request.path,
                         )
                         .await
+                    {
+                        Err(StateRegistryError::EnrollOnPrimary) if federation_proxy.is_some() => {
+                            let proxy = federation_proxy.expect("checked Some");
+                            proxy
+                                .enroll_device(
+                                    &request.bearer_token,
+                                    &proof,
+                                    request.method.as_str(),
+                                    &request.path,
+                                )
+                                .await?;
+                            registry
+                                .authenticate_device_session(
+                                    &request.bearer_token,
+                                    &proof,
+                                    request.method.as_str(),
+                                    &request.path,
+                                )
+                                .await
+                        }
+                        other => other,
+                    }
                 }
             })
             .await
@@ -511,10 +561,16 @@ impl AccountPolicyEnforcer {
                 continue;
             }
             let Some(quota) = policy.limits.monthly_quota_bytes else {
+                self.registry.set_federated_quota_used(&policy.id, None);
                 self.registry.set_quota_blocked(&policy.id, false).await;
                 continue;
             };
-            let total = account_usage_bytes(&snapshot, &policy.id);
+            let local_total = account_usage_bytes(&snapshot, &policy.id);
+            let total = if self.registry.is_replica() {
+                local_total
+            } else {
+                local_total.saturating_add(self.registry.replica_usage_bytes(&policy.id))
+            };
             let period = match policy.usage_period {
                 Some(period) if period.month == month => period,
                 _ => {
@@ -535,7 +591,13 @@ impl AccountPolicyEnforcer {
                 }
             };
             let used = total.saturating_sub(period.baseline_bytes);
-            let blocked = used >= quota;
+            if !self.registry.is_replica() {
+                self.registry
+                    .set_federated_quota_used(&policy.id, Some(used));
+            }
+            let blocked = used >= quota
+                || (self.registry.is_replica()
+                    && self.registry.is_primary_quota_blocked(&policy.id));
             if self.registry.set_quota_blocked(&policy.id, blocked).await {
                 if blocked {
                     tracing::info!(account_id = %policy.id, used, quota, "monthly data quota exhausted; sessions ended");
@@ -890,12 +952,14 @@ impl WebRegistry for WebRegistryAdapter {
             join_web_mutation(tokio::spawn(async move {
                 let period = UsagePeriod {
                     month: usage_month(time::OffsetDateTime::now_utc()),
-                    baseline_bytes: account_usage_bytes(&usage.snapshot(), &owned_id),
+                    baseline_bytes: account_usage_bytes(&usage.snapshot(), &owned_id)
+                        .saturating_add(registry.replica_usage_bytes(&owned_id)),
                 };
                 registry
                     .set_usage_period(&owned_id, period)
                     .await
                     .map_err(web_registry_error)?;
+                registry.set_federated_quota_used(&owned_id, Some(0));
                 registry.set_quota_blocked(&owned_id, false).await;
                 Ok(())
             }))

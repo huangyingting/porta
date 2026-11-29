@@ -81,11 +81,7 @@ impl UpstreamStatus {
             address: inner
                 .connected
                 .map(|(lease, _)| lease.address.addr().to_string()),
-            transport: inner.connected.map(|(_, transport)| match transport {
-                Transport::Http3 => "h3",
-                Transport::Http2 => "h2",
-                Transport::Auto => "auto",
-            }),
+            transport: inner.connected.map(|(_, transport)| transport.as_str()),
             error: inner.error.clone(),
         }
     }

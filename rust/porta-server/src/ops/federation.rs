@@ -4,17 +4,38 @@
 //! present the shared federation token; replicas poll it, keep the last copy
 //! for restarts, and treat accounts as read-only.
 
-use crate::state::registry::{ClientRegistry, RegistryFile};
+use crate::attestation::service::AttestationService;
+use crate::integration::AccountPolicyEnforcer;
+use crate::state::registry::{ClientRegistry, RegistryError, RegistryFile};
+use crate::state::usage;
+use crate::web::session::{RequestContext, Response};
+use base64::engine::general_purpose::STANDARD;
+use base64::Engine as _;
 use parking_lot::Mutex;
-use std::path::Path;
+use porta_wire::device_auth;
+use rand::Rng as _;
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, HashMap};
+use std::io::Write as _;
+use std::os::unix::fs::OpenOptionsExt as _;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 use time::OffsetDateTime;
 use tokio_util::sync::CancellationToken;
 use zeroize::Zeroizing;
 
+/// Prefix of all federation control-plane endpoints on the primary gateway.
+pub const FEDERATION_PREFIX: &str = "/federation/v1/";
 /// Path of the primary's registry endpoint on its public listener.
 pub const REGISTRY_PATH: &str = "/federation/v1/registry";
+/// Path where replicas proxy first-time device enrollments to the primary.
+pub const ENROLL_PATH: &str = "/federation/v1/enroll";
+/// Path where replicas report per-account lifetime IP usage to the primary.
+pub const USAGE_PATH: &str = "/federation/v1/usage";
+/// Path where replicas proxy hardware attestation requests to the primary.
+pub const ATTESTATION_PROXY_PATH: &str = "/federation/v1/attestation";
+
 const SYNC_INTERVAL: Duration = Duration::from_secs(15);
 const RETRY_INTERVAL: Duration = Duration::from_secs(5);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
@@ -36,11 +57,484 @@ pub struct FederationStatus {
     pub error: Option<String>,
 }
 
-pub struct FederationSync {
-    url: String,
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct ReplicaUsageReport {
+    pub replica_id: String,
+    pub accounts: HashMap<String, u64>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct FederationEnrollRequest {
+    pub token: String,
+    pub device_id: String,
+    pub name: String,
+    pub public_key: String,
+    pub timestamp: String,
+    pub nonce: String,
+    pub signature: String,
+    pub method: String,
+    pub path: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct FederationEnrollResponse {
+    pub outcome: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub registry: Option<RegistryFile>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct FederationAttestationRequest {
+    pub path: String,
+    pub headers: BTreeMap<String, String>,
+    pub body_base64: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct FederationAttestationResponse {
+    pub status: u16,
+    pub headers: BTreeMap<String, String>,
+    pub body_base64: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub registry: Option<RegistryFile>,
+}
+
+/// Shared client handle used by a replica gateway to mirror accounts, push
+/// usage totals, and optionally proxy device enrollments and hardware
+/// attestation to a non-public primary gateway.
+#[derive(Clone)]
+pub struct FederationClient {
+    inner: Arc<FederationClientInner>,
+}
+
+struct FederationClientInner {
+    base_url: String,
+    replica_id: String,
     token: Zeroizing<String>,
     http: reqwest::Client,
     registry: Arc<ClientRegistry>,
+    usage: Option<Arc<usage::Store>>,
+}
+
+impl FederationClient {
+    pub fn new(
+        primary: &str,
+        token: Zeroizing<String>,
+        ca: Option<&Path>,
+        registry: Arc<ClientRegistry>,
+        usage: Option<Arc<usage::Store>>,
+    ) -> anyhow::Result<Self> {
+        let mut builder = reqwest::Client::builder()
+            .timeout(REQUEST_TIMEOUT)
+            .redirect(reqwest::redirect::Policy::none());
+        if let Some(path) = ca {
+            let pem = std::fs::read(path)?;
+            builder = builder.add_root_certificate(reqwest::Certificate::from_pem(&pem)?);
+        }
+        let replica_id = load_or_create_replica_id(registry.path());
+        Ok(Self {
+            inner: Arc::new(FederationClientInner {
+                base_url: primary.trim_end_matches('/').to_owned(),
+                replica_id,
+                token,
+                http: builder.build()?,
+                registry,
+                usage,
+            }),
+        })
+    }
+
+    pub fn replica_id(&self) -> &str {
+        &self.inner.replica_id
+    }
+
+    pub async fn sync(&self) -> Result<usize, String> {
+        if let Err(error) = self.push_usage().await {
+            tracing::debug!(%error, "could not push replica usage to primary gateway");
+        }
+        let response = self
+            .inner
+            .http
+            .get(format!("{}{REGISTRY_PATH}", self.inner.base_url))
+            .header(
+                "Authorization",
+                format!("Bearer {}", self.inner.token.as_str()),
+            )
+            .send()
+            .await
+            .map_err(|error| format!("request failed: {error}"))?;
+        if !response.status().is_success() {
+            return Err(format!("primary returned {}", response.status()));
+        }
+        let body = response
+            .bytes()
+            .await
+            .map_err(|error| format!("read the registry: {error}"))?;
+        if body.len() > MAX_REGISTRY_BYTES {
+            return Err("the primary's registry is too large".into());
+        }
+        let file: RegistryFile =
+            serde_json::from_slice(&body).map_err(|error| format!("invalid registry: {error}"))?;
+        let sync = self
+            .inner
+            .registry
+            .replace_from_primary(file)
+            .await
+            .map_err(|error| error.to_string())?;
+        if sync.ended_accounts > 0 || sync.ended_devices > 0 {
+            tracing::info!(
+                accounts = sync.ended_accounts,
+                devices = sync.ended_devices,
+                "ended sessions the primary gateway revoked"
+            );
+        }
+        Ok(sync.clients)
+    }
+
+    pub async fn push_usage(&self) -> Result<(), String> {
+        let Some(usage) = &self.inner.usage else {
+            return Ok(());
+        };
+        let snapshot = usage.snapshot();
+        let accounts = snapshot
+            .clients
+            .iter()
+            .map(|(id, client)| (id.clone(), client.bytes_uploaded + client.bytes_downloaded))
+            .collect::<HashMap<_, _>>();
+        let report = ReplicaUsageReport {
+            replica_id: self.inner.replica_id.clone(),
+            accounts,
+        };
+        let body =
+            serde_json::to_vec(&report).map_err(|error| format!("encode usage report: {error}"))?;
+        let response = self
+            .inner
+            .http
+            .post(format!("{}{USAGE_PATH}", self.inner.base_url))
+            .header(
+                "Authorization",
+                format!("Bearer {}", self.inner.token.as_str()),
+            )
+            .header("Content-Type", "application/json")
+            .body(body)
+            .send()
+            .await
+            .map_err(|error| format!("usage report failed: {error}"))?;
+        if response.status().is_success() || response.status().as_u16() == 404 {
+            Ok(())
+        } else {
+            Err(format!(
+                "primary usage endpoint returned {}",
+                response.status()
+            ))
+        }
+    }
+
+    /// Proxies a first-time device enrollment to the primary gateway and
+    /// immediately mirrors the updated registry locally.
+    pub async fn enroll_device(
+        &self,
+        token: &str,
+        proof: &device_auth::Proof,
+        method: &str,
+        path: &str,
+    ) -> Result<(), RegistryError> {
+        let payload = FederationEnrollRequest {
+            token: token.to_owned(),
+            device_id: proof.device_id.clone(),
+            name: proof.name.clone(),
+            public_key: proof.public_key.clone(),
+            timestamp: proof.timestamp.clone(),
+            nonce: proof.nonce.clone(),
+            signature: proof.signature.clone(),
+            method: method.to_owned(),
+            path: path.to_owned(),
+        };
+        let body = serde_json::to_vec(&payload).map_err(|_| RegistryError::EnrollOnPrimary)?;
+        let response = self
+            .inner
+            .http
+            .post(format!("{}{ENROLL_PATH}", self.inner.base_url))
+            .header(
+                "Authorization",
+                format!("Bearer {}", self.inner.token.as_str()),
+            )
+            .header("Content-Type", "application/json")
+            .body(body)
+            .send()
+            .await
+            .map_err(|error| {
+                tracing::warn!(%error, "could not reach primary gateway for device enrollment");
+                RegistryError::EnrollOnPrimary
+            })?;
+        if !response.status().is_success() {
+            return Err(RegistryError::EnrollOnPrimary);
+        }
+        let bytes = response
+            .bytes()
+            .await
+            .map_err(|_| RegistryError::EnrollOnPrimary)?;
+        if bytes.len() > MAX_REGISTRY_BYTES {
+            return Err(RegistryError::EnrollOnPrimary);
+        }
+        let parsed: FederationEnrollResponse =
+            serde_json::from_slice(&bytes).map_err(|_| RegistryError::EnrollOnPrimary)?;
+        if let Some(file) = parsed.registry {
+            self.inner.registry.replace_from_primary(file).await?;
+        }
+        match parsed.outcome.as_str() {
+            "enrolled" => Ok(()),
+            "device_pending" => Err(RegistryError::DevicePending),
+            "hardware_required" => Err(RegistryError::HardwareRequired),
+            "enrollment_closed" => Err(RegistryError::EnrollmentClosed),
+            "device_denied" => Err(RegistryError::DeviceDenied),
+            "device_limit" => Err(RegistryError::DeviceLimit),
+            "expired" => Err(RegistryError::Expired),
+            "quota_exceeded" => Err(RegistryError::QuotaExceeded),
+            "disabled" => Err(RegistryError::Disabled),
+            "unauthorized" => Err(RegistryError::Unauthorized),
+            "invalid_proof" => Err(RegistryError::InvalidDeviceProof),
+            _ => Err(RegistryError::EnrollOnPrimary),
+        }
+    }
+
+    /// Proxies a device hardware attestation request to the primary gateway
+    /// and mirrors any updated hardware record before returning.
+    pub async fn proxy_attestation(&self, request: &RequestContext) -> Response {
+        let payload = FederationAttestationRequest {
+            path: request.path.clone(),
+            headers: request.headers.clone(),
+            body_base64: STANDARD.encode(&request.body),
+        };
+        let Ok(body) = serde_json::to_vec(&payload) else {
+            return Response::json(
+                503,
+                b"{\"error\":\"the gateway cannot verify devices right now\"}".to_vec(),
+            );
+        };
+        let response = match self
+            .inner
+            .http
+            .post(format!("{}{ATTESTATION_PROXY_PATH}", self.inner.base_url))
+            .header(
+                "Authorization",
+                format!("Bearer {}", self.inner.token.as_str()),
+            )
+            .header("Content-Type", "application/json")
+            .body(body)
+            .send()
+            .await
+        {
+            Ok(resp) if resp.status().is_success() => resp,
+            _ => {
+                return Response::json(
+                    503,
+                    b"{\"error\":\"the primary gateway could not be reached for attestation\"}"
+                        .to_vec(),
+                )
+            }
+        };
+        let Ok(bytes) = response.bytes().await else {
+            return Response::json(
+                503,
+                b"{\"error\":\"invalid response from the primary gateway\"}".to_vec(),
+            );
+        };
+        if bytes.len() > MAX_REGISTRY_BYTES {
+            return Response::json(
+                503,
+                b"{\"error\":\"response from the primary gateway is too large\"}".to_vec(),
+            );
+        }
+        let Ok(parsed) = serde_json::from_slice::<FederationAttestationResponse>(&bytes) else {
+            return Response::json(
+                503,
+                b"{\"error\":\"malformed response from the primary gateway\"}".to_vec(),
+            );
+        };
+        if let Some(file) = parsed.registry {
+            let _ = self.inner.registry.replace_from_primary(file).await;
+        }
+        let decoded_body = STANDARD.decode(&parsed.body_base64).unwrap_or_default();
+        let mut out = Response::new(parsed.status);
+        out.body = decoded_body;
+        for (name, value) in parsed.headers {
+            out.set_header(name, value);
+        }
+        out
+    }
+}
+
+/// Primary-side federation endpoint handler for `/federation/v1/*`.
+pub struct FederationHub {
+    token: Zeroizing<String>,
+    registry: Arc<ClientRegistry>,
+    enforcer: Option<Arc<AccountPolicyEnforcer>>,
+    attestation: Option<Arc<AttestationService>>,
+    usage_path: Option<PathBuf>,
+}
+
+impl FederationHub {
+    pub fn new(token: Zeroizing<String>, registry: Arc<ClientRegistry>) -> Self {
+        let usage_path = registry
+            .path()
+            .parent()
+            .map(|parent| parent.join("federation-usage.json"));
+        if let Some(path) = &usage_path {
+            if let Ok(bytes) = std::fs::read(path) {
+                if let Ok(snapshot) =
+                    serde_json::from_slice::<HashMap<String, HashMap<String, u64>>>(&bytes)
+                {
+                    registry.restore_replica_usage(snapshot);
+                }
+            }
+        }
+        Self {
+            token,
+            registry,
+            enforcer: None,
+            attestation: None,
+            usage_path,
+        }
+    }
+
+    pub fn with_enforcer(mut self, enforcer: Arc<AccountPolicyEnforcer>) -> Self {
+        self.enforcer = Some(enforcer);
+        self
+    }
+
+    pub fn with_attestation(mut self, attestation: Arc<AttestationService>) -> Self {
+        self.attestation = Some(attestation);
+        self
+    }
+
+    pub fn token(&self) -> &str {
+        self.token.as_str()
+    }
+
+    pub async fn handle_authenticated(&self, request: &RequestContext) -> Response {
+        match (request.method.as_str(), request.path.as_str()) {
+            ("GET", REGISTRY_PATH) => {
+                let mut response = Response::json(
+                    200,
+                    serde_json::to_vec(&self.registry.export()).unwrap_or_default(),
+                );
+                response.set_header("Cache-Control", "no-store");
+                response
+            }
+            ("POST", USAGE_PATH) => {
+                let Ok(report) = serde_json::from_slice::<ReplicaUsageReport>(&request.body) else {
+                    return Response::text(
+                        400,
+                        "text/plain; charset=utf-8",
+                        b"invalid replica usage report\n".to_vec(),
+                    );
+                };
+                self.registry
+                    .record_replica_usage(&report.replica_id, report.accounts);
+                if let Some(path) = &self.usage_path {
+                    let snapshot = self.registry.replica_usage_snapshot();
+                    if let Ok(encoded) = serde_json::to_vec(&snapshot) {
+                        let _ = write_atomic_private(path, &encoded);
+                    }
+                }
+                if let Some(enforcer) = &self.enforcer {
+                    enforcer.enforce(OffsetDateTime::now_utc()).await;
+                }
+                let mut response = Response::new(204);
+                response.set_header("Cache-Control", "no-store");
+                response
+            }
+            ("POST", ENROLL_PATH) => {
+                let Ok(payload) = serde_json::from_slice::<FederationEnrollRequest>(&request.body)
+                else {
+                    return Response::text(
+                        400,
+                        "text/plain; charset=utf-8",
+                        b"invalid enrollment request\n".to_vec(),
+                    );
+                };
+                let proof = device_auth::Proof {
+                    device_id: payload.device_id,
+                    name: payload.name,
+                    public_key: payload.public_key,
+                    timestamp: payload.timestamp,
+                    nonce: payload.nonce,
+                    signature: payload.signature,
+                };
+                let (outcome, include_registry) = match self
+                    .registry
+                    .enroll_from_replica(&payload.token, &proof, &payload.method, &payload.path)
+                    .await
+                {
+                    Ok(()) => ("enrolled", true),
+                    Err(RegistryError::DevicePending) => ("device_pending", true),
+                    Err(RegistryError::HardwareRequired) => ("hardware_required", true),
+                    Err(RegistryError::EnrollmentClosed) => ("enrollment_closed", false),
+                    Err(RegistryError::DeviceDenied) => ("device_denied", false),
+                    Err(RegistryError::DeviceLimit) => ("device_limit", false),
+                    Err(RegistryError::Expired) => ("expired", false),
+                    Err(RegistryError::QuotaExceeded) => ("quota_exceeded", false),
+                    Err(RegistryError::Disabled) => ("disabled", false),
+                    Err(RegistryError::Unauthorized) => ("unauthorized", false),
+                    Err(RegistryError::InvalidDeviceProof) => ("invalid_proof", false),
+                    Err(_) => ("unavailable", false),
+                };
+                let body = FederationEnrollResponse {
+                    outcome: outcome.to_owned(),
+                    registry: include_registry.then(|| self.registry.export()),
+                };
+                let mut response =
+                    Response::json(200, serde_json::to_vec(&body).unwrap_or_default());
+                response.set_header("Cache-Control", "no-store");
+                response
+            }
+            ("POST", ATTESTATION_PROXY_PATH) => {
+                let Some(attestation) = &self.attestation else {
+                    return Response::not_found();
+                };
+                let Ok(payload) =
+                    serde_json::from_slice::<FederationAttestationRequest>(&request.body)
+                else {
+                    return Response::text(
+                        400,
+                        "text/plain; charset=utf-8",
+                        b"invalid attestation proxy request\n".to_vec(),
+                    );
+                };
+                let Ok(decoded_body) = STANDARD.decode(&payload.body_base64) else {
+                    return Response::text(
+                        400,
+                        "text/plain; charset=utf-8",
+                        b"invalid attestation body\n".to_vec(),
+                    );
+                };
+                let mut inner_ctx =
+                    RequestContext::new("POST", &payload.path).with_body(decoded_body);
+                inner_ctx.headers = payload.headers;
+                let inner_resp = attestation
+                    .handle(&inner_ctx)
+                    .await
+                    .unwrap_or_else(Response::not_found);
+                let include_registry = inner_resp.status == 200;
+                let wrapped = FederationAttestationResponse {
+                    status: inner_resp.status,
+                    headers: inner_resp.headers,
+                    body_base64: STANDARD.encode(&inner_resp.body),
+                    registry: include_registry.then(|| self.registry.export()),
+                };
+                let mut response =
+                    Response::json(200, serde_json::to_vec(&wrapped).unwrap_or_default());
+                response.set_header("Cache-Control", "no-store");
+                response
+            }
+            _ => Response::not_found(),
+        }
+    }
+}
+
+pub struct FederationSync {
+    client: FederationClient,
     status: Arc<Mutex<FederationStatus>>,
 }
 
@@ -60,20 +554,23 @@ impl FederationSync {
         registry: Arc<ClientRegistry>,
         status: Arc<Mutex<FederationStatus>>,
     ) -> anyhow::Result<Self> {
-        let mut builder = reqwest::Client::builder()
-            .timeout(REQUEST_TIMEOUT)
-            .redirect(reqwest::redirect::Policy::none());
-        if let Some(path) = ca {
-            let pem = std::fs::read(path)?;
-            builder = builder.add_root_certificate(reqwest::Certificate::from_pem(&pem)?);
-        }
-        Ok(Self {
-            url: format!("{}{REGISTRY_PATH}", primary.trim_end_matches('/')),
-            token,
-            http: builder.build()?,
-            registry,
-            status,
-        })
+        Self::with_usage(primary, token, ca, registry, None, status)
+    }
+
+    pub fn with_usage(
+        primary: &str,
+        token: Zeroizing<String>,
+        ca: Option<&Path>,
+        registry: Arc<ClientRegistry>,
+        usage: Option<Arc<usage::Store>>,
+        status: Arc<Mutex<FederationStatus>>,
+    ) -> anyhow::Result<Self> {
+        let client = FederationClient::new(primary, token, ca, registry, usage)?;
+        Ok(Self { client, status })
+    }
+
+    pub fn client(&self) -> FederationClient {
+        self.client.clone()
     }
 
     pub fn status(&self) -> Arc<Mutex<FederationStatus>> {
@@ -83,7 +580,7 @@ impl FederationSync {
     /// Mirrors the primary until cancelled.
     pub async fn run(self, cancellation: CancellationToken) -> anyhow::Result<()> {
         loop {
-            let delay = match self.sync().await {
+            let delay = match self.client.sync().await {
                 Ok(clients) => {
                     let mut status = self.status.lock();
                     status.connected = true;
@@ -93,7 +590,11 @@ impl FederationSync {
                     SYNC_INTERVAL
                 }
                 Err(error) => {
-                    tracing::warn!(%error, primary = %self.url, "could not mirror accounts from the primary gateway");
+                    tracing::warn!(
+                        %error,
+                        primary = %self.client.inner.base_url,
+                        "could not mirror accounts from the primary gateway"
+                    );
                     let mut status = self.status.lock();
                     status.connected = false;
                     status.error = Some(error);
@@ -106,39 +607,382 @@ impl FederationSync {
             }
         }
     }
+}
 
-    async fn sync(&self) -> Result<usize, String> {
-        let response = self
-            .http
-            .get(&self.url)
-            .header("Authorization", format!("Bearer {}", self.token.as_str()))
-            .send()
-            .await
-            .map_err(|error| format!("request failed: {error}"))?;
-        if !response.status().is_success() {
-            return Err(format!("primary returned {}", response.status()));
+fn load_or_create_replica_id(registry_path: &Path) -> String {
+    let sidecar = registry_path
+        .parent()
+        .map(|parent| parent.join("replica.id"));
+    if let Some(path) = &sidecar {
+        if let Ok(existing) = std::fs::read_to_string(path) {
+            let trimmed = existing.trim();
+            if trimmed.len() >= 16 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return trimmed.to_owned();
+            }
         }
-        let body = response
-            .bytes()
-            .await
-            .map_err(|error| format!("read the registry: {error}"))?;
-        if body.len() > MAX_REGISTRY_BYTES {
-            return Err("the primary's registry is too large".into());
+    }
+    let mut random_bytes = [0_u8; 8];
+    rand::rng().fill_bytes(&mut random_bytes);
+    let generated = hex::encode(random_bytes);
+    if let Some(path) = &sidecar {
+        let _ = write_atomic_private(path, generated.as_bytes());
+    }
+    generated
+}
+
+fn write_atomic_private(path: &Path, content: &[u8]) -> std::io::Result<()> {
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let mut nonce = [0_u8; 6];
+    rand::rng().fill_bytes(&mut nonce);
+    let tmp = parent.join(format!(
+        ".{}.{}.tmp",
+        path.file_name().and_then(|n| n.to_str()).unwrap_or("state"),
+        hex::encode(nonce)
+    ));
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&tmp)?;
+    file.write_all(content)?;
+    file.sync_all()?;
+    drop(file);
+    std::fs::rename(&tmp, path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::attestation::{android::AndroidVerifier, service::AttestationService};
+    use crate::data::ratelimit::RateLimiters;
+    use crate::integration::{NativeAuthenticator, WebRegistryAdapter};
+    use crate::ops::{
+        abuse::{AbuseGuard, Policy},
+        metrics::Metrics,
+        shutdown::Drain,
+        tls::StaticCertificateResolver,
+    };
+    use crate::server::{serve_tcp, Handler, ServeOptions};
+    use crate::state::registry::{AccountLimits, EnrollmentPolicy};
+    use crate::transport::{
+        http2::{Http2Config, Http2Handler},
+        session::{
+            AuthenticationError, AuthenticationRequest, Authenticator, DeviceProof, Lease,
+            LeaseAllocator, LeaseError, LeaseRequest, NoopCleanup, NoopMetrics, NoopUsage,
+            PacketQueue, PacketRouter, QueueConfig, RouteError, RouteRequest, RouteSession,
+            Services, TUNNEL_PATH,
+        },
+    };
+    use crate::web::{landing::LandingSite, portal::Portal};
+    use bytes::Bytes;
+    use futures_util::future::BoxFuture;
+
+    struct DummyLeases;
+    impl LeaseAllocator for DummyLeases {
+        fn acquire(&self, _request: LeaseRequest) -> BoxFuture<'static, Result<Lease, LeaseError>> {
+            Box::pin(async {
+                Ok(Lease {
+                    address: "10.66.0.2".parse().unwrap(),
+                    prefix_len: 24,
+                    gateway: "10.66.0.1".parse().unwrap(),
+                    opaque_id: 1,
+                    ipv6: None,
+                })
+            })
         }
-        let file: RegistryFile =
-            serde_json::from_slice(&body).map_err(|error| format!("invalid registry: {error}"))?;
-        let sync = self
-            .registry
-            .replace_from_primary(file)
-            .await
-            .map_err(|error| error.to_string())?;
-        if sync.ended_accounts > 0 || sync.ended_devices > 0 {
-            tracing::info!(
-                accounts = sync.ended_accounts,
-                devices = sync.ended_devices,
-                "ended sessions the primary gateway revoked"
-            );
+        fn release(&self, _lease: &Lease) {}
+    }
+
+    struct DummyRouter;
+    impl PacketRouter for DummyRouter {
+        fn register(
+            &self,
+            request: RouteRequest,
+        ) -> BoxFuture<'static, Result<RouteSession, RouteError>> {
+            Box::pin(async move {
+                Ok(RouteSession {
+                    downlink: PacketQueue::new(QueueConfig::HTTP2, 0, Arc::new(NoopMetrics)),
+                    cancellation: request.parent.child_token(),
+                    collapsed_backend: false,
+                    cleanup: Arc::new(NoopCleanup),
+                })
+            })
         }
-        Ok(sync.clients)
+        fn inject_from_client(
+            &self,
+            _cancellation: CancellationToken,
+            _lease: std::net::Ipv4Addr,
+            _packet: Bytes,
+        ) -> BoxFuture<'static, Result<(), RouteError>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn inject_validated(
+            &self,
+            _cancellation: CancellationToken,
+            _packet: Bytes,
+        ) -> BoxFuture<'static, Result<(), RouteError>> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    #[tokio::test]
+    async fn replica_proxies_enrollment_attestation_and_enforces_global_quota() {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let dir = tempfile::tempdir_in(".").unwrap();
+        let primary_dir = dir.path().join("primary");
+        let replica_dir = dir.path().join("replica");
+        std::fs::create_dir_all(&primary_dir).unwrap();
+        std::fs::create_dir_all(&replica_dir).unwrap();
+
+        let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        let cert_path = dir.path().join("ca.pem");
+        let key_path = dir.path().join("key.pem");
+        std::fs::write(&cert_path, cert.cert.pem()).unwrap();
+        std::fs::write(&key_path, cert.signing_key.serialize_pem()).unwrap();
+        let resolver = StaticCertificateResolver::open(&cert_path, &key_path).unwrap();
+        let tls_acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(
+            resolver.server_config(vec![b"h2".to_vec(), b"http/1.1".to_vec()]),
+        ));
+
+        // Set up Primary gateway (non-public control plane).
+        let client_token = "fed-client-token-0123456789";
+        let fed_token = Zeroizing::new("fed-shared-secret-token-0123456789".to_owned());
+        let primary_registry = Arc::new(
+            ClientRegistry::open(primary_dir.join("clients.json"), client_token)
+                .await
+                .unwrap(),
+        );
+        let account_id = primary_registry.list()[0].id.clone();
+        primary_registry
+            .set_enrollment(&account_id, EnrollmentPolicy::Open, None)
+            .await
+            .unwrap();
+        primary_registry
+            .set_limits(
+                &account_id,
+                AccountLimits {
+                    monthly_quota_bytes: Some(1_000),
+                    ..AccountLimits::default()
+                },
+            )
+            .await
+            .unwrap();
+
+        let primary_usage = Arc::new(usage::Store::in_memory());
+        let primary_enforcer = Arc::new(AccountPolicyEnforcer::new(
+            primary_registry.clone(),
+            primary_usage.clone(),
+            Arc::new(RateLimiters::default()),
+        ));
+        let primary_attestation = Arc::new(AttestationService::new(
+            primary_registry.clone(),
+            Arc::new(AndroidVerifier::new()),
+        ));
+
+        let metrics = Arc::new(Metrics::default());
+        let abuse = Arc::new(AbuseGuard::new(
+            [Policy {
+                burst: 50,
+                refill_interval: Duration::from_secs(1),
+            }; 4],
+            256,
+            Duration::from_secs(60),
+            metrics.clone(),
+        ));
+        let primary_services = Arc::new(Services {
+            shutdown: CancellationToken::new(),
+            authenticator: NativeAuthenticator::with_usage(
+                primary_registry.clone(),
+                abuse.clone(),
+                primary_usage.clone(),
+                None,
+            ),
+            leases: Arc::new(DummyLeases),
+            router: Arc::new(DummyRouter),
+            usage: Arc::new(NoopUsage),
+            metrics: metrics.clone(),
+            capacity: Default::default(),
+            routing: Default::default(),
+        });
+        let primary_h2 = Arc::new(
+            Http2Handler::new(
+                primary_services,
+                Http2Config {
+                    mtu: 1400,
+                    dns: None,
+                    keepalive_interval: Duration::from_secs(30),
+                    response_queue_chunks: 4,
+                },
+            )
+            .unwrap(),
+        );
+        let mut primary_portal = Portal::new(
+            WebRegistryAdapter::new(primary_registry.clone(), primary_usage.clone()),
+            "admin-primary-0123456789",
+            "",
+            false,
+        )
+        .unwrap();
+        primary_portal.set_federation_hub(Some(Arc::new(
+            FederationHub::new(fed_token.clone(), primary_registry.clone())
+                .with_enforcer(primary_enforcer.clone())
+                .with_attestation(primary_attestation.clone()),
+        )));
+        let drain = Drain::new();
+        let primary_handler: Arc<dyn Handler> = Arc::new(
+            crate::http_handler::PublicHttpHandler::new(
+                None,
+                Arc::new(primary_portal),
+                Arc::new(LandingSite::new(true)),
+                primary_h2,
+                false,
+                drain.cancellation(),
+            )
+            .with_attestation(primary_attestation),
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let primary_addr = listener.local_addr().unwrap();
+        let primary_drain = drain.clone();
+        let primary_task = tokio::spawn(async move {
+            serve_tcp(
+                listener,
+                Some(tls_acceptor),
+                primary_handler,
+                ServeOptions {
+                    admission: None,
+                    drain: primary_drain,
+                    connections: tokio_util::task::TaskTracker::new(),
+                    initial_timeout: Duration::from_secs(5),
+                    idle_timeout: Duration::from_secs(30),
+                },
+            )
+            .await
+        });
+
+        // Set up Replica gateway pointing at Primary.
+        let replica_registry = Arc::new(
+            ClientRegistry::open_replica(replica_dir.join("clients.json"))
+                .await
+                .unwrap(),
+        );
+        let replica_usage = Arc::new(usage::Store::in_memory());
+        let fed_status = Arc::new(Mutex::new(FederationStatus::default()));
+        let fed_sync = FederationSync::with_usage(
+            &format!("https://localhost:{}", primary_addr.port()),
+            fed_token,
+            Some(&cert_path),
+            replica_registry.clone(),
+            Some(replica_usage.clone()),
+            fed_status,
+        )
+        .unwrap();
+        let fed_client = fed_sync.client();
+        assert_eq!(fed_client.sync().await.unwrap(), 1);
+
+        let replica_auth = NativeAuthenticator::with_federation_proxy(
+            replica_registry.clone(),
+            abuse,
+            replica_usage.clone(),
+            None,
+            Some(fed_client.clone()),
+        );
+        let replica_attestation =
+            AttestationService::new(replica_registry.clone(), Arc::new(AndroidVerifier::new()))
+                .with_federation_proxy(Some(fed_client.clone()));
+
+        // 1. Brand-new device connects ONLY to Replica -> proxied enrollment succeeds in 1 step!
+        let signing_key = p256::ecdsa::SigningKey::from_bytes((&[5_u8; 32]).into()).unwrap();
+        let identity =
+            porta_client::identity::Identity::from_signing_key(signing_key, "fed-test").unwrap();
+        let make_auth_req = || {
+            let p = identity.proof(client_token, "POST", TUNNEL_PATH).unwrap();
+            AuthenticationRequest {
+                bearer_token: client_token.to_owned(),
+                proof: DeviceProof {
+                    device_id: identity.id.clone(),
+                    name: identity.name.clone(),
+                    public_key: p.public_key,
+                    timestamp: p.timestamp,
+                    nonce: p.nonce,
+                    signature: p.signature,
+                },
+                method: http::Method::POST,
+                path: TUNNEL_PATH.into(),
+                peer: "198.51.100.25:54321".parse().unwrap(),
+                standard: false,
+                client_version: None,
+            }
+        };
+
+        let authed = replica_auth.authenticate(make_auth_req()).await.unwrap();
+        assert_eq!(authed.identity.account_id, account_id);
+        assert_eq!(primary_registry.list()[0].devices.len(), 1);
+        let (terminated_tx, terminated_rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            authed.cancellation.token().cancelled().await;
+            authed.cleanup.close();
+            let _ = terminated_tx.send(());
+        });
+
+        // 2. Attestation challenge on Replica transparently proxies to Primary!
+        let challenge_path = porta_wire::attestation::ATTESTATION_CHALLENGE_PATH;
+        let att_proof = identity
+            .proof(client_token, "POST", challenge_path)
+            .unwrap();
+        let challenge_req = RequestContext::new("POST", challenge_path)
+            .with_header("Authorization", format!("Bearer {client_token}"))
+            .with_header(device_auth::HEADER_CLIENT_ID, &identity.id)
+            .with_header(device_auth::HEADER_NAME, &identity.name)
+            .with_header(device_auth::HEADER_PUBLIC_KEY, &att_proof.public_key)
+            .with_header(device_auth::HEADER_TIMESTAMP, &att_proof.timestamp)
+            .with_header(device_auth::HEADER_NONCE, &att_proof.nonce)
+            .with_header(device_auth::HEADER_SIGNATURE, &att_proof.signature);
+        let challenge_resp = replica_attestation.handle(&challenge_req).await.unwrap();
+        assert_eq!(challenge_resp.status, 404);
+        let challenge_json: serde_json::Value =
+            serde_json::from_slice(&challenge_resp.body).unwrap();
+        assert_eq!(
+            challenge_json["error"].as_str(),
+            Some("this gateway does not verify TPM keys")
+        );
+
+        // 3. Global cross-replica quota enforcement: 600B on Primary + 500B on Replica > 1,000B!
+        primary_usage
+            .begin("", &account_id, &identity.id, "ws", "10.66.0.2", "primary")
+            .add_uploaded(600, 1);
+        replica_usage
+            .begin("", &account_id, &identity.id, "ws", "10.66.0.2", "replica")
+            .add_downloaded(500, 1);
+        assert_eq!(fed_client.sync().await.unwrap(), 1);
+        tokio::time::timeout(Duration::from_secs(1), terminated_rx)
+            .await
+            .expect("active replica session terminated on global quota block")
+            .unwrap();
+        assert!(primary_dir.join("federation-usage.json").is_file());
+        assert_eq!(
+            replica_registry.federated_quota_used(&account_id),
+            Some(1_100)
+        );
+
+        let quota_err = replica_auth
+            .authenticate(make_auth_req())
+            .await
+            .err()
+            .unwrap();
+        assert!(
+            matches!(
+                quota_err,
+                AuthenticationError::Forbidden(
+                    crate::transport::session::DenialReason::QuotaExceeded
+                )
+            ),
+            "expected quota-exceeded, got {quota_err:?}"
+        );
+
+        drain.stop();
+        let _ = tokio::time::timeout(Duration::from_secs(2), primary_task).await;
+        replica_registry.close().await.unwrap();
+        primary_registry.close().await.unwrap();
     }
 }

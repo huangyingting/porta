@@ -1,0 +1,717 @@
+//! Decentralized signed and optionally AES-256-GCM encrypted gateway manifests.
+//!
+//! Operators can publish a signed/encrypted manifest JSON on Cloudflare R2,
+//! GitHub Pages, jsDelivr, OSS/COS, `GET /v1/manifest` on any gateway, or a
+//! DNS `TXT` record (`dns:_porta.example.com`). Clients verify the offline
+//! ECDSA P-256 signature, enforce monotonic `sequence` numbers against a local
+//! disk cache to prevent rollback attacks, and fall back to the cached manifest
+//! if all bootstrap mirrors are unreachable.
+
+use std::fs::{self, OpenOptions};
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use aws_lc_rs::aead::{Aad, LessSafeKey, Nonce, UnboundKey, AES_256_GCM};
+use aws_lc_rs::hkdf::{KeyType, Salt, HKDF_SHA256};
+use base64::engine::general_purpose::{STANDARD, URL_SAFE, URL_SAFE_NO_PAD};
+use base64::Engine as _;
+use bytes::{Bytes, BytesMut};
+use http::{Method, Request, StatusCode};
+use p256::ecdsa::SigningKey;
+use porta_wire::manifest::{
+    sign_payload, verify_signed_payload, EncryptedManifest, Manifest, ManifestError,
+    SignedManifest, ENCRYPTED_MANIFEST_AAD, ENCRYPTED_MANIFEST_HKDF_INFO, MANIFEST_DNS_TXT_PREFIX,
+    MANIFEST_VERSION, MAX_MANIFEST_BYTES,
+};
+use rand::Rng as _;
+use rustls::pki_types::ServerName;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest as _, Sha256};
+use thiserror::Error;
+use tokio::net::TcpSocket;
+use tokio::time::timeout;
+use tokio_rustls::TlsConnector;
+use tokio_util::sync::CancellationToken;
+use tokio_util::task::AbortOnDropHandle;
+use url::Url;
+
+use crate::doh;
+use crate::fingerprint::Browser;
+
+const NONCE_LEN: usize = 12;
+const FETCH_TIMEOUT: Duration = Duration::from_secs(8);
+
+#[derive(Debug, Error)]
+pub enum ManifestClientError {
+    #[error(transparent)]
+    Wire(#[from] ManifestError),
+    #[error("manifest JSON error: {0}")]
+    Json(String),
+    #[error("manifest secret must be at least 12 characters")]
+    InvalidSecret,
+    #[error("manifest encryption failed")]
+    Encrypt,
+    #[error("manifest decryption failed (wrong manifest_secret or tampered ciphertext)")]
+    Decrypt,
+    #[error("manifest requires encryption (manifest_secret is set) but source returned plaintext")]
+    UnencryptedDowngrade,
+    #[error(
+        "manifest is encrypted; configure --manifest-secret-file or manifest_secret in the profile"
+    )]
+    MissingSecret,
+    #[error("manifest cache I/O failed: {0}")]
+    CacheIo(#[from] std::io::Error),
+    #[error("fetch manifest failed: {0}")]
+    Fetch(String),
+}
+
+struct Aes256KeyLen;
+
+impl KeyType for Aes256KeyLen {
+    fn len(&self) -> usize {
+        32
+    }
+}
+
+fn derive_aead_key(secret: &[u8], nonce_salt: &[u8]) -> Result<LessSafeKey, ManifestClientError> {
+    if secret.len() < 12 || nonce_salt.len() != NONCE_LEN {
+        return Err(ManifestClientError::InvalidSecret);
+    }
+    let prk = Salt::new(HKDF_SHA256, nonce_salt).extract(secret);
+    let okm = prk
+        .expand(&[ENCRYPTED_MANIFEST_HKDF_INFO], Aes256KeyLen)
+        .map_err(|_| ManifestClientError::Decrypt)?;
+    let mut key_bytes = [0_u8; 32];
+    okm.fill(&mut key_bytes)
+        .map_err(|_| ManifestClientError::Decrypt)?;
+    let unbound =
+        UnboundKey::new(&AES_256_GCM, &key_bytes).map_err(|_| ManifestClientError::Decrypt)?;
+    Ok(LessSafeKey::new(unbound))
+}
+
+/// Signs `manifest` with `signing_key` and optionally encrypts the signed JSON
+/// envelope using `secret` (AES-256-GCM with HKDF-SHA256 key derivation),
+/// returning compact UTF-8 JSON ready to serve from `GET /v1/manifest`, object
+/// storage, or base64url-encoded DNS `TXT` records.
+pub fn encode_manifest_document(
+    manifest: &Manifest,
+    signing_key: &SigningKey,
+    secret: Option<&[u8]>,
+) -> Result<String, ManifestClientError> {
+    let payload_bytes =
+        serde_json::to_vec(manifest).map_err(|err| ManifestClientError::Json(err.to_string()))?;
+    let signed = sign_payload(signing_key, &payload_bytes)?;
+    let signed_json =
+        serde_json::to_vec(&signed).map_err(|err| ManifestClientError::Json(err.to_string()))?;
+    let Some(secret) = secret else {
+        return String::from_utf8(signed_json)
+            .map_err(|err| ManifestClientError::Json(err.to_string()));
+    };
+    if secret.len() < 12 {
+        return Err(ManifestClientError::InvalidSecret);
+    }
+    let mut nonce_bytes = [0_u8; NONCE_LEN];
+    rand::rng().fill_bytes(&mut nonce_bytes);
+    let key = derive_aead_key(secret, &nonce_bytes)?;
+    let nonce =
+        Nonce::try_assume_unique_for_key(&nonce_bytes).map_err(|_| ManifestClientError::Encrypt)?;
+    let mut buffer = signed_json;
+    key.seal_in_place_append_tag(nonce, Aad::from(ENCRYPTED_MANIFEST_AAD), &mut buffer)
+        .map_err(|_| ManifestClientError::Encrypt)?;
+    let encrypted = EncryptedManifest {
+        v: MANIFEST_VERSION,
+        nonce: URL_SAFE_NO_PAD.encode(nonce_bytes),
+        ciphertext: URL_SAFE_NO_PAD.encode(buffer),
+    };
+    serde_json::to_string(&encrypted).map_err(|err| ManifestClientError::Json(err.to_string()))
+}
+
+/// Decodes, optionally decrypts, verifies the ECDSA P-256 signature against
+/// `trusted_public_key_b64`, and validates freshness and anti-rollback
+/// `min_sequence` of a manifest JSON document.
+pub fn decode_manifest_document(
+    raw: &[u8],
+    trusted_public_key_b64: &str,
+    secret: Option<&[u8]>,
+    now_unix: i64,
+    min_sequence: Option<u64>,
+) -> Result<Manifest, ManifestClientError> {
+    if raw.len() > MAX_MANIFEST_BYTES * 2 {
+        return Err(ManifestClientError::Wire(ManifestError::TooLarge));
+    }
+    let signed_bytes: Vec<u8> = if let Ok(envelope) =
+        serde_json::from_slice::<EncryptedManifest>(raw)
+    {
+        if envelope.v != MANIFEST_VERSION {
+            return Err(ManifestClientError::Wire(ManifestError::UnsupportedVersion));
+        }
+        let secret = secret.ok_or(ManifestClientError::MissingSecret)?;
+        let nonce_bytes = decode_b64(&envelope.nonce).ok_or(ManifestClientError::Decrypt)?;
+        if nonce_bytes.len() != NONCE_LEN {
+            return Err(ManifestClientError::Decrypt);
+        }
+        let mut buffer = decode_b64(&envelope.ciphertext).ok_or(ManifestClientError::Decrypt)?;
+        let key = derive_aead_key(secret, &nonce_bytes)?;
+        let nonce = Nonce::try_assume_unique_for_key(&nonce_bytes)
+            .map_err(|_| ManifestClientError::Decrypt)?;
+        let plaintext = key
+            .open_in_place(nonce, Aad::from(ENCRYPTED_MANIFEST_AAD), &mut buffer)
+            .map_err(|_| ManifestClientError::Decrypt)?;
+        plaintext.to_vec()
+    } else {
+        if secret.is_some() {
+            return Err(ManifestClientError::UnencryptedDowngrade);
+        }
+        raw.to_vec()
+    };
+
+    let signed: SignedManifest = serde_json::from_slice(&signed_bytes)
+        .map_err(|err| ManifestClientError::Json(err.to_string()))?;
+    let payload_bytes = verify_signed_payload(&signed, trusted_public_key_b64)?;
+    let manifest: Manifest = serde_json::from_slice(&payload_bytes)
+        .map_err(|err| ManifestClientError::Json(err.to_string()))?;
+    manifest.validate(now_unix, min_sequence)?;
+    Ok(manifest)
+}
+
+fn decode_b64(value: &str) -> Option<Vec<u8>> {
+    let trimmed = value.trim();
+    URL_SAFE_NO_PAD
+        .decode(trimmed)
+        .or_else(|_| URL_SAFE.decode(trimmed))
+        .or_else(|_| STANDARD.decode(trimmed))
+        .ok()
+}
+
+/// On-disk state persisted atomically so clients survive temporary bootstrap
+/// blackouts while preventing rollback to older manifest sequence numbers.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct CachedManifestState {
+    highest_sequence: u64,
+    raw_document: String,
+}
+
+pub struct ManifestCache {
+    path: PathBuf,
+}
+
+impl ManifestCache {
+    pub fn new(path: PathBuf) -> Self {
+        Self { path }
+    }
+
+    /// Derives a deterministic cache file path beside `anchor_path` (such as
+    /// `network-state.json`) scoped to the manifest verifying key.
+    pub fn beside(anchor_path: &Path, public_key_b64: &str) -> Self {
+        let digest = Sha256::digest(public_key_b64.trim().as_bytes());
+        let suffix = hex::encode(&digest[..8]);
+        let dir = anchor_path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        Self {
+            path: dir.join(format!("manifest-cache-{suffix}.json")),
+        }
+    }
+
+    pub fn highest_sequence(&self) -> Option<u64> {
+        let bytes = fs::read(&self.path).ok()?;
+        let parsed: CachedManifestState = serde_json::from_slice(&bytes).ok()?;
+        Some(parsed.highest_sequence)
+    }
+
+    pub fn load_verified(
+        &self,
+        trusted_public_key_b64: &str,
+        secret: Option<&[u8]>,
+        now_unix: i64,
+    ) -> Result<Manifest, ManifestClientError> {
+        let bytes = fs::read(&self.path)?;
+        let parsed: CachedManifestState = serde_json::from_slice(&bytes)
+            .map_err(|err| ManifestClientError::Json(err.to_string()))?;
+        decode_manifest_document(
+            parsed.raw_document.as_bytes(),
+            trusted_public_key_b64,
+            secret,
+            now_unix,
+            Some(parsed.highest_sequence),
+        )
+    }
+
+    pub fn save(&self, sequence: u64, raw_document: &str) -> Result<(), ManifestClientError> {
+        let highest_sequence = self
+            .highest_sequence()
+            .map_or(sequence, |prev| prev.max(sequence));
+        let state = CachedManifestState {
+            highest_sequence,
+            raw_document: raw_document.to_owned(),
+        };
+        let mut serialized = serde_json::to_vec_pretty(&state)
+            .map_err(|err| ManifestClientError::Json(err.to_string()))?;
+        serialized.push(b'\n');
+        if let Some(parent) = self.path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            fs::create_dir_all(parent)?;
+        }
+        let mut random = [0_u8; 6];
+        rand::rng().fill_bytes(&mut random);
+        let temp = self
+            .path
+            .with_extension(format!("tmp-{}", hex::encode(random)));
+        let write_res = (|| -> std::io::Result<()> {
+            let mut options = OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt as _;
+                options.mode(0o600);
+            }
+            let mut file = options.open(&temp)?;
+            file.write_all(&serialized)?;
+            file.sync_all()?;
+            drop(file);
+            fs::rename(&temp, &self.path)
+        })();
+        if write_res.is_err() {
+            let _ = fs::remove_file(&temp);
+        }
+        write_res?;
+        Ok(())
+    }
+}
+
+/// Bootstraps and verifies the latest manifest across `sources` (`https://...`
+/// URLs and `dns:<domain>` DoH TXT records), updating `cache` on success and
+/// falling back to `cache` if every network source is unreachable.
+#[allow(clippy::too_many_arguments)]
+pub async fn resolve_manifest(
+    sources: &[String],
+    trusted_public_key_b64: &str,
+    secret: Option<&[u8]>,
+    cache: Option<&ManifestCache>,
+    doh_urls: &[Url],
+    tls: &Arc<rustls::ClientConfig>,
+    browser: Browser,
+    cancellation: &CancellationToken,
+) -> Result<Manifest, ManifestClientError> {
+    let _ = porta_wire::manifest::parse_verifying_key(trusted_public_key_b64)?;
+    let now_unix = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|_| ManifestClientError::Fetch("system clock is before 1970".to_owned()))?
+        .as_secs() as i64;
+    let min_sequence = cache.and_then(ManifestCache::highest_sequence);
+    let mut best: Option<(Manifest, String)> = None;
+    let mut last_error: Option<ManifestClientError> = None;
+
+    for source in sources {
+        if cancellation.is_cancelled() {
+            return Err(ManifestClientError::Fetch("cancelled".to_owned()));
+        }
+        let fetched = if let Some(domain) = source.trim().strip_prefix("dns:") {
+            fetch_dns_manifest(domain.trim(), doh_urls, tls, browser, cancellation).await
+        } else {
+            fetch_https_manifest(source.trim(), doh_urls, tls, browser, cancellation).await
+        };
+        match fetched {
+            Ok(raw) => {
+                let floor = best.as_ref().map(|(m, _)| m.sequence).or(min_sequence);
+                match decode_manifest_document(
+                    raw.as_bytes(),
+                    trusted_public_key_b64,
+                    secret,
+                    now_unix,
+                    floor,
+                ) {
+                    Ok(manifest) => {
+                        if best
+                            .as_ref()
+                            .is_none_or(|(current, _)| manifest.sequence > current.sequence)
+                        {
+                            best = Some((manifest, raw));
+                        }
+                        break;
+                    }
+                    Err(err) => last_error = Some(err),
+                }
+            }
+            Err(err) => last_error = Some(err),
+        }
+    }
+
+    if let Some((manifest, raw)) = best {
+        if let Some(cache) = cache {
+            let _ = cache.save(manifest.sequence, &raw);
+        }
+        return Ok(manifest);
+    }
+
+    if let Some(cache) = cache {
+        if let Ok(cached) = cache.load_verified(trusted_public_key_b64, secret, now_unix) {
+            return Ok(cached);
+        }
+    }
+
+    Err(last_error
+        .unwrap_or_else(|| ManifestClientError::Fetch("no manifest sources succeeded".to_owned())))
+}
+
+async fn fetch_dns_manifest(
+    domain: &str,
+    doh_urls: &[Url],
+    tls: &Arc<rustls::ClientConfig>,
+    browser: Browser,
+    cancellation: &CancellationToken,
+) -> Result<String, ManifestClientError> {
+    let effective_doh = if doh_urls.is_empty() {
+        doh::parse_doh_urls(&["auto".to_owned()]).map_err(ManifestClientError::Fetch)?
+    } else {
+        doh_urls.to_vec()
+    };
+    let records = doh::resolve_txt(&effective_doh, domain, tls, browser, cancellation)
+        .await
+        .map_err(|err| ManifestClientError::Fetch(err.to_string()))?;
+    for record in records {
+        let trimmed = record.trim();
+        let encoded = trimmed
+            .strip_prefix(MANIFEST_DNS_TXT_PREFIX)
+            .unwrap_or(trimmed);
+        if encoded.starts_with('{') {
+            return Ok(encoded.to_owned());
+        }
+        if let Some(decoded) = decode_b64(encoded) {
+            if let Ok(json) = String::from_utf8(decoded) {
+                if json.trim_start().starts_with('{') {
+                    return Ok(json);
+                }
+            }
+        }
+    }
+    Err(ManifestClientError::Fetch(format!(
+        "DNS TXT records at {domain} held no valid Porta manifest"
+    )))
+}
+
+async fn fetch_https_manifest(
+    source_url: &str,
+    doh_urls: &[Url],
+    tls: &Arc<rustls::ClientConfig>,
+    browser: Browser,
+    cancellation: &CancellationToken,
+) -> Result<String, ManifestClientError> {
+    let url = Url::parse(source_url)
+        .map_err(|err| ManifestClientError::Fetch(format!("invalid manifest URL: {err}")))?;
+    if url.scheme() != "https" {
+        return Err(ManifestClientError::Fetch(
+            "manifest URL must use https://".to_owned(),
+        ));
+    }
+    let host = url
+        .host_str()
+        .ok_or_else(|| ManifestClientError::Fetch("manifest URL has no host".to_owned()))?
+        .trim_matches(['[', ']'])
+        .to_owned();
+    let port = url.port_or_known_default().unwrap_or(443);
+    let server_name = ServerName::try_from(host.clone())
+        .map_err(|_| ManifestClientError::Fetch("invalid manifest TLS host".to_owned()))?;
+
+    let exchange = async {
+        let mut addresses = Vec::new();
+        if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+            addresses.push(std::net::SocketAddr::new(ip, port));
+        } else {
+            if !doh_urls.is_empty() {
+                if let Ok(doh_addrs) =
+                    doh::resolve_ips(doh_urls, &host, port, tls, browser, cancellation).await
+                {
+                    addresses.extend(doh_addrs);
+                }
+            }
+            if addresses.is_empty() {
+                if let Ok(sys_addrs) = tokio::net::lookup_host((host.as_str(), port)).await {
+                    addresses.extend(sys_addrs);
+                }
+            }
+        }
+        if addresses.is_empty() {
+            return Err(ManifestClientError::Fetch(format!(
+                "manifest host {host} resolved to no addresses"
+            )));
+        }
+        let mut stream_opt = None;
+        let mut last_io = None;
+        for addr in addresses {
+            let socket = match addr {
+                std::net::SocketAddr::V4(_) => TcpSocket::new_v4(),
+                std::net::SocketAddr::V6(_) => TcpSocket::new_v6(),
+            }
+            .map_err(|err| ManifestClientError::Fetch(err.to_string()))?;
+            match socket.connect(addr).await {
+                Ok(tcp) => {
+                    let _ = tcp.set_nodelay(true);
+                    stream_opt = Some(tcp);
+                    break;
+                }
+                Err(err) => last_io = Some(err),
+            }
+        }
+        let tcp =
+            stream_opt.ok_or_else(|| ManifestClientError::Fetch(last_io.unwrap().to_string()))?;
+        let tls_cfg = browser.tls(tls, false);
+        let tls_stream = TlsConnector::from(Arc::new(tls_cfg))
+            .connect(server_name, tcp)
+            .await
+            .map_err(|err| ManifestClientError::Fetch(err.to_string()))?;
+
+        let raw_bytes = if tls_stream.get_ref().1.alpn_protocol() == Some(b"h2") {
+            let (requests, connection) = browser
+                .h2_client()
+                .handshake::<_, Bytes>(tls_stream)
+                .await
+                .map_err(|err| ManifestClientError::Fetch(err.to_string()))?;
+            let _driver = AbortOnDropHandle::new(tokio::spawn(connection));
+            let mut requests = requests
+                .ready()
+                .await
+                .map_err(|err| ManifestClientError::Fetch(err.to_string()))?;
+            let mut req = Request::builder()
+                .method(Method::GET)
+                .uri(url.as_str())
+                .header(http::header::ACCEPT, "application/json, text/plain, */*")
+                .header(http::header::CACHE_CONTROL, "no-cache")
+                .header(http::header::USER_AGENT, browser.user_agent())
+                .body(())
+                .map_err(|err| ManifestClientError::Fetch(err.to_string()))?;
+            browser.h2_headers(&mut req);
+            let (resp_fut, _) = requests
+                .send_request(req, true)
+                .map_err(|err| ManifestClientError::Fetch(err.to_string()))?;
+            let resp = resp_fut
+                .await
+                .map_err(|err| ManifestClientError::Fetch(err.to_string()))?;
+            if resp.status() != StatusCode::OK {
+                return Err(ManifestClientError::Fetch(format!(
+                    "manifest server {url} returned HTTP {}",
+                    resp.status()
+                )));
+            }
+            let mut body = resp.into_body();
+            let mut buf = BytesMut::new();
+            while let Some(chunk) = body.data().await {
+                let chunk = chunk.map_err(|err| ManifestClientError::Fetch(err.to_string()))?;
+                let _ = body.flow_control().release_capacity(chunk.len());
+                if buf.len() + chunk.len() > MAX_MANIFEST_BYTES * 2 {
+                    return Err(ManifestClientError::Wire(ManifestError::TooLarge));
+                }
+                buf.extend_from_slice(&chunk);
+            }
+            buf.freeze()
+        } else {
+            fetch_https_http1(tls_stream, &url, &host, browser).await?
+        };
+        // Also tolerate base64url-armored JSON files hosted on static CDNs.
+        let text = String::from_utf8(raw_bytes.to_vec())
+            .map_err(|_| ManifestClientError::Fetch("manifest response is not UTF-8".to_owned()))?;
+        let trimmed = text.trim();
+        if trimmed.starts_with('{') {
+            Ok(trimmed.to_owned())
+        } else if let Some(decoded) = decode_b64(trimmed) {
+            String::from_utf8(decoded)
+                .map_err(|_| ManifestClientError::Fetch("decoded manifest is not UTF-8".to_owned()))
+        } else {
+            Ok(trimmed.to_owned())
+        }
+    };
+
+    tokio::select! {
+        _ = cancellation.cancelled() => Err(ManifestClientError::Fetch("cancelled".to_owned())),
+        res = timeout(FETCH_TIMEOUT, exchange) => res
+            .unwrap_or_else(|_| Err(ManifestClientError::Fetch(format!("fetch {url} timed out")))),
+    }
+}
+
+async fn fetch_https_http1<S>(
+    mut stream: S,
+    url: &Url,
+    host: &str,
+    browser: Browser,
+) -> Result<Bytes, ManifestClientError>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    let mut target = url.path().to_owned();
+    if target.is_empty() {
+        target.push('/');
+    }
+    if let Some(query) = url.query() {
+        target.push('?');
+        target.push_str(query);
+    }
+    let req = format!(
+        "GET {target} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: {}\r\nAccept: application/json\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n",
+        browser.user_agent()
+    );
+    stream
+        .write_all(req.as_bytes())
+        .await
+        .map_err(|err| ManifestClientError::Fetch(err.to_string()))?;
+    stream
+        .flush()
+        .await
+        .map_err(|err| ManifestClientError::Fetch(err.to_string()))?;
+    let mut raw = Vec::new();
+    let mut chunk = [0_u8; 4096];
+    loop {
+        let n = stream
+            .read(&mut chunk)
+            .await
+            .map_err(|err| ManifestClientError::Fetch(err.to_string()))?;
+        if n == 0 {
+            break;
+        }
+        if raw.len() + n > MAX_MANIFEST_BYTES * 2 + 4096 {
+            return Err(ManifestClientError::Wire(ManifestError::TooLarge));
+        }
+        raw.extend_from_slice(&chunk[..n]);
+    }
+    let Some(split) = raw.windows(4).position(|w| w == b"\r\n\r\n") else {
+        return Err(ManifestClientError::Fetch(
+            "malformed HTTP/1.1 manifest response".to_owned(),
+        ));
+    };
+    let head = std::str::from_utf8(&raw[..split])
+        .map_err(|_| ManifestClientError::Fetch("invalid HTTP/1.1 header".to_owned()))?;
+    let ok = head
+        .lines()
+        .next()
+        .is_some_and(|line| line.starts_with("HTTP/1.1 200 ") || line.starts_with("HTTP/1.0 200 "));
+    if !ok {
+        return Err(ManifestClientError::Fetch(
+            "HTTP/1.1 manifest source returned non-200".to_owned(),
+        ));
+    }
+    Ok(Bytes::copy_from_slice(&raw[split + 4..]))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use porta_wire::manifest::{
+        encode_verifying_key, ManifestGateway, ManifestTransport, MANIFEST_VERSION,
+    };
+
+    fn sample_manifest(seq: u64) -> Manifest {
+        Manifest {
+            version: MANIFEST_VERSION,
+            sequence: seq,
+            issued_at: 1_750_000_000,
+            expires_at: 1_750_086_400,
+            gateways: vec![
+                ManifestGateway {
+                    url: "https://jp1.vpn.example.com".to_owned(),
+                    region: "jp-tyo".to_owned(),
+                    weight: 100,
+                    dial: vec!["198.51.100.10:443".parse().unwrap()],
+                    transport: ManifestTransport::PreferH2,
+                    thumbprint: String::new(),
+                },
+                ManifestGateway {
+                    url: "https://sg1.vpn.example.com".to_owned(),
+                    region: "sg-sin".to_owned(),
+                    weight: 80,
+                    dial: Vec::new(),
+                    transport: ManifestTransport::Ws,
+                    thumbprint: String::new(),
+                },
+            ],
+            bootstrap_urls: Vec::new(),
+            doh_urls: vec!["https://223.5.5.5/dns-query".to_owned()],
+        }
+    }
+
+    #[test]
+    fn seals_and_opens_encrypted_manifests_and_blocks_plaintext_downgrade() {
+        let mut seed = [0_u8; 32];
+        rand::rng().fill_bytes(&mut seed);
+        let signing = SigningKey::from_bytes((&seed).into()).unwrap();
+        let pub_b64 = encode_verifying_key(signing.verifying_key()).unwrap();
+        let secret = b"0123456789abcdef0123456789abcdef";
+
+        let manifest = sample_manifest(10);
+        let encrypted_doc = encode_manifest_document(&manifest, &signing, Some(secret)).unwrap();
+        assert!(
+            !encrypted_doc.contains("jp1.vpn.example.com"),
+            "encrypted manifest must hide gateway hostnames from GFW/CDN"
+        );
+
+        let opened = decode_manifest_document(
+            encrypted_doc.as_bytes(),
+            &pub_b64,
+            Some(secret),
+            1_750_000_100,
+            Some(9),
+        )
+        .unwrap();
+        assert_eq!(opened, manifest);
+
+        // Wrong secret fails decryption
+        let wrong_secret = b"fedcba9876543210fedcba9876543210";
+        assert!(matches!(
+            decode_manifest_document(
+                encrypted_doc.as_bytes(),
+                &pub_b64,
+                Some(wrong_secret),
+                1_750_000_100,
+                None,
+            ),
+            Err(ManifestClientError::Decrypt)
+        ));
+
+        // Plaintext document rejected when secret is configured (anti-downgrade)
+        let plaintext_doc = encode_manifest_document(&manifest, &signing, None).unwrap();
+        assert!(matches!(
+            decode_manifest_document(
+                plaintext_doc.as_bytes(),
+                &pub_b64,
+                Some(secret),
+                1_750_000_100,
+                None,
+            ),
+            Err(ManifestClientError::UnencryptedDowngrade)
+        ));
+    }
+
+    #[test]
+    fn disk_cache_persists_and_enforces_monotonic_sequence() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut seed = [7_u8; 32];
+        seed[0] = 42;
+        let signing = SigningKey::from_bytes((&seed).into()).unwrap();
+        let pub_b64 = encode_verifying_key(signing.verifying_key()).unwrap();
+        let cache = ManifestCache::beside(&dir.path().join("network-state.json"), &pub_b64);
+
+        let m5 = sample_manifest(5);
+        let doc5 = encode_manifest_document(&m5, &signing, None).unwrap();
+        cache.save(5, &doc5).unwrap();
+        assert_eq!(cache.highest_sequence(), Some(5));
+        assert_eq!(
+            cache.load_verified(&pub_b64, None, 1_750_000_100).unwrap(),
+            m5
+        );
+
+        // Saving an older doc cannot lower highest_sequence, so rollback is caught
+        let m4 = sample_manifest(4);
+        let doc4 = encode_manifest_document(&m4, &signing, None).unwrap();
+        cache.save(4, &doc4).unwrap();
+        assert_eq!(cache.highest_sequence(), Some(5));
+        assert!(matches!(
+            cache.load_verified(&pub_b64, None, 1_750_000_100),
+            Err(ManifestClientError::Wire(ManifestError::Rollback {
+                got: 4,
+                min: 5
+            }))
+        ));
+    }
+}

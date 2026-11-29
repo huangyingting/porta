@@ -1,0 +1,633 @@
+//! Censorship-resistant DNS-over-HTTPS (RFC 8484 `application/dns-message`)
+//! resolver shaped with the client's browser TLS and HTTP/2 fingerprint.
+//!
+//! On networks where UDP/53 is poisoned (such as the Great Firewall of China),
+//! clients resolve gateway `A`/`AAAA` addresses and decentralized manifest
+//! `TXT` records over HTTPS to numeric-IP public DoH resolvers (`223.5.5.5`
+//! AliDNS, `1.12.12.12` DNSPod, `1.1.1.1` Cloudflare) or custom DoH URLs.
+
+use std::collections::HashSet;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::sync::Arc;
+use std::time::Duration;
+
+use bytes::{Bytes, BytesMut};
+use http::{Method, Request, StatusCode};
+use rand::RngExt as _;
+use rustls::pki_types::ServerName;
+use tokio::net::TcpSocket;
+use tokio::time::timeout;
+use tokio_rustls::TlsConnector;
+use tokio_util::sync::CancellationToken;
+use tokio_util::task::AbortOnDropHandle;
+use url::Url;
+
+use crate::fingerprint::Browser;
+use crate::tunnel::ClientError;
+
+/// Built-in numeric-IP DoH endpoints reachable both inside mainland China
+/// (`223.5.5.5`, `1.12.12.12`) and globally (`1.1.1.1`), requiring zero UDP/53
+/// bootstrap resolution.
+pub const DEFAULT_DOH_URLS: &[&str] = &[
+    "https://223.5.5.5/dns-query",
+    "https://1.12.12.12/dns-query",
+    "https://1.1.1.1/dns-query",
+];
+
+const DOH_CONTENT_TYPE: &str = "application/dns-message";
+const DOH_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_DNS_MESSAGE: usize = 16 * 1024;
+const QTYPE_A: u16 = 1;
+const QTYPE_CNAME: u16 = 5;
+const QTYPE_TXT: u16 = 16;
+const QTYPE_AAAA: u16 = 28;
+const QCLASS_IN: u16 = 1;
+
+/// Parses `--doh` settings (`"auto"` expands to [`DEFAULT_DOH_URLS`]; comma-
+/// separated or repeated `https://` URLs are validated).
+pub fn parse_doh_urls(values: &[String]) -> Result<Vec<Url>, String> {
+    let mut urls = Vec::new();
+    let mut seen = HashSet::new();
+    for raw in values {
+        for item in raw
+            .split(',')
+            .map(str::trim)
+            .filter(|item| !item.is_empty())
+        {
+            if item.eq_ignore_ascii_case("auto") {
+                for builtin in DEFAULT_DOH_URLS {
+                    let parsed = Url::parse(builtin).expect("built-in DoH URL is valid");
+                    if seen.insert(parsed.as_str().to_owned()) {
+                        urls.push(parsed);
+                    }
+                }
+                continue;
+            }
+            let parsed =
+                Url::parse(item).map_err(|error| format!("invalid DoH URL {item:?}: {error}"))?;
+            if parsed.scheme() != "https"
+                || parsed.host_str().is_none()
+                || !parsed.username().is_empty()
+                || parsed.password().is_some()
+                || parsed.fragment().is_some()
+            {
+                return Err(format!("DoH URL {item:?} must be an https:// endpoint"));
+            }
+            if seen.insert(parsed.as_str().to_owned()) {
+                urls.push(parsed);
+            }
+        }
+    }
+    Ok(urls)
+}
+
+/// Resolves `A` and `AAAA` records for `host` via the configured DoH endpoints,
+/// returning IPv4 endpoints ahead of IPv6 endpoints.
+pub async fn resolve_ips(
+    doh_urls: &[Url],
+    host: &str,
+    port: u16,
+    tls: &Arc<rustls::ClientConfig>,
+    browser: Browser,
+    cancellation: &CancellationToken,
+) -> Result<Vec<SocketAddr>, ClientError> {
+    let host = host.trim().trim_end_matches('.').trim_matches(['[', ']']);
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        return Ok(vec![SocketAddr::new(ip, port)]);
+    }
+    if doh_urls.is_empty() {
+        return Err(ClientError::permanent("no DoH resolver URLs configured"));
+    }
+    let query_a = encode_dns_query(host, QTYPE_A)?;
+    let query_aaaa = encode_dns_query(host, QTYPE_AAAA)?;
+
+    let mut last_error = None;
+    for resolver in doh_urls {
+        if cancellation.is_cancelled() {
+            return Err(ClientError::Closed);
+        }
+        let (res_a, res_aaaa) = tokio::join!(
+            query_doh(resolver, &query_a, tls, browser, cancellation),
+            query_doh(resolver, &query_aaaa, tls, browser, cancellation),
+        );
+        let mut ips = Vec::new();
+        match res_a {
+            Ok(bytes) => match decode_dns_ips(&bytes, QTYPE_A) {
+                Ok(found) => ips.extend(found),
+                Err(error) => last_error = Some(error),
+            },
+            Err(ClientError::Closed) => return Err(ClientError::Closed),
+            Err(error) => last_error = Some(error),
+        }
+        match res_aaaa {
+            Ok(bytes) => match decode_dns_ips(&bytes, QTYPE_AAAA) {
+                Ok(found) => ips.extend(found),
+                Err(error) => last_error = Some(error),
+            },
+            Err(ClientError::Closed) => return Err(ClientError::Closed),
+            Err(error) => last_error = Some(error),
+        }
+        let mut seen = HashSet::new();
+        let mut addrs = ips
+            .into_iter()
+            .map(|ip| SocketAddr::new(ip, port))
+            .filter(|addr| seen.insert(*addr))
+            .collect::<Vec<_>>();
+        addrs.sort_by_key(|addr| if addr.is_ipv4() { 0 } else { 1 });
+        if !addrs.is_empty() {
+            return Ok(addrs);
+        }
+    }
+    Err(last_error.unwrap_or_else(|| {
+        ClientError::unavailable(format!("DoH resolvers returned no addresses for {host}"))
+    }))
+}
+
+/// Resolves `TXT` records for `domain` via the configured DoH endpoints,
+/// concatenating multi-string chunks within each `TXT` resource record per
+/// RFC 1035.
+pub async fn resolve_txt(
+    doh_urls: &[Url],
+    domain: &str,
+    tls: &Arc<rustls::ClientConfig>,
+    browser: Browser,
+    cancellation: &CancellationToken,
+) -> Result<Vec<String>, ClientError> {
+    let domain = domain.trim().trim_end_matches('.');
+    if doh_urls.is_empty() {
+        return Err(ClientError::permanent("no DoH resolver URLs configured"));
+    }
+    let query = encode_dns_query(domain, QTYPE_TXT)?;
+    let mut last_error = None;
+    for resolver in doh_urls {
+        if cancellation.is_cancelled() {
+            return Err(ClientError::Closed);
+        }
+        match query_doh(resolver, &query, tls, browser, cancellation).await {
+            Ok(bytes) => match decode_dns_txt(&bytes) {
+                Ok(records) if !records.is_empty() => return Ok(records),
+                Ok(_) => {
+                    last_error = Some(ClientError::unavailable(format!(
+                        "DoH resolver {resolver} returned no TXT records for {domain}"
+                    )));
+                }
+                Err(error) => last_error = Some(error),
+            },
+            Err(ClientError::Closed) => return Err(ClientError::Closed),
+            Err(error) => last_error = Some(error),
+        }
+    }
+    Err(last_error.unwrap_or_else(|| {
+        ClientError::unavailable(format!(
+            "DoH resolvers returned no TXT records for {domain}"
+        ))
+    }))
+}
+
+async fn query_doh(
+    resolver: &Url,
+    dns_query: &[u8],
+    tls: &Arc<rustls::ClientConfig>,
+    browser: Browser,
+    cancellation: &CancellationToken,
+) -> Result<Bytes, ClientError> {
+    let host = resolver
+        .host_str()
+        .ok_or_else(|| ClientError::permanent("DoH URL has no host"))?
+        .trim_matches(['[', ']'])
+        .to_owned();
+    let port = resolver.port_or_known_default().unwrap_or(443);
+    let server_name = ServerName::try_from(host.clone())
+        .map_err(|_| ClientError::permanent("DoH host is invalid for TLS"))?;
+
+    let exchange = async {
+        let addresses = if let Ok(ip) = host.parse::<IpAddr>() {
+            vec![SocketAddr::new(ip, port)]
+        } else {
+            tokio::net::lookup_host((host.as_str(), port))
+                .await
+                .map_err(ClientError::unavailable)?
+                .collect::<Vec<_>>()
+        };
+        if addresses.is_empty() {
+            return Err(ClientError::unavailable(
+                "DoH host resolved to no addresses",
+            ));
+        }
+        let mut tcp = None;
+        let mut dial_err = None;
+        for addr in addresses {
+            let socket = match addr {
+                SocketAddr::V4(_) => TcpSocket::new_v4(),
+                SocketAddr::V6(_) => TcpSocket::new_v6(),
+            }
+            .map_err(ClientError::unavailable)?;
+            match socket.connect(addr).await {
+                Ok(stream) => {
+                    let _ = stream.set_nodelay(true);
+                    tcp = Some(stream);
+                    break;
+                }
+                Err(err) => dial_err = Some(err),
+            }
+        }
+        let tcp = tcp.ok_or_else(|| ClientError::unavailable(dial_err.unwrap()))?;
+        let tls_cfg = browser.tls(tls, false);
+        let stream = TlsConnector::from(Arc::new(tls_cfg))
+            .connect(server_name, tcp)
+            .await
+            .map_err(ClientError::unavailable)?;
+
+        if stream.get_ref().1.alpn_protocol() == Some(b"h2") {
+            let (requests, connection) = browser
+                .h2_client()
+                .handshake(stream)
+                .await
+                .map_err(ClientError::unavailable)?;
+            let _driver = AbortOnDropHandle::new(tokio::spawn(connection));
+            let mut requests = requests.ready().await.map_err(ClientError::unavailable)?;
+            let mut request = Request::builder()
+                .method(Method::POST)
+                .uri(resolver.as_str())
+                .header(http::header::CONTENT_TYPE, DOH_CONTENT_TYPE)
+                .header(http::header::ACCEPT, DOH_CONTENT_TYPE)
+                .header(http::header::CONTENT_LENGTH, dns_query.len())
+                .header(http::header::USER_AGENT, browser.user_agent())
+                .body(())
+                .map_err(ClientError::permanent)?;
+            browser.h2_headers(&mut request);
+            let (response, mut sender) = requests
+                .send_request(request, false)
+                .map_err(ClientError::unavailable)?;
+            sender
+                .send_data(Bytes::copy_from_slice(dns_query), true)
+                .map_err(ClientError::unavailable)?;
+            let response = response.await.map_err(ClientError::unavailable)?;
+            if response.status() != StatusCode::OK {
+                return Err(ClientError::unavailable(format!(
+                    "DoH resolver {resolver} returned HTTP {}",
+                    response.status()
+                )));
+            }
+            let mut body = response.into_body();
+            let mut received = BytesMut::new();
+            while let Some(chunk) = body.data().await {
+                let chunk = chunk.map_err(ClientError::unavailable)?;
+                let _ = body.flow_control().release_capacity(chunk.len());
+                if received.len() + chunk.len() > MAX_DNS_MESSAGE {
+                    return Err(ClientError::unavailable("DoH answer exceeds size limit"));
+                }
+                received.extend_from_slice(&chunk);
+            }
+            Ok(received.freeze())
+        } else {
+            query_doh_http1(stream, resolver, &host, dns_query, browser).await
+        }
+    };
+
+    tokio::select! {
+        _ = cancellation.cancelled() => Err(ClientError::Closed),
+        result = timeout(DOH_TIMEOUT, exchange) => result
+            .unwrap_or_else(|_| Err(ClientError::unavailable(format!("DoH resolver {resolver} timed out")))),
+    }
+}
+
+async fn query_doh_http1<S>(
+    mut stream: S,
+    resolver: &Url,
+    host: &str,
+    dns_query: &[u8],
+    browser: Browser,
+) -> Result<Bytes, ClientError>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    let mut path = resolver.path().to_owned();
+    if path.is_empty() {
+        path.push('/');
+    }
+    if let Some(query) = resolver.query() {
+        path.push('?');
+        path.push_str(query);
+    }
+    let header = format!(
+        "POST {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: {}\r\nContent-Type: {DOH_CONTENT_TYPE}\r\nAccept: {DOH_CONTENT_TYPE}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        browser.user_agent(),
+        dns_query.len()
+    );
+    stream
+        .write_all(header.as_bytes())
+        .await
+        .map_err(ClientError::unavailable)?;
+    stream
+        .write_all(dns_query)
+        .await
+        .map_err(ClientError::unavailable)?;
+    stream.flush().await.map_err(ClientError::unavailable)?;
+
+    let mut raw = Vec::with_capacity(1024);
+    let mut chunk = [0_u8; 2048];
+    loop {
+        let n = stream
+            .read(&mut chunk)
+            .await
+            .map_err(ClientError::unavailable)?;
+        if n == 0 {
+            break;
+        }
+        if raw.len() + n > MAX_DNS_MESSAGE + 4096 {
+            return Err(ClientError::unavailable("DoH HTTP/1.1 response too large"));
+        }
+        raw.extend_from_slice(&chunk[..n]);
+    }
+    let Some(split) = raw.windows(4).position(|w| w == b"\r\n\r\n") else {
+        return Err(ClientError::unavailable("malformed DoH HTTP/1.1 response"));
+    };
+    let head = std::str::from_utf8(&raw[..split])
+        .map_err(|_| ClientError::unavailable("invalid DoH HTTP/1.1 header"))?;
+    let status_ok = head
+        .lines()
+        .next()
+        .is_some_and(|line| line.starts_with("HTTP/1.1 200 ") || line.starts_with("HTTP/1.0 200 "));
+    if !status_ok {
+        return Err(ClientError::unavailable("DoH HTTP/1.1 returned non-200"));
+    }
+    Ok(Bytes::copy_from_slice(&raw[split + 4..]))
+}
+
+pub(crate) fn encode_dns_query(name: &str, qtype: u16) -> Result<Vec<u8>, ClientError> {
+    let name = name.trim().trim_end_matches('.');
+    if name.is_empty() || name.len() > 253 {
+        return Err(ClientError::permanent("DNS query name is invalid"));
+    }
+    let mut buf = Vec::with_capacity(64);
+    let id: u16 = rand::rng().random();
+    buf.extend_from_slice(&id.to_be_bytes());
+    // Flags: RD = 1 (0x0100)
+    buf.extend_from_slice(&0x0100_u16.to_be_bytes());
+    // QDCOUNT = 1, ANCOUNT = 0, NSCOUNT = 0, ARCOUNT = 0
+    buf.extend_from_slice(&1_u16.to_be_bytes());
+    buf.extend_from_slice(&0_u16.to_be_bytes());
+    buf.extend_from_slice(&0_u16.to_be_bytes());
+    buf.extend_from_slice(&0_u16.to_be_bytes());
+    for label in name.split('.') {
+        if label.is_empty() || label.len() > 63 {
+            return Err(ClientError::permanent("DNS label length is invalid"));
+        }
+        buf.push(label.len() as u8);
+        buf.extend_from_slice(label.as_bytes());
+    }
+    buf.push(0);
+    buf.extend_from_slice(&qtype.to_be_bytes());
+    buf.extend_from_slice(&QCLASS_IN.to_be_bytes());
+    Ok(buf)
+}
+
+pub(crate) fn decode_dns_ips(
+    message: &[u8],
+    expected_qtype: u16,
+) -> Result<Vec<IpAddr>, ClientError> {
+    let records = parse_dns_answers(message)?;
+    let mut ips = Vec::new();
+    for (rtype, rclass, rdata) in records {
+        if rclass != QCLASS_IN {
+            continue;
+        }
+        match (expected_qtype, rtype) {
+            (QTYPE_A, QTYPE_A) if rdata.len() == 4 => {
+                ips.push(IpAddr::V4(Ipv4Addr::new(
+                    rdata[0], rdata[1], rdata[2], rdata[3],
+                )));
+            }
+            (QTYPE_AAAA, QTYPE_AAAA) if rdata.len() == 16 => {
+                let mut octets = [0_u8; 16];
+                octets.copy_from_slice(rdata);
+                ips.push(IpAddr::V6(Ipv6Addr::from(octets)));
+            }
+            (_, QTYPE_CNAME) => {}
+            _ => {}
+        }
+    }
+    Ok(ips)
+}
+
+pub(crate) fn decode_dns_txt(message: &[u8]) -> Result<Vec<String>, ClientError> {
+    let records = parse_dns_answers(message)?;
+    let mut out = Vec::new();
+    for (rtype, rclass, rdata) in records {
+        if rclass != QCLASS_IN || rtype != QTYPE_TXT || rdata.is_empty() {
+            continue;
+        }
+        let mut cursor = 0;
+        let mut assembled = Vec::with_capacity(rdata.len());
+        let mut valid = true;
+        while cursor < rdata.len() {
+            let seg_len = usize::from(rdata[cursor]);
+            cursor += 1;
+            if cursor + seg_len > rdata.len() {
+                valid = false;
+                break;
+            }
+            assembled.extend_from_slice(&rdata[cursor..cursor + seg_len]);
+            cursor += seg_len;
+        }
+        if valid {
+            if let Ok(text) = String::from_utf8(assembled) {
+                out.push(text);
+            }
+        }
+    }
+    Ok(out)
+}
+
+type DnsAnswer<'a> = (u16, u16, &'a [u8]);
+
+fn parse_dns_answers(message: &[u8]) -> Result<Vec<DnsAnswer<'_>>, ClientError> {
+    if message.len() < 12 || message.len() > MAX_DNS_MESSAGE {
+        return Err(ClientError::unavailable("DNS message header is truncated"));
+    }
+    let flags = u16::from_be_bytes([message[2], message[3]]);
+    let qr = (flags >> 15) & 1;
+    let rcode = flags & 0x000f;
+    if qr != 1 {
+        return Err(ClientError::unavailable("DNS message is not a response"));
+    }
+    // NXDOMAIN (3) or NOERROR (0) with 0 answers are valid empty results; other rcodes fail.
+    if rcode != 0 && rcode != 3 {
+        return Err(ClientError::unavailable(format!(
+            "DNS response returned RCODE {rcode}"
+        )));
+    }
+    let qdcount = usize::from(u16::from_be_bytes([message[4], message[5]]));
+    let ancount = usize::from(u16::from_be_bytes([message[6], message[7]]));
+
+    let mut offset = 12;
+    for _ in 0..qdcount {
+        offset = skip_dns_name(message, offset)?;
+        if offset + 4 > message.len() {
+            return Err(ClientError::unavailable("DNS question truncated"));
+        }
+        offset += 4;
+    }
+
+    let mut answers = Vec::with_capacity(ancount.min(64));
+    for _ in 0..ancount {
+        offset = skip_dns_name(message, offset)?;
+        if offset + 10 > message.len() {
+            return Err(ClientError::unavailable("DNS answer RR header truncated"));
+        }
+        let rtype = u16::from_be_bytes([message[offset], message[offset + 1]]);
+        let rclass = u16::from_be_bytes([message[offset + 2], message[offset + 3]]);
+        let rdlength = usize::from(u16::from_be_bytes([
+            message[offset + 8],
+            message[offset + 9],
+        ]));
+        offset += 10;
+        if offset + rdlength > message.len() {
+            return Err(ClientError::unavailable("DNS answer RDATA truncated"));
+        }
+        answers.push((rtype, rclass, &message[offset..offset + rdlength]));
+        offset += rdlength;
+    }
+    Ok(answers)
+}
+
+fn skip_dns_name(message: &[u8], mut offset: usize) -> Result<usize, ClientError> {
+    let mut jumps = 0_usize;
+    loop {
+        if offset >= message.len() || jumps > 32 {
+            return Err(ClientError::unavailable("invalid or looping DNS name"));
+        }
+        let length = message[offset];
+        if length == 0 {
+            return Ok(offset + 1);
+        }
+        if (length & 0b1100_0000) == 0b1100_0000 {
+            if offset + 1 >= message.len() {
+                return Err(ClientError::unavailable(
+                    "truncated DNS compression pointer",
+                ));
+            }
+            let target = usize::from(u16::from_be_bytes([
+                length & 0b0011_1111,
+                message[offset + 1],
+            ]));
+            // Validate pointer target is inside message to catch forward/looping pointers.
+            validate_pointer_chain(message, target, jumps + 1)?;
+            return Ok(offset + 2);
+        }
+        if (length & 0b1100_0000) != 0 {
+            return Err(ClientError::unavailable("unsupported DNS label type"));
+        }
+        let step = 1 + usize::from(length);
+        if offset + step > message.len() {
+            return Err(ClientError::unavailable("DNS label exceeds message bounds"));
+        }
+        offset += step;
+        jumps += 1;
+    }
+}
+
+fn validate_pointer_chain(
+    message: &[u8],
+    mut offset: usize,
+    mut depth: usize,
+) -> Result<(), ClientError> {
+    loop {
+        if offset >= message.len() || depth > 32 {
+            return Err(ClientError::unavailable("DNS compression pointer loop"));
+        }
+        let length = message[offset];
+        if length == 0 {
+            return Ok(());
+        }
+        if (length & 0b1100_0000) == 0b1100_0000 {
+            if offset + 1 >= message.len() {
+                return Err(ClientError::unavailable(
+                    "truncated DNS compression pointer",
+                ));
+            }
+            offset = usize::from(u16::from_be_bytes([
+                length & 0b0011_1111,
+                message[offset + 1],
+            ]));
+            depth += 1;
+            continue;
+        }
+        if (length & 0b1100_0000) != 0 {
+            return Err(ClientError::unavailable("unsupported DNS label type"));
+        }
+        let step = 1 + usize::from(length);
+        if offset + step > message.len() {
+            return Err(ClientError::unavailable("DNS label exceeds message bounds"));
+        }
+        offset += step;
+        depth += 1;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_auto_and_custom_doh_urls() {
+        let urls = parse_doh_urls(&["auto,https://dns.google/dns-query".to_owned()]).unwrap();
+        assert_eq!(urls.len(), DEFAULT_DOH_URLS.len() + 1);
+        assert!(parse_doh_urls(&["http://insecure.example/dns-query".to_owned()]).is_err());
+    }
+
+    #[test]
+    fn encodes_and_decodes_a_aaaa_and_chunked_txt_answers() {
+        let mut msg = encode_dns_query("jp1.vpn.example.com", QTYPE_A).unwrap();
+        // Turn query into response: QR=1, RD=1, RA=1 (0x8180), ANCOUNT=2
+        msg[2] = 0x81;
+        msg[3] = 0x80;
+        msg[6] = 0;
+        msg[7] = 2;
+        // Answer 1: CNAME with pointer 0xc00c -> 0xc00c
+        msg.extend_from_slice(&[
+            0xc0, 0x0c, 0x00, 0x05, 0x00, 0x01, 0, 0, 0, 60, 0, 2, 0xc0, 0x0c,
+        ]);
+        // Answer 2: A record 198.51.100.42
+        msg.extend_from_slice(&[
+            0xc0, 0x0c, 0x00, 0x01, 0x00, 0x01, 0, 0, 0, 60, 0, 4, 198, 51, 100, 42,
+        ]);
+        let ips = decode_dns_ips(&msg, QTYPE_A).unwrap();
+        assert_eq!(ips, vec![IpAddr::V4(Ipv4Addr::new(198, 51, 100, 42))]);
+
+        // Multi-chunk TXT record (>255 bytes style split into two strings)
+        let mut txt_msg = encode_dns_query("_porta.example.com", QTYPE_TXT).unwrap();
+        txt_msg[2] = 0x81;
+        txt_msg[3] = 0x80;
+        txt_msg[6] = 0;
+        txt_msg[7] = 1;
+        let part1 = b"porta-manifest=eyJ2Ijox";
+        let part2 = b"LCJzZXEiOjV9";
+        let rdlen = (1 + part1.len() + 1 + part2.len()) as u16;
+        txt_msg.extend_from_slice(&[0xc0, 0x0c, 0x00, 0x10, 0x00, 0x01, 0, 0, 0, 60]);
+        txt_msg.extend_from_slice(&rdlen.to_be_bytes());
+        txt_msg.push(part1.len() as u8);
+        txt_msg.extend_from_slice(part1);
+        txt_msg.push(part2.len() as u8);
+        txt_msg.extend_from_slice(part2);
+        let txts = decode_dns_txt(&txt_msg).unwrap();
+        assert_eq!(txts, vec!["porta-manifest=eyJ2IjoxLCJzZXEiOjV9"]);
+    }
+
+    #[test]
+    fn rejects_self_referencing_dns_compression_pointer() {
+        let mut msg = encode_dns_query("loop.example", QTYPE_A).unwrap();
+        msg[2] = 0x81;
+        msg[3] = 0x80;
+        msg[6] = 0;
+        msg[7] = 1;
+        let ptr_offset = msg.len() as u16;
+        let ptr = 0xc000 | ptr_offset;
+        msg.extend_from_slice(&ptr.to_be_bytes());
+        msg.extend_from_slice(&[0x00, 0x01, 0x00, 0x01, 0, 0, 0, 60, 0, 4, 1, 2, 3, 4]);
+        assert!(decode_dns_ips(&msg, QTYPE_A).is_err());
+    }
+}

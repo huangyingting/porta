@@ -27,6 +27,8 @@ extern "C" {
 #define PORTA_TRANSPORT_AUTO 0
 #define PORTA_TRANSPORT_HTTP2 2
 #define PORTA_TRANSPORT_HTTP3 3
+#define PORTA_TRANSPORT_PREFER_HTTP2 4
+#define PORTA_TRANSPORT_WEBSOCKET 5
 
 typedef struct PortaIdentity PortaIdentity;
 typedef struct PortaSession PortaSession;

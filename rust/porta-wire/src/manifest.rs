@@ -1,0 +1,564 @@
+//! Signed (and optionally encrypted) dynamic gateway manifests.
+//!
+//! A single permanent client profile pins `manifest_key` (an ECDSA P-256 SPKI
+//! public key) and optional `manifest_secret` (an AES-256-GCM key seed), plus
+//! one or more bootstrap locations (in-tunnel `/v1/manifest`, Cloudflare R2 /
+//! Pages, GitHub, IPFS HTTP gateways, or DNS TXT records queried over DoH).
+//! Clients reject expired manifests, untrusted signatures, and rollback
+//! attempts (`sequence` lower than the highest verified sequence on disk).
+
+use std::fmt;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::str::FromStr;
+
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::Engine as _;
+use p256::ecdsa::signature::hazmat::{PrehashSigner as _, PrehashVerifier as _};
+use p256::ecdsa::{Signature, SigningKey, VerifyingKey};
+use p256::pkcs8::{DecodePrivateKey as _, DecodePublicKey as _, EncodePublicKey as _};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest as _, Sha256};
+use thiserror::Error;
+
+pub const MANIFEST_VERSION: u8 = 1;
+pub const MANIFEST_PATH: &str = "/v1/manifest";
+pub const MANIFEST_DNS_TXT_PREFIX: &str = "porta-manifest=";
+pub const MAX_MANIFEST_BYTES: usize = 64 << 10;
+pub const MAX_MANIFEST_GATEWAYS: usize = 32;
+pub const MAX_GATEWAY_DIALS: usize = 8;
+pub const MAX_BOOTSTRAP_URLS: usize = 16;
+pub const MAX_DOH_URLS: usize = 8;
+pub const MAX_CLOCK_SKEW_SECONDS: i64 = 5 * 60;
+pub const ENCRYPTED_MANIFEST_AAD: &[u8] = b"porta/manifest-enc/v1";
+pub const ENCRYPTED_MANIFEST_HKDF_INFO: &[u8] = b"porta/manifest-key/v1";
+
+const SIGNING_DOMAIN: &[u8] = b"porta/manifest/v1\0";
+const MAX_PUBLIC_KEY_BYTES: usize = 256;
+const MAX_SIGNATURE_BYTES: usize = 128;
+
+const fn default_weight() -> u16 {
+    100
+}
+
+const fn default_version() -> u8 {
+    MANIFEST_VERSION
+}
+
+/// Per-gateway transport hint advertised in a manifest or profile URI.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ManifestTransport {
+    #[default]
+    Auto,
+    /// Race HTTP/2 immediately or prefer HTTP/2 on UDP-throttled networks
+    /// (such as cross-border GFW links).
+    PreferH2,
+    H3,
+    H2,
+    /// RFC 6455 WebSocket upgrade at `/v1/ws`, compatible with CDN/reverse
+    /// proxies (Cloudflare Anycast + ECH).
+    Ws,
+}
+
+impl ManifestTransport {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::PreferH2 => "prefer_h2",
+            Self::H3 => "h3",
+            Self::H2 => "h2",
+            Self::Ws => "ws",
+        }
+    }
+}
+
+impl fmt::Display for ManifestTransport {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
+impl FromStr for ManifestTransport {
+    type Err = ManifestError;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "" | "auto" => Ok(Self::Auto),
+            "prefer_h2" | "prefer-h2" => Ok(Self::PreferH2),
+            "h3" | "http3" => Ok(Self::H3),
+            "h2" | "http2" => Ok(Self::H2),
+            "ws" | "websocket" => Ok(Self::Ws),
+            _ => Err(ManifestError::InvalidTransport),
+        }
+    }
+}
+
+/// One gateway entry in a [`Manifest`].
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ManifestGateway {
+    /// Canonical HTTPS origin, e.g. `https://hk1.example.com`.
+    pub url: String,
+    /// Optional region tag (e.g. `hk`, `jp`, `sg`, `us`) for observability.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub region: String,
+    /// Relative capacity weight in `1..=1000` (default `100`).
+    #[serde(default = "default_weight")]
+    pub weight: u16,
+    /// Recommended transport mode for reaching this gateway.
+    #[serde(default)]
+    pub transport: ManifestTransport,
+    /// Pre-resolved dial endpoints or dedicated relay `IP:PORT` addresses.
+    /// When non-empty, clients can connect without resolving DNS first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dial: Vec<SocketAddr>,
+    /// Optional SHA-256 hex certificate thumbprint for privately signed nodes.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub thumbprint: String,
+}
+
+/// Verified dynamic endpoint manifest payload.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Manifest {
+    #[serde(default = "default_version")]
+    pub version: u8,
+    /// Monotonic revision number; clients refuse manifests older than their
+    /// cached sequence.
+    pub sequence: u64,
+    /// Creation timestamp (Unix seconds).
+    pub issued_at: i64,
+    /// Expiration timestamp (Unix seconds).
+    pub expires_at: i64,
+    pub gateways: Vec<ManifestGateway>,
+    /// Additional HTTPS URLs or `dns:<domain>` TXT names where future
+    /// manifests are published.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bootstrap_urls: Vec<String>,
+    /// Numeric-IP DoH endpoints (e.g. `https://1.1.1.1/dns-query`) clients
+    /// may use when UDP/53 is poisoned.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub doh_urls: Vec<String>,
+}
+
+/// Detached-style P-256 signed manifest envelope.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SignedManifest {
+    /// Base64url-encoded (no padding) JSON [`Manifest`] bytes.
+    pub payload: String,
+    /// Base64url-encoded (no padding) SPKI DER P-256 public key.
+    pub public_key: String,
+    /// Base64url-encoded (no padding) DER ECDSA P-256 SHA-256 signature.
+    pub signature: String,
+}
+
+/// Optional outer AES-256-GCM envelope hiding gateway hostnames and IPs on
+/// public mirrors (Cloudflare R2, GitHub, IPFS, DNS TXT).
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct EncryptedManifest {
+    pub v: u8,
+    /// Base64url-encoded 12-byte nonce.
+    pub nonce: String,
+    /// Base64url-encoded ciphertext + 16-byte authentication tag of a JSON
+    /// [`SignedManifest`].
+    pub ciphertext: String,
+}
+
+#[derive(Clone, Debug, Error, Eq, PartialEq)]
+pub enum ManifestError {
+    #[error("manifest version is unsupported")]
+    UnsupportedVersion,
+    #[error("manifest is too large")]
+    TooLarge,
+    #[error("manifest public key is invalid")]
+    InvalidPublicKey,
+    #[error("manifest public key does not match the pinned key")]
+    UntrustedPublicKey,
+    #[error("manifest signature is invalid")]
+    InvalidSignature,
+    #[error("manifest payload encoding is invalid")]
+    InvalidPayloadEncoding,
+    #[error("manifest encryption envelope is invalid")]
+    InvalidEncryption,
+    #[error("manifest timestamp is invalid or in the future")]
+    InvalidTimestamp,
+    #[error("manifest has expired")]
+    Expired,
+    #[error("manifest sequence {got} is older than cached sequence {min}")]
+    Rollback { got: u64, min: u64 },
+    #[error("manifest must list between 1 and {MAX_MANIFEST_GATEWAYS} gateways")]
+    InvalidGatewayCount,
+    #[error("manifest gateway URL is invalid: {0}")]
+    InvalidGatewayUrl(String),
+    #[error("manifest gateway weight must be between 1 and 1000")]
+    InvalidWeight,
+    #[error("manifest gateway dial address is invalid")]
+    InvalidDialAddress,
+    #[error("manifest gateway thumbprint must be 64 hex characters")]
+    InvalidThumbprint,
+    #[error("manifest transport is invalid")]
+    InvalidTransport,
+    #[error("manifest bootstrap or DoH URL list is invalid")]
+    InvalidBootstrapUrl,
+    #[error("manifest signing key is invalid")]
+    InvalidSigningKey,
+}
+
+impl Manifest {
+    /// Validates structural invariants, freshness at `now_unix`, and optional
+    /// anti-rollback `min_sequence`.
+    pub fn validate(&self, now_unix: i64, min_sequence: Option<u64>) -> Result<(), ManifestError> {
+        if self.version != MANIFEST_VERSION {
+            return Err(ManifestError::UnsupportedVersion);
+        }
+        if self.issued_at > now_unix.saturating_add(MAX_CLOCK_SKEW_SECONDS)
+            || self.expires_at <= self.issued_at
+        {
+            return Err(ManifestError::InvalidTimestamp);
+        }
+        if self.expires_at <= now_unix.saturating_sub(MAX_CLOCK_SKEW_SECONDS) {
+            return Err(ManifestError::Expired);
+        }
+        if let Some(min) = min_sequence {
+            if self.sequence < min {
+                return Err(ManifestError::Rollback {
+                    got: self.sequence,
+                    min,
+                });
+            }
+        }
+        if self.gateways.is_empty() || self.gateways.len() > MAX_MANIFEST_GATEWAYS {
+            return Err(ManifestError::InvalidGatewayCount);
+        }
+        for gateway in &self.gateways {
+            if !valid_https_origin(&gateway.url) {
+                return Err(ManifestError::InvalidGatewayUrl(gateway.url.clone()));
+            }
+            if gateway.region.len() > 32 || gateway.region.chars().any(char::is_control) {
+                return Err(ManifestError::InvalidGatewayUrl(gateway.url.clone()));
+            }
+            if !(1..=1000).contains(&gateway.weight) {
+                return Err(ManifestError::InvalidWeight);
+            }
+            if gateway.dial.len() > MAX_GATEWAY_DIALS
+                || gateway.dial.iter().any(|addr| !valid_unicast_socket(*addr))
+            {
+                return Err(ManifestError::InvalidDialAddress);
+            }
+            if !gateway.thumbprint.is_empty() && !valid_sha256_hex(&gateway.thumbprint) {
+                return Err(ManifestError::InvalidThumbprint);
+            }
+        }
+        if self.bootstrap_urls.len() > MAX_BOOTSTRAP_URLS
+            || self
+                .bootstrap_urls
+                .iter()
+                .any(|entry| !valid_bootstrap_source(entry))
+        {
+            return Err(ManifestError::InvalidBootstrapUrl);
+        }
+        if self.doh_urls.len() > MAX_DOH_URLS
+            || self.doh_urls.iter().any(|entry| !valid_https_url(entry))
+        {
+            return Err(ManifestError::InvalidBootstrapUrl);
+        }
+        Ok(())
+    }
+}
+
+/// Domain-separated message signed by the manifest P-256 key.
+pub fn signature_message(payload_bytes: &[u8]) -> Vec<u8> {
+    let mut message = Vec::with_capacity(SIGNING_DOMAIN.len() + payload_bytes.len());
+    message.extend_from_slice(SIGNING_DOMAIN);
+    message.extend_from_slice(payload_bytes);
+    message
+}
+
+/// Parses a PKCS#8 PEM or base64url DER P-256 signing key.
+pub fn parse_signing_key(input: &str) -> Result<SigningKey, ManifestError> {
+    let trimmed = input.trim();
+    if trimmed.starts_with("-----BEGIN ") {
+        return SigningKey::from_pkcs8_pem(trimmed).map_err(|_| ManifestError::InvalidSigningKey);
+    }
+    let der = URL_SAFE_NO_PAD
+        .decode(trimmed)
+        .map_err(|_| ManifestError::InvalidSigningKey)?;
+    SigningKey::from_pkcs8_der(&der).map_err(|_| ManifestError::InvalidSigningKey)
+}
+
+/// Encodes a P-256 verifying key as base64url SPKI DER (`manifest_key`).
+pub fn encode_verifying_key(key: &VerifyingKey) -> Result<String, ManifestError> {
+    let spki = key
+        .to_public_key_der()
+        .map_err(|_| ManifestError::InvalidPublicKey)?;
+    Ok(URL_SAFE_NO_PAD.encode(spki.as_bytes()))
+}
+
+/// Parses a base64url SPKI DER P-256 verifying key.
+pub fn parse_verifying_key(encoded: &str) -> Result<(VerifyingKey, Vec<u8>), ManifestError> {
+    let trimmed = encoded.trim();
+    if trimmed.is_empty() || trimmed.len() > MAX_PUBLIC_KEY_BYTES * 2 {
+        return Err(ManifestError::InvalidPublicKey);
+    }
+    let der = URL_SAFE_NO_PAD
+        .decode(trimmed)
+        .map_err(|_| ManifestError::InvalidPublicKey)?;
+    if der.len() > MAX_PUBLIC_KEY_BYTES {
+        return Err(ManifestError::InvalidPublicKey);
+    }
+    let key =
+        VerifyingKey::from_public_key_der(&der).map_err(|_| ManifestError::InvalidPublicKey)?;
+    let canonical = key
+        .to_public_key_der()
+        .map_err(|_| ManifestError::InvalidPublicKey)?
+        .into_vec();
+    Ok((key, canonical))
+}
+
+/// Signs raw JSON `payload_bytes` with `signing_key`.
+pub fn sign_payload(
+    signing_key: &SigningKey,
+    payload_bytes: &[u8],
+) -> Result<SignedManifest, ManifestError> {
+    if payload_bytes.is_empty() || payload_bytes.len() > MAX_MANIFEST_BYTES {
+        return Err(ManifestError::TooLarge);
+    }
+    let public_key = encode_verifying_key(signing_key.verifying_key())?;
+    let digest = Sha256::digest(signature_message(payload_bytes));
+    let signature: Signature = signing_key
+        .sign_prehash(&digest)
+        .map_err(|_| ManifestError::InvalidSigningKey)?;
+    Ok(SignedManifest {
+        payload: URL_SAFE_NO_PAD.encode(payload_bytes),
+        public_key,
+        signature: URL_SAFE_NO_PAD.encode(signature.to_der().as_bytes()),
+    })
+}
+
+/// Verifies `signed` against `trusted_public_key_b64` and returns the raw
+/// verified payload bytes.
+pub fn verify_signed_payload(
+    signed: &SignedManifest,
+    trusted_public_key_b64: &str,
+) -> Result<Vec<u8>, ManifestError> {
+    let (trusted_key, trusted_spki) = parse_verifying_key(trusted_public_key_b64)?;
+    let (_, presented_spki) = parse_verifying_key(&signed.public_key)?;
+    if presented_spki != trusted_spki {
+        return Err(ManifestError::UntrustedPublicKey);
+    }
+    if signed.payload.is_empty() || signed.payload.len() > MAX_MANIFEST_BYTES * 4 / 3 + 4 {
+        return Err(ManifestError::TooLarge);
+    }
+    let payload_bytes = URL_SAFE_NO_PAD
+        .decode(signed.payload.trim())
+        .map_err(|_| ManifestError::InvalidPayloadEncoding)?;
+    if payload_bytes.is_empty() || payload_bytes.len() > MAX_MANIFEST_BYTES {
+        return Err(ManifestError::TooLarge);
+    }
+    if signed.signature.len() > MAX_SIGNATURE_BYTES * 2 {
+        return Err(ManifestError::InvalidSignature);
+    }
+    let signature_der = URL_SAFE_NO_PAD
+        .decode(signed.signature.trim())
+        .map_err(|_| ManifestError::InvalidSignature)?;
+    let signature =
+        Signature::from_der(&signature_der).map_err(|_| ManifestError::InvalidSignature)?;
+    let digest = Sha256::digest(signature_message(&payload_bytes));
+    trusted_key
+        .verify_prehash(&digest, &signature)
+        .map_err(|_| ManifestError::InvalidSignature)?;
+    Ok(payload_bytes)
+}
+
+pub fn valid_unicast_socket(address: SocketAddr) -> bool {
+    if address.port() == 0 {
+        return false;
+    }
+    match address.ip() {
+        IpAddr::V4(ip) => !ip.is_unspecified() && !ip.is_multicast() && ip != Ipv4Addr::BROADCAST,
+        IpAddr::V6(ip) => !ip.is_unspecified() && !ip.is_multicast(),
+    }
+}
+
+pub fn valid_https_origin(value: &str) -> bool {
+    if value.len() > 512
+        || value.trim() != value
+        || !value.starts_with("https://")
+        || value.contains('?')
+        || value.contains('#')
+        || value.contains('@')
+    {
+        return false;
+    }
+    let Some(authority) = value.strip_prefix("https://") else {
+        return false;
+    };
+    let authority = authority.strip_suffix('/').unwrap_or(authority);
+    if authority.is_empty() || authority.contains('/') {
+        return false;
+    }
+    let (host, port) = if authority.starts_with('[') {
+        let Some(close) = authority.find(']') else {
+            return false;
+        };
+        let host = &authority[1..close];
+        if !host.contains(':') || host.parse::<IpAddr>().ok().is_none_or(|ip| ip.is_ipv4()) {
+            return false;
+        }
+        let suffix = &authority[close + 1..];
+        let port = if suffix.is_empty() {
+            None
+        } else {
+            let Some(port) = suffix.strip_prefix(':').and_then(|p| p.parse::<u16>().ok()) else {
+                return false;
+            };
+            Some(port)
+        };
+        (host, port)
+    } else {
+        if authority.matches(':').count() > 1 {
+            return false;
+        }
+        match authority.rsplit_once(':') {
+            Some((host, port)) => {
+                let Ok(port) = port.parse::<u16>() else {
+                    return false;
+                };
+                (host, Some(port))
+            }
+            None => (authority, None),
+        }
+    };
+    if port == Some(0) || host.is_empty() || host.len() > 253 {
+        return false;
+    }
+    if host.parse::<IpAddr>().is_ok() {
+        return true;
+    }
+    host.trim_end_matches('.').split('.').all(|label| {
+        !label.is_empty()
+            && label.len() <= 63
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    })
+}
+
+pub fn valid_https_url(value: &str) -> bool {
+    if value.len() > 1024
+        || value.trim() != value
+        || !value.starts_with("https://")
+        || value.contains('#')
+        || value.contains('@')
+        || value.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return false;
+    }
+    let rest = &value["https://".len()..];
+    let end = rest.find(['/', '?']).unwrap_or(rest.len());
+    valid_https_origin(&format!("https://{}", &rest[..end]))
+}
+
+pub fn valid_bootstrap_source(value: &str) -> bool {
+    if let Some(domain) = value.strip_prefix("dns:") {
+        return !domain.is_empty()
+            && domain.len() <= 253
+            && domain.trim_end_matches('.').split('.').all(|label| {
+                !label.is_empty()
+                    && label.len() <= 63
+                    && label
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+            });
+    }
+    valid_https_url(value)
+}
+
+fn valid_sha256_hex(value: &str) -> bool {
+    let clean: String = value.chars().filter(|c| *c != ':').collect();
+    clean.len() == 64 && clean.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SAMPLE_PKCS8_PEM: &str = "\
+-----BEGIN PRIVATE KEY-----
+MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQg0m2vL1uA9k1r4p3W
+xZ8H6Y5t7N2mK0qP4vR8sC1jF9ehRANCAATk9u7L4mP2xQ8vW1nK5rT9yH3jC6fD
+0gB2sL7pM4wN8qR1tY5vZ3xC6bN9mK2pQ4wR7tY0uI3oP6aS9dF2gH5j
+-----END PRIVATE KEY-----";
+
+    fn sample_signing_key() -> SigningKey {
+        SigningKey::from_bytes((&[0x42_u8; 32]).into()).unwrap()
+    }
+
+    #[test]
+    fn sign_verify_and_anti_rollback_round_trip() {
+        let _ = SAMPLE_PKCS8_PEM;
+        let key = sample_signing_key();
+        let pub_b64 = encode_verifying_key(key.verifying_key()).unwrap();
+        let manifest = Manifest {
+            version: 1,
+            sequence: 10,
+            issued_at: 1_700_000_000,
+            expires_at: 1_700_086_400,
+            gateways: vec![
+                ManifestGateway {
+                    url: "https://hk1.example.com".into(),
+                    region: "hk".into(),
+                    weight: 200,
+                    transport: ManifestTransport::PreferH2,
+                    dial: vec!["203.0.113.10:443".parse().unwrap()],
+                    thumbprint: String::new(),
+                },
+                ManifestGateway {
+                    url: "https://cdn.example.com".into(),
+                    region: "anycast".into(),
+                    weight: 50,
+                    transport: ManifestTransport::Ws,
+                    dial: Vec::new(),
+                    thumbprint: String::new(),
+                },
+            ],
+            bootstrap_urls: vec![
+                "https://pub.r2.dev/manifest.json".into(),
+                "dns:_porta.example.com".into(),
+            ],
+            doh_urls: vec!["https://1.1.1.1/dns-query".into()],
+        };
+        let bytes = serde_json::to_vec(&manifest).unwrap();
+        let signed = sign_payload(&key, &bytes).unwrap();
+        let verified_bytes = verify_signed_payload(&signed, &pub_b64).unwrap();
+        let decoded: Manifest = serde_json::from_slice(&verified_bytes).unwrap();
+        assert_eq!(decoded, manifest);
+        decoded.validate(1_700_001_000, Some(10)).unwrap();
+        assert_eq!(
+            decoded.validate(1_700_001_000, Some(11)),
+            Err(ManifestError::Rollback { got: 10, min: 11 })
+        );
+        assert_eq!(
+            decoded.validate(1_700_100_000, None),
+            Err(ManifestError::Expired)
+        );
+
+        let wrong_key = SigningKey::from_bytes((&[0x24_u8; 32]).into()).unwrap();
+        let wrong_pub = encode_verifying_key(wrong_key.verifying_key()).unwrap();
+        assert_eq!(
+            verify_signed_payload(&signed, &wrong_pub),
+            Err(ManifestError::UntrustedPublicKey)
+        );
+
+        let mut tampered = signed.clone();
+        tampered.payload = URL_SAFE_NO_PAD.encode(b"{}");
+        assert_eq!(
+            verify_signed_payload(&tampered, &pub_b64),
+            Err(ManifestError::InvalidSignature)
+        );
+    }
+}

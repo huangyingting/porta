@@ -130,23 +130,54 @@ class ProfileQrTest {
         fun rawPayload(length: Int): String {
             var name = "n".repeat(78)
             var base = uri(server = longestServer, token = "a".repeat(512), name = name)
+            val backupsNeeded = ((length - base.length - 1024).coerceAtLeast(0) + 519) / 520
+            val backupPart = (1..backupsNeeded).joinToString("") { "&backup=" + encode(longestServer) }
+            base += backupPart
             if ((length - base.length) % 2 != 0) {
                 name += "n"
-                base = uri(server = longestServer, token = "a".repeat(512), name = name)
+                base = uri(server = longestServer, token = "a".repeat(512), name = name) + backupPart
             }
             val escapes = (length - base.length) / 2
             assertTrue(escapes in 0..512)
             return base.replace("token=" + "a".repeat(512), "token=" + "%61".repeat(escapes) + "a".repeat(512 - escapes))
         }
-        val maximum = rawPayload(2048)
-        assertEquals(2048, maximum.length)
+        val maximum = rawPayload(ProfileQr.MAX_RAW_LENGTH)
+        assertEquals(ProfileQr.MAX_RAW_LENGTH, maximum.length)
         assertNotNull(ProfileQr.parse(maximum))
-        val tooLong = rawPayload(2049)
-        assertEquals(2049, tooLong.length)
+        val tooLong = rawPayload(ProfileQr.MAX_RAW_LENGTH + 1)
+        assertEquals(ProfileQr.MAX_RAW_LENGTH + 1, tooLong.length)
         assertNull(ProfileQr.parse(tooLong))
         assertNull(ProfileQr.parse(null))
         assertNull(ProfileQr.parse(""))
         assertNull(ProfileQr.parse("  "))
+    }
+
+    @Test
+    fun parsesSingleProfileBackupsManifestAndTransportFields() {
+        val key = "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE" + "A".repeat(86)
+        val parsed = ProfileQr.parse(
+            uri(name = "Global") +
+                "&backup=${encode("https://jp.example.com")}" +
+                "&manifest=${encode("https://m.example.com/v1/manifest")}" +
+                "&manifest=${encode("dns:_porta.example.com")}" +
+                "&manifest_key=$key" +
+                "&manifest_secret=s3cr3t" +
+                "&doh=auto" +
+                "&transport=prefer-h2",
+        )!!
+        assertEquals(listOf("https://jp.example.com"), parsed.backupServers)
+        assertEquals(listOf("https://m.example.com/v1/manifest", "dns:_porta.example.com"), parsed.manifestUrls)
+        assertEquals(key, parsed.manifestKey)
+        assertEquals("s3cr3t", parsed.manifestSecret)
+        assertEquals(listOf("auto"), parsed.dohUrls)
+        assertEquals("prefer-h2", parsed.transport)
+        val draft = parsed.newProfile()
+        assertEquals(listOf("https://jp.example.com"), draft.backupServers)
+        assertEquals("prefer-h2", draft.transport)
+        assertNull(ProfileQr.parse(uri() + "&backup=${encode("https://jp.example.com")}&relay=203.0.113.7:443"))
+        assertNull(ProfileQr.parse(uri() + "&manifest=${encode("https://m.example.com/v1/manifest")}"))
+        assertNull(ProfileQr.parse(uri() + "&manifest_key=$key"))
+        assertNull(ProfileQr.parse(uri() + "&transport=quic"))
     }
 
     @Test

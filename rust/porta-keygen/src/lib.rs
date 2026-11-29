@@ -6,7 +6,7 @@ use std::time::Duration;
 use rand::RngExt as _;
 use rcgen::{
     CertificateParams, DistinguishedName, DnType, ExtendedKeyUsagePurpose, KeyPair,
-    KeyUsagePurpose, SerialNumber, PKCS_ED25519,
+    KeyUsagePurpose, SerialNumber, PKCS_ECDSA_P256_SHA256, PKCS_ED25519,
 };
 use thiserror::Error;
 use time::OffsetDateTime;
@@ -119,6 +119,35 @@ pub fn generate(
         return Err(error);
     }
     Ok(())
+}
+
+/// Generates an ECDSA P-256 manifest signing keypair: writes the PKCS#8 PEM
+/// private key to `private_key_path` (`0600`) and the base64url SPKI public
+/// key (`manifest_key`) to `public_key_path` (`0644`), returning the public
+/// key string.
+pub fn generate_manifest_keypair(
+    private_key_path: &Path,
+    public_key_path: &Path,
+) -> Result<String, GenerateError> {
+    if private_key_path.as_os_str().is_empty()
+        || public_key_path.as_os_str().is_empty()
+        || private_key_path == public_key_path
+    {
+        return Err(GenerateError::InvalidPaths);
+    }
+    let key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).map_err(GenerateError::GenerateKey)?;
+    let key_pem = key.serialize_pem();
+    let signing_key = porta_wire::manifest::parse_signing_key(&key_pem)
+        .expect("freshly generated P-256 PKCS#8 PEM is valid");
+    let public_b64 = porta_wire::manifest::encode_verifying_key(signing_key.verifying_key())
+        .expect("P-256 verifying key encodes as SPKI");
+    let public_line = format!("{public_b64}\n");
+    write_exclusive(public_key_path, 0o644, public_line.as_bytes())?;
+    if let Err(error) = write_exclusive(private_key_path, 0o600, key_pem.as_bytes()) {
+        let _ = fs::remove_file(public_key_path);
+        return Err(error);
+    }
+    Ok(public_b64)
 }
 
 fn write_exclusive(path: &Path, mode: u32, contents: &[u8]) -> Result<(), GenerateError> {

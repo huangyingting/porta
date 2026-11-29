@@ -615,6 +615,69 @@ pub struct NoopMetrics;
 
 impl Metrics for NoopMetrics {}
 
+/// Tracks active logical tunnels on a gateway so `--max-tunnels` can shed
+/// excess load with `503 Service Unavailable` (`X-Porta-Reason:
+/// server-overloaded`) before allocating leases, letting multi-gateway
+/// clients fail over cleanly while still allowing multi-lane HTTP/2 sessions
+/// of an already-admitted `lease_id` to attach their remaining lanes.
+#[derive(Clone, Default)]
+pub struct TunnelCapacity {
+    max_tunnels: Option<usize>,
+    active: Arc<Mutex<HashMap<String, usize>>>,
+}
+
+pub struct TunnelCapacityPermit {
+    lease_id: String,
+    active: Arc<Mutex<HashMap<String, usize>>>,
+}
+
+impl Drop for TunnelCapacityPermit {
+    fn drop(&mut self) {
+        let mut active = self.active.lock();
+        if let Some(count) = active.get_mut(&self.lease_id) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                active.remove(&self.lease_id);
+            }
+        }
+    }
+}
+
+impl TunnelCapacity {
+    pub fn unlimited() -> Self {
+        Self::default()
+    }
+
+    pub fn limited(max_tunnels: usize) -> Self {
+        Self {
+            max_tunnels: Some(max_tunnels),
+            active: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    pub fn max_tunnels(&self) -> Option<usize> {
+        self.max_tunnels
+    }
+
+    pub fn active_tunnels(&self) -> usize {
+        self.active.lock().len()
+    }
+
+    pub fn try_acquire(&self, lease_id: &str) -> Option<TunnelCapacityPermit> {
+        let mut active = self.active.lock();
+        if let Some(limit) = self.max_tunnels {
+            if !active.contains_key(lease_id) && active.len() >= limit {
+                return None;
+            }
+        }
+        *active.entry(lease_id.to_owned()).or_insert(0) += 1;
+        Some(TunnelCapacityPermit {
+            lease_id: lease_id.to_owned(),
+            active: Arc::clone(&self.active),
+        })
+    }
+}
+
 #[derive(Clone)]
 pub struct Services {
     pub authenticator: Arc<dyn Authenticator>,
@@ -624,6 +687,8 @@ pub struct Services {
     pub metrics: Arc<dyn Metrics>,
     /// Destinations clients route through the tunnel by default.
     pub routing: TunnelRouting,
+    /// Optional cap on concurrent logical tunnels (`--max-tunnels`).
+    pub capacity: TunnelCapacity,
     /// Ends every tunnel when the gateway stops, so that shutdown and
     /// in-place restarts need not wait for clients to disconnect.
     pub shutdown: CancellationToken,
@@ -805,6 +870,12 @@ impl Services {
                 return Err(OpenSessionError::Unavailable(message));
             }
         };
+        let Some(capacity_permit) = self.capacity.try_acquire(&authenticated.identity.lease_id)
+        else {
+            authenticated.cancellation.cancel();
+            authenticated.cleanup.close();
+            return Err(OpenSessionError::Unavailable("server-overloaded"));
+        };
         let lease_request = LeaseRequest {
             lease_id: authenticated.identity.lease_id.clone(),
             group_id: request.group_id.clone(),
@@ -907,6 +978,7 @@ impl Services {
             counted_usage: usage,
             account: authenticated.account,
             routing,
+            capacity_permit: Mutex::new(Some(capacity_permit)),
             closed: AtomicBool::new(false),
         })
     }
@@ -932,6 +1004,7 @@ pub struct Session {
     counted_usage: Arc<CountedUsage>,
     pub account: AccountStatus,
     pub routing: TunnelRouting,
+    capacity_permit: Mutex<Option<TunnelCapacityPermit>>,
     closed: AtomicBool,
 }
 
@@ -966,6 +1039,7 @@ impl Session {
         self.auth_cancellation.cancel();
         self.route_cleanup.close();
         self.services.leases.release(&self.lease);
+        self.capacity_permit.lock().take();
         self.usage.close();
         self.auth_cleanup.close();
         self.services.metrics.disconnected();

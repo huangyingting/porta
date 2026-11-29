@@ -2,7 +2,7 @@
 set -euo pipefail
 
 usage() {
-  echo "usage: sudo $0 <tun-interface> <gateway-cidr> <pool-cidr> <external-interface> <public-port> [--upstream-interface IF] [--exit-interface IF]... [--local-exit] [--client-host-access] [--ipv6 GATEWAY6-CIDR POOL6-CIDR [--ipv6-routed]]" >&2
+  echo "usage: sudo $0 <tun-interface> <gateway-cidr> <pool-cidr> <external-interface> <public-port> [--upstream-interface IF] [--exit-interface IF]... [--local-exit] [--client-host-access] [--allow-smtp] [--ipv6 GATEWAY6-CIDR POOL6-CIDR [--ipv6-routed]]" >&2
   echo "example: sudo $0 porta0 10.66.0.1/24 10.66.0.0/24 eth0 8443" >&2
   echo "dual stack: sudo $0 porta0 10.66.0.1/24 10.66.0.0/24 eth0 8443 --ipv6 fd66::1/64 fd66::/64" >&2
   echo "cascade relay: sudo $0 porta0 10.66.0.1/24 10.66.0.0/24 eth0 8443 --upstream-interface porta-up0" >&2
@@ -20,6 +20,7 @@ upstream_interface=
 exit_interfaces=()
 local_exit=false
 client_host_access=false
+allow_smtp=false
 ipv6_gateway=
 ipv6_pool=
 ipv6_routed=false
@@ -37,6 +38,7 @@ while [[ $# -gt 0 ]]; do
       ;;
     --local-exit) local_exit=true; shift ;;
     --client-host-access) client_host_access=true; shift ;;
+    --allow-smtp) allow_smtp=true; shift ;;
     --ipv6)
       [[ $# -ge 3 && -z $ipv6_pool ]] || usage
       ipv6_gateway=$2
@@ -297,6 +299,11 @@ EOF
   chain client_forward_guard {
     type filter hook forward priority -10; policy accept;
     iifname "$tun_interface" ip daddr { 169.254.0.0/16, 100.100.100.200 } drop
+EOF
+  if ! $allow_smtp; then
+    printf '    iifname "%s" tcp dport { 25, 465, 587 } drop\n' "$tun_interface"
+  fi
+  cat <<EOF
   }
   # Services on the gateway's tunnel address, such as the built-in DNS
   # resolver, serve clients only, never other networks.
@@ -344,6 +351,11 @@ EOF
   chain client_forward_guard {
     type filter hook forward priority -10; policy accept;
     iifname "$tun_interface" ip6 daddr { fe80::/10, ff00::/8, fd00:ec2::254 } drop
+EOF
+    if ! $allow_smtp; then
+      printf '    iifname "%s" tcp dport { 25, 465, 587 } drop\n' "$tun_interface"
+    fi
+    cat <<EOF
   }
   chain gateway_guard {
     type filter hook input priority -5; policy accept;

@@ -25,11 +25,26 @@
   native clients. A group declares two through four lanes.
   Every lane carries an independent signed native-device proof; requests
   without valid lane metadata or a supported protocol version are rejected.
+- `GET /v1/ws` is the authenticated RFC 6455 WebSocket tunnel endpoint over
+  HTTP/1.1 TLS (usable directly or behind a CDN such as Cloudflare). Requests
+  without `Upgrade: websocket` receive a `200 OK` neutral HTML landing page to
+  defeat active probing; upgraded connections carry one IPv4 or IPv6 packet per
+  binary WebSocket frame.
+- `GET /v1/manifest` serves the gateway's ECDSA P-256 signed (and optionally
+  AES-256-GCM encrypted) dynamic gateway manifest when `--manifest-signing-key`
+  is configured.
 - Standard HTTP `CONNECT` requests over HTTP/1.1 or HTTP/2 form the
   authenticated HTTPS forward proxy. HTTP/3 is reserved for native MASQUE
   CONNECT-IP. The Basic-auth username is ignored and the password is a client
   token. All forward-proxy requests for an account use the logical device ID
   `forward-proxy`.
+
+When `--max-tunnels COUNT` is set on a gateway, distinct active native tunnel
+leases beyond `COUNT` are refused before device allocation with
+`503 Service Unavailable`, `Retry-After: 5`, and
+`X-Porta-Reason: server-overloaded` so multi-gateway clients fail over
+immediately while existing devices reconnecting or adding HTTP/2 lanes keep
+their slot.
 
 A token identifies a client account. Native requests additionally send:
 
@@ -151,14 +166,25 @@ porta://profile?v=1&server=https%3A%2F%2Fporta.example.com%3A8443&token=example-
 ```
 
 Values use UTF-8 form-percent encoding (`+` represents a space); parameter
-order is irrelevant. Version `1`, `server`, and `token` are required; `name`
-is optional. Android rejects unknown or duplicate fields, other versions,
-malformed encoding, and non-HTTPS server origins. The server cannot contain
-credentials, a query, a fragment, or a path other than `/`. Explicit ports
-must be between 1 and 65535. Limits are 2048 bytes for the whole QR URI,
-512 bytes for the server, 512 printable ASCII characters for the token, and
-80 UTF-8 bytes for the name. Leading/trailing whitespace and control
-characters are rejected.
+order is irrelevant. Version `1`, `server`, and `token` are required. Optional
+single-profile and censorship-resilience fields are also supported across all
+clients:
+- `name`: display label (up to 80 UTF-8 bytes);
+- `backup` (repeatable): backup gateway HTTPS origins;
+- `relay`: `IP:PORT` transport-relay dial override (mutually exclusive with `backup`);
+- `manifest` (repeatable): HTTPS manifest URLs or `dns:<domain>` TXT records,
+  requiring `manifest_key` (base64url-encoded ECDSA P-256 SPKI public key of
+  the manifest signer) and optional `manifest_secret` (AES-256-GCM decryption
+  secret);
+- `doh` (repeatable): `auto` or numeric-IP RFC 8484 DoH HTTPS URLs;
+- `transport`: `auto`, `prefer-h2`, `h3`, `h2`, or `ws`.
+
+Unknown fields, other versions, malformed encoding, and non-HTTPS server
+origins are rejected. The server cannot contain credentials, a query, a
+fragment, or a path other than `/`. Explicit ports must be between 1 and 65535.
+Limits are 4096 bytes for the whole URI, 512 bytes for each server/URL, and
+512 printable ASCII characters for the token. Leading/trailing whitespace and
+control characters are rejected.
 
 This URI is consumed by Porta's in-app scanner or explicit **Paste setup**
 action; it is not an HTTP
@@ -272,10 +298,25 @@ client pool to split-tunnel `X-Porta-Routes`.
 
 ## Federation
 
-`GET /federation/v1/registry` on a primary's public listener returns its
-client registry (accounts, token hashes, devices and policies) as JSON to
-`Authorization: Bearer <PORTA_FEDERATION_TOKEN>`; anything else gets `401`
-and is rate limited and audited. A replica that does not know a device
+Primary gateways expose four endpoints on `/federation/v1/*` authenticated with
+`Authorization: Bearer <PORTA_FEDERATION_TOKEN>` (anything else receives `401`
+and is rate limited and audited):
+
+- `GET /federation/v1/registry` returns the client registry (accounts, token
+  hashes, devices, attestation verdicts, policies) plus aggregated global
+  `quota_used_bytes` across the primary and all replicas.
+- `POST /federation/v1/usage` accepts periodic per-account traffic snapshots
+  from each replica (`replica.id`), persists them in `federation-usage.json`,
+  and returns global quota totals so both the primary and every replica
+  terminate live sessions once an account's monthly quota is exhausted.
+- `POST /federation/v1/enroll` lets replicas running
+  `--federation-proxy-enrollment` enroll first-time devices directly on the
+  primary in one round trip and refreshes the replica's local registry cache.
+- `POST /federation/v1/attestation` proxies Android key attestation and two-step
+  TPM credential challenges from `--federation-proxy-enrollment` replicas to the
+  primary so the primary does not need to appear in public client profiles.
+
+Without `--federation-proxy-enrollment`, a replica that does not know a device
 answers tunnel requests with `503` and `X-Porta-Reason`, which multi-gateway
 clients treat as a signal to try another gateway.
 

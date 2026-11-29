@@ -54,6 +54,20 @@ pub struct Config {
     /// Dial this `IP[:PORT]`, a relay that forwards to the only gateway,
     /// instead of the gateway's own address.
     pub relay: Option<String>,
+    /// Repeatable `GATEWAY_URL=IP[:PORT]` per-gateway transit relays.
+    pub relays: Vec<String>,
+    /// Optional DoH resolver URLs (or `"auto"`) used instead of UDP/53 DNS.
+    pub doh_urls: Vec<String>,
+    /// Optional signed/encrypted manifest sources (`https://...` or `dns:<domain>`).
+    pub manifest_sources: Vec<String>,
+    /// Base64url ECDSA P-256 SPKI public key verifying `manifest_sources`.
+    pub manifest_key: Option<String>,
+    /// Optional base64url symmetric secret decrypting `EncryptedManifest` payloads.
+    pub manifest_secret: Option<String>,
+    /// Optional per-gateway weights (`100` = default, `0` = drain).
+    pub gateway_weights: Vec<u16>,
+    /// Optional per-gateway transport hints from a manifest.
+    pub gateway_transports: Vec<Option<Transport>>,
     /// Keep the device key in the computer's TPM, so that the gateway can
     /// verify it is hardware-protected.
     pub hardware_key: bool,
@@ -356,11 +370,115 @@ pub async fn run(
     mut observer: impl FnMut(Event),
 ) -> Result<(), RunError> {
     validate_config(&config)?;
-    let gateways = config
-        .server_urls
+    let mut doh_urls = crate::doh::parse_doh_urls(&config.doh_urls).map_err(RunError::Invalid)?;
+    let tls = tls::config(
+        config.ca_path.as_deref(),
+        config.thumbprint.as_deref(),
+        config.insecure,
+    )?;
+    // Public DoH resolvers and CDN manifest mirrors use WebPKI (plus optional CA),
+    // never a single gateway's pinned self-signed thumbprint.
+    let bootstrap_tls = tls::config(config.ca_path.as_deref(), None, config.insecure)?;
+
+    let mut effective_server_urls = config.server_urls.clone();
+    let mut effective_relays = config.relays.clone();
+    let mut gateway_weights = config.gateway_weights.clone();
+    let mut gateway_transports = config.gateway_transports.clone();
+
+    if !config.manifest_sources.is_empty() {
+        let raw_key = config
+            .manifest_key
+            .as_deref()
+            .filter(|k| !k.trim().is_empty())
+            .ok_or_else(|| {
+                RunError::Invalid(
+                    "--manifest-key is required when --manifest sources are configured".to_owned(),
+                )
+            })?;
+        let _ = porta_wire::manifest::parse_verifying_key(raw_key)
+            .map_err(|err| RunError::Invalid(err.to_string()))?;
+        let secret_bytes = config
+            .manifest_secret
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.as_bytes().to_vec());
+        let cache = crate::manifest::ManifestCache::beside(&config.network_state, raw_key);
+        match crate::manifest::resolve_manifest(
+            &config.manifest_sources,
+            raw_key,
+            secret_bytes.as_deref(),
+            Some(&cache),
+            &doh_urls,
+            &bootstrap_tls,
+            config.browser,
+            cancellation,
+        )
+        .await
+        {
+            Ok(manifest) => {
+                effective_server_urls.clear();
+                gateway_weights.clear();
+                gateway_transports.clear();
+                for gw in &manifest.gateways {
+                    effective_server_urls.push(gw.url.clone());
+                    gateway_weights.push(gw.weight);
+                    let hint = match gw.transport {
+                        porta_wire::manifest::ManifestTransport::Auto => None,
+                        other => Some(Transport::from(other)),
+                    };
+                    gateway_transports.push(hint);
+                    for dial in &gw.dial {
+                        effective_relays.push(format!("{}={dial}", gw.url));
+                    }
+                }
+                if doh_urls.is_empty() && !manifest.doh_urls.is_empty() {
+                    doh_urls = crate::doh::parse_doh_urls(&manifest.doh_urls)
+                        .map_err(RunError::Invalid)?;
+                }
+            }
+            Err(err) if !effective_server_urls.is_empty() => {
+                observer(Event {
+                    state: State::Connecting,
+                    message: format!(
+                        "manifest bootstrap failed ({err}); falling back to static gateways"
+                    ),
+                    lease: None,
+                    account: AccountStatus::default(),
+                    transport: config.transport,
+                    delivery_mode: DeliveryMode::Unknown,
+                    connected_at: None,
+                    bytes_uploaded: 0,
+                    bytes_downloaded: 0,
+                    packets_uploaded: 0,
+                    packets_downloaded: 0,
+                    routing: crate::tunnel::Routing::default(),
+                    direct_peers: Vec::new(),
+                });
+            }
+            Err(err) => return Err(RunError::Invalid(err.to_string())),
+        }
+    }
+
+    let gateways = effective_server_urls
         .iter()
         .map(|url| parse_origin(url))
         .collect::<Result<Vec<_>, _>>()?;
+    if gateways.is_empty() {
+        return Err(RunError::Invalid(
+            "server URL and token are required".to_owned(),
+        ));
+    }
+    if config
+        .relay
+        .as_deref()
+        .is_some_and(|r| !r.trim().is_empty())
+        && !effective_relays.is_empty()
+    {
+        return Err(RunError::Invalid(
+            "cannot combine --relay-address with per-gateway --relay entries".to_owned(),
+        ));
+    }
     let relay =
         failover::relay_candidate(&gateways, config.relay.as_deref()).map_err(RunError::Invalid)?;
     if let Some(relay) = relay {
@@ -370,11 +488,20 @@ pub async fn run(
             ));
         }
     }
-    let tls = tls::config(
-        config.ca_path.as_deref(),
-        config.thumbprint.as_deref(),
-        config.insecure,
-    )?;
+    let mapped_relays =
+        failover::relay_map(&gateways, &effective_relays).map_err(RunError::Invalid)?;
+    if !config.manual_network {
+        for addrs in &mapped_relays {
+            for addr in addrs {
+                if !usable_endpoint(addr.ip()) {
+                    return Err(RunError::Invalid(
+                        "automatic networking requires an unscoped unicast relay address"
+                            .to_owned(),
+                    ));
+                }
+            }
+        }
+    }
     let identity = Arc::new(if config.hardware_key {
         identity::current_in_tpm_at(config.identity_path.as_deref())?
     } else {
@@ -466,6 +593,11 @@ pub async fn run(
         &config,
         &identity,
         relay,
+        &mapped_relays,
+        &doh_urls,
+        &bootstrap_tls,
+        &gateway_weights,
+        &gateway_transports,
         &gateways,
         &base_tunnel_config,
         &mut runtime,
@@ -531,6 +663,11 @@ async fn run_loop(
     config: &Config,
     identity: &Arc<identity::Identity>,
     relay: Option<failover::Candidate>,
+    mapped_relays: &[Vec<SocketAddr>],
+    doh_urls: &[Url],
+    bootstrap_tls: &Arc<rustls::ClientConfig>,
+    gateway_weights: &[u16],
+    gateway_transports: &[Option<Transport>],
     gateways: &[Url],
     base_tunnel_config: &ClientConfig,
     runtime: &mut Runtime,
@@ -577,7 +714,16 @@ async fn run_loop(
 
         let (gateway, dial_address) = if runtime.network.is_some() {
             if candidates.is_empty() {
-                match gateway_candidates(gateways, cancellation).await {
+                match gateway_candidates(
+                    gateways,
+                    mapped_relays,
+                    doh_urls,
+                    bootstrap_tls,
+                    base_tunnel_config.browser,
+                    cancellation,
+                )
+                .await
+                {
                     Ok(resolved) => {
                         // Before protection is active, every gateway can be
                         // measured; fail over in that order afterwards.
@@ -591,16 +737,26 @@ async fn run_loop(
                                 cancellation,
                             )
                             .await;
+                            let ordered =
+                                failover::order_weighted(&resolved, &latencies, gateway_weights);
                             observer(runtime.event(
                                 State::Connecting,
                                 format!(
                                     "gateway order: {}",
-                                    failover::describe(&resolved, &latencies, |index| {
-                                        gateways[index].host_str().unwrap_or_default().to_owned()
-                                    })
+                                    failover::describe_ordered(
+                                        &ordered,
+                                        &resolved,
+                                        &latencies,
+                                        |index| {
+                                            gateways[index]
+                                                .host_str()
+                                                .unwrap_or_default()
+                                                .to_owned()
+                                        }
+                                    )
                                 ),
                             ));
-                            failover::order(&resolved, &latencies)
+                            ordered
                         } else {
                             resolved
                         };
@@ -614,7 +770,12 @@ async fn run_loop(
             let candidate = candidates[attempts % candidates.len()];
             (candidate.gateway, Some(candidate.address))
         } else {
-            (attempts % gateways.len(), relay.map(|relay| relay.address))
+            let gw_idx = attempts % gateways.len();
+            let mapped = mapped_relays
+                .get(gw_idx)
+                .filter(|list| !list.is_empty())
+                .map(|list| list[(attempts / gateways.len()) % list.len()]);
+            (gw_idx, relay.map(|relay| relay.address).or(mapped))
         };
 
         if runtime.network_started {
@@ -629,6 +790,11 @@ async fn run_loop(
         let mut tunnel_config = base_tunnel_config.clone();
         tunnel_config.url = gateways[gateway].to_string();
         tunnel_config.dial_address = dial_address;
+        if tunnel_config.transport == Transport::Auto {
+            if let Some(Some(override_transport)) = gateway_transports.get(gateway) {
+                tunnel_config.transport = *override_transport;
+            }
+        }
         let attestation_config = tunnel_config.clone();
         let connection = tokio::select! {
             _ = cancellation.cancelled() => return Err(RunError::Cancelled),
@@ -920,17 +1086,25 @@ async fn run_connection(
 }
 
 fn validate_config(config: &Config) -> Result<(), RunError> {
-    if config.server_urls.is_empty()
+    let has_servers = !config.server_urls.is_empty()
+        && config.server_urls.iter().all(|url| !url.trim().is_empty());
+    let has_manifest = !config.manifest_sources.is_empty();
+    if (!has_servers && !has_manifest)
         || config.server_urls.iter().any(|url| url.trim().is_empty())
         || config.token.is_empty()
     {
         return Err(RunError::Invalid(
-            "server URL and token are required".to_owned(),
+            "server URL (or --manifest) and token are required".to_owned(),
         ));
     }
-    if config.server_urls.len() > MAX_GATEWAYS {
+    let max_gateways = if has_manifest {
+        porta_wire::manifest::MAX_MANIFEST_GATEWAYS
+    } else {
+        MAX_GATEWAYS
+    };
+    if config.server_urls.len() > max_gateways {
         return Err(RunError::Invalid(format!(
-            "a profile lists at most {MAX_GATEWAYS} gateways"
+            "a profile lists at most {max_gateways} gateways"
         )));
     }
     if config.interface_name.is_empty() {
@@ -967,6 +1141,9 @@ fn parse_origin(value: &str) -> Result<Url, RunError> {
 
 async fn resolve_endpoints(
     endpoint: &Url,
+    doh_urls: &[Url],
+    bootstrap_tls: &Arc<rustls::ClientConfig>,
+    browser: crate::fingerprint::Browser,
     cancellation: &CancellationToken,
 ) -> Result<Vec<SocketAddr>, ClientError> {
     let host = endpoint
@@ -984,12 +1161,39 @@ async fn resolve_endpoints(
     let mut addresses = if let Ok(address) = host.parse::<IpAddr>() {
         vec![SocketAddr::new(normalize_ip(address), port)]
     } else {
-        tokio::select! {
-            _ = cancellation.cancelled() => return Err(ClientError::Closed),
-            result = tokio::net::lookup_host((host, port)) => result
-                .map_err(ClientError::unavailable)?
-                .map(|address| SocketAddr::new(normalize_ip(address.ip()), address.port()))
-                .collect(),
+        let mut resolved: Option<Vec<SocketAddr>> = None;
+        if !doh_urls.is_empty() {
+            match crate::doh::resolve_ips(
+                doh_urls,
+                host,
+                port,
+                bootstrap_tls,
+                browser,
+                cancellation,
+            )
+            .await
+            {
+                Ok(addrs) if !addrs.is_empty() => {
+                    resolved = Some(
+                        addrs
+                            .into_iter()
+                            .map(|a| SocketAddr::new(normalize_ip(a.ip()), a.port()))
+                            .collect(),
+                    );
+                }
+                Err(ClientError::Closed) => return Err(ClientError::Closed),
+                Ok(_) | Err(_) => {}
+            }
+        }
+        match resolved {
+            Some(addrs) => addrs,
+            None => tokio::select! {
+                _ = cancellation.cancelled() => return Err(ClientError::Closed),
+                result = tokio::net::lookup_host((host, port)) => result
+                    .map_err(ClientError::unavailable)?
+                    .map(|address| SocketAddr::new(normalize_ip(address.ip()), address.port()))
+                    .collect(),
+            },
         }
     };
     addresses.retain(|address| usable_endpoint(address.ip()));
@@ -1007,12 +1211,23 @@ async fn resolve_endpoints(
 /// Every endpoint of every gateway, in profile order.
 async fn gateway_candidates(
     gateways: &[Url],
+    mapped_relays: &[Vec<SocketAddr>],
+    doh_urls: &[Url],
+    bootstrap_tls: &Arc<rustls::ClientConfig>,
+    browser: crate::fingerprint::Browser,
     cancellation: &CancellationToken,
 ) -> Result<Vec<Candidate>, ClientError> {
     let mut candidates = Vec::new();
     let mut last_error = None;
     for (index, gateway) in gateways.iter().enumerate() {
-        match resolve_endpoints(gateway, cancellation).await {
+        if let Some(relays) = mapped_relays.get(index).filter(|r| !r.is_empty()) {
+            candidates.extend(relays.iter().copied().map(|address| Candidate {
+                gateway: index,
+                address,
+            }));
+            continue;
+        }
+        match resolve_endpoints(gateway, doh_urls, bootstrap_tls, browser, cancellation).await {
             Ok(addresses) => candidates.extend(addresses.into_iter().map(|address| Candidate {
                 gateway: index,
                 address,
@@ -1198,14 +1413,31 @@ mod tests {
     #[tokio::test]
     async fn numeric_and_recovered_endpoints_are_strict() {
         let cancellation = CancellationToken::new();
+        let tls = crate::tls::config(None, None, true).unwrap();
         let ipv4 = parse_origin("https://192.0.2.1").unwrap();
         assert_eq!(
-            resolve_endpoints(&ipv4, &cancellation).await.unwrap(),
+            resolve_endpoints(
+                &ipv4,
+                &[],
+                &tls,
+                crate::fingerprint::Browser::Firefox,
+                &cancellation
+            )
+            .await
+            .unwrap(),
             ["192.0.2.1:443".parse().unwrap()]
         );
         let ipv6 = parse_origin("https://[2001:db8::1]:8443").unwrap();
         assert_eq!(
-            resolve_endpoints(&ipv6, &cancellation).await.unwrap(),
+            resolve_endpoints(
+                &ipv6,
+                &[],
+                &tls,
+                crate::fingerprint::Browser::Firefox,
+                &cancellation
+            )
+            .await
+            .unwrap(),
             ["[2001:db8::1]:8443".parse().unwrap()]
         );
         let named = parse_origin("https://vpn.example.com:443").unwrap();

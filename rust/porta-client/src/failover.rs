@@ -7,6 +7,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
+use rand::RngExt as _;
 use rustls::ClientConfig as RustlsClientConfig;
 use tokio_util::sync::CancellationToken;
 use url::Url;
@@ -75,6 +76,42 @@ pub async fn probe(
     futures_util::future::join_all(probes).await
 }
 
+/// Width of a latency tier within which gateway weights distribute connections
+/// probabilistically to prevent thundering herds onto a single lowest-RTT VPS.
+pub const LATENCY_BAND: Duration = Duration::from_millis(20);
+
+/// Parses repeatable `GATEWAY_URL=IP[:PORT]` entries (such as China BGP transit
+/// relays forwarding to specific overseas gateways) and returns a `Vec` aligned
+/// with `gateways` holding pinned dial addresses per gateway.
+pub fn relay_map(gateways: &[url::Url], relays: &[String]) -> Result<Vec<Vec<SocketAddr>>, String> {
+    let mut mapped = vec![Vec::new(); gateways.len()];
+    for entry in relays {
+        let entry = entry.trim();
+        if entry.is_empty() {
+            continue;
+        }
+        let Some((raw_origin, raw_dial)) = entry.split_once('=') else {
+            return Err(format!(
+                "invalid --relay {entry:?}: expected GATEWAY_URL=IP[:PORT] (use --relay-address for a single-gateway relay)"
+            ));
+        };
+        let target = Url::parse(raw_origin.trim())
+            .map_err(|error| format!("invalid relay gateway URL {raw_origin:?}: {error}"))?;
+        let Some(index) = gateways.iter().position(|gw| gw == &target) else {
+            return Err(format!(
+                "relay gateway {target} is not in the configured server list"
+            ));
+        };
+        let default_port = gateways[index].port_or_known_default().unwrap_or(443);
+        let addr = crate::tunnel::parse_dial_address(raw_dial, default_port)
+            .map_err(|error| format!("invalid relay address for {target}: {error}"))?;
+        if !mapped[index].contains(&addr) {
+            mapped[index].push(addr);
+        }
+    }
+    Ok(mapped)
+}
+
 /// Orders candidates fastest first. Unreachable endpoints follow in their
 /// listed order, so failover still reaches them.
 pub fn order(candidates: &[Candidate], latencies: &[Option<Duration>]) -> Vec<Candidate> {
@@ -92,13 +129,98 @@ pub fn order(candidates: &[Candidate], latencies: &[Option<Duration>]) -> Vec<Ca
         .collect()
 }
 
+/// Orders candidates using 25 ms latency bands and per-gateway `weights`
+/// (default weight `100`; `0` = drain/standby):
+/// - Healthy gateways within 25 ms of each tier's fastest candidate are sampled
+///   without replacement proportional to their `weight`, spreading load across
+///   nearby countries/nodes without sending users to distant continents.
+/// - `weight == 0` reachable gateways follow positive-weight reachable gateways.
+/// - Unreachable (`None`) endpoints follow last in profile order for failover.
+pub fn order_weighted(
+    candidates: &[Candidate],
+    latencies: &[Option<Duration>],
+    weights: &[u16],
+) -> Vec<Candidate> {
+    let mut rng = rand::rng();
+    order_weighted_with_rng(candidates, latencies, weights, &mut rng)
+}
+
+pub fn order_weighted_with_rng<R: rand::Rng + ?Sized>(
+    candidates: &[Candidate],
+    latencies: &[Option<Duration>],
+    weights: &[u16],
+    rng: &mut R,
+) -> Vec<Candidate> {
+    let mut active: Vec<(usize, Candidate, Duration, u64)> = Vec::new();
+    let mut drain: Vec<(usize, Candidate, Duration)> = Vec::new();
+    let mut unreachable: Vec<(usize, Candidate)> = Vec::new();
+
+    for (idx, &cand) in candidates.iter().enumerate() {
+        let weight = weights.get(cand.gateway).copied().unwrap_or(100);
+        match latencies.get(idx).copied().flatten() {
+            Some(rtt) if weight > 0 => active.push((idx, cand, rtt, u64::from(weight))),
+            Some(rtt) => drain.push((idx, cand, rtt)),
+            None => unreachable.push((idx, cand)),
+        }
+    }
+
+    active.sort_by_key(|(idx, _, rtt, _)| (*rtt, *idx));
+    drain.sort_by_key(|(idx, _, rtt)| (*rtt, *idx));
+
+    let mut result = Vec::with_capacity(candidates.len());
+    let mut cursor = 0;
+    while cursor < active.len() {
+        let floor = active[cursor].2;
+        let ceiling = floor.saturating_add(LATENCY_BAND);
+        let mut band_end = cursor + 1;
+        while band_end < active.len() && active[band_end].2 <= ceiling {
+            band_end += 1;
+        }
+        let mut band = active[cursor..band_end].to_vec();
+        while !band.is_empty() {
+            if band.len() == 1 {
+                result.push(band.remove(0).1);
+                break;
+            }
+            let total_weight: u64 = band.iter().map(|item| item.3).sum();
+            let ticket = rng.random_range(0..total_weight.max(1));
+            let mut acc = 0_u64;
+            let mut chosen = band.len() - 1;
+            for (pos, item) in band.iter().enumerate() {
+                acc += item.3;
+                if ticket < acc {
+                    chosen = pos;
+                    break;
+                }
+            }
+            result.push(band.remove(chosen).1);
+        }
+        cursor = band_end;
+    }
+
+    result.extend(drain.into_iter().map(|(_, cand, _)| cand));
+    result.extend(unreachable.into_iter().map(|(_, cand)| cand));
+    result
+}
+
 /// A human-readable summary of a probe, fastest first.
 pub fn describe(
     candidates: &[Candidate],
     latencies: &[Option<Duration>],
     gateway_name: impl Fn(usize) -> String,
 ) -> String {
-    order(candidates, latencies)
+    let ordered = order(candidates, latencies);
+    describe_ordered(&ordered, candidates, latencies, gateway_name)
+}
+
+/// Formats an already-ordered candidate slice with measured latencies.
+pub fn describe_ordered(
+    ordered: &[Candidate],
+    candidates: &[Candidate],
+    latencies: &[Option<Duration>],
+    gateway_name: impl Fn(usize) -> String,
+) -> String {
+    ordered
         .iter()
         .map(|candidate| {
             let index = candidates
@@ -158,6 +280,69 @@ mod tests {
             "{summary}"
         );
         assert!(summary.ends_with("g3 127.0.0.1:4 (no answer)"), "{summary}");
+    }
+
+    #[test]
+    fn weighted_ordering_balances_within_band_and_keeps_distant_and_drain_nodes_behind() {
+        use rand::SeedableRng as _;
+
+        let candidates = [
+            candidate(0, 1001), // HK: 38ms, weight 50
+            candidate(1, 1002), // JP: 44ms, weight 150 (within 25ms band of 38ms!)
+            candidate(2, 1003), // US: 165ms, weight 200 (different latency band)
+            candidate(3, 1004), // Drain node: 30ms, weight 0
+            candidate(4, 1005), // Unreachable
+        ];
+        let latencies = [
+            Some(Duration::from_millis(38)),
+            Some(Duration::from_millis(44)),
+            Some(Duration::from_millis(165)),
+            Some(Duration::from_millis(30)),
+            None,
+        ];
+        let weights = [50_u16, 150, 200, 0, 100];
+        let mut rng = rand::rngs::StdRng::seed_from_u64(0x5eed_cafe);
+        let mut jp_first = 0_usize;
+        for _ in 0..400 {
+            let ordered = order_weighted_with_rng(&candidates, &latencies, &weights, &mut rng);
+            // First two must always be HK and JP (the 38-63ms band), followed by US, Drain, Unreachable
+            assert!(ordered[0] == candidates[0] || ordered[0] == candidates[1]);
+            assert!(ordered[1] == candidates[0] || ordered[1] == candidates[1]);
+            assert_eq!(ordered[2], candidates[2]);
+            assert_eq!(ordered[3], candidates[3]);
+            assert_eq!(ordered[4], candidates[4]);
+            if ordered[0] == candidates[1] {
+                jp_first += 1;
+            }
+        }
+        // Weight 150 / (50 + 150) = 75% expected (~300 of 400)
+        assert!(
+            (250..=350).contains(&jp_first),
+            "expected ~75% JP selection, got {jp_first}/400"
+        );
+    }
+
+    #[test]
+    fn relay_map_assigns_per_gateway_dial_addresses() {
+        let gateways = vec![
+            Url::parse("https://jp1.example.com").unwrap(),
+            Url::parse("https://sg1.example.com:8443").unwrap(),
+        ];
+        let mapped = relay_map(
+            &gateways,
+            &[
+                "https://jp1.example.com=203.0.113.10".to_owned(),
+                "https://sg1.example.com:8443=198.51.100.20:9443".to_owned(),
+            ],
+        )
+        .unwrap();
+        assert_eq!(mapped[0], vec!["203.0.113.10:443".parse().unwrap()]);
+        assert_eq!(mapped[1], vec!["198.51.100.20:9443".parse().unwrap()]);
+        assert!(relay_map(
+            &gateways,
+            &["https://unknown.example.com=1.2.3.4".to_owned()]
+        )
+        .is_err());
     }
 
     #[tokio::test]

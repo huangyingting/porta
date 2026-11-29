@@ -19,7 +19,7 @@ use porta_server_rust::ops::acme::{AutomaticCertificateConfig, AutomaticCertific
 use porta_server_rust::ops::admission::{ConnectionAdmission, RetryController};
 use porta_server_rust::ops::audit::AuditLog;
 use porta_server_rust::ops::exits::ExitRules;
-use porta_server_rust::ops::federation::FederationSync;
+use porta_server_rust::ops::federation::{FederationHub, FederationSync};
 use porta_server_rust::ops::metrics::Metrics;
 use porta_server_rust::ops::shutdown::Drain;
 use porta_server_rust::ops::system_readiness::{
@@ -36,7 +36,7 @@ use porta_server_rust::state::sso_users::SsoUsers;
 use porta_server_rust::state::usage::Store as UsageStore;
 use porta_server_rust::transport::http2::{Http2Config, Http2Handler};
 use porta_server_rust::transport::http3::{serve_quinn, Http3Config, Http3Server};
-use porta_server_rust::transport::session::{Services, TunnelRouting};
+use porta_server_rust::transport::session::{Services, TunnelCapacity, TunnelRouting};
 use porta_server_rust::web::admin::FederationInfo;
 use porta_server_rust::web::admin::{
     AdminService, ClientRegistry as WebClientRegistry, GatewayStatus, GatewayStatusProvider,
@@ -44,8 +44,7 @@ use porta_server_rust::web::admin::{
 };
 use porta_server_rust::web::landing::{load_landing_template_set, LandingSite};
 use porta_server_rust::web::oidc::{OidcClient, OidcConfig};
-use porta_server_rust::web::portal::FederationSource;
-use porta_server_rust::web::portal::{Portal, UserSignIn};
+use porta_server_rust::web::portal::{ManifestPublisher, Portal, PortalProfileOptions, UserSignIn};
 use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -223,15 +222,20 @@ async fn run() -> Result<Stop> {
     drop(bootstrap_token);
     let federation_token = Zeroizing::new(std::mem::take(&mut config.federation_token));
     let federation_sync = match (&config.federation_primary, &federation_status) {
-        (Some(primary), Some(status)) => Some(FederationSync::new(
+        (Some(primary), Some(status)) => Some(FederationSync::with_usage(
             primary,
             federation_token.clone(),
             config.federation_ca.as_deref(),
             registry.clone(),
+            Some(usage.clone()),
             status.clone(),
         )?),
         _ => None,
     };
+    let federation_proxy_client = federation_sync
+        .as_ref()
+        .filter(|_| config.federation_proxy_enrollment)
+        .map(FederationSync::client);
     let abuse = Arc::new(AbuseGuard::default_with_metrics(metrics.clone()));
     let admins = Arc::new(
         AdminStore::open(
@@ -317,7 +321,7 @@ async fn run() -> Result<Stop> {
     let tunnel_shutdown = tokio_util::sync::CancellationToken::new();
     let services = Arc::new(Services {
         shutdown: tunnel_shutdown.clone(),
-        authenticator: NativeAuthenticator::with_usage(
+        authenticator: NativeAuthenticator::with_federation_proxy(
             registry.clone(),
             abuse.clone(),
             usage.clone(),
@@ -325,11 +329,15 @@ async fn run() -> Result<Stop> {
                 .min_client_version
                 .as_deref()
                 .and_then(porta_server_rust::transport::session::parse_version),
+            federation_proxy_client.clone(),
         ),
         leases: leases.clone(),
         router: packet_router,
         usage: UsageAdapter::with_audit(usage.clone(), Some(audit.clone())),
         metrics: metrics.clone(),
+        capacity: config
+            .max_tunnels
+            .map_or_else(TunnelCapacity::unlimited, TunnelCapacity::limited),
         routing: TunnelRouting {
             // Split tunnels also route the client pool so that peers and
             // their subnets stay reachable.
@@ -404,74 +412,12 @@ async fn run() -> Result<Stop> {
             reserved: vec![config.pool.trunc()],
         },
     );
-    let downloads = config
-        .client_downloads
-        .as_ref()
-        .map(|path| path.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    let trust_proxy_headers = config.behind_proxy || config.trust_proxy_headers;
-    let admin_token = Zeroizing::new(std::mem::take(&mut config.admin_token));
-    let mut portal = Portal::new(
-        web_registry.clone(),
-        admin_token.to_string(),
-        downloads,
-        trust_proxy_headers,
-    )
-    .map_err(anyhow::Error::msg)?;
-    portal.set_abuse_guard(Some(abuse.clone()));
-    portal.set_gateway_status(gateway_status.clone());
-    portal.set_identity(Some(admins.clone()), Some(audit.clone()), oidc);
-    if let Some(path) = config.sso_users.clone() {
-        let users = SsoUsers::open(&path)
-            .with_context(|| format!("open the single sign-on users at {}", path.display()))?;
-        portal
-            .set_user_sign_in(Some(UserSignIn {
-                users: Arc::new(users),
-                domains: config.sso_user_domains.clone(),
-                max_devices: config.sso_max_devices,
-            }))
-            .map_err(anyhow::Error::msg)?;
-    }
-    if config.federation_primary.is_none() && !federation_token.is_empty() {
-        let source = registry.clone();
-        portal.set_federation(Some(FederationSource {
-            token: federation_token.clone(),
-            export: Arc::new(move || serde_json::to_vec(&source.export()).unwrap_or_default()),
-        }));
-    }
-    let portal = Arc::new(portal);
-    let landing = Arc::new(match &config.landing_template_dir {
-        Some(directory) => LandingSite::with_templates(
-            config.landing_page,
-            load_landing_template_set(directory).map_err(anyhow::Error::msg)?,
-        ),
-        None => LandingSite::new(config.landing_page),
-    });
-    let proxy = if config.disable_forward_proxy {
-        None
-    } else {
-        let mut proxy = ForwardProxy::with_components(
-            RegistryProxyAuthorizer::new(registry.clone()),
-            Arc::new(PublicConnector::default()),
-            ProxyUsageAdapter::new(usage.clone()),
-            DEFAULT_MAX_CONNECTIONS,
-        );
-        proxy.set_camouflage(config.landing_page);
-        proxy.set_authentication_limiter(Some(AbuseLimiter::new(abuse)));
-        Some(Arc::new(proxy))
-    };
     let drain = Drain::new();
-    let http3 = Arc::new(Http3Server::new(
-        services,
-        portal.clone(),
-        landing.clone(),
-        Http3Config {
-            mtu: config.mtu,
-            dns,
-            auto_mtu: config.auto_mtu,
-            ..Http3Config::default()
-        },
-    )?);
+    let enforcer = Arc::new(AccountPolicyEnforcer::new(
+        registry.clone(),
+        usage.clone(),
+        rate_limits,
+    ));
     let android_attestation = Arc::new(AndroidVerifier::new());
     {
         // Google's revocation list changes rarely; refresh it daily and keep
@@ -502,7 +448,8 @@ async fn run() -> Result<Stop> {
             }
         });
     }
-    let mut attestation = AttestationService::new(registry.clone(), android_attestation);
+    let mut attestation = AttestationService::new(registry.clone(), android_attestation)
+        .with_federation_proxy(federation_proxy_client);
     if let Some(directory) = &config.tpm_ca_dir {
         let tpm = TpmVerifier::from_directory(directory)
             .with_context(|| format!("read the TPM vendor CAs in {}", directory.display()))?;
@@ -516,6 +463,104 @@ async fn run() -> Result<Stop> {
         attestation = attestation.with_tpm(Arc::new(tpm));
     }
     let attestation = Arc::new(attestation);
+
+    let downloads = config
+        .client_downloads
+        .as_ref()
+        .map(|path| path.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let trust_proxy_headers = config.behind_proxy || config.trust_proxy_headers;
+    let admin_token = Zeroizing::new(std::mem::take(&mut config.admin_token));
+    let mut portal = Portal::new(
+        web_registry.clone(),
+        admin_token.to_string(),
+        downloads,
+        trust_proxy_headers,
+    )
+    .map_err(anyhow::Error::msg)?;
+    portal.set_abuse_guard(Some(abuse.clone()));
+    portal.set_gateway_status(gateway_status.clone());
+    portal.set_identity(Some(admins.clone()), Some(audit.clone()), oidc);
+    portal.set_download_base_url(config.download_base_url.clone());
+    portal.set_profile_options(PortalProfileOptions {
+        backup_servers: config.profile_backup_servers.clone(),
+        transport: config.profile_transport.clone(),
+        doh_urls: config.profile_doh.clone(),
+    });
+    if let Some(key_path) = &config.manifest_signing_key {
+        let raw_key = std::fs::read_to_string(key_path)
+            .with_context(|| format!("read --manifest-signing-key {}", key_path.display()))?;
+        let signing_key = porta_wire::manifest::parse_signing_key(&raw_key)
+            .context("parse --manifest-signing-key")?;
+        let gateways = config
+            .manifest_gateways
+            .iter()
+            .map(|spec| porta_server_rust::config::parse_manifest_gateway_spec(spec))
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(anyhow::Error::msg)?;
+        let secret = (!config.manifest_secret.is_empty())
+            .then(|| Zeroizing::new(std::mem::take(&mut config.manifest_secret)));
+        let publisher = ManifestPublisher::new(
+            signing_key,
+            secret,
+            gateways,
+            config.manifest_bootstrap_urls.clone(),
+            config.manifest_doh_urls.clone(),
+            config.manifest_ttl,
+        )
+        .map_err(anyhow::Error::msg)?;
+        portal.set_manifest(Some(Arc::new(publisher)));
+    }
+    if let Some(path) = config.sso_users.clone() {
+        let users = SsoUsers::open(&path)
+            .with_context(|| format!("open the single sign-on users at {}", path.display()))?;
+        portal
+            .set_user_sign_in(Some(UserSignIn {
+                users: Arc::new(users),
+                domains: config.sso_user_domains.clone(),
+                max_devices: config.sso_max_devices,
+            }))
+            .map_err(anyhow::Error::msg)?;
+    }
+    if config.federation_primary.is_none() && !federation_token.is_empty() {
+        portal.set_federation_hub(Some(Arc::new(
+            FederationHub::new(federation_token.clone(), registry.clone())
+                .with_enforcer(enforcer.clone())
+                .with_attestation(attestation.clone()),
+        )));
+    }
+    let portal = Arc::new(portal);
+    let landing = Arc::new(match &config.landing_template_dir {
+        Some(directory) => LandingSite::with_templates(
+            config.landing_page,
+            load_landing_template_set(directory).map_err(anyhow::Error::msg)?,
+        ),
+        None => LandingSite::new(config.landing_page),
+    });
+    let proxy = if config.disable_forward_proxy {
+        None
+    } else {
+        let mut proxy = ForwardProxy::with_components(
+            RegistryProxyAuthorizer::new(registry.clone()),
+            Arc::new(PublicConnector::default()),
+            ProxyUsageAdapter::new(usage.clone()),
+            DEFAULT_MAX_CONNECTIONS,
+        );
+        proxy.set_camouflage(config.landing_page);
+        proxy.set_authentication_limiter(Some(AbuseLimiter::new(abuse)));
+        Some(Arc::new(proxy))
+    };
+    let http3 = Arc::new(Http3Server::new(
+        services,
+        portal.clone(),
+        landing.clone(),
+        Http3Config {
+            mtu: config.mtu,
+            dns,
+            auto_mtu: config.auto_mtu,
+            ..Http3Config::default()
+        },
+    )?);
     let public_handler: Arc<dyn Handler> = Arc::new(
         PublicHttpHandler::new(
             proxy,
@@ -561,7 +606,7 @@ async fn run() -> Result<Stop> {
     });
     let policy_shutdown = tokio_util::sync::CancellationToken::new();
     let policy_task = tokio::spawn({
-        let enforcer = AccountPolicyEnforcer::new(registry.clone(), usage.clone(), rate_limits);
+        let enforcer = enforcer.clone();
         let cancellation = policy_shutdown.clone();
         async move { enforcer.run(cancellation).await }
     });
@@ -880,8 +925,10 @@ mod upstream {
     pub fn open(config: &mut Config, metrics: &Arc<Metrics>) -> Result<Vec<Relay>> {
         let transport = match config.upstream_transport {
             UpstreamTransport::Auto => Transport::Auto,
+            UpstreamTransport::PreferH2 => Transport::PreferHttp2,
             UpstreamTransport::H3 => Transport::Http3,
             UpstreamTransport::H2 => Transport::Http2,
+            UpstreamTransport::Ws => Transport::WebSocket,
         };
         let identity_path = config.upstream_identity.clone();
         let base = |url: String, token: String, interface: String, local_address| UpstreamConfig {

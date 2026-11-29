@@ -1782,7 +1782,8 @@ class AutomationTests(unittest.TestCase):
         (config / "porta.env").write_text("PORTA_ADMIN_TOKEN=secret\n")
         (config / "tls/server.key").write_text("key")
         for name, text in {"clients.json": "clients-v1", "leases.json": "leases-v1",
-                           "usage.json": "{}", "admins.json": "[]", "sso-users.json": "{}", "audit.log": "line\n",
+                           "usage.json": "{}", "federation-usage.json": "{\"r1\":{}}", "replica.id": "r1",
+                           "admins.json": "[]", "sso-users.json": "{}", "audit.log": "line\n",
                            "audit.log.1": "older\n", "acme/cert": "acme",
                            "downloads/porta-client": "binary", "clients.json.lock": ""}.items():
             (state / name).write_text(text)
@@ -1806,6 +1807,7 @@ class AutomationTests(unittest.TestCase):
         self.assertEqual(first.stat().st_mode & 0o777, 0o600)
         listing = subprocess.run(["tar", "-tzf", str(first)], text=True, capture_output=True).stdout
         for member in ("config/porta.env", "config/tls/server.key", "state/clients.json",
+                       "state/federation-usage.json", "state/replica.id",
                        "state/sso-users.json", "state/audit.log.1", "state/acme/cert", "MANIFEST", "SHA256SUMS"):
             self.assertIn(member, listing)
         self.assertNotIn("downloads", listing)
@@ -1845,6 +1847,8 @@ class AutomationTests(unittest.TestCase):
         self.assertEqual((config / "porta.env").read_text(), "PORTA_ADMIN_TOKEN=secret\n")
         self.assertEqual((state / "clients.json").read_text(), "clients-v1")
         self.assertEqual((state / "leases.json").read_text(), "leases-v1")
+        self.assertEqual((state / "federation-usage.json").read_text(), "{\"r1\":{}}")
+        self.assertEqual((state / "replica.id").read_text(), "r1")
         self.assertEqual((state / "downloads/porta-client").read_text(), "binary")
         undo = next(state.glob("restore-replaced-*"))
         self.assertEqual((undo / "state/clients.json").read_text(), "clients-v2")
@@ -2483,6 +2487,123 @@ mkdir porta
         self.update_state(release_draft=False)
         self.publish_release(success=False)
         self.assertEqual(len(self.commands()), 1)
+
+    def test_server_up_blocks_outbound_smtp_unless_allowed(self):
+        self.update_state(sysctl={
+            **self.state()["sysctl"],
+            "net.ipv6.conf.all.forwarding": "0",
+            "net.ipv6.conf.eth0.accept_ra": "1",
+        })
+        self.run_script(
+            "server-up.sh", "porta0", "10.66.0.1/24", "10.66.0.0/24", "eth0", "8443",
+            "--ipv6", "fd66::1/64", "fd66::/64",
+        )
+        transaction = self.state()["nft_transaction"]
+        self.assertEqual(
+            transaction.count('iifname "porta0" tcp dport { 25, 465, 587 } drop'),
+            2,
+        )
+
+        self.run_script(
+            "server-up.sh", "porta0", "10.66.0.1/24", "10.66.0.0/24", "eth0", "8443",
+            "--ipv6", "fd66::1/64", "fd66::/64", "--allow-smtp",
+        )
+        transaction = self.state()["nft_transaction"]
+        self.assertNotIn("tcp dport { 25, 465, 587 }", transaction)
+
+    def test_deploy_global_production_manifest_federation_and_offload_options(self):
+        deploy = self.prepare_deploy(timer=False)
+        manifest_key = self.root / "manifest.key"
+        manifest_key.write_text("-----BEGIN PRIVATE KEY-----\nmock\n-----END PRIVATE KEY-----\n")
+        fed_token = "federation-token-0123456789abcdefghij"
+        manifest_secret = "manifest-secret-0123456789"
+        self.env["PORTA_FEDERATION_TOKEN"] = fed_token
+        self.env["PORTA_MANIFEST_SECRET"] = manifest_secret
+
+        result = self.run_deploy(
+            deploy,
+            "--build-local",
+            "--allow-smtp",
+            "--max-tunnels", "250",
+            "--download-base-url", "https://cdn.example.com/releases/",
+            "--federation-primary", "https://primary.example/",
+            "--federation-proxy-enrollment",
+            "--manifest-signing-key", manifest_key,
+            "--manifest-gateways",
+            "https://hk.example.com;region=hk;weight=100;transport=prefer_h2,"
+            "https://sg.example.com;region=sg;weight=50;dial=1.2.3.4:443",
+            "--manifest-bootstrap-urls", "https://mirror.example.com/v1/manifest,dns:cfg.example.com",
+            "--manifest-doh-urls", "https://1.1.1.1/dns-query",
+            "--profile-backup-servers", "https://sg.example.com/",
+            "--profile-transport", "prefer_h2",
+            "--profile-doh", "auto,https://1.1.1.1/dns-query",
+        )
+        unit_path = self.root / "system/etc/systemd/system/porta.service"
+        unit = unit_path.read_text()
+        installed_key = self.root / "system/etc/porta/manifest-signing.key"
+        self.assertTrue(installed_key.is_file())
+        self.assertEqual(installed_key.stat().st_mode & 0o777, 0o640)
+        self.assertIn(f"--federation-primary https://primary.example --federation-proxy-enrollment", unit)
+        self.assertIn("--max-tunnels 250", unit)
+        self.assertIn("--download-base-url https://cdn.example.com/releases", unit)
+        self.assertIn(f"--manifest-signing-key {installed_key}", unit)
+        self.assertIn("--manifest-gateway https://hk.example.com+region=hk+weight=100+transport=prefer_h2", unit)
+        self.assertIn("--manifest-gateway https://sg.example.com+region=sg+weight=50+dial=1.2.3.4:443", unit)
+        self.assertIn("--manifest-bootstrap-url https://mirror.example.com/v1/manifest", unit)
+        self.assertIn("--manifest-bootstrap-url dns:cfg.example.com", unit)
+        self.assertIn("--manifest-doh-url https://1.1.1.1/dns-query", unit)
+        self.assertIn("--profile-backup-server https://sg.example.com", unit)
+        self.assertIn("--profile-transport prefer_h2", unit)
+        self.assertIn("--profile-doh auto --profile-doh https://1.1.1.1/dns-query", unit)
+        self.assertIn(" --allow-smtp;", unit)
+        self.assertIn("Outbound SMTP:   allowed from clients", result.stdout)
+        self.assertIn("Tunnel cap:      250", result.stdout)
+        self.assertIn("proxying enrollment", result.stdout)
+        self.assertIn("redirected after portal sign-in to https://cdn.example.com/releases", result.stdout)
+
+        env_file = (self.root / "system/etc/porta/porta.env").read_text()
+        self.assertIn(f"PORTA_MANIFEST_SECRET={manifest_secret}\n", env_file)
+        self.assertNotIn(manifest_secret, unit + result.stdout + result.stderr)
+
+        del self.env["PORTA_FEDERATION_TOKEN"]
+        del self.env["PORTA_MANIFEST_SECRET"]
+        # Upgrade with no flags preserves saved options and secrets in place.
+        upgrade = self.run_deploy(deploy, "--build-local")
+        self.assertEqual(unit_path.read_text(), unit)
+        self.assertIn(f"PORTA_MANIFEST_SECRET={manifest_secret}\n",
+                      (self.root / "system/etc/porta/porta.env").read_text())
+
+        # Clearing options removes flags, secrets, and installed manifest key.
+        self.run_deploy(
+            deploy,
+            "--build-local",
+            "--allow-smtp=false",
+            "--max-tunnels=",
+            "--download-base-url=",
+            "--federation-primary=",
+            "--manifest-signing-key=",
+            "--profile-backup-servers=",
+            "--profile-transport=",
+            "--profile-doh=",
+        )
+        cleared_unit = unit_path.read_text()
+        self.assertFalse(installed_key.exists())
+        self.assertNotIn("PORTA_MANIFEST_SECRET", (self.root / "system/etc/porta/porta.env").read_text())
+        for removed in ("--max-tunnels", "--download-base-url", "--federation-primary",
+                        "--federation-proxy-enrollment", "--manifest-signing-key",
+                        "--manifest-gateway", "--profile-backup-server",
+                        "--profile-transport", "--profile-doh", "--allow-smtp"):
+            self.assertNotIn(removed, cleared_unit)
+
+        for invalid in (
+            ("--federation-proxy-enrollment",),
+            ("--manifest-gateways", "https://hk.example.com"),
+            ("--max-tunnels", "0"),
+            ("--download-base-url", "http://insecure.example.com"),
+            ("--profile-transport", "quic"),
+        ):
+            with self.subTest(invalid=invalid):
+                self.run_deploy(deploy, "--build-local", *invalid, success=False)
 
 
 if __name__ == "__main__":

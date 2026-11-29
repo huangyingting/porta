@@ -3,6 +3,7 @@ mod h2;
 mod h2_queue;
 mod h3;
 mod peer;
+pub mod ws;
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -30,8 +31,52 @@ pub const MASQUE_AUTH_PATH: &str = "/.well-known/masque/ip/*/*/";
 pub enum Transport {
     #[default]
     Auto,
+    /// Tries 4-lane HTTP/2 first (avoiding GFW UDP/443 QUIC blackhole delays),
+    /// then falls back to `/v1/ws` WebSocket or HTTP/3.
+    PreferHttp2,
     Http2,
     Http3,
+    /// Browser-impersonated TLS + RFC 6455 WebSocket (`/v1/ws`) for CDN edges
+    /// and HTTP/1.1-only networks.
+    WebSocket,
+}
+
+impl Transport {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::PreferHttp2 => "prefer-h2",
+            Self::Http2 => "h2",
+            Self::Http3 => "h3",
+            Self::WebSocket => "ws",
+        }
+    }
+
+    pub fn parse_setting(value: &str) -> Result<Self, String> {
+        match value.trim() {
+            "" | "auto" => Ok(Self::Auto),
+            "prefer-h2" | "prefer_h2" => Ok(Self::PreferHttp2),
+            "h2" => Ok(Self::Http2),
+            "h3" => Ok(Self::Http3),
+            "ws" | "websocket" => Ok(Self::WebSocket),
+            other => Err(format!(
+                "transport must be auto, prefer-h2, h2, h3, or ws (got {other:?})"
+            )),
+        }
+    }
+}
+
+impl From<porta_wire::manifest::ManifestTransport> for Transport {
+    fn from(value: porta_wire::manifest::ManifestTransport) -> Self {
+        use porta_wire::manifest::ManifestTransport;
+        match value {
+            ManifestTransport::Auto => Self::Auto,
+            ManifestTransport::PreferH2 => Self::PreferHttp2,
+            ManifestTransport::H3 => Self::Http3,
+            ManifestTransport::H2 => Self::Http2,
+            ManifestTransport::Ws => Self::WebSocket,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -610,12 +655,30 @@ pub async fn connect(config: ClientConfig) -> Result<Connection, ClientError> {
     }
     match config.transport {
         Transport::Http3 => h3::connect(config).await,
+        Transport::Http2 => h2::connect(config).await,
+        Transport::WebSocket => ws::connect(config).await,
         Transport::Auto => match h3::connect(config.clone()).await {
             Ok(connection) => Ok(connection),
-            Err(error) if error.is_transport_unavailable() => h2::connect(config).await,
+            Err(error) if error.is_transport_unavailable() => {
+                match h2::connect(config.clone()).await {
+                    Ok(connection) => Ok(connection),
+                    Err(h2_err) if h2_err.is_transport_unavailable() => ws::connect(config).await,
+                    Err(h2_err) => Err(h2_err),
+                }
+            }
             Err(error) => Err(error),
         },
-        Transport::Http2 => h2::connect(config).await,
+        Transport::PreferHttp2 => match h2::connect(config.clone()).await {
+            Ok(connection) => Ok(connection),
+            Err(h2_err) if h2_err.is_transport_unavailable() => {
+                match ws::connect(config.clone()).await {
+                    Ok(connection) => Ok(connection),
+                    Err(ws_err) if ws_err.is_transport_unavailable() => h3::connect(config).await,
+                    Err(ws_err) => Err(ws_err),
+                }
+            }
+            Err(h2_err) => Err(h2_err),
+        },
     }
 }
 

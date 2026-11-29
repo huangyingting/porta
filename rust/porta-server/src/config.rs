@@ -34,6 +34,53 @@ pub struct Config {
     pub disable_forward_proxy: bool,
     #[arg(long, num_args = 0..=1, default_missing_value = "", value_parser = parse_path)]
     pub client_downloads: Option<PathBuf>,
+    /// Public HTTPS base URL (e.g. Cloudflare R2 / S3 CDN) to redirect
+    /// verified `/download/<artifact>` requests to with `302 Found`, avoiding
+    /// VPS egress charges for large client installers.
+    #[arg(long)]
+    pub download_base_url: Option<String>,
+    /// Maximum concurrent logical native tunnels on this gateway; additional
+    /// distinct devices receive `503 Service Unavailable` (`server-overloaded`)
+    /// so multi-gateway clients fail over cleanly.
+    #[arg(long, value_name = "COUNT")]
+    pub max_tunnels: Option<usize>,
+    /// ECDSA P-256 PKCS#8 private key file used to sign dynamic gateway
+    /// manifests at `GET /v1/manifest` and embed `manifest_key` in portal
+    /// setup profiles.
+    #[arg(long, value_parser = parse_path)]
+    pub manifest_signing_key: Option<PathBuf>,
+    /// Optional secret file used to encrypt `GET /v1/manifest` with
+    /// AES-256-GCM (can also be supplied via `PORTA_MANIFEST_SECRET`).
+    #[arg(long, value_parser = parse_path)]
+    pub manifest_secret_file: Option<PathBuf>,
+    #[arg(skip)]
+    pub manifest_secret: String,
+    /// Gateway entry published in `GET /v1/manifest` (repeatable), formatted
+    /// as `HTTPS_ORIGIN[;region=TAG;weight=1..1000;transport=MODE;dial=IP:PORT;thumbprint=HEX]`.
+    #[arg(long = "manifest-gateway", value_name = "SPEC")]
+    pub manifest_gateways: Vec<String>,
+    /// Bootstrap mirror URL (`https://...`) or DNS TXT source (`dns:...`)
+    /// advertised in manifests and portal setup URIs (repeatable).
+    #[arg(long = "manifest-bootstrap-url", value_name = "SOURCE")]
+    pub manifest_bootstrap_urls: Vec<String>,
+    /// Numeric-IP DoH endpoint advertised in signed manifests (repeatable).
+    #[arg(long = "manifest-doh-url", value_name = "HTTPS_URL")]
+    pub manifest_doh_urls: Vec<String>,
+    /// Validity window of each signed manifest served at `GET /v1/manifest`.
+    #[arg(long, default_value = "6h", value_parser = parse_duration)]
+    pub manifest_ttl: Duration,
+    /// Backup gateway HTTPS origin embedded in portal `porta://profile` URIs
+    /// (repeatable).
+    #[arg(long = "profile-backup-server", value_name = "HTTPS_ORIGIN")]
+    pub profile_backup_servers: Vec<String>,
+    /// Recommended transport mode embedded in portal `porta://profile` URIs
+    /// (`auto`, `prefer_h2`, `h3`, `h2`, or `ws`).
+    #[arg(long, value_name = "MODE")]
+    pub profile_transport: Option<String>,
+    /// DoH resolver (`auto` or `https://...`) embedded in portal
+    /// `porta://profile` URIs (repeatable).
+    #[arg(long = "profile-doh", value_name = "URL_OR_AUTO")]
+    pub profile_doh: Vec<String>,
     #[arg(long, default_value = "127.0.0.1:9090")]
     pub admin_listen: Option<String>,
     #[arg(long, default_value = "clients.json")]
@@ -84,6 +131,11 @@ pub struct Config {
     /// Extra CA certificate for a privately signed primary.
     #[arg(long, value_parser = parse_path)]
     pub federation_ca: Option<PathBuf>,
+    /// On a replica (`--federation-primary`), proxy first-time device
+    /// enrollments and hardware attestation to the primary gateway instead of
+    /// redirecting clients, allowing the primary to stay off public profiles.
+    #[arg(long, default_value_t = false, num_args = 0..=1, default_missing_value = "true", action = ArgAction::Set)]
+    pub federation_proxy_enrollment: bool,
     /// Shared secret between a primary and its replicas; on a primary it
     /// enables serving accounts to replicas.
     #[arg(skip)]
@@ -241,8 +293,11 @@ const MAX_EXITS: usize = 8;
 pub enum UpstreamTransport {
     #[default]
     Auto,
+    #[value(name = "prefer-h2", alias = "prefer_h2")]
+    PreferH2,
     H3,
     H2,
+    Ws,
 }
 
 impl fmt::Debug for Config {
@@ -262,6 +317,18 @@ impl fmt::Debug for Config {
             .field("landing_template_dir", &self.landing_template_dir)
             .field("disable_forward_proxy", &self.disable_forward_proxy)
             .field("client_downloads", &self.client_downloads)
+            .field("download_base_url", &self.download_base_url)
+            .field("max_tunnels", &self.max_tunnels)
+            .field("manifest_signing_key", &self.manifest_signing_key)
+            .field("manifest_secret_file", &self.manifest_secret_file)
+            .field("manifest_secret", &redacted(&self.manifest_secret))
+            .field("manifest_gateways", &self.manifest_gateways)
+            .field("manifest_bootstrap_urls", &self.manifest_bootstrap_urls)
+            .field("manifest_doh_urls", &self.manifest_doh_urls)
+            .field("manifest_ttl", &self.manifest_ttl)
+            .field("profile_backup_servers", &self.profile_backup_servers)
+            .field("profile_transport", &self.profile_transport)
+            .field("profile_doh", &self.profile_doh)
             .field("admin_listen", &self.admin_listen)
             .field("client_registry", &self.client_registry)
             .field("usage_state", &self.usage_state)
@@ -305,6 +372,10 @@ impl fmt::Debug for Config {
             .field("tpm_ca_dir", &self.tpm_ca_dir)
             .field("federation_primary", &self.federation_primary)
             .field("federation_ca", &self.federation_ca)
+            .field(
+                "federation_proxy_enrollment",
+                &self.federation_proxy_enrollment,
+            )
             .field("federation_token", &redacted(&self.federation_token))
             .field("admin_token", &redacted(&self.admin_token))
             .field("upstream_token", &redacted(&self.upstream_token))
@@ -356,6 +427,7 @@ impl Config {
         self.upstream_token = std::env::var("PORTA_UPSTREAM_TOKEN").unwrap_or_default();
         self.oidc_client_secret = std::env::var("PORTA_OIDC_CLIENT_SECRET").unwrap_or_default();
         self.federation_token = std::env::var("PORTA_FEDERATION_TOKEN").unwrap_or_default();
+        self.manifest_secret = std::env::var("PORTA_MANIFEST_SECRET").unwrap_or_default();
         self.exit_tokens = std::env::vars()
             .filter_map(|(name, value)| {
                 name.strip_prefix("PORTA_EXIT_TOKEN_")
@@ -426,6 +498,7 @@ impl Config {
         self.validate_identity()?;
         self.validate_federation()?;
         self.validate_tpm_ca_dir()?;
+        self.validate_distribution()?;
         if !self.dns.is_empty() {
             let dns = self.dns.parse::<Ipv4Addr>().context(
                 "advertised DNS must be a unicast IPv4 address, not loopback or link-local",
@@ -571,8 +644,110 @@ impl Config {
             if self.federation_token.is_empty() {
                 bail!("PORTA_FEDERATION_TOKEN is required with --federation-primary");
             }
-        } else if self.federation_ca.is_some() {
-            bail!("--federation-ca requires --federation-primary");
+        } else {
+            if self.federation_ca.is_some() {
+                bail!("--federation-ca requires --federation-primary");
+            }
+            if self.federation_proxy_enrollment {
+                bail!("--federation-proxy-enrollment requires --federation-primary");
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_distribution(&mut self) -> Result<()> {
+        if self.max_tunnels == Some(0) {
+            bail!("--max-tunnels must be at least 1");
+        }
+        if let Some(raw_url) = self.download_base_url.clone() {
+            let trimmed = raw_url.trim().trim_end_matches('/').to_owned();
+            if trimmed.is_empty() {
+                self.download_base_url = None;
+            } else {
+                let parsed = reqwest::Url::parse(&trimmed)
+                    .context("--download-base-url must be a valid HTTPS URL")?;
+                if parsed.scheme() != "https"
+                    || parsed.host_str().is_none()
+                    || !parsed.username().is_empty()
+                    || parsed.password().is_some()
+                    || parsed.query().is_some()
+                    || parsed.fragment().is_some()
+                {
+                    bail!("--download-base-url must be an HTTPS URL without credentials, query, or fragment");
+                }
+                self.download_base_url = Some(trimmed);
+            }
+        }
+        if let Some(secret_path) = &self.manifest_secret_file {
+            let content = std::fs::read_to_string(secret_path).with_context(|| {
+                format!("read --manifest-secret-file {}", secret_path.display())
+            })?;
+            let secret = content.trim();
+            if secret.len() < 12 {
+                bail!("--manifest-secret-file must contain at least 12 characters");
+            }
+            self.manifest_secret = secret.to_owned();
+        } else if !self.manifest_secret.is_empty() {
+            let secret = self.manifest_secret.trim().to_owned();
+            if secret.len() < 12 {
+                bail!("PORTA_MANIFEST_SECRET must contain at least 12 characters");
+            }
+            self.manifest_secret = secret;
+        }
+        if self.manifest_signing_key.is_none()
+            && (!self.manifest_gateways.is_empty()
+                || !self.manifest_bootstrap_urls.is_empty()
+                || !self.manifest_doh_urls.is_empty()
+                || !self.manifest_secret.is_empty())
+        {
+            bail!("--manifest-gateway, --manifest-bootstrap-url, --manifest-doh-url, and manifest secrets require --manifest-signing-key");
+        }
+        if let Some(key_path) = &self.manifest_signing_key {
+            let raw = std::fs::read_to_string(key_path)
+                .with_context(|| format!("read --manifest-signing-key {}", key_path.display()))?;
+            porta_wire::manifest::parse_signing_key(&raw)
+                .context("--manifest-signing-key is not a valid P-256 PKCS#8 private key")?;
+            if self.manifest_ttl < Duration::from_secs(60)
+                || self.manifest_ttl > Duration::from_secs(30 * 24 * 3600)
+            {
+                bail!("--manifest-ttl must be between 60s and 30d");
+            }
+            for spec in &self.manifest_gateways {
+                parse_manifest_gateway_spec(spec)
+                    .map_err(|err| anyhow::anyhow!("--manifest-gateway {spec:?}: {err}"))?;
+            }
+            for source in &self.manifest_bootstrap_urls {
+                if !porta_wire::manifest::valid_bootstrap_source(source) {
+                    bail!("--manifest-bootstrap-url {source:?} must be an https:// URL or dns:<domain>");
+                }
+            }
+            for doh in &self.manifest_doh_urls {
+                if !porta_wire::manifest::valid_https_url(doh) {
+                    bail!("--manifest-doh-url {doh:?} must be an https:// URL");
+                }
+            }
+        }
+        let mut normalized_backups = Vec::with_capacity(self.profile_backup_servers.len());
+        for server in &self.profile_backup_servers {
+            let normalized = normalize_https_origin(server).with_context(|| {
+                format!("--profile-backup-server {server:?} must be an HTTPS origin")
+            })?;
+            if !normalized_backups.contains(&normalized) {
+                normalized_backups.push(normalized);
+            }
+        }
+        self.profile_backup_servers = normalized_backups;
+        if let Some(transport) = &self.profile_transport {
+            let parsed: porta_wire::manifest::ManifestTransport =
+                transport.parse().map_err(|_| {
+                    anyhow::anyhow!("--profile-transport must be auto, prefer_h2, h3, h2, or ws")
+                })?;
+            self.profile_transport = Some(parsed.as_str().to_owned());
+        }
+        for doh in &self.profile_doh {
+            if !doh.eq_ignore_ascii_case("auto") && !porta_wire::manifest::valid_https_url(doh) {
+                bail!("--profile-doh {doh:?} must be 'auto' or an https:// URL");
+            }
         }
         Ok(())
     }
@@ -1023,6 +1198,87 @@ fn system_nameservers(text: &str) -> Vec<SocketAddr> {
         .filter_map(|value| value.trim().split('%').next()?.parse::<IpAddr>().ok())
         .map(|ip| SocketAddr::new(ip, 53))
         .collect()
+}
+
+pub fn parse_manifest_gateway_spec(
+    spec: &str,
+) -> std::result::Result<porta_wire::manifest::ManifestGateway, String> {
+    let mut parts = spec.split([';', '|', '+']);
+    let raw_url = parts
+        .next()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "gateway HTTPS origin is required".to_owned())?;
+    let url = normalize_https_origin(raw_url).map_err(|err| err.to_string())?;
+    if !porta_wire::manifest::valid_https_origin(&url) {
+        return Err(format!("invalid HTTPS origin {url:?}"));
+    }
+    let mut region = String::new();
+    let mut weight = 100_u16;
+    let mut transport = porta_wire::manifest::ManifestTransport::Auto;
+    let mut dial = Vec::new();
+    let mut thumbprint = String::new();
+    for item in parts {
+        let item = item.trim();
+        if item.is_empty() {
+            continue;
+        }
+        let Some((key, val)) = item.split_once('=') else {
+            return Err(format!("expected key=value in {item:?}"));
+        };
+        let key = key.trim().to_ascii_lowercase();
+        let val = val.trim();
+        match key.as_str() {
+            "region" => {
+                if val.len() > 32 || val.chars().any(char::is_control) {
+                    return Err("region must be at most 32 printable characters".into());
+                }
+                region = val.to_owned();
+            }
+            "weight" => {
+                let parsed: u16 = val.parse().map_err(|_| format!("invalid weight {val:?}"))?;
+                if !(1..=1000).contains(&parsed) {
+                    return Err("weight must be between 1 and 1000".into());
+                }
+                weight = parsed;
+            }
+            "transport" => {
+                transport = val
+                    .parse()
+                    .map_err(|_| format!("invalid transport {val:?}"))?;
+            }
+            "dial" => {
+                for addr_str in val.split([',', '/']) {
+                    let addr_str = addr_str.trim();
+                    if addr_str.is_empty() {
+                        continue;
+                    }
+                    let addr: SocketAddr = addr_str
+                        .parse()
+                        .map_err(|_| format!("invalid dial SocketAddr {addr_str:?}"))?;
+                    if !dial.contains(&addr) {
+                        dial.push(addr);
+                    }
+                }
+            }
+            "thumbprint" => {
+                let normalized = val.to_ascii_lowercase();
+                if normalized.len() != 64 || !normalized.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    return Err("thumbprint must be 64 hexadecimal characters".into());
+                }
+                thumbprint = normalized;
+            }
+            other => return Err(format!("unknown gateway attribute {other:?}")),
+        }
+    }
+    Ok(porta_wire::manifest::ManifestGateway {
+        url,
+        region,
+        weight,
+        transport,
+        dial,
+        thumbprint,
+    })
 }
 
 fn normalize_https_origin(value: &str) -> Result<String> {

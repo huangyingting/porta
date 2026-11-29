@@ -111,6 +111,30 @@ impl Browser {
         config
     }
 
+    /// Prepares `base` for an HTTP/1.1 TLS connection (such as a `wss://`
+    /// WebSocket upgrade), advertising only `http/1.1` ALPN so `Hello` omits
+    /// `application_settings` (ALPS) just as browsers do for WebSockets.
+    pub(crate) fn tls_http1(self, base: &rustls::ClientConfig) -> rustls::ClientConfig {
+        let mut config = self.tls(base, false);
+        config.alpn_protocols = vec![b"http/1.1".to_vec()];
+        config
+    }
+
+    /// Representative `User-Agent` matching this browser profile.
+    pub(crate) fn user_agent(self) -> &'static str {
+        match self {
+            Self::Chrome => {
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36"
+            }
+            Self::Edge => {
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36 Edg/134.0.0.0"
+            }
+            Self::Firefox => {
+                "Mozilla/5.0 (X11; Linux x86_64; rv:136.0) Gecko/20100101 Firefox/136.0"
+            }
+        }
+    }
+
     /// An HTTP/2 client that opens connections as this browser does.
     pub(crate) fn h2_client(self) -> h2::client::Builder {
         match self {

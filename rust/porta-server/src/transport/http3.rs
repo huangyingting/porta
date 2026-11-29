@@ -2202,6 +2202,7 @@ mod tests {
             usage: Arc::new(NoopUsage),
             metrics: metrics.clone(),
             routing: Default::default(),
+            capacity: Default::default(),
             shutdown: tokio_util::sync::CancellationToken::new(),
         });
         let session = services
@@ -3638,6 +3639,7 @@ mod tests {
             usage: Arc::new(NoopUsage),
             metrics: Arc::new(NoopMetrics),
             routing: Default::default(),
+            capacity: Default::default(),
             shutdown: tokio_util::sync::CancellationToken::new(),
         });
         let session = services

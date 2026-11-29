@@ -101,6 +101,7 @@ final class ProfileStore: ObservableObject {
             server: protocolConfiguration.serverAddress ?? "",
             backupServers: options["backupServers"] as? [String] ?? [],
             relayAddress: options["relayAddress"] as? String ?? "",
+            transport: options["transport"] as? String ?? "auto",
             allowLocalNetwork: protocolConfiguration.excludeLocalNetworks,
             connectAutomatically: options["connectAutomatically"] as? Bool ?? false
         )
@@ -126,7 +127,7 @@ final class ProfileStore: ObservableObject {
         var options: [String: Any] = [
             "profileID": id,
             "backupServers": draft.backupList,
-            "transport": "auto",
+            "transport": draft.transport.isEmpty ? "auto" : draft.transport,
             "identityTag": Self.identityTag,
             "connectAutomatically": draft.connectAutomatically,
             "fullTunnel": fullTunnel,

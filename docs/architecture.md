@@ -14,12 +14,12 @@ Linux TUN / Windows Wintun / Android VpnService
                        |
                   IP tunnel
                        |
-          +------------+------------+
-          |                         |
-   HTTP/3 MASQUE Datagrams    multi-lane HTTP/2 framing
-   (capsules when needed)       (native fallback)
-          |                         |
-          +------------+------------+
+   +-------------------+-------------------+
+   |                   |                   |
+HTTP/3 MASQUE     multi-lane HTTP/2   RFC 6455 WebSocket
+  Datagrams       (POST /v1/tunnel)    (GET /v1/ws CDN rescue)
+   |                   |                   |
+   +-------------------+-------------------+
                        |
                  Porta gateway
                        |
@@ -33,12 +33,27 @@ unrestricted tunnel: `/.well-known/masque/ip/*/*/`. HTTP/2 and HTTP/3 requests
 use Extended CONNECT with `:protocol=connect-ip` and
 `Capsule-Protocol: ?1`.
 
-Native clients prefer that endpoint over HTTP/3. They wait for the server's
+Native clients support five transport selection modes:
+- `auto` (default): prefers HTTP/3 MASQUE, falling back to multi-lane HTTP/2,
+  and finally to RFC 6455 WebSocket (`GET /v1/ws`) when HTTP/3 and HTTP/2 are
+  blocked or terminated by an intermediary CDN.
+- `prefer-h2`: opens multi-lane HTTP/2 first without sending initial UDP QUIC
+  packets (avoiding ISP/GFW QoS UDP throttling and port correlation), falling
+  back to HTTP/3 or WebSocket if needed.
+- `h3`, `h2`, and `ws`: pin the connection to HTTP/3 MASQUE, multi-lane HTTP/2,
+  or HTTP/1.1 `Upgrade: websocket` (`GET /v1/ws`) respectively.
+
+Native HTTP/3 clients wait for the server's
 `SETTINGS_ENABLE_CONNECT_PROTOCOL` permission before sending Extended CONNECT
 or generating its device proof. Their HTTP/2 fallback uses
 two-byte length-prefixed packets over independent `POST /v1/tunnel` streams
 instead of one ordered MASQUE stream, limiting a lost outer TCP segment to the
-flows assigned to one lane.
+flows assigned to one lane. Their WebSocket rescue mode negotiates TLS with
+ALPN `http/1.1` only (preventing CDN HTTP/2 upgrade stripping), performs an
+authenticated `GET /v1/ws` handshake, and carries one raw IPv4/IPv6 packet per
+binary WebSocket frame. Active probes to `GET /v1/ws` without a WebSocket
+upgrade receive the gateway's neutral HTML landing page (`200 OK`) instead of
+exposing a protocol signature.
 
 The client sends an ADDRESS_REQUEST capsule for IPv4. The gateway responds with
 an ADDRESS_ASSIGN `/32` lease and a ROUTE_ADVERTISEMENT covering IPv4. HTTP/3

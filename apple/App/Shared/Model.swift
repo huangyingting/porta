@@ -10,6 +10,7 @@ struct VPNProfile: Identifiable, Equatable {
     var server: String
     var backupServers: [String]
     var relayAddress: String
+    var transport: String = "auto"
     var allowLocalNetwork: Bool
     var connectAutomatically: Bool
 
@@ -31,6 +32,7 @@ struct ProfileDraft: Identifiable, Equatable {
     var server = "https://"
     var backupServers = ""
     var relayAddress = ""
+    var transport = "auto"
     var token = ""
     var allowLocalNetwork = false
     var connectAutomatically = false
@@ -45,6 +47,7 @@ struct ProfileDraft: Identifiable, Equatable {
         server = profile.server
         backupServers = profile.backupServers.joined(separator: "\n")
         relayAddress = profile.relayAddress
+        transport = profile.transport
         allowLocalNetwork = profile.allowLocalNetwork
         connectAutomatically = profile.connectAutomatically
     }
@@ -54,6 +57,9 @@ struct ProfileDraft: Identifiable, Equatable {
     init(setup: Profile) {
         name = setup.name ?? URLComponents(string: setup.server)?.host ?? ""
         server = setup.server
+        backupServers = setup.backupServers.joined(separator: "\n")
+        relayAddress = setup.relayAddress ?? ""
+        transport = setup.transport ?? "auto"
         token = setup.token
     }
 

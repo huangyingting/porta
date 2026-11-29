@@ -104,6 +104,7 @@ class TunnelService : VpnService() {
         currentApps = intent.getStringArrayExtra(EXTRA_APPS)
             ?.filter(::isPackageName)?.take(MAX_PROFILE_APPS).orEmpty()
         currentRelay = intent.getStringExtra(EXTRA_RELAY)?.trim()?.takeIf(::isRelayAddress).orEmpty()
+        currentTransport = normalizeProfileTransport(intent.getStringExtra(EXTRA_TRANSPORT))
         currentSessionId = runGeneration
         if (Build.VERSION.SDK_INT >= 34) {
             startForeground(NOTIFICATION_ID, notification("Connecting"), ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
@@ -391,14 +392,14 @@ class TunnelService : VpnService() {
                         throw IOException("Underlying network changed during connection")
                     }
                     session = try {
-                        dialer.dial(server, token, remoteAddress, proofProvider, protector)
+                        dialer.dial(server, token, remoteAddress, proofProvider, protector, currentTransport)
                     } catch (error: Exception) {
                         if (accountDenialIn(error.message.orEmpty()) != AccountDenial.HARDWARE_REQUIRED) throw error
                         // Prove the key, then connect again.
                         if (deviceIdentity.attestation.isEmpty()) throw HardwareKeyUpgradeRequired()
                         attestDevice(dialer, server, token, remoteAddress, deviceIdentity, proofProvider, protector)
                             ?.let { failure -> throw PermanentTunnelException(failure) }
-                        dialer.dial(server, token, remoteAddress, proofProvider, protector)
+                        dialer.dial(server, token, remoteAddress, proofProvider, protector, currentTransport)
                     }
                     connected = true
                     if (deviceIdentity.attestation.isNotEmpty() && !attested(server, deviceIdentity.id)) {
@@ -1169,6 +1170,8 @@ class TunnelService : VpnService() {
             getString(R.string.notification_connected_transport, "HTTP/3")
         value.contains("HTTP/2") ->
             getString(R.string.notification_connected_transport, "HTTP/2")
+        value.contains("WebSocket") ->
+            getString(R.string.notification_connected_transport, "WebSocket")
         value.startsWith("Connected") ->
             getString(R.string.notification_connected)
         else -> value
@@ -1185,6 +1188,7 @@ class TunnelService : VpnService() {
         const val EXTRA_APP_MODE = "appMode"
         const val EXTRA_APPS = "apps"
         const val EXTRA_RELAY = "relay"
+        const val EXTRA_TRANSPORT = "transport"
         private const val ATTESTATION_PREFERENCES = "porta-attestation"
 
         /** Multicast and broadcast that local discovery (mDNS, SSDP) uses. */
@@ -1208,6 +1212,7 @@ class TunnelService : VpnService() {
                 .putExtra(EXTRA_APP_MODE, profile.appMode.code)
                 .putExtra(EXTRA_APPS, profile.apps.toTypedArray())
                 .putExtra(EXTRA_RELAY, profile.relay)
+                .putExtra(EXTRA_TRANSPORT, profile.transport)
         const val EXTRA_TOKEN = "token"
         const val EXTRA_PROFILE_ID = "profile_id"
         const val EXTRA_PROFILE_NAME = "profile_name"
@@ -1224,6 +1229,7 @@ class TunnelService : VpnService() {
         @Volatile private var currentAppMode = AppMode.ALL
         @Volatile private var currentApps = emptyList<String>()
         @Volatile private var currentRelay = ""
+        @Volatile private var currentTransport = "auto"
         @Volatile private var currentSessionId = NO_SESSION
         @Volatile private var currentSnapshot = TrafficSnapshot()
         private val nextSessionId = AtomicLong()

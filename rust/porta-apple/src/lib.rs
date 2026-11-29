@@ -40,6 +40,8 @@ pub const PORTA_DENIED: i32 = -3;
 pub const PORTA_TRANSPORT_AUTO: u32 = 0;
 pub const PORTA_TRANSPORT_HTTP2: u32 = 2;
 pub const PORTA_TRANSPORT_HTTP3: u32 = 3;
+pub const PORTA_TRANSPORT_PREFER_HTTP2: u32 = 4;
+pub const PORTA_TRANSPORT_WEBSOCKET: u32 = 5;
 
 const MAX_SIGNATURE: usize = 128;
 
@@ -379,6 +381,8 @@ unsafe fn connect(
         PORTA_TRANSPORT_AUTO => Transport::Auto,
         PORTA_TRANSPORT_HTTP2 => Transport::Http2,
         PORTA_TRANSPORT_HTTP3 => Transport::Http3,
+        PORTA_TRANSPORT_PREFER_HTTP2 => Transport::PreferHttp2,
+        PORTA_TRANSPORT_WEBSOCKET => Transport::WebSocket,
         _ => return Err(permanent("unknown transport".to_owned())),
     };
     let dial_address =
@@ -459,11 +463,7 @@ pub unsafe extern "C" fn porta_session_info(
         "address6": lease.ipv6().map(|address| address.to_string()),
         "dns": lease.dns.map(|dns| dns.to_string()),
         "mtu": lease.mtu,
-        "transport": match connection.transport {
-            Transport::Http3 => "h3",
-            Transport::Http2 => "h2",
-            Transport::Auto => "auto",
-        },
+        "transport": connection.transport.as_str(),
         "routes": connection.routing.routes.iter().map(ToString::to_string).collect::<Vec<_>>(),
         "routes6": if lease.ipv6().is_some() {
             connection.routing.routes6.iter().map(ToString::to_string).collect::<Vec<_>>()

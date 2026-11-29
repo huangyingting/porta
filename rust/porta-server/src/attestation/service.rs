@@ -22,6 +22,7 @@ pub struct AttestationService {
     registry: Arc<ClientRegistry>,
     android: Arc<AndroidVerifier>,
     tpm: Option<Arc<TpmVerifier>>,
+    federation_proxy: Option<crate::ops::federation::FederationClient>,
 }
 
 impl AttestationService {
@@ -30,12 +31,22 @@ impl AttestationService {
             registry,
             android,
             tpm: None,
+            federation_proxy: None,
         }
     }
 
     /// Verifies TPM keys against these vendor CAs.
     pub fn with_tpm(mut self, tpm: Arc<TpmVerifier>) -> Self {
         self.tpm = Some(tpm);
+        self
+    }
+
+    /// Proxies attestation requests on a replica gateway to the primary.
+    pub fn with_federation_proxy(
+        mut self,
+        proxy: Option<crate::ops::federation::FederationClient>,
+    ) -> Self {
+        self.federation_proxy = proxy;
         self
     }
 
@@ -48,6 +59,11 @@ impl AttestationService {
             let mut response = error(405, "use POST");
             response.set_header("Allow", "POST");
             return Some(response);
+        }
+        if let Some(proxy) = &self.federation_proxy {
+            if self.registry.is_replica() {
+                return Some(proxy.proxy_attestation(request).await);
+            }
         }
         Some(self.respond(request).await)
     }

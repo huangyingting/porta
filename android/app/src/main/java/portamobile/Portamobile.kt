@@ -38,6 +38,7 @@ class Dialer internal constructor(handle: Long) : AutoCloseable {
         remoteIP: String,
         proofProvider: ProofProvider,
         protector: Protector,
+        transport: String = "auto",
     ): Session {
         val activeHandle = handle.get()
         if (activeHandle == 0L) throw IOException("tunnel dialer is closed")
@@ -48,6 +49,7 @@ class Dialer internal constructor(handle: Long) : AutoCloseable {
                     server,
                     token,
                     remoteIP,
+                    transport,
                     proofProvider,
                     protector,
                 )
@@ -203,16 +205,29 @@ object Portamobile {
         server: String,
         token: String,
         remoteIP: String,
+        transport: String,
         proofProvider: ProofProvider,
         protector: Protector,
-    ): Long = nativeDial(
-        dialer,
-        server,
-        token,
-        remoteIP,
-        proofProvider,
-        protector,
-    )
+    ): Long = if (transport.isEmpty() || transport == "auto") {
+        nativeDial(
+            dialer,
+            server,
+            token,
+            remoteIP,
+            proofProvider,
+            protector,
+        )
+    } else {
+        nativeDialWithTransport(
+            dialer,
+            server,
+            token,
+            remoteIP,
+            transport,
+            proofProvider,
+            protector,
+        )
+    }
 
     internal fun attest(
         dialer: Long,
@@ -283,6 +298,15 @@ object Portamobile {
         server: String,
         token: String,
         remoteIP: String,
+        proofProvider: ProofProvider,
+        protector: Protector,
+    ): Long
+    @JvmStatic private external fun nativeDialWithTransport(
+        dialer: Long,
+        server: String,
+        token: String,
+        remoteIP: String,
+        transport: String,
         proofProvider: ProofProvider,
         protector: Protector,
     ): Long

@@ -399,6 +399,75 @@ pub extern "system" fn Java_portamobile_Portamobile_nativeCloseDialer(
     .resolve::<jni::errors::ThrowRuntimeExAndDefault>()
 }
 
+fn parse_transport(raw: &str) -> Result<Transport, BridgeError> {
+    match raw.trim() {
+        "" | "auto" => Ok(Transport::Auto),
+        "prefer-h2" | "prefer_h2" => Ok(Transport::PreferHttp2),
+        "h3" => Ok(Transport::Http3),
+        "h2" => Ok(Transport::Http2),
+        "ws" => Ok(Transport::WebSocket),
+        other => Err(BridgeError::Message(format!(
+            "unsupported tunnel transport {other}"
+        ))),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn dial_with_transport(
+    env: &mut Env<'_>,
+    dialer_id: jlong,
+    server: &JString<'_>,
+    token: &JString<'_>,
+    remote_ip: &JString<'_>,
+    transport: Transport,
+    proof_provider: JObject<'_>,
+    protector: JObject<'_>,
+) -> Result<jlong, BridgeError> {
+    if !INITIALIZED.load(Ordering::Acquire) {
+        return Err(BridgeError::Message(
+            "native Android TLS is not initialized".to_string(),
+        ));
+    }
+    let dialer = get_dialer(dialer_id)?;
+    let server = read_string(env, server, "server")?;
+    let token = read_string(env, token, "token")?;
+    let remote_ip = read_string(env, remote_ip, "remote IP address")?;
+    let (_server_name, port) = parse_server(&server)?;
+    let remote = parse_remote(&remote_ip, port)?;
+    let vm = Arc::new(env.get_java_vm()?);
+    let proof_provider: Arc<dyn ProofProvider> = Arc::new(AndroidProofProvider {
+        vm: Arc::clone(&vm),
+        provider: env.new_global_ref(proof_provider)?,
+        device_id: Mutex::new(None),
+    });
+    let socket_protector = Arc::new(AndroidSocketProtector {
+        vm,
+        protector: env.new_global_ref(protector)?,
+    });
+    let config = ClientConfig {
+        url: server,
+        token,
+        transport,
+        tls: tls::platform_config()?,
+        timeout: Duration::from_secs(15),
+        dial_address: Some(remote),
+        proof: proof_provider,
+        socket_protector: Some(socket_protector),
+        cancellation: dialer.cancellation.clone(),
+        browser: porta_client::fingerprint::Browser::platform_default(),
+    };
+    let connection = runtime()?.block_on(porta_client::tunnel::connect(config))?;
+    let handles = handles();
+    let id = handles.next_id()?;
+    lock(&handles.sessions)?.insert(
+        id,
+        Arc::new(SessionHandle {
+            connection: Arc::new(connection),
+        }),
+    );
+    Ok(id)
+}
+
 #[unsafe(no_mangle)]
 #[allow(clippy::too_many_arguments)]
 pub extern "system" fn Java_portamobile_Portamobile_nativeDial(
@@ -411,50 +480,46 @@ pub extern "system" fn Java_portamobile_Portamobile_nativeDial(
     proof_provider: JObject<'_>,
     protector: JObject<'_>,
 ) -> jlong {
+    env.with_env(|env| {
+        dial_with_transport(
+            env,
+            dialer_id,
+            &server,
+            &token,
+            &remote_ip,
+            Transport::Auto,
+            proof_provider,
+            protector,
+        )
+    })
+    .resolve::<jni::errors::ThrowRuntimeExAndDefault>()
+}
+
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub extern "system" fn Java_portamobile_Portamobile_nativeDialWithTransport(
+    mut env: EnvUnowned<'_>,
+    _class: JClass<'_>,
+    dialer_id: jlong,
+    server: JString<'_>,
+    token: JString<'_>,
+    remote_ip: JString<'_>,
+    transport: JString<'_>,
+    proof_provider: JObject<'_>,
+    protector: JObject<'_>,
+) -> jlong {
     env.with_env(|env| -> Result<jlong, BridgeError> {
-        if !INITIALIZED.load(Ordering::Acquire) {
-            return Err(BridgeError::Message(
-                "native Android TLS is not initialized".to_string(),
-            ));
-        }
-        let dialer = get_dialer(dialer_id)?;
-        let server = read_string(env, &server, "server")?;
-        let token = read_string(env, &token, "token")?;
-        let remote_ip = read_string(env, &remote_ip, "remote IP address")?;
-        let (_server_name, port) = parse_server(&server)?;
-        let remote = parse_remote(&remote_ip, port)?;
-        let vm = Arc::new(env.get_java_vm()?);
-        let proof_provider: Arc<dyn ProofProvider> = Arc::new(AndroidProofProvider {
-            vm: Arc::clone(&vm),
-            provider: env.new_global_ref(proof_provider)?,
-            device_id: Mutex::new(None),
-        });
-        let socket_protector = Arc::new(AndroidSocketProtector {
-            vm,
-            protector: env.new_global_ref(protector)?,
-        });
-        let config = ClientConfig {
-            url: server,
-            token,
-            transport: Transport::Auto,
-            tls: tls::platform_config()?,
-            timeout: Duration::from_secs(15),
-            dial_address: Some(remote),
-            proof: proof_provider,
-            socket_protector: Some(socket_protector),
-            cancellation: dialer.cancellation.clone(),
-            browser: porta_client::fingerprint::Browser::platform_default(),
-        };
-        let connection = runtime()?.block_on(porta_client::tunnel::connect(config))?;
-        let handles = handles();
-        let id = handles.next_id()?;
-        lock(&handles.sessions)?.insert(
-            id,
-            Arc::new(SessionHandle {
-                connection: Arc::new(connection),
-            }),
-        );
-        Ok(id)
+        let transport = parse_transport(&read_string(env, &transport, "transport")?)?;
+        dial_with_transport(
+            env,
+            dialer_id,
+            &server,
+            &token,
+            &remote_ip,
+            transport,
+            proof_provider,
+            protector,
+        )
     })
     .resolve::<jni::errors::ThrowRuntimeExAndDefault>()
 }
@@ -577,7 +642,8 @@ pub extern "system" fn Java_portamobile_Portamobile_nativeSessionTransport(
         let transport = match get_session(id)?.connection.transport {
             Transport::Http3 => "h3",
             Transport::Http2 => "h2",
-            Transport::Auto => {
+            Transport::WebSocket => "ws",
+            Transport::Auto | Transport::PreferHttp2 => {
                 return Err(BridgeError::Message(
                     "native tunnel has no selected transport".to_string(),
                 ));

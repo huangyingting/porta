@@ -329,10 +329,14 @@ pub struct DeviceNetwork {
     pub subnets: Vec<Ipv4Net>,
 }
 
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 pub struct RegistryFile {
     pub version: u32,
     pub clients: Vec<ClientRecord>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub quota_blocked: Vec<String>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub quota_used_bytes: std::collections::BTreeMap<String, u64>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
@@ -457,6 +461,9 @@ struct RegistryState {
     metadata_dirty: bool,
     metadata_version: u64,
     quota_blocked: HashSet<String>,
+    primary_quota_blocked: HashSet<String>,
+    federated_quota_used: std::collections::BTreeMap<String, u64>,
+    replica_usage: HashMap<String, HashMap<String, u64>>,
 }
 
 struct PersistenceState {
@@ -635,6 +642,7 @@ impl ClientRegistry {
             let mut data = serde_json::to_vec_pretty(&RegistryFile {
                 version: REGISTRY_VERSION,
                 clients: Vec::new(),
+                ..RegistryFile::default()
             })?;
             data.push(b'\n');
             if let Some(parent) = path.parent() {
@@ -670,9 +678,14 @@ impl ClientRegistry {
 
     /// Every account, as the primary serves it to replicas.
     pub fn export(&self) -> RegistryFile {
+        let state = self.inner.state.lock();
+        let mut quota_blocked = state.quota_blocked.iter().cloned().collect::<Vec<_>>();
+        quota_blocked.sort();
         RegistryFile {
             version: REGISTRY_VERSION,
-            clients: self.inner.state.lock().clients.clone(),
+            clients: state.clients.clone(),
+            quota_blocked,
+            quota_used_bytes: state.federated_quota_used.clone(),
         }
     }
 
@@ -697,6 +710,31 @@ impl ClientRegistry {
         self.ensure_open()?;
         let _mutation = self.inner.mutations.lock().await;
         self.ensure_open()?;
+        let incoming_blocked: HashSet<String> = file.quota_blocked.into_iter().collect();
+        let (newly_blocked, unblocked) = {
+            let mut state = self.inner.state.lock();
+            state.federated_quota_used = file.quota_used_bytes;
+            let previous_primary =
+                std::mem::replace(&mut state.primary_quota_blocked, incoming_blocked.clone());
+            let newly_blocked = incoming_blocked
+                .difference(&previous_primary)
+                .cloned()
+                .collect::<Vec<_>>();
+            let unblocked = previous_primary
+                .difference(&incoming_blocked)
+                .cloned()
+                .collect::<Vec<_>>();
+            (newly_blocked, unblocked)
+        };
+        let mut quota_ended_accounts = 0_usize;
+        for account_id in newly_blocked {
+            if self.set_quota_blocked(&account_id, true).await {
+                quota_ended_accounts += 1;
+            }
+        }
+        for account_id in unblocked {
+            self.set_quota_blocked(&account_id, false).await;
+        }
         let (candidate, previous) = {
             let state = self.inner.state.lock();
             let previous = state.clients.clone();
@@ -712,6 +750,7 @@ impl ClientRegistry {
         if candidate == previous {
             return Ok(ReplicaSync {
                 clients: candidate.len(),
+                ended_accounts: quota_ended_accounts,
                 ..ReplicaSync::default()
             });
         }
@@ -723,6 +762,7 @@ impl ClientRegistry {
         }
         let mut sync = ReplicaSync {
             clients: candidate.len(),
+            ended_accounts: quota_ended_accounts,
             ..ReplicaSync::default()
         };
         for old in &previous {
@@ -772,6 +812,7 @@ impl ClientRegistry {
                     &self.inner.sessions,
                     snapshot,
                     state.quota_blocked.contains(&client.id),
+                    state.federated_quota_used.get(&client.id).copied(),
                 )
             })
             .collect::<Vec<_>>();
@@ -843,7 +884,7 @@ impl ClientRegistry {
         rebuild_token_index(&mut state);
         drop(state);
         Ok((
-            summarize_client(&client, &self.inner.sessions, None, false),
+            summarize_client(&client, &self.inner.sessions, None, false, None),
             token,
         ))
     }
@@ -911,6 +952,7 @@ impl ClientRegistry {
             &self.inner.sessions,
             None,
             state.quota_blocked.contains(id),
+            state.federated_quota_used.get(id).copied(),
         ))
     }
 
@@ -969,6 +1011,7 @@ impl ClientRegistry {
             &self.inner.sessions,
             None,
             state.quota_blocked.contains(id),
+            state.federated_quota_used.get(id).copied(),
         ))
     }
 
@@ -1205,6 +1248,7 @@ impl ClientRegistry {
         self.persist_clients(&candidate).await?;
         let mut state = self.inner.state.lock();
         let blocked = state.quota_blocked.contains(id);
+        let fed_used = state.federated_quota_used.get(id).copied();
         if change(&mut state.clients).is_err() {
             // Memory changed since the snapshot; keep it consistent with disk.
             if let Some(persisted) = candidate.into_iter().find(|client| client.id == id) {
@@ -1212,7 +1256,7 @@ impl ClientRegistry {
             }
         }
         let client = find_client_mut(&mut state, id)?;
-        let summary = summarize_client(client, &self.inner.sessions, None, blocked);
+        let summary = summarize_client(client, &self.inner.sessions, None, blocked, fed_used);
         drop(state);
         Ok(summary)
     }
@@ -1394,6 +1438,95 @@ impl ClientRegistry {
             self.end_sessions(id).await;
         }
         changed
+    }
+
+    /// Whether the primary gateway currently blocks this account's quota.
+    pub fn is_primary_quota_blocked(&self, id: &str) -> bool {
+        self.inner.state.lock().primary_quota_blocked.contains(id)
+    }
+
+    /// Records the global monthly quota usage computed on the primary.
+    pub fn set_federated_quota_used(&self, id: &str, used: Option<u64>) {
+        let mut state = self.inner.state.lock();
+        match used {
+            Some(bytes) => {
+                state.federated_quota_used.insert(id.to_owned(), bytes);
+            }
+            None => {
+                state.federated_quota_used.remove(id);
+            }
+        }
+    }
+
+    pub fn federated_quota_used(&self, id: &str) -> Option<u64> {
+        self.inner
+            .state
+            .lock()
+            .federated_quota_used
+            .get(id)
+            .copied()
+    }
+
+    /// Records a replica gateway's lifetime per-account traffic totals so the
+    /// primary can enforce global quotas across all gateways.
+    pub fn record_replica_usage(&self, replica_id: &str, accounts: HashMap<String, u64>) {
+        if replica_id.is_empty() || replica_id.len() > 64 {
+            return;
+        }
+        let mut state = self.inner.state.lock();
+        if !state.replica_usage.contains_key(replica_id) && state.replica_usage.len() >= 256 {
+            return;
+        }
+        let known: HashSet<String> = state.clients.iter().map(|c| c.id.clone()).collect();
+        let entry = state
+            .replica_usage
+            .entry(replica_id.to_owned())
+            .or_default();
+        entry.retain(|id, _| known.contains(id));
+        for (account_id, bytes) in accounts {
+            if known.contains(&account_id) {
+                let current = entry.entry(account_id).or_insert(0);
+                // Monotonic per replica so transient lags never wind usage backwards.
+                *current = (*current).max(bytes);
+            }
+        }
+    }
+
+    /// Restores persisted replica lifetime usage snapshots at primary startup.
+    pub fn restore_replica_usage(&self, snapshot: HashMap<String, HashMap<String, u64>>) {
+        let mut state = self.inner.state.lock();
+        state.replica_usage = snapshot;
+    }
+
+    /// Exports current replica lifetime usage snapshots for persistence.
+    pub fn replica_usage_snapshot(&self) -> HashMap<String, HashMap<String, u64>> {
+        self.inner.state.lock().replica_usage.clone()
+    }
+
+    /// Sum of lifetime IP bytes reported by all replicas for `account_id`.
+    pub fn replica_usage_bytes(&self, account_id: &str) -> u64 {
+        let state = self.inner.state.lock();
+        state
+            .replica_usage
+            .values()
+            .filter_map(|accounts| accounts.get(account_id).copied())
+            .fold(0_u64, u64::saturating_add)
+    }
+
+    /// Enrolls a device on the primary gateway on behalf of a replica without
+    /// leaving an active tunnel session open on the primary.
+    pub async fn enroll_from_replica(
+        &self,
+        token: &str,
+        proof: &device_auth::Proof,
+        method: &str,
+        path: &str,
+    ) -> Result<(), RegistryError> {
+        let session = self
+            .authenticate_device_session(token, proof, method, path)
+            .await?;
+        drop(session);
+        Ok(())
     }
 
     /// Ends every VPN and proxy session of an account that must stop now.
@@ -2077,6 +2210,7 @@ impl ClientRegistry {
         let mut data = serde_json::to_vec_pretty(&RegistryFile {
             version: REGISTRY_VERSION,
             clients: clients.to_vec(),
+            ..RegistryFile::default()
         })?;
         data.push(b'\n');
 
@@ -2405,6 +2539,7 @@ fn summarize_client(
     sessions: &LiveSessions,
     snapshot: Option<&usage::Snapshot>,
     quota_blocked: bool,
+    federated_quota_used: Option<u64>,
 ) -> ClientSummary {
     let mut devices = client.devices.clone();
     devices.sort_by_key(|device| std::cmp::Reverse(device.last_seen));
@@ -2471,10 +2606,12 @@ fn summarize_client(
             })
             .collect(),
         quota_used_bytes: client.limits.monthly_quota_bytes.and_then(|_| {
-            let period = client.usage_period.as_ref()?;
-            snapshot.map(|_| {
-                (client_usage.bytes_uploaded + client_usage.bytes_downloaded)
-                    .saturating_sub(period.baseline_bytes)
+            federated_quota_used.or_else(|| {
+                let period = client.usage_period.as_ref()?;
+                snapshot.map(|_| {
+                    (client_usage.bytes_uploaded + client_usage.bytes_downloaded)
+                        .saturating_sub(period.baseline_bytes)
+                })
             })
         }),
         status: if !client.enabled {
@@ -3131,6 +3268,7 @@ mod tests {
                 standard_clients: false,
                 require_hardware: false,
             }],
+            ..RegistryFile::default()
         };
         tokio::fs::write(&path, serde_json::to_vec(&file).unwrap())
             .await

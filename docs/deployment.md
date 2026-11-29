@@ -416,25 +416,66 @@ sudo PORTA_FEDERATION_TOKEN=... ./scripts/deploy.sh --domain us.example.com \
 ```
 
 The daemon options are `PORTA_FEDERATION_TOKEN` and, on replicas,
-`--federation-primary URL` and `--federation-ca PATH` (`deploy.sh` passes
-`--upstream-ca` for a privately signed primary). The primary serves its
-accounts to replicas at `GET /federation/v1/registry` on its public
-listener, only to the federation token. Replicas poll every 15 seconds and
-keep the last copy, so they keep working while the primary is down:
+`--federation-primary URL`, `--federation-ca PATH` (`deploy.sh` passes
+`--upstream-ca` for a privately signed primary), and
+`--federation-proxy-enrollment`. The primary serves its accounts and global
+usage totals to replicas at `GET /federation/v1/registry` on its public
+listener, only to the federation token. Replicas poll and push local usage
+(`POST /federation/v1/usage`, identified by `/var/lib/porta/replica.id`) every
+15 seconds and keep the last registry copy, so they keep working while the
+primary is down:
 
 - Accounts are read-only on a replica; the admin page says so and changes
   are refused. Manage accounts on the primary.
-- A device that a replica does not know yet is refused with a retryable
-  `503`, so the client tries the next gateway; it enrolls on the primary and
-  can use the replicas once they have synced.
-- Disabling an account, rotating its token, or denying or forgetting a
-  device on the primary ends the matching sessions on every replica at the
-  next sync.
-- Leases, usage statistics and monthly quotas are counted per gateway.
+- With `--federation-proxy-enrollment`, replicas proxy first-time device
+  enrollment (`POST /federation/v1/enroll`) and hardware attestation
+  (`POST /federation/v1/attestation`) to the primary transparently, so the
+  primary does not need to appear in public client profiles. Without it, a
+  device that a replica does not know yet is refused with a retryable `503` so
+  the client tries the next gateway.
+- Disabling an account, rotating its token, denying or forgetting a device, or
+  exhausting an account's global monthly quota across all federated gateways
+  ends the matching sessions on every replica at the next sync.
+- Leases are allocated per gateway; monthly data quotas are enforced globally
+  across the primary and all replicas.
 
 `deploy.sh --disable-federation` stops a primary from serving replicas and
-forgets the token. Client profiles then list every gateway; see
-[Multi-gateway profiles](clients.md#multi-gateway-profiles).
+forgets the token.
+
+### Dynamic single-profile manifests and global load balancing
+
+Instead of hard-coding gateway lists into client profiles, operators can sign
+and optionally encrypt a dynamic gateway manifest (`GET /v1/manifest`) and
+embed its bootstrap parameters into the single `porta://profile` URI on
+`/portal/downloads`:
+
+```sh
+porta-keygen --manifest-signing-key ./manifest.key --manifest-public-key ./manifest.pub
+read -rsp "Manifest secret (optional): " PORTA_MANIFEST_SECRET && echo
+export PORTA_MANIFEST_SECRET
+sudo --preserve-env=PORTA_MANIFEST_SECRET ./scripts/deploy.sh \
+  --domain hk.example.com \
+  --max-tunnels 200 \
+  --manifest-signing-key ./manifest.key \
+  --manifest-gateways "https://hk.example.com+region=hk+weight=100+transport=prefer-h2,https://jp.example.com+region=jp+weight=100+transport=prefer-h2,https://cdn-rescue.example.com+region=us+weight=25+transport=ws" \
+  --manifest-bootstrap-urls "https://manifest.example.com/manifest.json,dns:_porta.example.com" \
+  --manifest-doh-urls "https://1.1.1.1/dns-query,https://9.9.9.9/dns-query" \
+  --profile-transport prefer-h2 \
+  --profile-doh auto
+```
+
+- `--max-tunnels COUNT` sheds excess distinct native tunnel leases with `503`
+  (`server-overloaded`) so clients immediately select the next healthy gateway
+  by RTT and `weight`.
+- For GFW/censorship resilience, combine nearby CN2 GIA/CMIN2 entry relays or
+  replicas (`transport=prefer-h2` + optional `dial=IP:PORT` clean IPs), a
+  Cloudflare-proxied WebSocket rescue node (`transport=ws` on `GET /v1/ws`),
+  numeric-IP DoH (`--profile-doh auto`), and static mirrors of `/v1/manifest`
+  on Cloudflare R2/Pages or DNS TXT records (`dns:...`).
+- Clear saved manifest or profile settings on later upgrades with
+  `--no-manifest`, `--max-tunnels=`, `--profile-backup-servers=`,
+  `--profile-transport=`, and `--profile-doh=`. See
+  [Multi-gateway and decentralized profiles](clients.md#multi-gateway-and-decentralized-profiles).
 
 ## Exit selection
 
@@ -479,6 +520,13 @@ the gateway with `--dns`. Other host services, such as SSH or databases
 listening on all addresses, are unreachable from the tunnel. Add
 `--client-host-access` to allow clients to reach every host service, for
 example to administer the gateway over the tunnel; metadata remains blocked.
+
+To protect low-cost cloud egress IPs from spam blacklisting and provider
+suspension, `scripts/server-up.sh` drops outbound client TCP traffic to SMTP
+ports `25`, `465`, and `587` (IPv4 and IPv6) by default. Pass `--allow-smtp`
+(`deploy.sh --allow-smtp`, reverted with `--allow-smtp=false`) only on dedicated
+gateways where outbound mail submission is explicitly intended and permitted by
+your hosting provider.
 
 ## Client-to-client traffic and access policy
 
@@ -713,8 +761,12 @@ openssl dgst -sha256 -verify release-public-key.pem \
 grep ' porta-android-arm64-v8a.apk$' SHA256SUMS | sha256sum -c -
 ```
 
-Only the listed release filenames are served. There is no directory listing,
-and unauthenticated requests retain the neutral landing behavior.
+Only the listed release filenames are served. When `--download-base-url URL`
+(`deploy.sh --download-base-url https://downloads.example.com/porta`, cleared
+with `--download-base-url=`) is configured, authenticated `/download/<artifact>`
+requests return `302 Found` to `<URL>/<artifact>` (for example on zero-egress
+Cloudflare R2) instead of consuming gateway bandwidth. There is no directory
+listing, and unauthenticated requests retain the neutral landing behavior.
 Authenticated GitHub release downloads remain available as an operator
 fallback.
 

@@ -131,6 +131,8 @@ open class PortaPacketTunnelProvider: NEPacketTunnelProvider {
         switch options["transport"] as? String {
         case "h3": transport = .http3
         case "h2": transport = .http2
+        case "prefer-h2", "prefer_h2": transport = .preferHttp2
+        case "ws": transport = .webSocket
         default: transport = .automatic
         }
         // A relay forwards TCP and UDP to the only gateway; every attempt
@@ -179,7 +181,12 @@ open class PortaPacketTunnelProvider: NEPacketTunnelProvider {
 
     private func recordConnected(_ session: TunnelSession) {
         let info = session.info
-        let transport = info.transport == "h3" ? "HTTP/3" : "HTTP/2"
+        let transport: String
+        switch info.transport {
+        case "h3": transport = "HTTP/3"
+        case "ws": transport = "WebSocket"
+        default: transport = "HTTP/2"
+        }
         var line = "Connected over \(transport); address \(info.address)"
         if let address6 = info.address6 { line += ", \(address6)" }
         line += "; MTU \(info.mtu)"

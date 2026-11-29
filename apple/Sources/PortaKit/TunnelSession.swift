@@ -17,7 +17,7 @@ public struct SessionInfo: Codable, Equatable {
     public var address6: String?
     public var dns: String?
     public var mtu: Int
-    /// `h3` or `h2`.
+    /// `h3`, `h2` or `ws`.
     public var transport: String
     /// Split-tunnel prefixes; empty for a full tunnel.
     public var routes: [String]
@@ -32,6 +32,8 @@ public enum TunnelTransport: UInt32 {
     case automatic = 0
     case http2 = 2
     case http3 = 3
+    case preferHttp2 = 4
+    case webSocket = 5
 }
 
 /// A connected tunnel. `send` and `receive` may run on different threads;

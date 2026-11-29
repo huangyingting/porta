@@ -682,7 +682,7 @@ class MainActivity : Activity() {
     private fun pasteProfileSetup() {
         val clipboard = getSystemService(ClipboardManager::class.java)?.primaryClip
         val text = clipboard?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.text
-            ?.takeIf { it.length <= 2048 }?.toString()
+            ?.takeIf { it.length <= ProfileQr.MAX_RAW_LENGTH }?.toString()
         importProfileSetup(text, ::pasteProfileSetup)
     }
 
@@ -812,6 +812,7 @@ class MainActivity : Activity() {
                     appMode = appMode,
                     apps = if (appMode == AppMode.ALL) emptyList() else apps,
                     relay = relay.text.toString().trim(),
+                    transport = normalizeProfileTransport(initial?.transport),
                     backupServers = parseBackupServers(backups.text.toString()) ?: run {
                         backups.error = getString(R.string.https_required)
                         return@setOnClickListener

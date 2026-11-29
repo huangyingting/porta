@@ -1,5 +1,7 @@
 use super::admin::{json_response, AdminActor, AdminService, ClientRegistry, RegistryError};
-use super::downloads::{open_download_file, DownloadService, CLIENT_DOWNLOAD_PREFIX};
+use super::downloads::{
+    download_content_type, open_download_file, DownloadService, CLIENT_DOWNLOAD_PREFIX,
+};
 use super::landing::set_crawler_policy;
 use super::oidc::{OidcClient, OidcIdentity, SignInPurpose};
 use super::session::{
@@ -86,6 +88,107 @@ pub struct Portal {
     oidc: Option<Arc<OidcClient>>,
     user_sign_in: Option<UserSso>,
     federation: Option<FederationSource>,
+    federation_hub: Option<Arc<crate::ops::federation::FederationHub>>,
+    download_base_url: Option<String>,
+    manifest: Option<Arc<ManifestPublisher>>,
+    profile_options: PortalProfileOptions,
+}
+
+/// Extra single-profile / GFW-resilience fields embedded into `porta://profile`
+/// setup URIs and QR codes rendered on `/portal/downloads`.
+#[derive(Clone, Debug, Default)]
+pub struct PortalProfileOptions {
+    pub backup_servers: Vec<String>,
+    pub transport: Option<String>,
+    pub doh_urls: Vec<String>,
+}
+
+/// Signs (and optionally AES-256-GCM encrypts) dynamic gateway manifests at
+/// `GET /v1/manifest`.
+pub struct ManifestPublisher {
+    signing_key: p256::ecdsa::SigningKey,
+    public_key_b64: String,
+    secret: Option<Zeroizing<String>>,
+    gateways: Vec<porta_wire::manifest::ManifestGateway>,
+    bootstrap_urls: Vec<String>,
+    doh_urls: Vec<String>,
+    ttl_seconds: u64,
+    last_sequence: std::sync::atomic::AtomicU64,
+}
+
+impl ManifestPublisher {
+    pub fn new(
+        signing_key: p256::ecdsa::SigningKey,
+        secret: Option<Zeroizing<String>>,
+        gateways: Vec<porta_wire::manifest::ManifestGateway>,
+        bootstrap_urls: Vec<String>,
+        doh_urls: Vec<String>,
+        ttl: std::time::Duration,
+    ) -> Result<Self, String> {
+        let public_key_b64 =
+            porta_wire::manifest::encode_verifying_key(signing_key.verifying_key())
+                .map_err(|err| err.to_string())?;
+        Ok(Self {
+            signing_key,
+            public_key_b64,
+            secret: secret.filter(|s| !s.is_empty()),
+            gateways,
+            bootstrap_urls,
+            doh_urls,
+            ttl_seconds: ttl.as_secs().max(60),
+            last_sequence: std::sync::atomic::AtomicU64::new(0),
+        })
+    }
+
+    pub fn public_key_base64(&self) -> &str {
+        &self.public_key_b64
+    }
+
+    pub fn render(&self, fallback_origin: Option<&str>, now_unix: u64) -> Result<String, String> {
+        let gateways = if !self.gateways.is_empty() {
+            self.gateways.clone()
+        } else if let Some(origin) = fallback_origin {
+            vec![porta_wire::manifest::ManifestGateway {
+                url: origin.to_owned(),
+                region: String::new(),
+                weight: 100,
+                transport: porta_wire::manifest::ManifestTransport::Auto,
+                dial: Vec::new(),
+                thumbprint: String::new(),
+            }]
+        } else {
+            return Err("no manifest gateways configured".into());
+        };
+        let mut sequence = now_unix.max(1);
+        let prev = self
+            .last_sequence
+            .load(std::sync::atomic::Ordering::Relaxed);
+        if sequence <= prev {
+            sequence = prev.saturating_add(1);
+        }
+        self.last_sequence
+            .fetch_max(sequence, std::sync::atomic::Ordering::Relaxed);
+        let issued_at = now_unix as i64;
+        let expires_at = issued_at.saturating_add(self.ttl_seconds as i64);
+        let manifest = porta_wire::manifest::Manifest {
+            version: porta_wire::manifest::MANIFEST_VERSION,
+            sequence,
+            issued_at,
+            expires_at,
+            gateways,
+            bootstrap_urls: self.bootstrap_urls.clone(),
+            doh_urls: self.doh_urls.clone(),
+        };
+        manifest
+            .validate(issued_at, None)
+            .map_err(|err| err.to_string())?;
+        porta_client::manifest::encode_manifest_document(
+            &manifest,
+            &self.signing_key,
+            self.secret.as_ref().map(|s| s.as_bytes()),
+        )
+        .map_err(|err| err.to_string())
+    }
 }
 
 /// User single sign-on: a verified email in one of `domains` gets an
@@ -142,6 +245,10 @@ impl Portal {
             oidc: None,
             user_sign_in: None,
             federation: None,
+            federation_hub: None,
+            download_base_url: None,
+            manifest: None,
+            profile_options: PortalProfileOptions::default(),
         })
     }
 
@@ -182,8 +289,36 @@ impl Portal {
         self.federation = federation;
     }
 
-    fn serve_federation(&self, request: &RequestContext) -> Response {
-        let Some(federation) = &self.federation else {
+    /// Serves all `/federation/v1/*` endpoints (registry mirror, replica usage
+    /// aggregation, and enrollment/attestation proxying) from this primary.
+    pub fn set_federation_hub(&mut self, hub: Option<Arc<crate::ops::federation::FederationHub>>) {
+        self.federation_hub = hub;
+    }
+
+    /// Redirects verified `/download/<artifact>` requests to an external CDN
+    /// or object store (`302 Found`).
+    pub fn set_download_base_url(&mut self, base_url: Option<String>) {
+        self.download_base_url = base_url;
+    }
+
+    /// Publishes signed/encrypted gateway manifests at `GET /v1/manifest` and
+    /// embeds manifest discovery metadata in portal setup profiles.
+    pub fn set_manifest(&mut self, manifest: Option<Arc<ManifestPublisher>>) {
+        self.manifest = manifest;
+    }
+
+    /// Configures backup servers, transport mode, and DoH hints embedded into
+    /// portal `porta://profile` URIs.
+    pub fn set_profile_options(&mut self, options: PortalProfileOptions) {
+        self.profile_options = options;
+    }
+
+    async fn serve_federation(&self, request: &RequestContext) -> Response {
+        let expected_token = if let Some(hub) = &self.federation_hub {
+            hub.token().as_bytes()
+        } else if let Some(federation) = &self.federation {
+            federation.token.as_bytes()
+        } else {
             return Response::not_found();
         };
         let reservation = match self.reserve_authentication(request, Surface::Portal) {
@@ -200,7 +335,7 @@ impl Portal {
             .header("authorization")
             .and_then(|value| value.strip_prefix("Bearer "))
             .unwrap_or_default();
-        if !constant_time_eq(presented.as_bytes(), federation.token.as_bytes()) {
+        if !constant_time_eq(presented.as_bytes(), expected_token) {
             self.record(
                 AuditEvent::new(
                     Actor {
@@ -223,9 +358,48 @@ impl Portal {
         if let Some(reservation) = reservation {
             reservation.refund();
         }
-        let mut response = Response::json(200, (federation.export)());
-        response.set_header("Cache-Control", "no-store");
-        response
+        if let Some(hub) = &self.federation_hub {
+            return hub.handle_authenticated(request).await;
+        }
+        if request.method == "GET" && request.path == crate::ops::federation::REGISTRY_PATH {
+            if let Some(federation) = &self.federation {
+                let mut response = Response::json(200, (federation.export)());
+                response.set_header("Cache-Control", "no-store");
+                return response;
+            }
+        }
+        Response::not_found()
+    }
+
+    fn serve_manifest(&self, request: &RequestContext, now: u64) -> Option<Response> {
+        let publisher = self.manifest.as_ref()?;
+        if !request.is_get_or_head() {
+            let mut response = Response::new(405);
+            response.set_header("Allow", "GET, HEAD");
+            return Some(response);
+        }
+        let fallback_origin = client_access_origin(&format!(
+            "https://{}",
+            portal_request_host(request, self.trust_proxy_headers)
+        ))
+        .ok();
+        match publisher.render(fallback_origin.as_deref(), now) {
+            Ok(document) => {
+                let mut response = Response::json(200, document.into_bytes());
+                response.set_header("Cache-Control", "public, max-age=60");
+                response.set_header("Access-Control-Allow-Origin", "*");
+                response.set_header("X-Content-Type-Options", "nosniff");
+                Some(response.without_body_for_head(request))
+            }
+            Err(error) => {
+                tracing::warn!(%error, "could not render /v1/manifest");
+                Some(Response::text(
+                    503,
+                    "text/plain; charset=utf-8",
+                    b"manifest unavailable\n".to_vec(),
+                ))
+            }
+        }
     }
 
     /// Named administrators, the audit log, and single sign-on.
@@ -307,8 +481,9 @@ impl Portal {
             }
             "/access" if request.is_get_or_head() => Some(self.access_page(request, "", 200)),
             "/access" if request.method == "POST" => Some(self.sign_in(request, now)),
-            crate::ops::federation::REGISTRY_PATH if request.method == "GET" => {
-                Some(self.serve_federation(request))
+            porta_wire::manifest::MANIFEST_PATH => self.serve_manifest(request, now),
+            path if path.starts_with(crate::ops::federation::FEDERATION_PREFIX) => {
+                Some(self.serve_federation(request).await)
             }
             "/admin/sign-in" if request.is_get_or_head() => Some(admin_sign_in_page(
                 request,
@@ -943,41 +1118,45 @@ impl Portal {
                     )
                 }
             };
-            let input = ProfileQrInput {
-                name: session.client_name.clone(),
-                server: origin.clone(),
-                token: token.clone(),
-            };
+            let setup_result = self.build_portal_profile_uri(&session.client_name, &origin, &token);
             let mut value = DownloadProfile {
                 server: origin,
                 token,
                 ..DownloadProfile::default()
             };
-            match profile_qr_payload(&input) {
+            match setup_result {
                 Ok(payload) => {
                     value.setup_uri = payload.clone();
                     match qr_code_data_uri(&payload) {
                         Ok(image) => value.qr_code = image,
-                        Err(_) => value.notice = "QR setup is unavailable for this credential. Use the server and token for manual setup.".into(),
+                        Err(_) => value.notice = "QR setup is unavailable for this credential. Use the setup URI or server and token.".into(),
                     }
                 }
                 Err(_) => value.notice = "QR setup is unavailable for this credential. Use the server and token for manual setup.".into(),
             }
             profile = Some(value);
         }
-        let artifacts = available_downloads(&self.downloads_directory);
+        let mut artifacts = available_downloads(&self.downloads_directory);
+        if artifacts.is_empty() && self.download_base_url.is_some() {
+            artifacts = catalog_downloads();
+        }
         let rows = artifacts
             .iter()
             .map(|artifact| {
                 let ticket = self.issue_download_ticket(&artifact.name, now + DOWNLOAD_TICKET_TTL_SECS);
                 let recommended = if artifact.recommended { "<span class=\"recommended\">Recommended</span>" } else { "" };
+                let size_label = if artifact.size > 0 {
+                    format_download_size(artifact.size)
+                } else {
+                    "CDN".to_owned()
+                };
                 format!(
                     "<article class=\"download-row\"><div class=\"platform-icon\">{}</div><div class=\"package\"><div class=\"platform-line\"><h2>{}</h2>{recommended}</div><p>{}</p></div><div class=\"meta\"><span>{}</span><span>{}</span></div><a class=\"download-button\" href=\"/download/{}?ticket={}\" download>Download <span>↓</span></a></article>",
                     artifact.platform.chars().next().unwrap_or('?'),
                     html_escape(artifact.platform),
                     html_escape(artifact.description),
                     html_escape(artifact.architecture),
-                    format_download_size(artifact.size),
+                    size_label,
                     artifact.name,
                     html_escape(&ticket),
                 )
@@ -1023,16 +1202,89 @@ impl Portal {
         response.without_body_for_head(request)
     }
 
+    fn build_portal_profile_uri(
+        &self,
+        name: &str,
+        origin: &str,
+        token: &str,
+    ) -> Result<String, &'static str> {
+        let has_extra = !self.profile_options.backup_servers.is_empty()
+            || self.profile_options.transport.is_some()
+            || !self.profile_options.doh_urls.is_empty()
+            || self.manifest.is_some();
+        if !has_extra {
+            return profile_qr_payload(&ProfileQrInput {
+                name: name.to_owned(),
+                server: origin.to_owned(),
+                token: token.to_owned(),
+            });
+        }
+        let transport = self
+            .profile_options
+            .transport
+            .as_deref()
+            .and_then(|t| t.parse().ok())
+            .unwrap_or(porta_wire::manifest::ManifestTransport::Auto);
+        let mut manifest_urls = Vec::new();
+        let mut manifest_key = String::new();
+        let mut manifest_secret = String::new();
+        if let Some(publisher) = &self.manifest {
+            if !publisher.bootstrap_urls.is_empty() {
+                manifest_urls.clone_from(&publisher.bootstrap_urls);
+            } else {
+                manifest_urls.push(format!(
+                    "{}{}",
+                    origin.trim_end_matches('/'),
+                    porta_wire::manifest::MANIFEST_PATH
+                ));
+            }
+            manifest_key = publisher.public_key_base64().to_owned();
+            if let Some(secret) = &publisher.secret {
+                manifest_secret = secret.as_str().to_owned();
+            }
+        }
+        let uri = porta_wire::profile::ProfileUri {
+            name: name.to_owned(),
+            server: origin.to_owned(),
+            backup_servers: self
+                .profile_options
+                .backup_servers
+                .iter()
+                .filter(|b| b.as_str() != origin)
+                .cloned()
+                .collect(),
+            token: token.to_owned(),
+            transport,
+            relays: Vec::new(),
+            manifest_urls,
+            manifest_key,
+            manifest_secret,
+            doh_urls: self.profile_options.doh_urls.clone(),
+        };
+        uri.to_uri().map_err(|_| "Invalid profile URI")
+    }
+
     fn serve_download(&self, request: &RequestContext, now: u64) -> Response {
+        let name = request
+            .path
+            .strip_prefix(CLIENT_DOWNLOAD_PREFIX)
+            .unwrap_or_default();
         if self.session(request, now).is_none() {
-            let name = request
-                .path
-                .strip_prefix(CLIENT_DOWNLOAD_PREFIX)
-                .unwrap_or_default();
             let ticket = query_parameter(&request.query, "ticket").unwrap_or_default();
             if !self.valid_download_ticket(name, &ticket, now) {
                 return Response::not_found();
             }
+        }
+        if let Some(base_url) = &self.download_base_url {
+            if !request.is_get_or_head() || download_content_type(name).is_none() {
+                return Response::not_found();
+            }
+            let target = format!("{}/{name}", base_url.trim_end_matches('/'));
+            let mut response = Response::redirect(&target);
+            response.status = 302;
+            response.set_header("Cache-Control", "private, no-store");
+            set_portal_security_headers(&mut response);
+            return response;
         }
         self.downloads
             .handle(request)
@@ -1481,6 +1733,22 @@ fn available_downloads(directory: &str) -> Vec<DownloadArtifact> {
                 recommended: *recommended,
             })
         })
+        .collect()
+}
+
+fn catalog_downloads() -> Vec<DownloadArtifact> {
+    DOWNLOAD_CATALOG
+        .iter()
+        .map(
+            |(name, platform, architecture, description, recommended)| DownloadArtifact {
+                name: (*name).into(),
+                platform,
+                architecture,
+                description,
+                size: 0,
+                recommended: *recommended,
+            },
+        )
         .collect()
 }
 
@@ -2934,5 +3202,132 @@ mod tests {
         let limited = portal.handle(&redeem).await.unwrap();
         assert_eq!(limited.status, 429);
         assert_eq!(limited.header("Retry-After"), Some("5"));
+    }
+
+    #[tokio::test]
+    async fn manifest_endpoint_cdn_download_redirect_and_enriched_profile_uri() {
+        let client_token = "client-token-0123456789";
+        let registry: Arc<dyn ClientRegistry> = Arc::new(Registry::new(client_token));
+        let mut portal = Portal::new(registry, "admin-token-0123456789", "", false).unwrap();
+
+        let signing_key = p256::ecdsa::SigningKey::from_bytes((&[7_u8; 32]).into()).unwrap();
+        let public_b64 =
+            porta_wire::manifest::encode_verifying_key(signing_key.verifying_key()).unwrap();
+        let secret = "manifest-shared-secret-xyz";
+        let gateway = crate::config::parse_manifest_gateway_spec(
+            "https://hk1.porta.example:443;region=hk;weight=250;transport=prefer-h2;dial=203.0.113.10:443",
+        )
+        .unwrap();
+        let publisher = ManifestPublisher::new(
+            signing_key,
+            Some(Zeroizing::new(secret.to_owned())),
+            vec![gateway],
+            vec!["https://cdn.example.net/porta-manifest.json".into()],
+            vec!["https://223.5.5.5/dns-query".into()],
+            Duration::from_secs(3600),
+        )
+        .unwrap();
+        assert_eq!(publisher.public_key_base64(), public_b64);
+        portal.set_manifest(Some(Arc::new(publisher)));
+        portal.set_download_base_url(Some("https://cdn.example.net/releases".into()));
+        portal.set_profile_options(PortalProfileOptions {
+            backup_servers: vec!["https://jp1.porta.example".into()],
+            transport: Some("prefer-h2".into()),
+            doh_urls: vec!["https://223.5.5.5/dns-query".into()],
+        });
+
+        // 1. GET /v1/manifest serves encrypted + signed manifest verifiable with public_b64 & secret.
+        let manifest_req =
+            RequestContext::new("GET", "/v1/manifest").with_host("hk1.porta.example");
+        let manifest_resp = portal.handle(&manifest_req).await.unwrap();
+        assert_eq!(manifest_resp.status, 200);
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let decoded = porta_client::manifest::decode_manifest_document(
+            &manifest_resp.body,
+            &public_b64,
+            Some(secret.as_bytes()),
+            now as i64,
+            None,
+        )
+        .unwrap();
+        assert_eq!(decoded.gateways.len(), 1);
+        assert_eq!(decoded.gateways[0].url, "https://hk1.porta.example:443");
+        assert_eq!(decoded.gateways[0].region, "hk");
+        assert_eq!(decoded.gateways[0].weight, 250);
+
+        // 2. Sign in to /portal/downloads -> verify CDN rows + enriched porta://profile URI.
+        let sign_in = RequestContext::new("POST", "/access")
+            .with_host("hk1.porta.example")
+            .with_header("Origin", "https://hk1.porta.example")
+            .with_body(format!("token={client_token}").into_bytes());
+        let sign_in_resp = portal.handle(&sign_in).await.unwrap();
+        let cookie = sign_in_resp
+            .header("Set-Cookie")
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_owned();
+
+        let dl_page_req = RequestContext::new("GET", "/portal/downloads")
+            .with_host("hk1.porta.example")
+            .with_header("Cookie", &cookie);
+        let dl_page_resp = portal.handle(&dl_page_req).await.unwrap();
+        assert_eq!(dl_page_resp.status, 200);
+        let html = String::from_utf8(dl_page_resp.body).unwrap();
+        assert!(html.contains("<span>CDN</span>"), "{html}");
+
+        let uri_attr = html
+            .split("id=\"setup-uri\" type=\"hidden\" value=\"")
+            .nth(1)
+            .unwrap()
+            .split('"')
+            .next()
+            .unwrap()
+            .replace("&amp;", "&");
+        let parsed_uri = porta_wire::profile::ProfileUri::parse(&uri_attr).unwrap();
+        assert_eq!(parsed_uri.server, "https://hk1.porta.example");
+        assert_eq!(parsed_uri.backup_servers, vec!["https://jp1.porta.example"]);
+        assert_eq!(
+            parsed_uri.transport,
+            porta_wire::manifest::ManifestTransport::PreferH2
+        );
+        assert_eq!(parsed_uri.manifest_key, public_b64);
+        assert_eq!(parsed_uri.manifest_secret, secret);
+        assert_eq!(
+            parsed_uri.manifest_urls,
+            vec!["https://cdn.example.net/porta-manifest.json"]
+        );
+        assert_eq!(parsed_uri.doh_urls, vec!["https://223.5.5.5/dns-query"]);
+
+        // 3. Verify 302 CDN download redirect and allowlist protection.
+        let ticket = html
+            .split("href=\"/download/porta-client-windows-amd64.zip?ticket=")
+            .nth(1)
+            .unwrap()
+            .split('"')
+            .next()
+            .unwrap();
+        let dl_req = RequestContext::new(
+            "GET",
+            format!("/download/porta-client-windows-amd64.zip?ticket={ticket}"),
+        )
+        .with_host("hk1.porta.example");
+        let dl_resp = portal.handle(&dl_req).await.unwrap();
+        assert_eq!(dl_resp.status, 302);
+        assert_eq!(
+            dl_resp.header("Location"),
+            Some("https://cdn.example.net/releases/porta-client-windows-amd64.zip")
+        );
+
+        // Non-catalog artifact must never redirect even with a valid session cookie.
+        let bad_req = RequestContext::new("GET", "/download/arbitrary.bin")
+            .with_host("hk1.porta.example")
+            .with_header("Cookie", &cookie);
+        let bad_resp = portal.handle(&bad_req).await.unwrap();
+        assert_eq!(bad_resp.status, 404);
     }
 }

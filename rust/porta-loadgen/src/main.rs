@@ -476,20 +476,11 @@ async fn close_connections(connections: impl Iterator<Item = Connection>) {
 }
 
 fn parse_transport(value: &str) -> Result<Transport> {
-    match value {
-        "h2" => Ok(Transport::Http2),
-        "h3" => Ok(Transport::Http3),
-        "auto" => Ok(Transport::Auto),
-        _ => bail!("unknown transport {value:?}"),
-    }
+    Transport::parse_setting(value).map_err(|err| anyhow::anyhow!(err))
 }
 
 fn transport_name(transport: Transport) -> &'static str {
-    match transport {
-        Transport::Http2 => "h2",
-        Transport::Http3 => "h3",
-        Transport::Auto => "auto",
-    }
+    transport.as_str()
 }
 
 async fn run_worker(

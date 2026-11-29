@@ -8,20 +8,25 @@ mod linux {
     use porta_client::tunnel::Transport;
     use tokio_util::sync::CancellationToken;
 
-    #[derive(Clone, Copy, Debug, Default, ValueEnum)]
+    #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, ValueEnum)]
     enum TransportArgument {
         #[default]
         Auto,
+        #[value(name = "prefer-h2")]
+        PreferH2,
         H3,
         H2,
+        Ws,
     }
 
     impl From<TransportArgument> for Transport {
         fn from(value: TransportArgument) -> Self {
             match value {
                 TransportArgument::Auto => Self::Auto,
+                TransportArgument::PreferH2 => Self::PreferHttp2,
                 TransportArgument::H3 => Self::Http3,
                 TransportArgument::H2 => Self::Http2,
+                TransportArgument::Ws => Self::WebSocket,
             }
         }
     }
@@ -42,9 +47,40 @@ mod linux {
             long,
             value_enum,
             default_value_t,
-            help = "Tunnel transport: auto (HTTP/3 with safe HTTP/2 fallback), h3, or h2"
+            help = "Tunnel transport: auto (HTTP/3 -> HTTP/2 -> WebSocket), prefer-h2 (fast HTTP/2 -> WebSocket -> HTTP/3 for UDP-throttled networks), h3, h2, or ws"
         )]
         transport: TransportArgument,
+        #[arg(
+            long,
+            help = "Read a single-profile porta://profile?... URI from an owner-only file (or set PORTA_PROFILE)"
+        )]
+        profile_file: Option<PathBuf>,
+        #[arg(
+            long = "manifest",
+            help = "Signed/encrypted gateway manifest URL (https://...) or DoH DNS TXT domain (dns:_porta.example.com); repeat for fallback mirrors"
+        )]
+        manifests: Vec<String>,
+        #[arg(
+            long,
+            help = "Base64url ECDSA P-256 SPKI public key verifying --manifest documents"
+        )]
+        manifest_key: Option<String>,
+        #[arg(
+            long,
+            help = "Read the manifest decryption secret from an owner-only file (or set PORTA_MANIFEST_SECRET)"
+        )]
+        manifest_secret_file: Option<PathBuf>,
+        #[arg(
+            long = "doh",
+            help = "Resolve gateway and manifest hostnames over HTTPS (auto for built-in China/Global DoH IPs, or https://... URL; repeatable)"
+        )]
+        doh: Vec<String>,
+        #[arg(
+            long = "relay",
+            value_name = "GATEWAY_URL=IP[:PORT]",
+            help = "Pin a transit relay for a specific gateway in a multi-gateway profile (repeatable)"
+        )]
+        relays: Vec<String>,
         #[arg(
             long,
             default_value = "auto",
@@ -198,36 +234,94 @@ mod linux {
             )
             .await
         } else {
-            let token =
-                super::token(arguments.token_file.as_deref()).map_err(client::RunError::Invalid)?;
-            client::run(
-                client::Config {
-                    server_urls: arguments.servers,
-                    token,
-                    transport: arguments.transport.into(),
-                    browser: arguments.browser,
-                    interface_name: arguments.interface,
-                    identity_path: arguments.identity,
-                    ca_path: arguments.ca,
-                    thumbprint: arguments.thumbprint,
-                    insecure: arguments.insecure,
-                    reconnect: arguments.reconnect,
-                    reconnect_max_delay: arguments.reconnect_max_delay,
-                    manual_network: arguments.manual_network,
-                    network_state: arguments.network_state,
-                    subnet_router: arguments.subnet_router,
-                    allow_lan: arguments.allow_lan,
-                    relay: arguments.relay_address,
-                    hardware_key: arguments.hardware_key,
-                },
-                &cancellation,
-                print_event,
-            )
-            .await
+            let config = build_linux_config(arguments).map_err(client::RunError::Invalid)?;
+            client::run(config, &cancellation, print_event).await
         };
         signal_task.abort();
         let _ = signal_task.await;
         result
+    }
+
+    fn build_linux_config(arguments: Arguments) -> Result<client::Config, String> {
+        let profile = super::load_profile_uri(arguments.profile_file.as_deref())?;
+        let mut server_urls = arguments.servers;
+        let mut relays = arguments.relays;
+        let mut single_relay = arguments.relay_address;
+        let mut doh_urls = arguments.doh;
+        let mut manifest_sources = arguments.manifests;
+        let mut manifest_key = arguments.manifest_key;
+        let mut manifest_secret = super::secret_value(
+            arguments.manifest_secret_file.as_deref(),
+            "PORTA_MANIFEST_SECRET",
+        )?;
+        let thumbprint = arguments.thumbprint;
+        let mut transport: Transport = arguments.transport.into();
+        let mut token = super::token(arguments.token_file.as_deref())?;
+
+        if let Some(p) = profile {
+            if token.is_empty() {
+                token = p.token;
+            }
+            if server_urls.is_empty() {
+                if !p.server.is_empty() {
+                    server_urls.push(p.server);
+                }
+                server_urls.extend(p.backup_servers);
+            }
+            if relays.is_empty() && single_relay.is_none() {
+                for r in p.relays {
+                    if r.contains('=') {
+                        relays.push(r);
+                    } else if single_relay.is_none() {
+                        single_relay = Some(r);
+                    }
+                }
+            }
+            if doh_urls.is_empty() {
+                doh_urls = p.doh_urls;
+            }
+            if manifest_sources.is_empty() {
+                manifest_sources = p.manifest_urls;
+            }
+            if manifest_key.is_none() && !p.manifest_key.is_empty() {
+                manifest_key = Some(p.manifest_key);
+            }
+            if manifest_secret.is_none() && !p.manifest_secret.is_empty() {
+                manifest_secret = Some(p.manifest_secret);
+            }
+            if transport == Transport::Auto
+                && p.transport != porta_wire::manifest::ManifestTransport::Auto
+            {
+                transport = p.transport.into();
+            }
+        }
+
+        Ok(client::Config {
+            server_urls,
+            token,
+            transport,
+            browser: arguments.browser,
+            interface_name: arguments.interface,
+            identity_path: arguments.identity,
+            ca_path: arguments.ca,
+            thumbprint,
+            insecure: arguments.insecure,
+            reconnect: arguments.reconnect,
+            reconnect_max_delay: arguments.reconnect_max_delay,
+            manual_network: arguments.manual_network,
+            network_state: arguments.network_state,
+            subnet_router: arguments.subnet_router,
+            allow_lan: arguments.allow_lan,
+            relay: single_relay,
+            relays,
+            doh_urls,
+            manifest_sources,
+            manifest_key,
+            manifest_secret,
+            gateway_weights: Vec::new(),
+            gateway_transports: Vec::new(),
+            hardware_key: arguments.hardware_key,
+        })
     }
 
     fn print_event(event: Event) {
@@ -256,11 +350,7 @@ mod linux {
     }
 
     fn transport_name(transport: Transport) -> &'static str {
-        match transport {
-            Transport::Auto => "auto",
-            Transport::Http2 => "h2",
-            Transport::Http3 => "h3",
-        }
+        transport.as_str()
     }
 
     #[cfg(test)]
@@ -290,6 +380,36 @@ mod linux {
                 Some(PathBuf::from("/run/porta/id.json"))
             );
         }
+
+        #[test]
+        fn builds_config_from_private_profile_file() {
+            use std::os::unix::fs::PermissionsExt as _;
+
+            let dir = tempfile::tempdir().unwrap();
+            let profile_path = dir.path().join("profile.uri");
+            std::fs::write(
+                &profile_path,
+                "porta://profile?v=1&server=https%3A%2F%2Fjp1.example.com&backup=https%3A%2F%2Fsg1.example.com&token=tok-secret-123456&transport=prefer-h2&doh=auto\n",
+            )
+            .unwrap();
+            std::fs::set_permissions(&profile_path, std::fs::Permissions::from_mode(0o600))
+                .unwrap();
+
+            let arguments = Arguments::try_parse_from([
+                "porta-client",
+                "--profile-file",
+                profile_path.to_str().unwrap(),
+            ])
+            .unwrap();
+            let cfg = build_linux_config(arguments).unwrap();
+            assert_eq!(
+                cfg.server_urls,
+                vec!["https://jp1.example.com", "https://sg1.example.com"]
+            );
+            assert_eq!(cfg.token, "tok-secret-123456");
+            assert_eq!(cfg.transport, Transport::PreferHttp2);
+            assert_eq!(cfg.doh_urls, vec!["auto"]);
+        }
     }
 }
 
@@ -311,16 +431,21 @@ mod windows {
     enum TransportArgument {
         #[default]
         Auto,
+        #[value(name = "prefer-h2")]
+        PreferH2,
         H3,
         H2,
+        Ws,
     }
 
     impl From<TransportArgument> for Transport {
         fn from(value: TransportArgument) -> Self {
             match value {
                 TransportArgument::Auto => Self::Auto,
+                TransportArgument::PreferH2 => Self::PreferHttp2,
                 TransportArgument::H3 => Self::Http3,
                 TransportArgument::H2 => Self::Http2,
+                TransportArgument::Ws => Self::WebSocket,
             }
         }
     }
@@ -341,9 +466,14 @@ mod windows {
             long,
             value_enum,
             default_value_t,
-            help = "Tunnel transport: auto (HTTP/3 with safe HTTP/2 fallback), h3, or h2"
+            help = "Tunnel transport: auto (HTTP/3 -> HTTP/2 -> WebSocket), prefer-h2, h3, h2, or ws"
         )]
         transport: TransportArgument,
+        #[arg(
+            long,
+            help = "Read a single-profile porta://profile?... URI from a private file (or set PORTA_PROFILE)"
+        )]
+        profile_file: Option<PathBuf>,
         #[arg(
             long,
             default_value = "auto",
@@ -430,16 +560,39 @@ mod windows {
             return manager.down().await.map_err(client::RunError::Network);
         }
 
-        if arguments.servers.is_empty() {
+        let profile = super::load_profile_uri(arguments.profile_file.as_deref())
+            .map_err(client::RunError::Invalid)?;
+        let mut raw_servers = arguments.servers;
+        let mut token =
+            super::token(arguments.token_file.as_deref()).map_err(client::RunError::Invalid)?;
+        let mut transport: Transport = arguments.transport.into();
+        let mut relay = arguments.relay_address;
+        if let Some(p) = profile {
+            if token.is_empty() {
+                token = p.token;
+            }
+            if raw_servers.is_empty() {
+                if !p.server.is_empty() {
+                    raw_servers.push(p.server);
+                }
+                raw_servers.extend(p.backup_servers);
+            }
+            if relay.is_none() {
+                relay = p.relays.into_iter().find(|entry| !entry.contains('='));
+            }
+            if transport == Transport::Auto
+                && p.transport != porta_wire::manifest::ManifestTransport::Auto
+            {
+                transport = p.transport.into();
+            }
+        }
+        if raw_servers.is_empty() {
             return Err(client::RunError::Invalid("--server is required".to_owned()));
         }
-        let servers = arguments
-            .servers
+        let servers = raw_servers
             .iter()
             .map(|server| parse_origin(server))
             .collect::<Result<Vec<_>, _>>()?;
-        let token =
-            super::token(arguments.token_file.as_deref()).map_err(client::RunError::Invalid)?;
         if token.is_empty() {
             return Err(client::RunError::Invalid(
                 "gateway token is required".to_owned(),
@@ -463,7 +616,7 @@ mod windows {
                 servers,
                 token,
                 tls,
-                transport: arguments.transport.into(),
+                transport,
                 browser: arguments.browser,
                 interface_name: arguments.interface,
                 network_state_path: network_state,
@@ -473,7 +626,7 @@ mod windows {
                 connect_timeout: Duration::from_secs(15),
                 reconnect_max_delay: arguments.reconnect_max_delay,
                 allow_lan: arguments.allow_lan,
-                relay: arguments.relay_address,
+                relay,
             },
             cancellation,
             Arc::new(print_event),
@@ -694,6 +847,36 @@ fn token(path: Option<&std::path::Path>) -> Result<String, String> {
         ));
     }
     Ok(token.to_owned())
+}
+
+#[cfg(any(
+    all(target_os = "linux", not(target_os = "android")),
+    target_os = "windows"
+))]
+fn secret_value(path: Option<&std::path::Path>, env_name: &str) -> Result<Option<String>, String> {
+    if let Some(path) = path {
+        let value = token(Some(path))?;
+        return Ok(Some(value));
+    }
+    match std::env::var(env_name) {
+        Ok(value) if !value.trim().is_empty() => Ok(Some(value.trim().to_owned())),
+        _ => Ok(None),
+    }
+}
+
+#[cfg(any(
+    all(target_os = "linux", not(target_os = "android")),
+    target_os = "windows"
+))]
+fn load_profile_uri(
+    path: Option<&std::path::Path>,
+) -> Result<Option<porta_wire::profile::ProfileUri>, String> {
+    let Some(raw) = secret_value(path, "PORTA_PROFILE")? else {
+        return Ok(None);
+    };
+    porta_wire::profile::ProfileUri::parse(&raw)
+        .map(Some)
+        .map_err(|error| error.to_string())
 }
 
 #[cfg(all(test, target_os = "linux"))]
