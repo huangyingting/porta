@@ -412,6 +412,27 @@ fn parse_transport(raw: &str) -> Result<Transport, BridgeError> {
     }
 }
 
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AndroidResolveConfig {
+    #[serde(default)]
+    server_urls: Vec<String>,
+    #[serde(default)]
+    relays: Vec<String>,
+    #[serde(default)]
+    manifest_sources: Vec<String>,
+    #[serde(default)]
+    manifest_key: String,
+    #[serde(default)]
+    manifest_secret: String,
+    #[serde(default)]
+    doh_urls: Vec<String>,
+    #[serde(default)]
+    transport: String,
+    #[serde(default)]
+    cache_dir: String,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn dial_with_transport(
     env: &mut Env<'_>,
@@ -420,6 +441,7 @@ fn dial_with_transport(
     token: &JString<'_>,
     remote_ip: &JString<'_>,
     transport: Transport,
+    thumbprint: Option<&str>,
     proof_provider: JObject<'_>,
     protector: JObject<'_>,
 ) -> Result<jlong, BridgeError> {
@@ -444,11 +466,15 @@ fn dial_with_transport(
         vm,
         protector: env.new_global_ref(protector)?,
     });
+    let tls_config = match thumbprint.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(pin) => tls::config(None, Some(pin), false)?,
+        None => tls::platform_config()?,
+    };
     let config = ClientConfig {
         url: server,
         token,
         transport,
-        tls: tls::platform_config()?,
+        tls: tls_config,
         timeout: Duration::from_secs(15),
         dial_address: Some(remote),
         proof: proof_provider,
@@ -466,6 +492,58 @@ fn dial_with_transport(
         }),
     );
     Ok(id)
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_portamobile_Portamobile_nativeResolveCandidates(
+    mut env: EnvUnowned<'_>,
+    _class: JClass<'_>,
+    dialer_id: jlong,
+    config_json: JString<'_>,
+    protector: JObject<'_>,
+) -> jstring {
+    env.with_env(|env| -> Result<jstring, BridgeError> {
+        if !INITIALIZED.load(Ordering::Acquire) {
+            return Err(BridgeError::Message(
+                "native Android TLS is not initialized".to_string(),
+            ));
+        }
+        let dialer = get_dialer(dialer_id)?;
+        let raw_json = read_string(env, &config_json, "resolve config")?;
+        let parsed: AndroidResolveConfig = serde_json::from_str(&raw_json)
+            .map_err(|error| BridgeError::Message(format!("invalid resolve config: {error}")))?;
+        let transport = parse_transport(&parsed.transport)?;
+        let socket_protector: Arc<dyn SocketProtector> = Arc::new(AndroidSocketProtector {
+            vm: Arc::new(env.get_java_vm()?),
+            protector: env.new_global_ref(protector)?,
+        });
+        let input = porta_client::failover::ResolveCandidatesInput {
+            server_urls: parsed.server_urls,
+            relays: parsed.relays,
+            manifest_sources: parsed.manifest_sources,
+            manifest_key: (!parsed.manifest_key.trim().is_empty()).then_some(parsed.manifest_key),
+            manifest_secret: (!parsed.manifest_secret.trim().is_empty())
+                .then_some(parsed.manifest_secret),
+            doh_urls: parsed.doh_urls,
+            ca_path: None,
+            thumbprint: None,
+            transport,
+            browser: porta_client::fingerprint::Browser::platform_default(),
+            cache_dir: (!parsed.cache_dir.trim().is_empty())
+                .then(|| std::path::PathBuf::from(parsed.cache_dir.trim())),
+        };
+        let resolved = runtime()?
+            .block_on(porta_client::failover::resolve_profile_candidates(
+                &input,
+                Some(&socket_protector),
+                &dialer.cancellation,
+            ))
+            .map_err(|error| BridgeError::Message(format!("retryable: {error}")))?;
+        let encoded = serde_json::to_string(&resolved)
+            .map_err(|error| BridgeError::Message(error.to_string()))?;
+        Ok(JString::from_str(env, encoded)?.into_raw())
+    })
+    .resolve::<jni::errors::ThrowRuntimeExAndDefault>()
 }
 
 #[unsafe(no_mangle)]
@@ -488,6 +566,7 @@ pub extern "system" fn Java_portamobile_Portamobile_nativeDial(
             &token,
             &remote_ip,
             Transport::Auto,
+            None,
             proof_provider,
             protector,
         )
@@ -517,6 +596,40 @@ pub extern "system" fn Java_portamobile_Portamobile_nativeDialWithTransport(
             &token,
             &remote_ip,
             transport,
+            None,
+            proof_provider,
+            protector,
+        )
+    })
+    .resolve::<jni::errors::ThrowRuntimeExAndDefault>()
+}
+
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub extern "system" fn Java_portamobile_Portamobile_nativeDialWithOptions(
+    mut env: EnvUnowned<'_>,
+    _class: JClass<'_>,
+    dialer_id: jlong,
+    server: JString<'_>,
+    token: JString<'_>,
+    remote_ip: JString<'_>,
+    transport: JString<'_>,
+    thumbprint: JString<'_>,
+    proof_provider: JObject<'_>,
+    protector: JObject<'_>,
+) -> jlong {
+    env.with_env(|env| -> Result<jlong, BridgeError> {
+        let raw_transport = transport.try_to_string(env)?;
+        let transport = parse_transport(&raw_transport)?;
+        let raw_thumbprint = thumbprint.try_to_string(env)?;
+        dial_with_transport(
+            env,
+            dialer_id,
+            &server,
+            &token,
+            &remote_ip,
+            transport,
+            Some(&raw_thumbprint),
             proof_provider,
             protector,
         )

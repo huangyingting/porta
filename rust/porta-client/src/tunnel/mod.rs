@@ -19,6 +19,7 @@ use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
 pub use error::{AccountDenial, ClientError};
+pub(crate) use h2::tcp_socket_descriptor;
 pub use peer::{direct_summary, DirectPeer};
 
 pub const TUNNEL_PATH: &str = "/v1/tunnel";

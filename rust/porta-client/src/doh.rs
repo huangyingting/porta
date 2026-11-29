@@ -23,15 +23,20 @@ use tokio_util::task::AbortOnDropHandle;
 use url::Url;
 
 use crate::fingerprint::Browser;
-use crate::tunnel::ClientError;
+use crate::tunnel::{tcp_socket_descriptor, ClientError, SocketProtector};
 
-/// Built-in numeric-IP DoH endpoints reachable both inside mainland China
-/// (`223.5.5.5`, `1.12.12.12`) and globally (`1.1.1.1`), requiring zero UDP/53
-/// bootstrap resolution.
+/// Built-in numeric-IP DoH endpoints requiring zero UDP/53 bootstrap:
+/// uncensored global IP-SAN endpoints (`1.1.1.1`, `1.0.0.1` — IP-literal TLS
+/// omits plaintext SNI per RFC 6066) are queried first so target gateway names
+/// never leak to domestic resolvers or hit domestic DNS sinkholes, followed by
+/// mainland China resolvers (`223.5.5.5`, `1.12.12.12`) as fallback for custom
+/// unblocked domains and encrypted `dns:` TXT manifests during international
+/// IP blackouts.
 pub const DEFAULT_DOH_URLS: &[&str] = &[
+    "https://1.1.1.1/dns-query",
+    "https://1.0.0.1/dns-query",
     "https://223.5.5.5/dns-query",
     "https://1.12.12.12/dns-query",
-    "https://1.1.1.1/dns-query",
 ];
 
 const DOH_CONTENT_TYPE: &str = "application/dns-message";
@@ -82,13 +87,26 @@ pub fn parse_doh_urls(values: &[String]) -> Result<Vec<Url>, String> {
 }
 
 /// Resolves `A` and `AAAA` records for `host` via the configured DoH endpoints,
-/// returning IPv4 endpoints ahead of IPv6 endpoints.
+/// returning IPv4 endpoints ahead of IPv6 endpoints and rejecting DNS sinkhole
+/// / bogon answers (`0.0.0.0`, `127.0.0.0/8`, `::`, `::1`, link-local, etc.).
 pub async fn resolve_ips(
     doh_urls: &[Url],
     host: &str,
     port: u16,
     tls: &Arc<rustls::ClientConfig>,
     browser: Browser,
+    cancellation: &CancellationToken,
+) -> Result<Vec<SocketAddr>, ClientError> {
+    resolve_ips_with_protector(doh_urls, host, port, tls, browser, None, cancellation).await
+}
+
+pub async fn resolve_ips_with_protector(
+    doh_urls: &[Url],
+    host: &str,
+    port: u16,
+    tls: &Arc<rustls::ClientConfig>,
+    browser: Browser,
+    protector: Option<&Arc<dyn SocketProtector>>,
     cancellation: &CancellationToken,
 ) -> Result<Vec<SocketAddr>, ClientError> {
     let host = host.trim().trim_end_matches('.').trim_matches(['[', ']']);
@@ -107,13 +125,13 @@ pub async fn resolve_ips(
             return Err(ClientError::Closed);
         }
         let (res_a, res_aaaa) = tokio::join!(
-            query_doh(resolver, &query_a, tls, browser, cancellation),
-            query_doh(resolver, &query_aaaa, tls, browser, cancellation),
+            query_doh(resolver, &query_a, tls, browser, protector, cancellation),
+            query_doh(resolver, &query_aaaa, tls, browser, protector, cancellation),
         );
-        let mut ips = Vec::new();
+        let mut raw_ips = Vec::new();
         match res_a {
             Ok(bytes) => match decode_dns_ips(&bytes, QTYPE_A) {
-                Ok(found) => ips.extend(found),
+                Ok(found) => raw_ips.extend(found),
                 Err(error) => last_error = Some(error),
             },
             Err(ClientError::Closed) => return Err(ClientError::Closed),
@@ -121,15 +139,17 @@ pub async fn resolve_ips(
         }
         match res_aaaa {
             Ok(bytes) => match decode_dns_ips(&bytes, QTYPE_AAAA) {
-                Ok(found) => ips.extend(found),
+                Ok(found) => raw_ips.extend(found),
                 Err(error) => last_error = Some(error),
             },
             Err(ClientError::Closed) => return Err(ClientError::Closed),
             Err(error) => last_error = Some(error),
         }
+        let had_raw = !raw_ips.is_empty();
         let mut seen = HashSet::new();
-        let mut addrs = ips
+        let mut addrs = raw_ips
             .into_iter()
+            .filter(|ip| is_usable_resolved_ip(*ip, host))
             .map(|ip| SocketAddr::new(ip, port))
             .filter(|addr| seen.insert(*addr))
             .collect::<Vec<_>>();
@@ -137,10 +157,53 @@ pub async fn resolve_ips(
         if !addrs.is_empty() {
             return Ok(addrs);
         }
+        if had_raw {
+            last_error = Some(ClientError::unavailable(format!(
+                "DoH resolver {resolver} returned sinkhole/bogon address for {host}"
+            )));
+        }
     }
     Err(last_error.unwrap_or_else(|| {
         ClientError::unavailable(format!("DoH resolvers returned no addresses for {host}"))
     }))
+}
+
+/// Filters out DNS sinkhole and non-routable bogon answers commonly injected or
+/// returned by censored resolvers (`0.0.0.0`, `127.0.0.0/8`, `::`, `::1`,
+/// link-local `169.254.0.0/16` / `fe80::/10`, broadcast, multicast) unless the
+/// queried hostname is explicitly local (`localhost` / `.localhost` / `.local`).
+pub(crate) fn is_usable_resolved_ip(ip: IpAddr, host: &str) -> bool {
+    let lower = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    let allow_loopback =
+        lower == "localhost" || lower.ends_with(".localhost") || lower.ends_with(".local");
+    match ip {
+        IpAddr::V4(v4) => {
+            if v4.is_unspecified()
+                || v4.is_broadcast()
+                || v4.is_multicast()
+                || v4.is_link_local()
+                || v4.octets()[0] == 0
+            {
+                return false;
+            }
+            if v4.is_loopback() && !allow_loopback {
+                return false;
+            }
+            true
+        }
+        IpAddr::V6(v6) => {
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                return is_usable_resolved_ip(IpAddr::V4(mapped), host);
+            }
+            if v6.is_unspecified() || v6.is_multicast() || v6.is_unicast_link_local() {
+                return false;
+            }
+            if v6.is_loopback() && !allow_loopback {
+                return false;
+            }
+            true
+        }
+    }
 }
 
 /// Resolves `TXT` records for `domain` via the configured DoH endpoints,
@@ -153,6 +216,17 @@ pub async fn resolve_txt(
     browser: Browser,
     cancellation: &CancellationToken,
 ) -> Result<Vec<String>, ClientError> {
+    resolve_txt_with_protector(doh_urls, domain, tls, browser, None, cancellation).await
+}
+
+pub async fn resolve_txt_with_protector(
+    doh_urls: &[Url],
+    domain: &str,
+    tls: &Arc<rustls::ClientConfig>,
+    browser: Browser,
+    protector: Option<&Arc<dyn SocketProtector>>,
+    cancellation: &CancellationToken,
+) -> Result<Vec<String>, ClientError> {
     let domain = domain.trim().trim_end_matches('.');
     if doh_urls.is_empty() {
         return Err(ClientError::permanent("no DoH resolver URLs configured"));
@@ -163,7 +237,7 @@ pub async fn resolve_txt(
         if cancellation.is_cancelled() {
             return Err(ClientError::Closed);
         }
-        match query_doh(resolver, &query, tls, browser, cancellation).await {
+        match query_doh(resolver, &query, tls, browser, protector, cancellation).await {
             Ok(bytes) => match decode_dns_txt(&bytes) {
                 Ok(records) if !records.is_empty() => return Ok(records),
                 Ok(_) => {
@@ -189,6 +263,7 @@ async fn query_doh(
     dns_query: &[u8],
     tls: &Arc<rustls::ClientConfig>,
     browser: Browser,
+    protector: Option<&Arc<dyn SocketProtector>>,
     cancellation: &CancellationToken,
 ) -> Result<Bytes, ClientError> {
     let host = resolver
@@ -222,6 +297,9 @@ async fn query_doh(
                 SocketAddr::V6(_) => TcpSocket::new_v6(),
             }
             .map_err(ClientError::unavailable)?;
+            if let Some(protector) = protector {
+                protector.prepare(tcp_socket_descriptor(&socket))?;
+            }
             match socket.connect(addr).await {
                 Ok(stream) => {
                     let _ = stream.set_nodelay(true);
@@ -571,6 +649,50 @@ fn validate_pointer_chain(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn default_doh_queries_uncensored_global_ip_before_domestic_fallback() {
+        assert_eq!(DEFAULT_DOH_URLS[0], "https://1.1.1.1/dns-query");
+        assert_eq!(DEFAULT_DOH_URLS[1], "https://1.0.0.1/dns-query");
+        assert!(DEFAULT_DOH_URLS.contains(&"https://223.5.5.5/dns-query"));
+        assert!(DEFAULT_DOH_URLS.contains(&"https://1.12.12.12/dns-query"));
+    }
+
+    #[test]
+    fn filters_dns_sinkhole_and_bogon_ips_for_internet_hosts() {
+        assert!(!is_usable_resolved_ip(
+            "0.0.0.0".parse().unwrap(),
+            "hk1.vpn.example.com"
+        ));
+        assert!(!is_usable_resolved_ip(
+            "127.0.0.1".parse().unwrap(),
+            "hk1.vpn.example.com"
+        ));
+        assert!(!is_usable_resolved_ip(
+            "::".parse().unwrap(),
+            "hk1.vpn.example.com"
+        ));
+        assert!(!is_usable_resolved_ip(
+            "::1".parse().unwrap(),
+            "hk1.vpn.example.com"
+        ));
+        assert!(!is_usable_resolved_ip(
+            "::ffff:127.0.0.1".parse().unwrap(),
+            "hk1.vpn.example.com"
+        ));
+        assert!(!is_usable_resolved_ip(
+            "169.254.1.1".parse().unwrap(),
+            "hk1.vpn.example.com"
+        ));
+        assert!(is_usable_resolved_ip(
+            "127.0.0.1".parse().unwrap(),
+            "localhost"
+        ));
+        assert!(is_usable_resolved_ip(
+            "198.51.100.42".parse().unwrap(),
+            "hk1.vpn.example.com"
+        ));
+    }
 
     #[test]
     fn parses_auto_and_custom_doh_urls() {

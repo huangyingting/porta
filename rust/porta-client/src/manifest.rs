@@ -39,6 +39,7 @@ use url::Url;
 
 use crate::doh;
 use crate::fingerprint::Browser;
+use crate::tunnel::{tcp_socket_descriptor, SocketProtector};
 
 const NONCE_LEN: usize = 12;
 const FETCH_TIMEOUT: Duration = Duration::from_secs(8);
@@ -295,6 +296,32 @@ pub async fn resolve_manifest(
     browser: Browser,
     cancellation: &CancellationToken,
 ) -> Result<Manifest, ManifestClientError> {
+    resolve_manifest_with_protector(
+        sources,
+        trusted_public_key_b64,
+        secret,
+        cache,
+        doh_urls,
+        tls,
+        browser,
+        None,
+        cancellation,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn resolve_manifest_with_protector(
+    sources: &[String],
+    trusted_public_key_b64: &str,
+    secret: Option<&[u8]>,
+    cache: Option<&ManifestCache>,
+    doh_urls: &[Url],
+    tls: &Arc<rustls::ClientConfig>,
+    browser: Browser,
+    protector: Option<&Arc<dyn SocketProtector>>,
+    cancellation: &CancellationToken,
+) -> Result<Manifest, ManifestClientError> {
     let _ = porta_wire::manifest::parse_verifying_key(trusted_public_key_b64)?;
     let now_unix = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -309,9 +336,25 @@ pub async fn resolve_manifest(
             return Err(ManifestClientError::Fetch("cancelled".to_owned()));
         }
         let fetched = if let Some(domain) = source.trim().strip_prefix("dns:") {
-            fetch_dns_manifest(domain.trim(), doh_urls, tls, browser, cancellation).await
+            fetch_dns_manifest(
+                domain.trim(),
+                doh_urls,
+                tls,
+                browser,
+                protector,
+                cancellation,
+            )
+            .await
         } else {
-            fetch_https_manifest(source.trim(), doh_urls, tls, browser, cancellation).await
+            fetch_https_manifest(
+                source.trim(),
+                doh_urls,
+                tls,
+                browser,
+                protector,
+                cancellation,
+            )
+            .await
         };
         match fetched {
             Ok(raw) => {
@@ -361,6 +404,7 @@ async fn fetch_dns_manifest(
     doh_urls: &[Url],
     tls: &Arc<rustls::ClientConfig>,
     browser: Browser,
+    protector: Option<&Arc<dyn SocketProtector>>,
     cancellation: &CancellationToken,
 ) -> Result<String, ManifestClientError> {
     let effective_doh = if doh_urls.is_empty() {
@@ -368,9 +412,16 @@ async fn fetch_dns_manifest(
     } else {
         doh_urls.to_vec()
     };
-    let records = doh::resolve_txt(&effective_doh, domain, tls, browser, cancellation)
-        .await
-        .map_err(|err| ManifestClientError::Fetch(err.to_string()))?;
+    let records = doh::resolve_txt_with_protector(
+        &effective_doh,
+        domain,
+        tls,
+        browser,
+        protector,
+        cancellation,
+    )
+    .await
+    .map_err(|err| ManifestClientError::Fetch(err.to_string()))?;
     for record in records {
         let trimmed = record.trim();
         let encoded = trimmed
@@ -397,6 +448,7 @@ async fn fetch_https_manifest(
     doh_urls: &[Url],
     tls: &Arc<rustls::ClientConfig>,
     browser: Browser,
+    protector: Option<&Arc<dyn SocketProtector>>,
     cancellation: &CancellationToken,
 ) -> Result<String, ManifestClientError> {
     let url = Url::parse(source_url)
@@ -421,8 +473,16 @@ async fn fetch_https_manifest(
             addresses.push(std::net::SocketAddr::new(ip, port));
         } else {
             if !doh_urls.is_empty() {
-                if let Ok(doh_addrs) =
-                    doh::resolve_ips(doh_urls, &host, port, tls, browser, cancellation).await
+                if let Ok(doh_addrs) = doh::resolve_ips_with_protector(
+                    doh_urls,
+                    &host,
+                    port,
+                    tls,
+                    browser,
+                    protector,
+                    cancellation,
+                )
+                .await
                 {
                     addresses.extend(doh_addrs);
                 }
@@ -446,6 +506,11 @@ async fn fetch_https_manifest(
                 std::net::SocketAddr::V6(_) => TcpSocket::new_v6(),
             }
             .map_err(|err| ManifestClientError::Fetch(err.to_string()))?;
+            if let Some(protector) = protector {
+                protector
+                    .prepare(tcp_socket_descriptor(&socket))
+                    .map_err(|err| ManifestClientError::Fetch(err.to_string()))?;
+            }
             match socket.connect(addr).await {
                 Ok(tcp) => {
                     let _ = tcp.set_nodelay(true);

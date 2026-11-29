@@ -13,6 +13,7 @@ internal class ProfileQr private constructor(
     val name: String,
     val backupServers: List<String> = emptyList(),
     val relay: String = "",
+    val relays: List<String> = emptyList(),
     val manifestUrls: List<String> = emptyList(),
     val manifestKey: String? = null,
     val manifestSecret: String? = null,
@@ -28,15 +29,20 @@ internal class ProfileQr private constructor(
         backupServers = backupServers,
         relay = relay,
         transport = transport,
+        relays = relays,
+        manifestUrls = manifestUrls,
+        manifestKey = manifestKey.orEmpty(),
+        manifestSecret = manifestSecret.orEmpty(),
+        dohUrls = dohUrls,
     )
 
     companion object {
         const val MAX_RAW_LENGTH = 4096
 
         private val SINGLE_KEYS = setOf(
-            "v", "server", "token", "name", "relay", "manifest_key", "manifest_secret", "transport",
+            "v", "server", "token", "name", "manifest_key", "manifest_secret", "transport",
         )
-        private val REPEATABLE_KEYS = setOf("backup", "manifest", "doh")
+        private val REPEATABLE_KEYS = setOf("backup", "manifest", "doh", "relay")
 
         fun parse(payload: String?): ProfileQr? {
             if (payload == null || payload.length !in 1..MAX_RAW_LENGTH || payload.any { it.code > 127 }) return null
@@ -53,6 +59,7 @@ internal class ProfileQr private constructor(
             val backups = mutableListOf<String>()
             val manifests = mutableListOf<String>()
             val dohs = mutableListOf<String>()
+            val rawRelays = mutableListOf<String>()
             for (part in query.split('&')) {
                 val separator = part.indexOf('=')
                 if (separator <= 0) return null
@@ -66,23 +73,13 @@ internal class ProfileQr private constructor(
                     "backup" -> backups += value
                     "manifest" -> manifests += value
                     "doh" -> dohs += value
+                    "relay" -> rawRelays += value
                     else -> return null
                 }
             }
             if (parameters["v"] != "1") return null
-            val server = parameters["server"] ?: return null
             val token = parameters["token"] ?: return null
             val name = parameters["name"].orEmpty()
-            if (server.toByteArray(Charsets.UTF_8).size > 512 || !isHttpsOrigin(server)) return null
-            if (backups.size > 7 || backups.any { it.toByteArray(Charsets.UTF_8).size > 512 || !isHttpsOrigin(it) }) {
-                return null
-            }
-            val relay = parameters["relay"]?.let { value ->
-                if (value.isEmpty() || value != value.trim() || !isRelayAddress(value) || backups.isNotEmpty()) {
-                    return null
-                }
-                value
-            }.orEmpty()
             val manifestKey = parameters["manifest_key"]
             val manifestSecret = parameters["manifest_secret"]
             if (manifests.isNotEmpty()) {
@@ -100,6 +97,43 @@ internal class ProfileQr private constructor(
             } else if (manifestKey != null || manifestSecret != null) {
                 return null
             }
+            val server = if ("server" in parameters) {
+                val explicitServer = parameters.getValue("server")
+                if (explicitServer.toByteArray(Charsets.UTF_8).size > 512 || !isHttpsOrigin(explicitServer)) {
+                    return null
+                }
+                explicitServer
+            } else if (manifests.isNotEmpty()) {
+                ""
+            } else {
+                return null
+            }
+            if (backups.size > 7 || backups.any { it.toByteArray(Charsets.UTF_8).size > 512 || !isHttpsOrigin(it) }) {
+                return null
+            }
+            if (backups.isNotEmpty() && server.isEmpty() && manifests.isEmpty()) {
+                return null
+            }
+            var singleRelay = ""
+            val originRelays = mutableListOf<String>()
+            if (rawRelays.size == 1 && !rawRelays[0].contains('=')) {
+                val value = rawRelays[0]
+                if (value.isEmpty() || value != value.trim() || !isRelayAddress(value) ||
+                    backups.isNotEmpty() || server.isEmpty()
+                ) {
+                    return null
+                }
+                singleRelay = value
+            } else if (rawRelays.isNotEmpty()) {
+                if (rawRelays.size > 16 || rawRelays.any {
+                        it.isEmpty() || it != it.trim() ||
+                            it.toByteArray(Charsets.UTF_8).size > 512 || !isOriginRelayMapping(it)
+                    }
+                ) {
+                    return null
+                }
+                originRelays += rawRelays.distinct()
+            }
             if (dohs.any { it != "auto" && (it.toByteArray(Charsets.UTF_8).size > 512 || !it.startsWith("https://")) }) {
                 return null
             }
@@ -113,12 +147,16 @@ internal class ProfileQr private constructor(
             if (name.toByteArray(Charsets.UTF_8).size > 80 || name != name.trim() ||
                 name.any { Character.isISOControl(it) }
             ) return null
+            val resolvedName = name.ifEmpty {
+                if (server.isNotEmpty()) profileName(server) else manifestDefaultName(manifests.first())
+            }
             return ProfileQr(
                 server = server,
                 token = token,
-                name = name.ifEmpty { profileName(server) },
+                name = resolvedName,
                 backupServers = backups,
-                relay = relay,
+                relay = singleRelay,
+                relays = originRelays,
                 manifestUrls = manifests,
                 manifestKey = manifestKey,
                 manifestSecret = manifestSecret,
@@ -126,6 +164,13 @@ internal class ProfileQr private constructor(
                 transport = transport,
             )
         }
+
+        private fun manifestDefaultName(source: String): String =
+            if (source.startsWith("dns:")) {
+                source.removePrefix("dns:").removePrefix("_porta.").ifBlank { "VPN server" }
+            } else {
+                profileName(source)
+            }
 
         private fun decodeForm(value: String): String? {
             val bytes = ByteArray(value.length)

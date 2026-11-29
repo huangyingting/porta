@@ -17,6 +17,11 @@ final class ProfileTests: XCTestCase {
         XCTAssertEqual(enriched.manifestSecret, "s3cr3t")
         XCTAssertEqual(enriched.dohUrls, ["auto"])
         XCTAssertEqual(enriched.transport, "prefer-h2")
+
+        let manifestOnly = try Profile(setupLink: "porta://profile?v=1&manifest=dns%3A_porta.china.example.com&manifest_key=\(key)&relay=https%3A%2F%2Fhk.example.com%3D203.0.113.7%3A443&relay=https%3A%2F%2Fjp.example.com%3D198.51.100.8%3A443&doh=auto&transport=ws&token=t0ken")
+        XCTAssertEqual(manifestOnly.server, "")
+        XCTAssertEqual(manifestOnly.relays, ["https://hk.example.com=203.0.113.7:443", "https://jp.example.com=198.51.100.8:443"])
+        XCTAssertEqual(manifestOnly.transport, "ws")
     }
 
     func testRejectsMalformedSetupLinks() {

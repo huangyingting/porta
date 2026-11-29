@@ -112,6 +112,11 @@ impl PublicHttpHandler {
 
         if request.uri().path() == porta_wire::ws::WS_TUNNEL_PATH
             && is_websocket_upgrade_request(&request)
+            && (!self.landing.enabled
+                || request.headers().contains_key(http::header::AUTHORIZATION)
+                || request
+                    .headers()
+                    .contains_key(porta_wire::frame::HEADER_VERSION))
         {
             request
                 .extensions_mut()
@@ -306,6 +311,13 @@ fn client_address(peer: IpAddr, headers: &http::HeaderMap, trust_proxy_headers: 
     let peer = normalize_address(peer);
     if !trust_proxy_headers || !peer.is_loopback() {
         return peer;
+    }
+    if let Some(cf_ip) = headers
+        .get("cf-connecting-ip")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.trim().parse::<IpAddr>().ok())
+    {
+        return normalize_address(cf_ip);
     }
     if let Some(forwarded) = headers
         .get("x-forwarded-for")

@@ -57,6 +57,7 @@ struct DesktopProfile {
     name: String,
     server_url: String,
     backup_servers: Vec<String>,
+    manifest_sources: Vec<String>,
     transport: String,
     allow_lan: bool,
     connect_at_login: bool,
@@ -301,7 +302,7 @@ impl Controller {
             state.selected_id = id.to_owned();
             if !state.running && !state.restoring {
                 state.status = "Ready".to_owned();
-                state.detail = format!("{} - {}", profile.name, profile.server_url);
+                state.detail = format!("{} - {}", profile.name, profile.display_endpoint());
                 state.tone = "offline".to_owned();
             }
         }
@@ -322,31 +323,98 @@ impl Controller {
             }
         }
         let name = input.name.trim();
-        let server_url = input.server_url.trim();
-        parse_origin(server_url)?;
-        let backup_servers = input
-            .backup_servers
-            .iter()
-            .map(|server| server.trim())
-            .filter(|server| !server.is_empty())
-            .map(|server| parse_origin(server).map(|_| server.to_owned()))
-            .collect::<Result<Vec<_>, _>>()?;
-        let transport = parse_transport(input.transport.trim())?;
-        let mut profile = if input.id.trim().is_empty() {
-            let mut profile = Profile::new(name, server_url, transport);
-            profile.backup_servers.clone_from(&backup_servers);
+        let raw_server_url = input.server_url.trim();
+        let existing = if input.id.trim().is_empty() {
+            None
+        } else {
+            Some(self.profile(input.id.trim())?)
+        };
+        let mut effective_token = input.token.trim().to_owned();
+
+        let mut profile = if raw_server_url.starts_with("porta://") {
+            let parsed = porta_wire::profile::ProfileUri::parse(raw_server_url)
+                .map_err(|error| error.to_string())?;
+            let mut single_relay = String::new();
+            let mut mapped_relays = Vec::new();
+            for item in parsed.relays {
+                if item.contains('=') {
+                    mapped_relays.push(item);
+                } else if single_relay.is_empty() {
+                    single_relay = item;
+                }
+            }
+            let transport = if matches!(input.transport.trim(), "" | "auto")
+                && parsed.transport != porta_wire::manifest::ManifestTransport::Auto
+            {
+                parsed.transport.into()
+            } else if input.transport.trim().is_empty() {
+                Transport::Auto
+            } else {
+                parse_transport(input.transport.trim())?
+            };
+            if effective_token.is_empty() {
+                effective_token = parsed.token;
+            }
+            let mut profile = match existing {
+                Some(mut existing) => {
+                    existing.name = name.to_owned();
+                    existing.server_url = parsed.server;
+                    existing.transport = transport;
+                    existing
+                }
+                None => Profile::new(name, parsed.server, transport),
+            };
+            profile.backup_servers = parsed.backup_servers;
+            profile.relay = if input.relay.trim().is_empty() {
+                single_relay
+            } else {
+                input.relay.trim().to_owned()
+            };
+            profile.relays = mapped_relays;
+            profile.doh_urls = parsed.doh_urls;
+            profile.manifest_sources = parsed.manifest_urls;
+            profile.manifest_key = parsed.manifest_key;
+            profile.manifest_secret = parsed.manifest_secret;
             profile
         } else {
-            let mut profile = self.profile(input.id.trim())?;
-            profile.name = name.to_owned();
-            profile.server_url = server_url.to_owned();
-            profile.backup_servers.clone_from(&backup_servers);
-            profile.transport = transport;
+            let has_saved_manifest = existing
+                .as_ref()
+                .is_some_and(|p| !p.manifest_sources.is_empty() && !p.manifest_key.is_empty());
+            if !raw_server_url.is_empty() || !has_saved_manifest {
+                parse_origin(raw_server_url)?;
+            }
+            let backup_servers = input
+                .backup_servers
+                .iter()
+                .map(|server| server.trim())
+                .filter(|server| !server.is_empty())
+                .map(|server| parse_origin(server).map(|_| server.to_owned()))
+                .collect::<Result<Vec<_>, _>>()?;
+            let transport = parse_transport(if input.transport.trim().is_empty() {
+                "auto"
+            } else {
+                input.transport.trim()
+            })?;
+            let mut profile = match existing {
+                Some(mut profile) => {
+                    profile.name = name.to_owned();
+                    profile.server_url = raw_server_url.to_owned();
+                    profile.backup_servers.clone_from(&backup_servers);
+                    profile.transport = transport;
+                    profile
+                }
+                None => {
+                    let mut profile = Profile::new(name, raw_server_url, transport);
+                    profile.backup_servers.clone_from(&backup_servers);
+                    profile
+                }
+            };
+            profile.relay = input.relay.trim().to_owned();
             profile
         };
+
         profile.allow_lan = input.allow_lan;
         profile.connect_at_login = input.connect_at_login;
-        profile.relay = input.relay.trim().to_owned();
         // An app that does not know the setting keeps the saved one.
         match input.browser.as_deref().map(str::trim) {
             None => {}
@@ -361,13 +429,16 @@ impl Controller {
         }
         let gateways = std::iter::once(&profile.server_url)
             .chain(&profile.backup_servers)
+            .filter(|server| !server.trim().is_empty())
             .map(|server| parse_origin(server))
             .collect::<Result<Vec<_>, _>>()?;
-        porta_client::failover::relay_candidate(&gateways, Some(&profile.relay))?;
+        if !gateways.is_empty() || !profile.relay.is_empty() {
+            porta_client::failover::relay_candidate(&gateways, Some(&profile.relay))?;
+        }
         profile.id = input.id.trim().to_owned();
         let saved = self
             .store
-            .save(profile, input.token.trim())
+            .save(profile, &effective_token)
             .map_err(|error| error.to_string())?;
         if saved.connect_at_login {
             for mut other in self.store.list().map_err(|error| error.to_string())? {
@@ -385,7 +456,7 @@ impl Controller {
             let mut state = self.lock_state()?;
             state.selected_id = saved.id.clone();
             state.status = "Ready".to_owned();
-            state.detail = format!("{} - {}", saved.name, saved.server_url);
+            state.detail = format!("{} - {}", saved.name, saved.display_endpoint());
             state.tone = "offline".to_owned();
             line = add_activity(&mut state, &format!("Saved profile {}", saved.name));
         }
@@ -414,7 +485,7 @@ impl Controller {
                 .map_or(String::new(), |profile| profile.id.clone());
             if let Some(first) = profiles.first() {
                 state.status = "Ready".to_owned();
-                state.detail = format!("{} - {}", first.name, first.server_url);
+                state.detail = format!("{} - {}", first.name, first.display_endpoint());
             } else {
                 state.status = "Disconnected".to_owned();
                 state.detail = "Add a profile to connect securely.".to_owned();
@@ -511,7 +582,11 @@ impl Controller {
             reset_connection(&mut state);
             line = add_activity(
                 &mut state,
-                &format!("Connecting {} to {}", profile.name, profile.server_url),
+                &format!(
+                    "Connecting {} to {}",
+                    profile.name,
+                    profile.display_endpoint()
+                ),
             );
         }
         self.write_activity(line);
@@ -581,13 +656,14 @@ impl Controller {
         let result = async {
             let servers = std::iter::once(&profile.server_url)
                 .chain(&profile.backup_servers)
+                .filter(|server| !server.trim().is_empty())
                 .map(|server| parse_origin(server))
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(|error| (error, None))?;
-            let ca_path = (!profile.ca_path.is_empty()).then(|| Path::new(&profile.ca_path));
+            let ca_path = (!profile.ca_path.is_empty()).then(|| PathBuf::from(&profile.ca_path));
             let thumbprint =
                 (!profile.thumbprint.is_empty()).then_some(profile.thumbprint.as_str());
-            let tls = tls::config(ca_path, thumbprint, false)
+            let tls = tls::config(ca_path.as_deref(), thumbprint, false)
                 .map_err(|error| (error.to_string(), None))?;
             let observer_controller = Arc::clone(&self);
             let observer_app = app.clone();
@@ -607,6 +683,17 @@ impl Controller {
                     reconnect_max_delay: profile.reconnect_max_delay,
                     allow_lan: profile.allow_lan,
                     relay: (!profile.relay.is_empty()).then(|| profile.relay.clone()),
+                    ca_path,
+                    insecure: false,
+                    relays: profile.relays.clone(),
+                    doh_urls: profile.doh_urls.clone(),
+                    manifest_sources: profile.manifest_sources.clone(),
+                    manifest_key: (!profile.manifest_key.is_empty())
+                        .then(|| profile.manifest_key.clone()),
+                    manifest_secret: (!profile.manifest_secret.is_empty())
+                        .then(|| profile.manifest_secret.clone()),
+                    gateway_weights: Vec::new(),
+                    gateway_transports: Vec::new(),
                 },
                 cancellation,
                 Arc::new(move |event| {
@@ -1505,6 +1592,7 @@ fn snapshot_from(state: &DesktopState, profiles: Vec<Profile>) -> DesktopSnapsho
                 name: profile.name,
                 server_url: profile.server_url,
                 backup_servers: profile.backup_servers,
+                manifest_sources: profile.manifest_sources,
                 transport: transport_name(profile.transport).to_owned(),
                 allow_lan: profile.allow_lan,
                 connect_at_login: profile.connect_at_login,

@@ -29,8 +29,36 @@ internal fun nativeFailureKind(message: String): NativeFailureKind {
     }
 }
 
+data class ResolvedEndpoint(
+    val server: String,
+    val remoteAddress: String,
+    val transport: String = "",
+    val thumbprint: String = "",
+)
+
 class Dialer internal constructor(handle: Long) : AutoCloseable {
     private val handle = AtomicLong(handle)
+
+    fun resolveCandidates(
+        configJson: String,
+        protector: Protector,
+    ): List<ResolvedEndpoint> {
+        val activeHandle = handle.get()
+        if (activeHandle == 0L) throw IOException("tunnel dialer is closed")
+        val raw = Portamobile.callNative {
+            Portamobile.resolveCandidates(activeHandle, configJson, protector)
+        }
+        val array = org.json.JSONArray(raw)
+        return (0 until array.length()).map { index ->
+            val obj = array.getJSONObject(index)
+            ResolvedEndpoint(
+                server = obj.getString("server"),
+                remoteAddress = obj.getString("remoteAddress"),
+                transport = obj.optString("transport"),
+                thumbprint = obj.optString("thumbprint"),
+            )
+        }
+    }
 
     fun dial(
         server: String,
@@ -39,6 +67,7 @@ class Dialer internal constructor(handle: Long) : AutoCloseable {
         proofProvider: ProofProvider,
         protector: Protector,
         transport: String = "auto",
+        thumbprint: String = "",
     ): Session {
         val activeHandle = handle.get()
         if (activeHandle == 0L) throw IOException("tunnel dialer is closed")
@@ -50,6 +79,7 @@ class Dialer internal constructor(handle: Long) : AutoCloseable {
                     token,
                     remoteIP,
                     transport,
+                    thumbprint,
                     proofProvider,
                     protector,
                 )
@@ -200,16 +230,33 @@ object Portamobile {
             throw IOException(normalizeMessage(error), error)
         }
 
+    internal fun resolveCandidates(
+        dialer: Long,
+        configJson: String,
+        protector: Protector,
+    ): String = nativeResolveCandidates(dialer, configJson, protector)
+
     internal fun dial(
         dialer: Long,
         server: String,
         token: String,
         remoteIP: String,
         transport: String,
+        thumbprint: String,
         proofProvider: ProofProvider,
         protector: Protector,
-    ): Long = if (transport.isEmpty() || transport == "auto") {
-        nativeDial(
+    ): Long = when {
+        thumbprint.isNotEmpty() -> nativeDialWithOptions(
+            dialer,
+            server,
+            token,
+            remoteIP,
+            transport.ifEmpty { "auto" },
+            thumbprint,
+            proofProvider,
+            protector,
+        )
+        transport.isEmpty() || transport == "auto" -> nativeDial(
             dialer,
             server,
             token,
@@ -217,8 +264,7 @@ object Portamobile {
             proofProvider,
             protector,
         )
-    } else {
-        nativeDialWithTransport(
+        else -> nativeDialWithTransport(
             dialer,
             server,
             token,
@@ -293,6 +339,11 @@ object Portamobile {
         timeoutMillis: Int,
         protector: Protector,
     ): Long
+    @JvmStatic private external fun nativeResolveCandidates(
+        dialer: Long,
+        configJson: String,
+        protector: Protector,
+    ): String
     @JvmStatic private external fun nativeDial(
         dialer: Long,
         server: String,
@@ -307,6 +358,16 @@ object Portamobile {
         token: String,
         remoteIP: String,
         transport: String,
+        proofProvider: ProofProvider,
+        protector: Protector,
+    ): Long
+    @JvmStatic private external fun nativeDialWithOptions(
+        dialer: Long,
+        server: String,
+        token: String,
+        remoteIP: String,
+        transport: String,
+        thumbprint: String,
         proofProvider: ProofProvider,
         protector: Protector,
     ): Long

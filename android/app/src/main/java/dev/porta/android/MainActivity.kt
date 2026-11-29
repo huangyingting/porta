@@ -572,7 +572,7 @@ class MainActivity : Activity() {
                 orientation = LinearLayout.VERTICAL
                 addView(nameLabel)
                 addView(TextView(this@MainActivity).apply {
-                    text = profile.server.removePrefix("https://")
+                    text = profile.displayServerLabel()
                     textSize = 12f
                     setTextColor(COLOR_MUTED)
                     maxLines = 1
@@ -813,6 +813,11 @@ class MainActivity : Activity() {
                     apps = if (appMode == AppMode.ALL) emptyList() else apps,
                     relay = relay.text.toString().trim(),
                     transport = normalizeProfileTransport(initial?.transport),
+                    relays = initial?.relays.orEmpty(),
+                    manifestUrls = initial?.manifestUrls.orEmpty(),
+                    manifestKey = initial?.manifestKey.orEmpty(),
+                    manifestSecret = initial?.manifestSecret.orEmpty(),
+                    dohUrls = initial?.dohUrls.orEmpty(),
                     backupServers = parseBackupServers(backups.text.toString()) ?: run {
                         backups.error = getString(R.string.https_required)
                         return@setOnClickListener
@@ -1054,13 +1059,18 @@ class MainActivity : Activity() {
 
     private fun profileValidationError(profile: VpnProfile): Int? {
         if (profile.name.isBlank()) return R.string.profile_name_required
-        if (!isHttpsOrigin(profile.server)) return R.string.https_required
+        val hasManifest = profile.manifestUrls.isNotEmpty() && profile.manifestKey.isNotBlank()
+        if (profile.server.isEmpty()) {
+            if (!hasManifest) return R.string.https_required
+        } else if (!isHttpsOrigin(profile.server)) {
+            return R.string.https_required
+        }
         if (!isValidToken(profile.token)) {
             return R.string.credentials_required
         }
         if (profile.relay.isNotEmpty()) {
             if (!isRelayAddress(profile.relay)) return R.string.relay_invalid
-            if (profile.backupServers.isNotEmpty()) return R.string.relay_one_gateway
+            if (profile.backupServers.isNotEmpty() || profile.server.isEmpty()) return R.string.relay_one_gateway
         }
         return null
     }

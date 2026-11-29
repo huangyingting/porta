@@ -13,7 +13,11 @@ struct ProfileEditor: View {
             Form {
                 Section {
                     TextField("Profile name", text: $draft.name, prompt: Text("Home, Work, Lab…"))
-                    TextField("Gateway", text: $draft.server, prompt: Text("https://vpn.example.com"))
+                    TextField(
+                        "Gateway",
+                        text: $draft.server,
+                        prompt: Text(draft.hasManifest ? LocalizedStringKey("Managed by manifest (optional)") : "https://vpn.example.com")
+                    )
                         .addressEntry()
                     SecureField(
                         "Access token",

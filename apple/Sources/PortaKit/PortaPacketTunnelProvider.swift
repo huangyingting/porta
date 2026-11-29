@@ -115,42 +115,106 @@ open class PortaPacketTunnelProvider: NEPacketTunnelProvider {
     /// Connects to the first gateway that accepts the device, trying the
     /// backups in order on failures that another gateway may not have.
     private func connect() throws -> Connected {
-        guard let configuration = protocolConfiguration as? NETunnelProviderProtocol,
-              let server = configuration.serverAddress
-        else {
+        guard let configuration = protocolConfiguration as? NETunnelProviderProtocol else {
             throw PortaError.permanent("the VPN configuration has no gateway")
         }
         let options = configuration.providerConfiguration ?? [:]
+        let configuredOrigin = (options["serverOrigin"] as? String) ?? configuration.serverAddress ?? ""
+        let server = Profile.isHTTPSOrigin(configuredOrigin) ? configuredOrigin : ""
+        let backups = (options["backupServers"] as? [String] ?? []).filter(Profile.isHTTPSOrigin)
+        let manifestUrls = options["manifestUrls"] as? [String] ?? []
+        let manifestPublicKey = options["manifestPublicKey"] as? String
+        let manifestSecret: String?
+        if let secretRef = options["manifestSecretReference"] as? Data {
+            manifestSecret = try? Self.token(reference: secretRef)
+        } else {
+            manifestSecret = options["manifestSecret"] as? String
+        }
+        let dohUrls = options["dohUrls"] as? [String] ?? []
+        let originRelays = options["relays"] as? [String] ?? []
+        if server.isEmpty && manifestUrls.isEmpty {
+            throw PortaError.permanent("the VPN configuration has no gateway")
+        }
         let token = try Self.token(reference: configuration.passwordReference)
         let identity = try DeviceIdentity.loadOrCreate(
             tag: options["identityTag"] as? String ?? "dev.porta.device-key",
             accessGroup: options["accessGroup"] as? String,
             deviceName: Self.deviceName()
         )
-        let transport: TunnelTransport
-        switch options["transport"] as? String {
-        case "h3": transport = .http3
-        case "h2": transport = .http2
-        case "prefer-h2", "prefer_h2": transport = .preferHttp2
-        case "ws": transport = .webSocket
-        default: transport = .automatic
+        let rawTransport = (options["transport"] as? String) ?? "auto"
+        let transport = TunnelTransport.from(code: rawTransport)
+        let singleRelay = (options["relayAddress"] as? String) ?? ""
+
+        if !manifestUrls.isEmpty || !dohUrls.isEmpty || !originRelays.isEmpty {
+            let initialServers: [String] = (server.isEmpty ? [] : [server]) + backups
+            var combinedRelays = originRelays
+            if !singleRelay.isEmpty, initialServers.count == 1 {
+                combinedRelays.insert("\(initialServers[0])=\(singleRelay)", at: 0)
+            }
+            let cacheDir = FileManager.default
+                .urls(for: .cachesDirectory, in: .userDomainMask)
+                .first?
+                .appendingPathComponent("porta-manifests", isDirectory: true)
+            if let cacheDir {
+                try? FileManager.default.createDirectory(at: cacheDir, withIntermediateDirectories: true)
+            }
+            let candidates = try TunnelSession.resolveCandidates(
+                serverUrls: initialServers,
+                relays: combinedRelays,
+                manifestSources: manifestUrls,
+                manifestKey: manifestPublicKey,
+                manifestSecret: manifestSecret,
+                dohUrls: dohUrls,
+                transport: rawTransport,
+                cacheDir: cacheDir?.path
+            )
+            var lastError: Error = PortaError.retryable("no gateway answered")
+            for candidate in candidates {
+                let candidateTransport = candidate.transport.isEmpty
+                    ? transport
+                    : TunnelTransport.from(code: candidate.transport)
+                let candidateThumbprint = candidate.thumbprint.isEmpty ? nil : candidate.thumbprint
+                record("Connecting to \(candidate.server) (\(candidate.remoteAddress))")
+                do {
+                    let session = try TunnelSession.connect(
+                        server: candidate.server,
+                        token: token,
+                        identity: identity,
+                        remoteAddress: candidate.remoteAddress,
+                        thumbprint: candidateThumbprint,
+                        transport: candidateTransport
+                    )
+                    recordConnected(session)
+                    return Connected(
+                        session: session,
+                        remoteAddress: Self.relayHost(candidate.remoteAddress)
+                    )
+                } catch let error as PortaError {
+                    record("\(candidate.server): \(error)")
+                    lastError = error
+                    if case .retryable = error { continue }
+                    throw error
+                }
+            }
+            throw lastError
         }
+
         // A relay forwards TCP and UDP to the only gateway; every attempt
         // dials it, and the gateway's name and certificate are still checked.
-        if let relay = options["relayAddress"] as? String, !relay.isEmpty {
-            record("Connecting to \(server) through the relay \(relay)")
+        if !singleRelay.isEmpty {
+            record("Connecting to \(server) through the relay \(singleRelay)")
             let session = try TunnelSession.connect(
                 server: server,
                 token: token,
                 identity: identity,
-                remoteAddress: relay,
+                remoteAddress: singleRelay,
                 transport: transport
             )
             recordConnected(session)
-            return Connected(session: session, remoteAddress: Self.relayHost(relay))
+            return Connected(session: session, remoteAddress: Self.relayHost(singleRelay))
         }
         var lastError: Error = PortaError.retryable("no gateway answered")
-        for gateway in [server] + (options["backupServers"] as? [String] ?? []) {
+        for gateway in [server] + backups {
             guard let host = URLComponents(string: gateway)?.host,
                   let address = Self.resolve(host: host)
             else {

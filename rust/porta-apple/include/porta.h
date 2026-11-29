@@ -121,6 +121,33 @@ void porta_cancel(const PortaSession *session);
 /* Closes and frees a session; no other call on it may run concurrently. */
 void porta_close(PortaSession *session);
 
+/*
+ * Resolves signed/encrypted gateway manifests, encrypted DoH (A/AAAA/TXT),
+ * browser-impersonated latency probing, and weighted gateway failover from a
+ * JSON configuration object:
+ *   {
+ *     "serverUrls": ["https://..."],
+ *     "relays": ["https://...=203.0.113.7:443"],
+ *     "manifestSources": ["https://...", "dns:_porta.example.com"],
+ *     "manifestKey": "...",
+ *     "manifestSecret": "...",
+ *     "dohUrls": ["auto"],
+ *     "caPath": "/optional/ca.pem",
+ *     "thumbprint": "",
+ *     "transport": "auto",
+ *     "cacheDir": "/optional/cache/dir"
+ *   }
+ * Returns a heap-allocated NUL-terminated JSON array of ordered endpoints
+ * (`[{"server","remoteAddress","transport","thumbprint"}]`) that the caller
+ * frees with porta_string_free(). Returns NULL and writes error on failure;
+ * status, if not NULL, receives PORTA_OK or the failure class.
+ */
+char *porta_resolve_candidates(const char *config_json, int32_t *status,
+                               char *error, size_t error_capacity);
+
+/* Frees a string returned by porta_resolve_candidates(); safe on NULL. */
+void porta_string_free(char *value);
+
 #ifdef __cplusplus
 }
 #endif

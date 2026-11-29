@@ -34,6 +34,37 @@ public enum TunnelTransport: UInt32 {
     case http3 = 3
     case preferHttp2 = 4
     case webSocket = 5
+
+    public static func from(code: String?) -> TunnelTransport {
+        switch code {
+        case "h3": return .http3
+        case "h2": return .http2
+        case "prefer-h2", "prefer_h2": return .preferHttp2
+        case "ws": return .webSocket
+        default: return .automatic
+        }
+    }
+}
+
+/// An ordered gateway endpoint resolved from manifests, DoH, latency probes, and weights.
+public struct ResolvedCandidate: Codable, Equatable {
+    public var server: String
+    public var remoteAddress: String
+    public var transport: String
+    public var thumbprint: String
+}
+
+private struct ResolveCandidatesRequest: Encodable {
+    var serverUrls: [String]
+    var relays: [String]
+    var manifestSources: [String]
+    var manifestKey: String
+    var manifestSecret: String
+    var dohUrls: [String]
+    var caPath: String
+    var thumbprint: String
+    var transport: String
+    var cacheDir: String
 }
 
 /// A connected tunnel. `send` and `receive` may run on different threads;
@@ -43,6 +74,50 @@ public final class TunnelSession {
     /// Keeps the signing key alive while the tunnel re-proves the device.
     private let identity: DeviceIdentity
     public let info: SessionInfo
+
+    /// Resolves signed/encrypted manifests, encrypted DoH, browser-impersonated
+    /// latency probing, and weighted gateway ordering through the Rust core.
+    public static func resolveCandidates(
+        serverUrls: [String],
+        relays: [String] = [],
+        manifestSources: [String] = [],
+        manifestKey: String? = nil,
+        manifestSecret: String? = nil,
+        dohUrls: [String] = [],
+        caPath: String? = nil,
+        thumbprint: String? = nil,
+        transport: String = "auto",
+        cacheDir: String? = nil
+    ) throws -> [ResolvedCandidate] {
+        let payload = ResolveCandidatesRequest(
+            serverUrls: serverUrls,
+            relays: relays,
+            manifestSources: manifestSources,
+            manifestKey: manifestKey ?? "",
+            manifestSecret: manifestSecret ?? "",
+            dohUrls: dohUrls,
+            caPath: caPath ?? "",
+            thumbprint: thumbprint ?? "",
+            transport: transport,
+            cacheDir: cacheDir ?? ""
+        )
+        let encoded = try JSONEncoder().encode(payload)
+        guard let jsonString = String(data: encoded, encoding: .utf8) else {
+            throw PortaError.permanent("could not encode resolve configuration")
+        }
+        var status: Int32 = 0
+        let (rawPointer, message) = withErrorBuffer { error, capacity in
+            jsonString.withCString { cJson in
+                porta_resolve_candidates(cJson, &status, error, capacity)
+            }
+        }
+        guard let rawPointer else {
+            throw PortaError(status: status, message: message)
+        }
+        defer { porta_string_free(rawPointer) }
+        let responseJson = String(cString: rawPointer)
+        return try JSONDecoder().decode([ResolvedCandidate].self, from: Data(responseJson.utf8))
+    }
 
     /// Connects, blocking until the tunnel is up or fails.
     public static func connect(

@@ -157,6 +157,7 @@ struct SnapshotProfile {
     name: String,
     server_url: String,
     backup_servers: Vec<String>,
+    manifest_sources: Vec<String>,
     transport: String,
     allow_lan: bool,
     connect_at_login: bool,
@@ -387,6 +388,7 @@ impl Daemon {
                 name: profile.name.clone(),
                 server_url: profile.server_url.clone(),
                 backup_servers: profile.backup_servers.clone(),
+                manifest_sources: profile.manifest_sources.clone(),
                 transport: profile.transport.clone(),
                 allow_lan: profile.allow_lan,
                 connect_at_login: profile.connect_at_login,
@@ -484,6 +486,21 @@ impl Daemon {
         if name.is_empty() || name.chars().count() > 80 {
             return Err("profile name must contain 1 to 80 characters".to_owned());
         }
+        let id = input.id.trim().to_owned();
+        let existing_profile = if id.is_empty() {
+            None
+        } else {
+            let store = self.lock_store();
+            let found = store
+                .profiles
+                .iter()
+                .find(|profile| profile.id == id)
+                .cloned();
+            if found.is_none() {
+                return Err("profile not found".to_owned());
+            }
+            found
+        };
         let raw_server_url = input.server_url.trim().to_owned();
         let (
             server_url,
@@ -525,7 +542,12 @@ impl Daemon {
                 Some(parsed.token),
             )
         } else {
-            parse_origin(&raw_server_url)?;
+            let has_saved_manifest = existing_profile
+                .as_ref()
+                .is_some_and(|p| !p.manifest_sources.is_empty() && !p.manifest_key.is_empty());
+            if !raw_server_url.is_empty() || !has_saved_manifest {
+                parse_origin(&raw_server_url)?;
+            }
             let backup_servers = input
                 .backup_servers
                 .iter()
@@ -537,31 +559,38 @@ impl Daemon {
                 return Err("a profile lists at most 7 backup gateways".to_owned());
             }
             let relay = input.relay.trim().to_owned();
-            crate::failover::relay_candidate(
-                &std::iter::once(parse_origin(&raw_server_url)?)
-                    .chain(
-                        backup_servers
-                            .iter()
-                            .map(|server| parse_origin(server))
-                            .collect::<Result<Vec<_>, _>>()?,
-                    )
-                    .collect::<Vec<_>>(),
-                Some(&relay),
-            )?;
+            let gateways = std::iter::once(raw_server_url.as_str())
+                .chain(backup_servers.iter().map(String::as_str))
+                .filter(|server| !server.is_empty())
+                .map(parse_origin)
+                .collect::<Result<Vec<_>, _>>()?;
+            if !gateways.is_empty() || !relay.is_empty() {
+                crate::failover::relay_candidate(&gateways, Some(&relay))?;
+            }
             (
                 raw_server_url,
                 backup_servers,
                 relay,
-                Vec::new(),
-                Vec::new(),
-                Vec::new(),
-                String::new(),
-                String::new(),
+                existing_profile
+                    .as_ref()
+                    .map_or_else(Vec::new, |p| p.relays.clone()),
+                existing_profile
+                    .as_ref()
+                    .map_or_else(Vec::new, |p| p.doh_urls.clone()),
+                existing_profile
+                    .as_ref()
+                    .map_or_else(Vec::new, |p| p.manifest_sources.clone()),
+                existing_profile
+                    .as_ref()
+                    .map_or_else(String::new, |p| p.manifest_key.clone()),
+                existing_profile
+                    .as_ref()
+                    .map_or_else(String::new, |p| p.manifest_secret.clone()),
                 None,
                 None,
             )
         };
-        let effective_transport_str = if input.transport.trim().is_empty() {
+        let effective_transport_str = if matches!(input.transport.trim(), "" | "auto") {
             uri_transport.as_deref().unwrap_or("auto")
         } else {
             input.transport.trim()
@@ -724,9 +753,16 @@ impl Daemon {
             status.detail = "Establishing a secure tunnel...".to_owned();
             status.tone = "warning".to_owned();
             reset_connection(&mut status);
+            let target = if !profile.server_url.is_empty() {
+                profile.server_url.as_str()
+            } else if let Some(first) = profile.manifest_sources.first() {
+                first.as_str()
+            } else {
+                "manifest"
+            };
             add_activity(
                 &mut status.activity,
-                &format!("Connecting {} to {}", profile.name, profile.server_url),
+                &format!("Connecting {} to {target}", profile.name),
             );
         }
         let daemon = Arc::clone(self);
@@ -1529,6 +1565,59 @@ mod tests {
             .await
             .unwrap();
         assert!(snapshot["profiles"].as_array().unwrap().is_empty());
+
+        // Manifest-only porta://profile URI import and subsequent edit preserve manifest settings.
+        let manifest_pub = porta_wire::manifest::encode_verifying_key(
+            p256::ecdsa::SigningKey::from_bytes((&[0x42_u8; 32]).into())
+                .unwrap()
+                .verifying_key(),
+        )
+        .unwrap();
+        let manifest_uri = format!(
+            "porta://profile?token=tok-manifest-123456&manifest=https://cdn.example.com/m.json&manifest_key={manifest_pub}&doh=auto&transport=prefer-h2"
+        );
+        let snapshot = request(
+            &socket,
+            &json!({"command": "save_profile", "input": {
+                "name": "Global",
+                "serverUrl": manifest_uri,
+                "transport": "auto",
+                "token": ""
+            }}),
+        )
+        .await
+        .unwrap();
+        let m_profile = &snapshot["profiles"][0];
+        assert_eq!(m_profile["name"], "Global");
+        assert_eq!(m_profile["serverUrl"], "");
+        assert_eq!(m_profile["transport"], "prefer-h2");
+        assert_eq!(
+            m_profile["manifestSources"],
+            json!(["https://cdn.example.com/m.json"])
+        );
+        let m_id = m_profile["id"].as_str().unwrap().to_owned();
+        let edited = request(
+            &socket,
+            &json!({"command": "save_profile", "input": {
+                "id": m_id,
+                "name": "Global",
+                "serverUrl": "",
+                "transport": "prefer-h2",
+                "allowLan": true,
+                "token": ""
+            }}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(edited["profiles"][0]["allowLan"], true);
+        assert_eq!(
+            edited["profiles"][0]["manifestSources"],
+            json!(["https://cdn.example.com/m.json"])
+        );
+        let _ = request(&socket, &json!({"command": "delete_profile", "id": m_id}))
+            .await
+            .unwrap();
+
         assert!(snapshot["activity"]
             .as_array()
             .unwrap()

@@ -778,12 +778,12 @@ pub(super) async fn measure(
 }
 
 #[cfg(unix)]
-fn tcp_socket_descriptor(socket: &TcpSocket) -> i64 {
+pub(crate) fn tcp_socket_descriptor(socket: &TcpSocket) -> i64 {
     i64::from(socket.as_raw_fd())
 }
 
 #[cfg(windows)]
-fn tcp_socket_descriptor(socket: &TcpSocket) -> i64 {
+pub(crate) fn tcp_socket_descriptor(socket: &TcpSocket) -> i64 {
     socket.as_raw_socket() as i64
 }
 

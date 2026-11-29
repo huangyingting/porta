@@ -95,12 +95,18 @@ final class ProfileStore: ObservableObject {
               let options = protocolConfiguration.providerConfiguration,
               let id = options["profileID"] as? String
         else { return nil }
+        let rawOrigin = (options["serverOrigin"] as? String) ?? protocolConfiguration.serverAddress ?? ""
+        let server = Profile.isHTTPSOrigin(rawOrigin) ? rawOrigin : ""
         return VPNProfile(
             id: id,
             name: manager.localizedDescription ?? "Porta",
-            server: protocolConfiguration.serverAddress ?? "",
+            server: server,
             backupServers: options["backupServers"] as? [String] ?? [],
             relayAddress: options["relayAddress"] as? String ?? "",
+            relays: options["relays"] as? [String] ?? [],
+            manifestUrls: options["manifestUrls"] as? [String] ?? [],
+            manifestPublicKey: options["manifestPublicKey"] as? String ?? "",
+            dohUrls: options["dohUrls"] as? [String] ?? [],
             transport: options["transport"] as? String ?? "auto",
             allowLocalNetwork: protocolConfiguration.excludeLocalNetworks,
             connectAutomatically: options["connectAutomatically"] as? Bool ?? false
@@ -115,7 +121,7 @@ final class ProfileStore: ObservableObject {
         let previous = manager.protocolConfiguration as? NETunnelProviderProtocol
         let configuration = NETunnelProviderProtocol()
         configuration.providerBundleIdentifier = tunnelBundleID
-        configuration.serverAddress = draft.trimmedServer
+        configuration.serverAddress = draft.displayEndpoint
         if draft.trimmedToken.isEmpty, let reference = previous?.passwordReference {
             configuration.passwordReference = reference
         } else {
@@ -126,6 +132,7 @@ final class ProfileStore: ObservableObject {
         let fullTunnel = previous?.providerConfiguration?["fullTunnel"] as? Bool ?? true
         var options: [String: Any] = [
             "profileID": id,
+            "serverOrigin": draft.trimmedServer,
             "backupServers": draft.backupList,
             "transport": draft.transport.isEmpty ? "auto" : draft.transport,
             "identityTag": Self.identityTag,
@@ -134,6 +141,21 @@ final class ProfileStore: ObservableObject {
         ]
         if let group = Self.keychainGroup { options["accessGroup"] = group }
         if !draft.trimmedRelay.isEmpty { options["relayAddress"] = draft.trimmedRelay }
+        if !draft.relays.isEmpty { options["relays"] = draft.relays }
+        if !draft.manifestUrls.isEmpty { options["manifestUrls"] = draft.manifestUrls }
+        if !draft.manifestPublicKey.isEmpty { options["manifestPublicKey"] = draft.manifestPublicKey }
+        if !draft.dohUrls.isEmpty { options["dohUrls"] = draft.dohUrls }
+        if !draft.manifestSecret.isEmpty {
+            options["manifestSecretReference"] = try TokenStore.save(
+                token: draft.manifestSecret,
+                profileID: "\(id)#manifestSecret",
+                accessGroup: Self.keychainGroup
+            )
+        } else if let existingSecretRef = previous?.providerConfiguration?["manifestSecretReference"] as? Data,
+                  !draft.manifestUrls.isEmpty
+        {
+            options["manifestSecretReference"] = existingSecretRef
+        }
         configuration.providerConfiguration = options
         // A full tunnel fails closed: nothing leaves outside it, even while
         // it reconnects. Split tunnels route only the gateway's networks.
@@ -170,6 +192,7 @@ final class ProfileStore: ObservableObject {
         do {
             try await manager.removeFromPreferences()
             TokenStore.delete(profileID: profile.id, accessGroup: Self.keychainGroup)
+            TokenStore.delete(profileID: "\(profile.id)#manifestSecret", accessGroup: Self.keychainGroup)
             failures[profile.id] = nil
             record("Deleted profile \(profile.name)")
         } catch {
@@ -195,7 +218,7 @@ final class ProfileStore: ObservableObject {
             try await manager.saveToPreferences()
             try await manager.loadFromPreferences()
             try manager.connection.startVPNTunnel()
-            record("Connecting \(profile.name) to \(profile.server)")
+            record("Connecting \(profile.name) to \(profile.displayServer)")
         } catch {
             failures[profile.id] = error.localizedDescription
             record("Could not start \(profile.name): \(error.localizedDescription)")

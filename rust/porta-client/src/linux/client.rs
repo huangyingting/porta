@@ -384,6 +384,7 @@ pub async fn run(
     let mut effective_relays = config.relays.clone();
     let mut gateway_weights = config.gateway_weights.clone();
     let mut gateway_transports = config.gateway_transports.clone();
+    let mut gateway_tls: Vec<Option<Arc<rustls::ClientConfig>>> = Vec::new();
 
     if !config.manifest_sources.is_empty() {
         let raw_key = config
@@ -420,6 +421,7 @@ pub async fn run(
                 effective_server_urls.clear();
                 gateway_weights.clear();
                 gateway_transports.clear();
+                gateway_tls.clear();
                 for gw in &manifest.gateways {
                     effective_server_urls.push(gw.url.clone());
                     gateway_weights.push(gw.weight);
@@ -428,6 +430,16 @@ pub async fn run(
                         other => Some(Transport::from(other)),
                     };
                     gateway_transports.push(hint);
+                    let tp = gw.thumbprint.trim();
+                    if tp.is_empty() {
+                        gateway_tls.push(None);
+                    } else {
+                        gateway_tls.push(Some(tls::config(
+                            config.ca_path.as_deref(),
+                            Some(tp),
+                            config.insecure,
+                        )?));
+                    }
                     for dial in &gw.dial {
                         effective_relays.push(format!("{}={dial}", gw.url));
                     }
@@ -598,6 +610,7 @@ pub async fn run(
         &bootstrap_tls,
         &gateway_weights,
         &gateway_transports,
+        &gateway_tls,
         &gateways,
         &base_tunnel_config,
         &mut runtime,
@@ -668,6 +681,7 @@ async fn run_loop(
     bootstrap_tls: &Arc<rustls::ClientConfig>,
     gateway_weights: &[u16],
     gateway_transports: &[Option<Transport>],
+    gateway_tls: &[Option<Arc<rustls::ClientConfig>>],
     gateways: &[Url],
     base_tunnel_config: &ClientConfig,
     runtime: &mut Runtime,
@@ -728,11 +742,13 @@ async fn run_loop(
                         // Before protection is active, every gateway can be
                         // measured; fail over in that order afterwards.
                         *candidates = if resolved.len() > 1 && !runtime.network_started {
-                            let latencies = failover::probe(
+                            let latencies = failover::probe_with_options(
                                 gateways,
                                 &resolved,
                                 &base_tunnel_config.tls,
+                                gateway_tls,
                                 base_tunnel_config.browser,
+                                None,
                                 failover::PROBE_TIMEOUT,
                                 cancellation,
                             )
@@ -790,6 +806,9 @@ async fn run_loop(
         let mut tunnel_config = base_tunnel_config.clone();
         tunnel_config.url = gateways[gateway].to_string();
         tunnel_config.dial_address = dial_address;
+        if let Some(Some(custom_tls)) = gateway_tls.get(gateway) {
+            tunnel_config.tls = custom_tls.clone();
+        }
         if tunnel_config.transport == Transport::Auto {
             if let Some(Some(override_transport)) = gateway_transports.get(gateway) {
                 tunnel_config.transport = *override_transport;

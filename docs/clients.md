@@ -86,20 +86,23 @@ use the network without the tunnel.
 
 ## Multi-gateway and decentralized profiles
 
-A single profile (`porta://profile?...`) can list backup gateways directly or
-subscribe to a signed, optionally AES-256-GCM encrypted gateway manifest
-(`GET /v1/manifest`, a static mirror on R2/GitHub/Pages, or a `dns:<domain>` TXT
-record resolved over RFC 8484 DNS-over-HTTPS) so endpoints, weights, dial IPs,
-and transports can rotate centrally without re-importing profiles (see
+A single profile (`porta://profile?...`, including decentralized manifest-only
+URIs that omit `server=`) can list backup gateways directly or subscribe to a
+signed, optionally AES-256-GCM encrypted gateway manifest (`GET /v1/manifest`,
+a static mirror on R2/GitHub/Pages, or a `dns:<domain>` TXT record resolved
+over RFC 8484 DNS-over-HTTPS) so endpoints, weights, per-gateway `thumbprint`
+pins, dial IPs, and transports can rotate centrally without re-importing
+profiles (see
 [federation and global load balancing](deployment.md#several-gateways-for-one-account-federation)).
 
-Linux and Windows CLIs accept `--profile-file` (`PORTA_PROFILE`), repeatable
-`--server`, and `--transport` (`auto`, `prefer-h2`, `h3`, `h2`, `ws`), while
-the Linux CLI also accepts repeatable `--manifest`, `--manifest-key`,
-`--manifest-secret-file` (`PORTA_MANIFEST_SECRET`), `--doh` (`auto` uses
-built-in numeric-IP DoH resolvers to avoid DNS poisoning), and `--relay`.
-Desktop, Android, and Apple clients support the same fields in saved profiles
-and `porta://profile` URIs.
+Both Linux and Windows CLIs accept `--profile-file` (`PORTA_PROFILE`),
+repeatable `--server`, `--transport` (`auto`, `prefer-h2`, `h3`, `h2`, `ws`),
+repeatable `--manifest`, `--manifest-key`, `--manifest-secret-file`
+(`PORTA_MANIFEST_SECRET`), repeatable `--doh` (`auto` queries uncensored
+numeric-IP DoH resolvers first and filters sinkholed/bogon responses), and
+repeatable `--relay ORIGIN=IP:PORT` mappings. Linux and Windows desktop apps,
+Android, and Apple clients support the same fields in saved profiles and
+`porta://profile` setup links.
 
 Before connecting, clients resolve hostnames via DoH when configured (or use
 manifest-supplied clean dial IPs directly without DNS), probe candidates with a

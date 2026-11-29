@@ -3681,10 +3681,14 @@ dependencies = [
 name = "porta-keygen"
 version = "0.1.45"
 dependencies = [
+ "aws-lc-rs",
+ "base64 0.23.1",
  "clap",
  "porta-wire",
  "rand",
  "rcgen 0.14.10",
+ "serde",
+ "serde_json",
  "tempfile",
  "thiserror 2.0.21",
  "time",

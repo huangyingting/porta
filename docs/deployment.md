@@ -467,11 +467,29 @@ sudo --preserve-env=PORTA_MANIFEST_SECRET ./scripts/deploy.sh \
 - `--max-tunnels COUNT` sheds excess distinct native tunnel leases with `503`
   (`server-overloaded`) so clients immediately select the next healthy gateway
   by RTT and `weight`.
+- Offline manifest signing and DNS TXT publishing require no running origin at
+  all: edit an unsigned `GatewayManifest` JSON file (including per-gateway
+  `dial` IPs, `transport`, `weight`, and optional SHA-256 `thumbprint` pins) and
+  sign/encrypt it locally for Cloudflare R2/Pages, GitHub, S3, or `dns:` TXT
+  records:
+  ```sh
+  porta-keygen \
+    --manifest-signing-key ./manifest.key \
+    --sign-manifest ./manifest.unsigned.json \
+    --manifest-secret-file ./manifest.secret \
+    --manifest-output ./manifest.signed.json \
+    --manifest-dns-txt _porta.example.com
+  ```
 - For GFW/censorship resilience, combine nearby CN2 GIA/CMIN2 entry relays or
   replicas (`transport=prefer-h2` + optional `dial=IP:PORT` clean IPs), a
   Cloudflare-proxied WebSocket rescue node (`transport=ws` on `GET /v1/ws`),
-  numeric-IP DoH (`--profile-doh auto`), and static mirrors of `/v1/manifest`
-  on Cloudflare R2/Pages or DNS TXT records (`dns:...`).
+  numeric-IP DoH (`--profile-doh auto`, which queries uncensored numeric-IP DoH
+  resolvers first and discards RFC/bogon/sinkhole `A`/`AAAA` answers before
+  falling back to domestic resolvers), and static mirrors of `/v1/manifest`
+  on Cloudflare R2/Pages or DNS TXT records (`dns:...`). Unauthenticated
+  active-probing requests to `/v1/ws` receive the neutral decoy landing page
+  (`200 OK`), and `--trust-proxy-headers` honors `CF-Connecting-IP` ahead of
+  `X-Forwarded-For` for accurate per-client rate limiting behind Cloudflare.
 - Clear saved manifest or profile settings on later upgrades with
   `--no-manifest`, `--max-tunnels=`, `--profile-backup-servers=`,
   `--profile-transport=`, and `--profile-doh=`. See

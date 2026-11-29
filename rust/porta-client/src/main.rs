@@ -538,6 +538,36 @@ mod windows {
         )]
         relay_address: Option<String>,
         #[arg(
+            long = "relay",
+            value_name = "ORIGIN=IP[:PORT]",
+            help = "Per-gateway domestic relay mapping, repeatable"
+        )]
+        relays: Vec<String>,
+        #[arg(
+            long = "doh",
+            value_name = "URL|auto",
+            help = "Resolve gateway and manifest hostnames over DNS-over-HTTPS (`auto` uses built-in resolvers)"
+        )]
+        doh_urls: Vec<String>,
+        #[arg(
+            long = "manifest",
+            value_name = "URL|dns:DOMAIN",
+            help = "Signed decentralized manifest URL or DNS TXT domain (`dns:manifest.example.com`), repeatable"
+        )]
+        manifest_sources: Vec<String>,
+        #[arg(
+            long,
+            value_name = "BASE64URL",
+            help = "Ed25519 public key (base64url) verifying signed gateway manifests"
+        )]
+        manifest_key: Option<String>,
+        #[arg(
+            long,
+            value_name = "PATH",
+            help = "Optional file containing the base64url secret decrypting encrypted gateway manifests"
+        )]
+        manifest_secret_file: Option<PathBuf>,
+        #[arg(
             long,
             action = ArgAction::SetTrue,
             help = "Restore Porta networking and exit"
@@ -567,6 +597,15 @@ mod windows {
             super::token(arguments.token_file.as_deref()).map_err(client::RunError::Invalid)?;
         let mut transport: Transport = arguments.transport.into();
         let mut relay = arguments.relay_address;
+        let mut relays = arguments.relays;
+        let mut doh_urls = arguments.doh_urls;
+        let mut manifest_sources = arguments.manifest_sources;
+        let mut manifest_key = arguments.manifest_key;
+        let mut manifest_secret = super::secret_value(
+            arguments.manifest_secret_file.as_deref(),
+            "PORTA_MANIFEST_SECRET",
+        )
+        .map_err(client::RunError::Invalid)?;
         if let Some(p) = profile {
             if token.is_empty() {
                 token = p.token;
@@ -577,8 +616,24 @@ mod windows {
                 }
                 raw_servers.extend(p.backup_servers);
             }
-            if relay.is_none() {
-                relay = p.relays.into_iter().find(|entry| !entry.contains('='));
+            for item in p.relays {
+                if item.contains('=') {
+                    relays.push(item);
+                } else if relay.is_none() {
+                    relay = Some(item);
+                }
+            }
+            if doh_urls.is_empty() {
+                doh_urls = p.doh_urls;
+            }
+            if manifest_sources.is_empty() {
+                manifest_sources = p.manifest_urls;
+            }
+            if manifest_key.is_none() && !p.manifest_key.is_empty() {
+                manifest_key = Some(p.manifest_key);
+            }
+            if manifest_secret.is_none() && !p.manifest_secret.is_empty() {
+                manifest_secret = Some(p.manifest_secret);
             }
             if transport == Transport::Auto
                 && p.transport != porta_wire::manifest::ManifestTransport::Auto
@@ -586,8 +641,10 @@ mod windows {
                 transport = p.transport.into();
             }
         }
-        if raw_servers.is_empty() {
-            return Err(client::RunError::Invalid("--server is required".to_owned()));
+        if raw_servers.is_empty() && manifest_sources.is_empty() {
+            return Err(client::RunError::Invalid(
+                "--server or --manifest (or PORTA_PROFILE) is required".to_owned(),
+            ));
         }
         let servers = raw_servers
             .iter()
@@ -598,8 +655,9 @@ mod windows {
                 "gateway token is required".to_owned(),
             ));
         }
+        let ca_path = arguments.ca.map(absolute).transpose()?;
         let tls = tls::config(
-            arguments.ca.as_deref(),
+            ca_path.as_deref(),
             arguments.thumbprint.as_deref(),
             arguments.insecure,
         )
@@ -627,6 +685,15 @@ mod windows {
                 reconnect_max_delay: arguments.reconnect_max_delay,
                 allow_lan: arguments.allow_lan,
                 relay,
+                ca_path,
+                insecure: arguments.insecure,
+                relays,
+                doh_urls,
+                manifest_sources,
+                manifest_key,
+                manifest_secret,
+                gateway_weights: Vec::new(),
+                gateway_transports: Vec::new(),
             },
             cancellation,
             Arc::new(print_event),

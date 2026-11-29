@@ -23,6 +23,7 @@ import portamobile.Dialer
 import portamobile.NativeFailureKind
 import portamobile.Protector
 import portamobile.ProofProvider
+import portamobile.ResolvedEndpoint
 import portamobile.Session
 import portamobile.nativeFailureKind
 import java.io.FileInputStream
@@ -35,6 +36,7 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
+import org.json.JSONArray
 import org.json.JSONObject
 
 class TunnelService : VpnService() {
@@ -92,18 +94,46 @@ class TunnelService : VpnService() {
         val profileLabel = intent.getStringExtra(EXTRA_PROFILE_NAME).orEmpty()
         val backupServers = intent.getStringArrayExtra(EXTRA_BACKUP_SERVERS)
             ?.filter(::isHttpsOrigin)?.take(7).orEmpty()
-        if (!isHttpsOrigin(server) || !isValidToken(token)) {
+        val manifestUrls = intent.getStringArrayExtra(EXTRA_MANIFEST_URLS)
+            ?.map { it.trim() }
+            ?.filter { it.startsWith("https://") || it.startsWith("dns:") }
+            ?.take(16)
+            .orEmpty()
+        val manifestKey = intent.getStringExtra(EXTRA_MANIFEST_KEY)?.trim().orEmpty()
+        val manifestSecret = intent.getStringExtra(EXTRA_MANIFEST_SECRET).orEmpty()
+        val dohUrls = intent.getStringArrayExtra(EXTRA_DOH_URLS)
+            ?.map { it.trim() }
+            ?.filter { it == "auto" || it.startsWith("https://") }
+            ?.take(8)
+            .orEmpty()
+        val originRelays = intent.getStringArrayExtra(EXTRA_RELAYS)
+            ?.filter(::isOriginRelayMapping)
+            ?.take(16)
+            .orEmpty()
+        val hasManifest = manifestUrls.isNotEmpty() && manifestKey.isNotBlank()
+        if ((server.isEmpty() && !hasManifest) ||
+            (server.isNotEmpty() && !isHttpsOrigin(server)) ||
+            !isValidToken(token)
+        ) {
             logEvent("Connection rejected: invalid profile configuration")
             stopTunnel("Invalid tunnel configuration")
             return START_NOT_STICKY
         }
-        currentProfileId = profileId.ifBlank { server }
-        currentProfileName = profileLabel.ifBlank { profileName(server) }
+        val endpointLabel = server.ifEmpty { manifestUrls.firstOrNull().orEmpty() }
+        currentProfileId = profileId.ifBlank { endpointLabel }
+        currentProfileName = profileLabel.ifBlank {
+            if (server.isNotEmpty()) profileName(server) else "Porta"
+        }
         currentAllowLan = intent.getBooleanExtra(EXTRA_ALLOW_LAN, false)
         currentAppMode = AppMode.fromCode(intent.getStringExtra(EXTRA_APP_MODE))
         currentApps = intent.getStringArrayExtra(EXTRA_APPS)
             ?.filter(::isPackageName)?.take(MAX_PROFILE_APPS).orEmpty()
         currentRelay = intent.getStringExtra(EXTRA_RELAY)?.trim()?.takeIf(::isRelayAddress).orEmpty()
+        currentRelays = originRelays
+        currentManifestUrls = manifestUrls
+        currentManifestKey = manifestKey
+        currentManifestSecret = manifestSecret
+        currentDohUrls = dohUrls
         currentTransport = normalizeProfileTransport(intent.getStringExtra(EXTRA_TRANSPORT))
         currentSessionId = runGeneration
         if (Build.VERSION.SDK_INT >= 34) {
@@ -130,12 +160,16 @@ class TunnelService : VpnService() {
                 "(${redactDiagnosticMessage(clientId, token)}; " +
                 if (deviceIdentity.hardwareBacked) "hardware-backed key)" else "Android Keystore key)",
         )
-        logEvent("Connecting ${currentProfileName} to ${redactDiagnosticMessage(server, token)}")
+        logEvent("Connecting ${currentProfileName} to ${redactDiagnosticMessage(endpointLabel, token)}")
 
         sendStatus("Connecting")
         startStats(runGeneration)
+        val initialServers = buildList {
+            if (server.isNotEmpty()) add(server)
+            addAll(backupServers)
+        }
         worker = Thread(
-            { runTunnel(listOf(server) + backupServers, token, deviceIdentity, runGeneration, startId) },
+            { runTunnel(initialServers, token, deviceIdentity, runGeneration, startId) },
             "porta-transport",
         ).also { it.start() }
         return START_NOT_STICKY
@@ -303,28 +337,6 @@ class TunnelService : VpnService() {
     ) {
         val attemptStartedAt = System.nanoTime()
         if (!attemptActive.get()) throw IOException("Underlying network changed before connection")
-        var resolveFailure: Exception? = null
-        val relay = currentRelay
-        // A relay forwards to the profile's only gateway; every attempt
-        // dials it, never the gateway directly.
-        val resolved = if (relay.isNotEmpty()) {
-            logEvent("Dialing relay $relay for ${gatewayHost(servers.first())}")
-            listOf(GatewayCandidate(servers.first(), relay))
-        } else servers.flatMap { server ->
-            val host = gatewayHost(server)
-                ?: throw PermanentTunnelException("Gateway URL has no hostname")
-            try {
-                network.getAllByName(host).mapNotNull { it.hostAddress }.distinct()
-                    .map { GatewayCandidate(server, it) }
-            } catch (error: UnknownHostException) {
-                // Another gateway of the profile may still resolve.
-                resolveFailure = error
-                emptyList()
-            }
-        }
-        if (resolved.isEmpty()) {
-            throw IOException("Could not resolve the gateway on the underlying network", resolveFailure)
-        }
         val protector = object : Protector {
             override fun prepare(fd: Int): String {
                 if (!this@TunnelService.protect(fd)) {
@@ -340,22 +352,6 @@ class TunnelService : VpnService() {
                 }
             }
         }
-        // Try the fastest gateway first; this app's sockets bypass the VPN.
-        // Each measurement completes a browser's TLS handshake, as the tunnel does.
-        val candidates = if (resolved.size > 1) {
-            val latencies = probeCandidates(resolved) { candidate ->
-                Portamobile.probe(candidate.server, candidate.address, GATEWAY_PROBE_TIMEOUT_MILLIS, protector)
-            }
-            orderCandidates(resolved, latencies).also { ordered ->
-                logEvent("Gateway order: " + ordered.joinToString { candidate ->
-                    val latency = latencies[resolved.indexOf(candidate)]
-                    "${gatewayHost(candidate.server)} " + (latency?.let { "$it ms" } ?: "no answer")
-                })
-            }
-        } else {
-            resolved
-        }
-
         val proofProvider = ProofProvider { method, path ->
             val proof = deviceIdentity.proof(token, method, path)
             JSONObject()
@@ -383,23 +379,117 @@ class TunnelService : VpnService() {
         var retryable: Exception? = null
         var connected = false
         try {
-            for (candidate in candidates) {
+            val relay = currentRelay
+            val useNativeResolver = currentManifestUrls.isNotEmpty() ||
+                currentDohUrls.isNotEmpty() ||
+                currentRelays.isNotEmpty()
+            val endpoints: List<ResolvedEndpoint> = if (useNativeResolver) {
+                val combinedRelays = buildList {
+                    if (relay.isNotEmpty() && servers.size == 1) {
+                        add("${servers.first()}=$relay")
+                    }
+                    addAll(currentRelays)
+                }
+                val cacheDir = filesDir.resolve("manifests").apply { mkdirs() }
+                val resolveConfig = JSONObject()
+                    .put("serverUrls", JSONArray(servers))
+                    .put("relays", JSONArray(combinedRelays))
+                    .put("manifestSources", JSONArray(currentManifestUrls))
+                    .put("manifestKey", currentManifestKey)
+                    .put("manifestSecret", currentManifestSecret)
+                    .put("dohUrls", JSONArray(currentDohUrls))
+                    .put("transport", currentTransport)
+                    .put("cacheDir", cacheDir.absolutePath)
+                    .toString()
+                dialer.resolveCandidates(resolveConfig, protector).also { ordered ->
+                    if (ordered.size > 1) {
+                        logEvent("Gateway order: " + ordered.joinToString { endpoint ->
+                            "${gatewayHost(endpoint.server) ?: endpoint.server} (${endpoint.remoteAddress})"
+                        })
+                    }
+                }
+            } else {
+                var resolveFailure: Exception? = null
+                // A relay forwards to the profile's only gateway; every attempt
+                // dials it, never the gateway directly.
+                val resolved = if (relay.isNotEmpty()) {
+                    logEvent("Dialing relay $relay for ${gatewayHost(servers.first())}")
+                    listOf(GatewayCandidate(servers.first(), relay))
+                } else servers.flatMap { server ->
+                    val host = gatewayHost(server)
+                        ?: throw PermanentTunnelException("Gateway URL has no hostname")
+                    try {
+                        network.getAllByName(host).mapNotNull { it.hostAddress }.distinct()
+                            .map { GatewayCandidate(server, it) }
+                    } catch (error: UnknownHostException) {
+                        // Another gateway of the profile may still resolve.
+                        resolveFailure = error
+                        emptyList()
+                    }
+                }
+                if (resolved.isEmpty()) {
+                    throw IOException("Could not resolve the gateway on the underlying network", resolveFailure)
+                }
+                // Try the fastest gateway first; this app's sockets bypass the VPN.
+                // Each measurement completes a browser's TLS handshake, as the tunnel does.
+                val ordered = if (resolved.size > 1) {
+                    val latencies = probeCandidates(resolved) { candidate ->
+                        Portamobile.probe(candidate.server, candidate.address, GATEWAY_PROBE_TIMEOUT_MILLIS, protector)
+                    }
+                    orderCandidates(resolved, latencies).also { sorted ->
+                        logEvent("Gateway order: " + sorted.joinToString { candidate ->
+                            val latency = latencies[resolved.indexOf(candidate)]
+                            "${gatewayHost(candidate.server)} " + (latency?.let { "$it ms" } ?: "no answer")
+                        })
+                    }
+                } else {
+                    resolved
+                }
+                ordered.map { item ->
+                    ResolvedEndpoint(
+                        server = item.server,
+                        remoteAddress = item.address,
+                        transport = currentTransport,
+                        thumbprint = "",
+                    )
+                }
+            }
+
+            for (candidate in endpoints) {
                 val server = candidate.server
-                val remoteAddress = candidate.address
+                val remoteAddress = candidate.remoteAddress
+                val candidateTransport = candidate.transport.ifEmpty { currentTransport }
+                val candidateThumbprint = candidate.thumbprint
                 try {
                     if (!isRunActive(runGeneration)) throw InterruptedException("Tunnel stopped")
                     if (!attemptActive.get()) {
                         throw IOException("Underlying network changed during connection")
                     }
                     session = try {
-                        dialer.dial(server, token, remoteAddress, proofProvider, protector, currentTransport)
+                        dialer.dial(
+                            server,
+                            token,
+                            remoteAddress,
+                            proofProvider,
+                            protector,
+                            candidateTransport,
+                            candidateThumbprint,
+                        )
                     } catch (error: Exception) {
                         if (accountDenialIn(error.message.orEmpty()) != AccountDenial.HARDWARE_REQUIRED) throw error
                         // Prove the key, then connect again.
                         if (deviceIdentity.attestation.isEmpty()) throw HardwareKeyUpgradeRequired()
                         attestDevice(dialer, server, token, remoteAddress, deviceIdentity, proofProvider, protector)
                             ?.let { failure -> throw PermanentTunnelException(failure) }
-                        dialer.dial(server, token, remoteAddress, proofProvider, protector, currentTransport)
+                        dialer.dial(
+                            server,
+                            token,
+                            remoteAddress,
+                            proofProvider,
+                            protector,
+                            candidateTransport,
+                            candidateThumbprint,
+                        )
                     }
                     connected = true
                     if (deviceIdentity.attestation.isNotEmpty() && !attested(server, deviceIdentity.id)) {
@@ -493,6 +583,7 @@ class TunnelService : VpnService() {
             val transport = when (val selected = activeSession.transport()) {
                 "h2" -> "multi-lane HTTP/2"
                 "h3" -> "HTTP/3 MASQUE"
+                "ws" -> "WebSocket"
                 else -> throw IOException("Native tunnel selected unknown transport: $selected")
             }
             val details = ConnectionTelemetry(
@@ -1188,6 +1279,11 @@ class TunnelService : VpnService() {
         const val EXTRA_APP_MODE = "appMode"
         const val EXTRA_APPS = "apps"
         const val EXTRA_RELAY = "relay"
+        const val EXTRA_RELAYS = "relays"
+        const val EXTRA_MANIFEST_URLS = "manifestUrls"
+        const val EXTRA_MANIFEST_KEY = "manifestKey"
+        const val EXTRA_MANIFEST_SECRET = "manifestSecret"
+        const val EXTRA_DOH_URLS = "dohUrls"
         const val EXTRA_TRANSPORT = "transport"
         private const val ATTESTATION_PREFERENCES = "porta-attestation"
 
@@ -1212,6 +1308,11 @@ class TunnelService : VpnService() {
                 .putExtra(EXTRA_APP_MODE, profile.appMode.code)
                 .putExtra(EXTRA_APPS, profile.apps.toTypedArray())
                 .putExtra(EXTRA_RELAY, profile.relay)
+                .putExtra(EXTRA_RELAYS, profile.relays.toTypedArray())
+                .putExtra(EXTRA_MANIFEST_URLS, profile.manifestUrls.toTypedArray())
+                .putExtra(EXTRA_MANIFEST_KEY, profile.manifestKey)
+                .putExtra(EXTRA_MANIFEST_SECRET, profile.manifestSecret)
+                .putExtra(EXTRA_DOH_URLS, profile.dohUrls.toTypedArray())
                 .putExtra(EXTRA_TRANSPORT, profile.transport)
         const val EXTRA_TOKEN = "token"
         const val EXTRA_PROFILE_ID = "profile_id"
@@ -1229,6 +1330,11 @@ class TunnelService : VpnService() {
         @Volatile private var currentAppMode = AppMode.ALL
         @Volatile private var currentApps = emptyList<String>()
         @Volatile private var currentRelay = ""
+        @Volatile private var currentRelays = emptyList<String>()
+        @Volatile private var currentManifestUrls = emptyList<String>()
+        @Volatile private var currentManifestKey = ""
+        @Volatile private var currentManifestSecret = ""
+        @Volatile private var currentDohUrls = emptyList<String>()
         @Volatile private var currentTransport = "auto"
         @Volatile private var currentSessionId = NO_SESSION
         @Volatile private var currentSnapshot = TrafficSnapshot()

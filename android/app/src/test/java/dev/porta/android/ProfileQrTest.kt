@@ -173,11 +173,37 @@ class ProfileQrTest {
         assertEquals("prefer-h2", parsed.transport)
         val draft = parsed.newProfile()
         assertEquals(listOf("https://jp.example.com"), draft.backupServers)
+        assertEquals(listOf("https://m.example.com/v1/manifest", "dns:_porta.example.com"), draft.manifestUrls)
+        assertEquals(key, draft.manifestKey)
+        assertEquals("s3cr3t", draft.manifestSecret)
+        assertEquals(listOf("auto"), draft.dohUrls)
         assertEquals("prefer-h2", draft.transport)
         assertNull(ProfileQr.parse(uri() + "&backup=${encode("https://jp.example.com")}&relay=203.0.113.7:443"))
         assertNull(ProfileQr.parse(uri() + "&manifest=${encode("https://m.example.com/v1/manifest")}"))
         assertNull(ProfileQr.parse(uri() + "&manifest_key=$key"))
         assertNull(ProfileQr.parse(uri() + "&transport=quic"))
+
+        // Manifest-only decentralized profiles omit `server=` and support per-origin relays & ws.
+        val manifestOnly = ProfileQr.parse(
+            "porta://profile?v=1&token=example-token" +
+                "&manifest=${encode("dns:_porta.china.example.com")}" +
+                "&manifest_key=$key" +
+                "&relay=${encode("https://hk.example.com=203.0.113.7:443")}" +
+                "&relay=${encode("https://jp.example.com=198.51.100.8:443")}" +
+                "&doh=auto" +
+                "&transport=ws",
+        )!!.newProfile()
+        assertEquals("", manifestOnly.server)
+        assertEquals("china.example.com", manifestOnly.name)
+        assertEquals("ws", manifestOnly.transport)
+        assertEquals(
+            listOf(
+                "https://hk.example.com=203.0.113.7:443",
+                "https://jp.example.com=198.51.100.8:443",
+            ),
+            manifestOnly.relays,
+        )
+        assertTrue(manifestOnly.hasEndpointOrManifest())
     }
 
     @Test

@@ -8,6 +8,7 @@ public struct Profile: Equatable {
     public var name: String?
     public var backupServers: [String]
     public var relayAddress: String?
+    public var relays: [String]
     public var manifestUrls: [String]
     public var manifestPublicKey: String?
     public var manifestSecret: String?
@@ -20,6 +21,7 @@ public struct Profile: Equatable {
         name: String? = nil,
         backupServers: [String] = [],
         relayAddress: String? = nil,
+        relays: [String] = [],
         manifestUrls: [String] = [],
         manifestPublicKey: String? = nil,
         manifestSecret: String? = nil,
@@ -31,6 +33,7 @@ public struct Profile: Equatable {
         self.name = name
         self.backupServers = backupServers
         self.relayAddress = relayAddress
+        self.relays = relays
         self.manifestUrls = manifestUrls
         self.manifestPublicKey = manifestPublicKey
         self.manifestSecret = manifestSecret
@@ -49,12 +52,13 @@ public struct Profile: Equatable {
         else { throw invalid("surrounding whitespace or control characters") }
         let prefix = "porta://profile?"
         guard setupLink.hasPrefix(prefix) else { throw invalid("not a Porta profile") }
-        let singleFields: Set<String> = ["v", "server", "token", "name", "relay", "manifest_key", "manifest_secret", "transport"]
-        let repeatableFields: Set<String> = ["backup", "manifest", "doh"]
+        let singleFields: Set<String> = ["v", "server", "token", "name", "manifest_key", "manifest_secret", "transport"]
+        let repeatableFields: Set<String> = ["backup", "manifest", "doh", "relay"]
         var fields: [String: String] = [:]
         var backups: [String] = []
         var manifests: [String] = []
         var dohs: [String] = []
+        var rawRelays: [String] = []
         for pair in setupLink.dropFirst(prefix.count).split(separator: "&", omittingEmptySubsequences: false) {
             let parts = pair.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false)
             guard parts.count == 2,
@@ -69,6 +73,7 @@ public struct Profile: Equatable {
                 case "backup": backups.append(value)
                 case "manifest": manifests.append(value)
                 case "doh": dohs.append(value)
+                case "relay": rawRelays.append(value)
                 default: break
                 }
             } else {
@@ -76,20 +81,8 @@ public struct Profile: Equatable {
             }
         }
         guard fields["v"] == "1" else { throw invalid("unsupported version") }
-        guard let server = fields["server"], let token = fields["token"] else {
-            throw invalid("server and token are required")
-        }
-        guard server.utf8.count <= 512, Profile.isHTTPSOrigin(server) else {
-            throw invalid("the server must be an HTTPS origin")
-        }
-        for backup in backups {
-            guard backup.utf8.count <= 512, Profile.isHTTPSOrigin(backup) else {
-                throw invalid("backup servers must be HTTPS origins")
-            }
-        }
-        if let relay = fields["relay"] {
-            guard !relay.isEmpty, relay.utf8.count <= 128 else { throw invalid("invalid relay") }
-            guard backups.isEmpty else { throw invalid("relay and backup servers cannot both be set") }
+        guard let token = fields["token"] else {
+            throw invalid("token is required")
         }
         if !manifests.isEmpty {
             guard let key = fields["manifest_key"], (32 ... 256).contains(key.utf8.count),
@@ -104,6 +97,37 @@ public struct Profile: Equatable {
             }
         } else if fields["manifest_key"] != nil || fields["manifest_secret"] != nil {
             throw invalid("manifest_key and manifest_secret require a manifest URL")
+        }
+        let server: String
+        if let explicitServer = fields["server"] {
+            guard explicitServer.utf8.count <= 512, Profile.isHTTPSOrigin(explicitServer) else {
+                throw invalid("the server must be an HTTPS origin")
+            }
+            server = explicitServer
+        } else if !manifests.isEmpty {
+            server = ""
+        } else {
+            throw invalid("server or manifest is required")
+        }
+        for backup in backups {
+            guard backup.utf8.count <= 512, Profile.isHTTPSOrigin(backup) else {
+                throw invalid("backup servers must be HTTPS origins")
+            }
+        }
+        var singleRelay: String?
+        var originRelays: [String] = []
+        if rawRelays.count == 1, !rawRelays[0].contains("=") {
+            let relay = rawRelays[0]
+            guard !relay.isEmpty, relay.utf8.count <= 128, !server.isEmpty else {
+                throw invalid("invalid relay")
+            }
+            guard backups.isEmpty else { throw invalid("relay and backup servers cannot both be set") }
+            singleRelay = relay
+        } else if !rawRelays.isEmpty {
+            guard rawRelays.count <= 16,
+                  rawRelays.allSatisfy({ !$0.isEmpty && $0.utf8.count <= 512 && Profile.isOriginRelayMapping($0) })
+            else { throw invalid("invalid origin relay mapping") }
+            originRelays = rawRelays
         }
         for doh in dohs {
             guard doh == "auto" || (doh.utf8.count <= 512 && doh.hasPrefix("https://")) else {
@@ -129,13 +153,25 @@ public struct Profile: Equatable {
             token: token,
             name: fields["name"],
             backupServers: backups,
-            relayAddress: fields["relay"],
+            relayAddress: singleRelay,
+            relays: originRelays,
             manifestUrls: manifests,
             manifestPublicKey: fields["manifest_key"],
             manifestSecret: fields["manifest_secret"],
             dohUrls: dohs,
             transport: normalizedTransport
         )
+    }
+
+    public static func isOriginRelayMapping(_ value: String) -> Bool {
+        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let separator = trimmed.lastIndex(of: "="),
+              separator > trimmed.startIndex,
+              trimmed.index(after: separator) < trimmed.endIndex
+        else { return false }
+        let origin = String(trimmed[..<separator])
+        let address = String(trimmed[trimmed.index(after: separator)...])
+        return isHTTPSOrigin(origin) && !address.isEmpty && !address.contains(" ")
     }
 
     /// Form decoding: `+` is a space, then percent escapes.

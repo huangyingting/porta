@@ -13,6 +13,7 @@ use tokio_util::sync::CancellationToken;
 use url::Url;
 
 use crate::fingerprint::Browser;
+use crate::tunnel::{SocketProtector, Transport};
 
 /// How long a latency probe waits for one endpoint.
 pub const PROBE_TIMEOUT: Duration = Duration::from_millis(1500);
@@ -60,20 +61,321 @@ pub async fn probe(
     timeout: Duration,
     cancellation: &CancellationToken,
 ) -> Vec<Option<Duration>> {
+    probe_with_options(
+        gateways,
+        candidates,
+        tls,
+        &[],
+        browser,
+        None,
+        timeout,
+        cancellation,
+    )
+    .await
+}
+
+/// Concurrent TCP + browser-impersonated TLS latency probe supporting
+/// per-gateway TLS certificate pinning (`gateway_tls`) and platform socket
+/// protection (`protector`, e.g., Android `VpnService`).
+#[allow(clippy::too_many_arguments)]
+pub async fn probe_with_options(
+    gateways: &[Url],
+    candidates: &[Candidate],
+    default_tls: &Arc<RustlsClientConfig>,
+    gateway_tls: &[Option<Arc<RustlsClientConfig>>],
+    browser: Browser,
+    protector: Option<&Arc<dyn SocketProtector>>,
+    timeout: Duration,
+    cancellation: &CancellationToken,
+) -> Vec<Option<Duration>> {
     let probes = candidates.iter().map(|candidate| async move {
         let url = gateways.get(candidate.gateway)?;
+        let tls = gateway_tls
+            .get(candidate.gateway)
+            .and_then(Option::as_ref)
+            .unwrap_or(default_tls);
         crate::tunnel::measure(
             url,
             candidate.address,
             tls,
             browser,
-            None,
+            protector,
             timeout,
             cancellation,
         )
         .await
     });
     futures_util::future::join_all(probes).await
+}
+
+/// Ordered endpoint emitted for mobile/FFI packet tunnel providers (Apple
+/// NetworkExtension and Android `VpnService`) after manifest bootstrap, DoH
+/// resolution, concurrent browser-impersonated probing, and weighted sampling.
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResolvedCandidate {
+    pub server: String,
+    pub remote_address: String,
+    pub transport: String,
+    pub thumbprint: String,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct ResolveCandidatesInput {
+    pub server_urls: Vec<String>,
+    pub relays: Vec<String>,
+    pub manifest_sources: Vec<String>,
+    pub manifest_key: Option<String>,
+    pub manifest_secret: Option<String>,
+    pub doh_urls: Vec<String>,
+    pub ca_path: Option<std::path::PathBuf>,
+    pub thumbprint: Option<String>,
+    pub transport: Transport,
+    pub browser: Browser,
+    pub cache_dir: Option<std::path::PathBuf>,
+}
+
+/// Resolves signed/encrypted manifests, encrypted DoH (`A`/`AAAA`/`TXT`),
+/// per-gateway `dial`/`thumbprint`/`transport`, and orders candidates by
+/// browser-impersonated RTT + gateway weights.
+pub async fn resolve_profile_candidates(
+    input: &ResolveCandidatesInput,
+    protector: Option<&Arc<dyn SocketProtector>>,
+    cancellation: &CancellationToken,
+) -> Result<Vec<ResolvedCandidate>, String> {
+    let mut doh_raw = input.doh_urls.clone();
+    if doh_raw.is_empty() && !input.manifest_sources.is_empty() {
+        doh_raw.push("auto".to_owned());
+    }
+    let mut doh_urls = crate::doh::parse_doh_urls(&doh_raw)?;
+    let bootstrap_tls =
+        crate::tls::config(input.ca_path.as_deref(), None, false).map_err(|err| err.to_string())?;
+    let default_thumbprint = input
+        .thumbprint
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let default_tls = crate::tls::config(input.ca_path.as_deref(), default_thumbprint, false)
+        .map_err(|err| err.to_string())?;
+
+    let mut effective_urls: Vec<String> = input
+        .server_urls
+        .iter()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let mut weights: Vec<u16> = Vec::new();
+    let mut transports: Vec<Option<Transport>> = Vec::new();
+    let mut thumbprints: Vec<Option<String>> = Vec::new();
+    let mut relays: Vec<String> = input
+        .relays
+        .iter()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .collect();
+
+    if !input.manifest_sources.is_empty() {
+        let raw_key = input
+            .manifest_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|k| !k.is_empty())
+            .ok_or_else(|| "manifest_key is required when manifest sources are set".to_owned())?;
+        let _ =
+            porta_wire::manifest::parse_verifying_key(raw_key).map_err(|err| err.to_string())?;
+        let secret_bytes = input
+            .manifest_secret
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.as_bytes().to_vec());
+        let cache = input.cache_dir.as_deref().map(|dir| {
+            crate::manifest::ManifestCache::beside(&dir.join("manifest-anchor"), raw_key)
+        });
+        match crate::manifest::resolve_manifest_with_protector(
+            &input.manifest_sources,
+            raw_key,
+            secret_bytes.as_deref(),
+            cache.as_ref(),
+            &doh_urls,
+            &bootstrap_tls,
+            input.browser,
+            protector,
+            cancellation,
+        )
+        .await
+        {
+            Ok(manifest) => {
+                effective_urls.clear();
+                weights.clear();
+                transports.clear();
+                thumbprints.clear();
+                if manifest.gateways.len() > 1 {
+                    relays.retain(|entry| entry.contains('='));
+                }
+                for gw in &manifest.gateways {
+                    effective_urls.push(gw.url.clone());
+                    weights.push(gw.weight);
+                    transports.push(match gw.transport {
+                        porta_wire::manifest::ManifestTransport::Auto => None,
+                        other => Some(Transport::from(other)),
+                    });
+                    let tp = gw.thumbprint.trim();
+                    thumbprints.push(if tp.is_empty() {
+                        None
+                    } else {
+                        Some(tp.to_owned())
+                    });
+                    for dial in &gw.dial {
+                        relays.push(format!("{}={dial}", gw.url));
+                    }
+                }
+                if input.doh_urls.is_empty() && !manifest.doh_urls.is_empty() {
+                    doh_urls = crate::doh::parse_doh_urls(&manifest.doh_urls)?;
+                }
+            }
+            Err(err) if !effective_urls.is_empty() => {
+                let _ = err;
+            }
+            Err(err) => return Err(err.to_string()),
+        }
+    }
+
+    if effective_urls.is_empty() {
+        return Err("server URL (or manifest) is required".to_owned());
+    }
+
+    let mut gateways = Vec::with_capacity(effective_urls.len());
+    for raw in &effective_urls {
+        let url = Url::parse(raw).map_err(|err| format!("invalid server URL {raw:?}: {err}"))?;
+        if url.scheme() != "https" || url.host_str().is_none() {
+            return Err(format!("server URL {raw:?} must be an https:// origin"));
+        }
+        gateways.push(url);
+    }
+
+    let mapped_relays = relay_map(&gateways, &relays)?;
+    let mut gateway_tls = Vec::with_capacity(gateways.len());
+    for idx in 0..gateways.len() {
+        if let Some(Some(tp)) = thumbprints.get(idx) {
+            let cfg = crate::tls::config(input.ca_path.as_deref(), Some(tp), false)
+                .map_err(|err| err.to_string())?;
+            gateway_tls.push(Some(cfg));
+        } else {
+            gateway_tls.push(None);
+        }
+    }
+
+    let mut candidates = Vec::new();
+    let mut last_resolve_err = None;
+    for (idx, gw) in gateways.iter().enumerate() {
+        if let Some(pinned) = mapped_relays.get(idx).filter(|list| !list.is_empty()) {
+            for &addr in pinned {
+                candidates.push(Candidate {
+                    gateway: idx,
+                    address: addr,
+                });
+            }
+            continue;
+        }
+        let host = gw.host_str().unwrap_or_default().trim_matches(['[', ']']);
+        let port = gw.port_or_known_default().unwrap_or(443);
+        let mut addrs = Vec::new();
+        if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+            addrs.push(SocketAddr::new(ip, port));
+        } else {
+            if !doh_urls.is_empty() {
+                match crate::doh::resolve_ips_with_protector(
+                    &doh_urls,
+                    host,
+                    port,
+                    &bootstrap_tls,
+                    input.browser,
+                    protector,
+                    cancellation,
+                )
+                .await
+                {
+                    Ok(found) if !found.is_empty() => addrs.extend(found),
+                    Ok(_) => {}
+                    Err(err) => last_resolve_err = Some(err.to_string()),
+                }
+            }
+            if addrs.is_empty() {
+                match tokio::net::lookup_host((host, port)).await {
+                    Ok(found) => {
+                        let mut v4 = Vec::new();
+                        let mut v6 = Vec::new();
+                        for addr in found {
+                            if addr.is_ipv4() {
+                                if !v4.contains(&addr) {
+                                    v4.push(addr);
+                                }
+                            } else if !v6.contains(&addr) {
+                                v6.push(addr);
+                            }
+                        }
+                        addrs.extend(v4);
+                        addrs.extend(v6);
+                    }
+                    Err(err) => last_resolve_err = Some(err.to_string()),
+                }
+            }
+        }
+        for addr in addrs {
+            candidates.push(Candidate {
+                gateway: idx,
+                address: addr,
+            });
+        }
+    }
+
+    if candidates.is_empty() {
+        return Err(last_resolve_err.unwrap_or_else(|| "no gateway addresses resolved".to_owned()));
+    }
+
+    let ordered = if candidates.len() > 1 {
+        let latencies = probe_with_options(
+            &gateways,
+            &candidates,
+            &default_tls,
+            &gateway_tls,
+            input.browser,
+            protector,
+            PROBE_TIMEOUT,
+            cancellation,
+        )
+        .await;
+        order_weighted(&candidates, &latencies, &weights)
+    } else {
+        candidates
+    };
+
+    Ok(ordered
+        .into_iter()
+        .map(|cand| {
+            let effective_transport = if input.transport == Transport::Auto {
+                transports
+                    .get(cand.gateway)
+                    .copied()
+                    .flatten()
+                    .unwrap_or(Transport::Auto)
+            } else {
+                input.transport
+            };
+            let effective_thumbprint = thumbprints
+                .get(cand.gateway)
+                .and_then(|tp| tp.clone())
+                .or_else(|| default_thumbprint.map(str::to_owned))
+                .unwrap_or_default();
+            ResolvedCandidate {
+                server: effective_urls[cand.gateway].clone(),
+                remote_address: cand.address.to_string(),
+                transport: effective_transport.as_str().to_owned(),
+                thumbprint: effective_thumbprint,
+            }
+        })
+        .collect())
 }
 
 /// Width of a latency tier within which gateway weights distribute connections

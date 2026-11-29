@@ -594,6 +594,149 @@ pub unsafe extern "C" fn porta_cancel(session: *const PortaSession) {
     }
 }
 
+#[derive(Default)]
+struct ResolveConfigJson {
+    server_urls: Vec<String>,
+    relays: Vec<String>,
+    manifest_sources: Vec<String>,
+    manifest_key: String,
+    manifest_secret: String,
+    doh_urls: Vec<String>,
+    ca_path: String,
+    thumbprint: String,
+    transport: String,
+    cache_dir: String,
+}
+
+impl ResolveConfigJson {
+    fn from_json(raw: &str) -> Result<Self, String> {
+        let value: serde_json::Value =
+            serde_json::from_str(raw).map_err(|err| format!("invalid resolve config: {err}"))?;
+        let obj = value
+            .as_object()
+            .ok_or_else(|| "resolve config must be a JSON object".to_owned())?;
+        let string_field = |key: &str| -> String {
+            obj.get(key)
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_owned()
+        };
+        let list_field = |key: &str| -> Vec<String> {
+            obj.get(key)
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str().map(str::to_owned))
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        Ok(Self {
+            server_urls: list_field("serverUrls"),
+            relays: list_field("relays"),
+            manifest_sources: list_field("manifestSources"),
+            manifest_key: string_field("manifestKey"),
+            manifest_secret: string_field("manifestSecret"),
+            doh_urls: list_field("dohUrls"),
+            ca_path: string_field("caPath"),
+            thumbprint: string_field("thumbprint"),
+            transport: string_field("transport"),
+            cache_dir: string_field("cacheDir"),
+        })
+    }
+}
+
+fn parse_transport_name(raw: &str) -> Result<Transport, String> {
+    match raw.trim() {
+        "" | "auto" => Ok(Transport::Auto),
+        "prefer-h2" | "prefer_h2" => Ok(Transport::PreferHttp2),
+        "h3" => Ok(Transport::Http3),
+        "h2" => Ok(Transport::Http2),
+        "ws" => Ok(Transport::WebSocket),
+        other => Err(format!("unknown transport {other:?}")),
+    }
+}
+
+/// Resolves signed/encrypted manifests, encrypted DoH (`A`/`AAAA`/`TXT`),
+/// browser-impersonated latency probing, and weighted gateway ordering.
+///
+/// # Safety
+///
+/// `config_json` must be a NUL-terminated UTF-8 JSON object; `status` must be
+/// writable or null; `error` must point to `error_capacity` writable bytes or
+/// be null. Free a non-null result with [`porta_string_free`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn porta_resolve_candidates(
+    config_json: *const c_char,
+    status: *mut i32,
+    error: *mut c_char,
+    error_capacity: usize,
+) -> *mut c_char {
+    let result: Result<std::ffi::CString, (i32, String)> = (|| {
+        let raw =
+            required_string(config_json, "resolve config").map_err(|msg| (PORTA_PERMANENT, msg))?;
+        let parsed = ResolveConfigJson::from_json(&raw).map_err(|msg| (PORTA_PERMANENT, msg))?;
+        let transport =
+            parse_transport_name(&parsed.transport).map_err(|msg| (PORTA_PERMANENT, msg))?;
+        let input = porta_client::failover::ResolveCandidatesInput {
+            server_urls: parsed.server_urls,
+            relays: parsed.relays,
+            manifest_sources: parsed.manifest_sources,
+            manifest_key: (!parsed.manifest_key.trim().is_empty()).then_some(parsed.manifest_key),
+            manifest_secret: (!parsed.manifest_secret.trim().is_empty())
+                .then_some(parsed.manifest_secret),
+            doh_urls: parsed.doh_urls,
+            ca_path: (!parsed.ca_path.trim().is_empty())
+                .then(|| std::path::PathBuf::from(parsed.ca_path.trim())),
+            thumbprint: (!parsed.thumbprint.trim().is_empty()).then_some(parsed.thumbprint),
+            transport,
+            browser: porta_client::fingerprint::Browser::platform_default(),
+            cache_dir: (!parsed.cache_dir.trim().is_empty())
+                .then(|| std::path::PathBuf::from(parsed.cache_dir.trim())),
+        };
+        let rt = runtime().map_err(|msg| (PORTA_PERMANENT, msg))?;
+        let cancellation = CancellationToken::new();
+        let resolved = rt
+            .block_on(porta_client::failover::resolve_profile_candidates(
+                &input,
+                None,
+                &cancellation,
+            ))
+            .map_err(|msg| (PORTA_RETRYABLE, msg))?;
+        let encoded =
+            serde_json::to_string(&resolved).map_err(|err| (PORTA_PERMANENT, err.to_string()))?;
+        std::ffi::CString::new(encoded).map_err(|err| (PORTA_PERMANENT, err.to_string()))
+    })();
+    match result {
+        Ok(value) => {
+            if !status.is_null() {
+                *status = PORTA_OK;
+            }
+            value.into_raw()
+        }
+        Err((code, message)) => {
+            if !status.is_null() {
+                *status = code;
+            }
+            write_error(error, error_capacity, &message);
+            std::ptr::null_mut()
+        }
+    }
+}
+
+/// Frees a heap string returned by [`porta_resolve_candidates`].
+///
+/// # Safety
+///
+/// `value` must come from [`porta_resolve_candidates`] or be null, and must
+/// not be used afterwards.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn porta_string_free(value: *mut c_char) {
+    if !value.is_null() {
+        drop(std::ffi::CString::from_raw(value));
+    }
+}
+
 /// Closes the tunnel and frees the session. No other call on the session
 /// may run concurrently; use [`porta_cancel`] first to end blocked calls.
 ///
@@ -727,5 +870,49 @@ mod tests {
             unsafe { CStr::from_ptr(small.as_ptr()) }.to_str().unwrap(),
             "é"
         );
+
+        let mut resolve_status = 0;
+        let resolved = unsafe {
+            porta_resolve_candidates(
+                std::ptr::null(),
+                &mut resolve_status,
+                error.as_mut_ptr(),
+                error.len(),
+            )
+        };
+        assert!(resolved.is_null());
+        assert_eq!(resolve_status, PORTA_PERMANENT);
+        unsafe { porta_string_free(std::ptr::null_mut()) };
+
+        let valid_cfg = std::ffi::CString::new(
+            serde_json::json!({
+                "serverUrls": ["https://gw.example.com"],
+                "relays": ["https://gw.example.com=203.0.113.10:8443"],
+                "transport": "ws",
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let resolved = unsafe {
+            porta_resolve_candidates(
+                valid_cfg.as_ptr(),
+                &mut resolve_status,
+                error.as_mut_ptr(),
+                error.len(),
+            )
+        };
+        assert!(!resolved.is_null());
+        assert_eq!(resolve_status, PORTA_OK);
+        let json_str = unsafe { CStr::from_ptr(resolved) }
+            .to_str()
+            .unwrap()
+            .to_owned();
+        unsafe { porta_string_free(resolved) };
+        let parsed: Vec<porta_client::failover::ResolvedCandidate> =
+            serde_json::from_str(&json_str).unwrap();
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].server, "https://gw.example.com");
+        assert_eq!(parsed[0].remote_address, "203.0.113.10:8443");
+        assert_eq!(parsed[0].transport, "ws");
     }
 }

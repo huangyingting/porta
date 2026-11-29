@@ -37,7 +37,26 @@ internal data class VpnProfile(
     val relay: String = "",
     /** `auto`, `prefer-h2`, `h3`, `h2` or `ws`. */
     val transport: String = "auto",
+    /** Per-gateway `https://origin=IP[:PORT]` relay mappings. */
+    val relays: List<String> = emptyList(),
+    /** Signed/encrypted manifest URLs (`https://...` or `dns:...`). */
+    val manifestUrls: List<String> = emptyList(),
+    /** Base64/SPKI Ed25519 verifying key for [manifestUrls]. */
+    val manifestKey: String = "",
+    /** Optional pre-shared secret for encrypted manifests (`enc:v1:...`). */
+    val manifestSecret: String = "",
+    /** Encrypted DoH resolver URLs or `auto`. */
+    val dohUrls: List<String> = emptyList(),
 )
+
+internal fun VpnProfile.hasEndpointOrManifest(): Boolean =
+    isHttpsOrigin(server) || (manifestUrls.isNotEmpty() && manifestKey.isNotBlank())
+
+internal fun VpnProfile.displayServerLabel(): String = when {
+    server.isNotBlank() -> server.removePrefix("https://")
+    manifestUrls.isNotEmpty() -> manifestUrls.first().removePrefix("https://").removePrefix("dns:")
+    else -> "Porta"
+}
 
 internal class VpnProfileStore(private val context: Context) {
     private val preferences = context.getSharedPreferences(PREFERENCES, Context.MODE_PRIVATE)
@@ -147,11 +166,12 @@ internal class VpnProfileStore(private val context: Context) {
     }
 
     private fun encode(profile: VpnProfile, keyAlias: String): JSONObject {
+        val secretKey = encryptionKey(keyAlias, create = true)
         val cipher = Cipher.getInstance(TRANSFORMATION)
-        cipher.init(Cipher.ENCRYPT_MODE, encryptionKey(keyAlias, create = true))
+        cipher.init(Cipher.ENCRYPT_MODE, secretKey)
         cipher.updateAAD(ProfileTokenFormat.associatedData(profile.id, profile.server))
         val encrypted = cipher.doFinal(profile.token.toByteArray(Charsets.UTF_8))
-        return JSONObject()
+        val encoded = JSONObject()
             .put(KEY_VERSION, ProfileTokenFormat.VERSION)
             .put(KEY_ID, profile.id)
             .put(KEY_NAME, profile.name)
@@ -163,8 +183,23 @@ internal class VpnProfileStore(private val context: Context) {
             .put(KEY_APPS, org.json.JSONArray(profile.apps))
             .put(KEY_RELAY, profile.relay)
             .put(KEY_TRANSPORT, profile.transport)
+            .put(KEY_RELAYS, org.json.JSONArray(profile.relays))
+            .put(KEY_MANIFEST_URLS, org.json.JSONArray(profile.manifestUrls))
+            .put(KEY_MANIFEST_KEY, profile.manifestKey)
+            .put(KEY_DOH_URLS, org.json.JSONArray(profile.dohUrls))
             .put(KEY_IV, Base64.encodeToString(cipher.iv, Base64.NO_WRAP))
             .put(KEY_TOKEN, Base64.encodeToString(encrypted, Base64.NO_WRAP))
+        if (profile.manifestSecret.isNotEmpty()) {
+            val secretCipher = Cipher.getInstance(TRANSFORMATION)
+            secretCipher.init(Cipher.ENCRYPT_MODE, secretKey)
+            secretCipher.updateAAD(
+                ProfileTokenFormat.associatedData(profile.id, "${profile.server}#manifestSecret"),
+            )
+            val encryptedSecret = secretCipher.doFinal(profile.manifestSecret.toByteArray(Charsets.UTF_8))
+            encoded.put(KEY_MANIFEST_SECRET_IV, Base64.encodeToString(secretCipher.iv, Base64.NO_WRAP))
+            encoded.put(KEY_MANIFEST_SECRET, Base64.encodeToString(encryptedSecret, Base64.NO_WRAP))
+        }
+        return encoded
     }
 
     private fun decode(entry: JSONObject, keyAlias: String): VpnProfile? {
@@ -188,17 +223,46 @@ internal class VpnProfileStore(private val context: Context) {
                 }.orEmpty().take(MAX_PROFILE_APPS),
                 relay = entry.optString(KEY_RELAY).takeIf(::isRelayAddress)?.trim().orEmpty(),
                 transport = normalizeProfileTransport(entry.optString(KEY_TRANSPORT)),
+                relays = entry.optJSONArray(KEY_RELAYS)?.let { array ->
+                    (0 until array.length()).map { array.getString(it) }.filter(::isOriginRelayMapping)
+                }.orEmpty().take(16),
+                manifestUrls = entry.optJSONArray(KEY_MANIFEST_URLS)?.let { array ->
+                    (0 until array.length()).map { array.getString(it).trim() }
+                        .filter { it.startsWith("https://") || it.startsWith("dns:") }
+                }.orEmpty().take(16),
+                manifestKey = entry.optString(KEY_MANIFEST_KEY).trim(),
+                dohUrls = entry.optJSONArray(KEY_DOH_URLS)?.let { array ->
+                    (0 until array.length()).map { array.getString(it).trim() }
+                        .filter { it == "auto" || it.startsWith("https://") }
+                }.orEmpty().take(8),
             )
+            val secretKey = encryptionKey(keyAlias, create = false)
             val cipher = Cipher.getInstance(TRANSFORMATION)
             cipher.init(
                 Cipher.DECRYPT_MODE,
-                encryptionKey(keyAlias, create = false),
+                secretKey,
                 GCMParameterSpec(128, Base64.decode(entry.getString(KEY_IV), Base64.NO_WRAP)),
             )
             cipher.updateAAD(ProfileTokenFormat.associatedData(profile.id, profile.server))
+            val decryptedManifestSecret = if (entry.has(KEY_MANIFEST_SECRET) && entry.has(KEY_MANIFEST_SECRET_IV)) {
+                val secretCipher = Cipher.getInstance(TRANSFORMATION)
+                secretCipher.init(
+                    Cipher.DECRYPT_MODE,
+                    secretKey,
+                    GCMParameterSpec(128, Base64.decode(entry.getString(KEY_MANIFEST_SECRET_IV), Base64.NO_WRAP)),
+                )
+                secretCipher.updateAAD(
+                    ProfileTokenFormat.associatedData(profile.id, "${profile.server}#manifestSecret"),
+                )
+                secretCipher.doFinal(Base64.decode(entry.getString(KEY_MANIFEST_SECRET), Base64.NO_WRAP))
+                    .toString(Charsets.UTF_8)
+            } else {
+                ""
+            }
             profile.copy(
                 token = cipher.doFinal(Base64.decode(entry.getString(KEY_TOKEN), Base64.NO_WRAP))
                     .toString(Charsets.UTF_8),
+                manifestSecret = decryptedManifestSecret,
             )
         } catch (error: GeneralSecurityException) {
             Log.e(TAG, "Could not decrypt a VPN profile", error)
@@ -253,6 +317,12 @@ internal class VpnProfileStore(private val context: Context) {
         private const val KEY_APP_MODE = "appMode"
         private const val KEY_APPS = "apps"
         private const val KEY_RELAY = "relay"
+        private const val KEY_RELAYS = "relays"
+        private const val KEY_MANIFEST_URLS = "manifestUrls"
+        private const val KEY_MANIFEST_KEY = "manifestKey"
+        private const val KEY_MANIFEST_SECRET = "manifestSecret"
+        private const val KEY_MANIFEST_SECRET_IV = "manifestSecretIv"
+        private const val KEY_DOH_URLS = "dohUrls"
         private const val KEY_TRANSPORT = "transport"
         private const val KEY_VERSION = "version"
         private const val KEY_AUTO_CONNECT = "auto_connect"
