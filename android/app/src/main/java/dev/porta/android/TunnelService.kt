@@ -639,9 +639,10 @@ class TunnelService : VpnService() {
                         if (!isRunActive(runGeneration) || !attemptActive.get()) break
                         val refreshDialer = Portamobile.newDialer()
                         try {
-                            // Pass null protector intentionally so sockets route inside
-                            // the encrypted VPN tunnel, shielded from ISP/GFW inspection.
-                            refreshDialer.resolveCandidates(refreshJson, null)
+                            // Use a no-op Protector so sockets are NOT exempted via
+                            // VpnService.protect(fd) and therefore route inside the
+                            // active encrypted VPN tunnel.
+                            refreshDialer.resolveCandidates(refreshJson, Protector { "" })
                         } catch (_: Exception) {
                         } finally {
                             closeDialer(refreshDialer)
