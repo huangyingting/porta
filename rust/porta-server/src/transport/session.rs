@@ -608,6 +608,9 @@ pub trait Metrics: Send + Sync {
     fn mtu_icmp_sent(&self) {}
     fn mtu_icmp_suppressed(&self) {}
     fn mtu_icmp_rate_limited(&self) {}
+    fn capacity_rejected(&self) {}
+    fn websocket_connected(&self) {}
+    fn websocket_disconnected(&self) {}
 }
 
 #[derive(Default)]
@@ -872,6 +875,7 @@ impl Services {
         };
         let Some(capacity_permit) = self.capacity.try_acquire(&authenticated.identity.lease_id)
         else {
+            self.metrics.capacity_rejected();
             authenticated.cancellation.cancel();
             authenticated.cleanup.close();
             return Err(OpenSessionError::Unavailable("server-overloaded"));

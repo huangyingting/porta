@@ -44,7 +44,9 @@ use porta_server_rust::web::admin::{
 };
 use porta_server_rust::web::landing::{load_landing_template_set, LandingSite};
 use porta_server_rust::web::oidc::{OidcClient, OidcConfig};
-use porta_server_rust::web::portal::{ManifestPublisher, Portal, PortalProfileOptions, UserSignIn};
+use porta_server_rust::web::portal::{
+    LocalNodeLoad, ManifestPublisher, Portal, PortalProfileOptions, UserSignIn,
+};
 use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -318,6 +320,18 @@ async fn run() -> Result<Stop> {
     } else {
         None
     };
+    {
+        let configured_max_tunnels = config.max_tunnels.unwrap_or(0);
+        metrics.register(Box::new(move |output| {
+            porta_server_rust::ops::metrics::metric(
+                output,
+                "porta_max_tunnels",
+                "gauge",
+                "Configured --max-tunnels ceiling (0 when unlimited).",
+                configured_max_tunnels,
+            );
+        }));
+    }
     let tunnel_shutdown = tokio_util::sync::CancellationToken::new();
     let services = Arc::new(Services {
         shutdown: tunnel_shutdown.clone(),
@@ -479,6 +493,7 @@ async fn run() -> Result<Stop> {
     )
     .map_err(anyhow::Error::msg)?;
     portal.set_abuse_guard(Some(abuse.clone()));
+    portal.set_metrics(Some(metrics.clone()));
     portal.set_gateway_status(gateway_status.clone());
     portal.set_identity(Some(admins.clone()), Some(audit.clone()), oidc);
     portal.set_download_base_url(config.download_base_url.clone());
@@ -494,6 +509,16 @@ async fn run() -> Result<Stop> {
             .with_context(|| format!("read --manifest-signing-key {}", key_path.display()))?;
         let signing_key = porta_wire::manifest::parse_signing_key(&raw_key)
             .context("parse --manifest-signing-key")?;
+        let mut extra_signing_keys = Vec::with_capacity(config.manifest_extra_signing_keys.len());
+        for extra_path in &config.manifest_extra_signing_keys {
+            let extra_raw = std::fs::read_to_string(extra_path).with_context(|| {
+                format!("read --manifest-extra-signing-key {}", extra_path.display())
+            })?;
+            extra_signing_keys.push(
+                porta_wire::manifest::parse_signing_key(&extra_raw)
+                    .context("parse --manifest-extra-signing-key")?,
+            );
+        }
         let gateways = config
             .manifest_gateways
             .iter()
@@ -502,6 +527,16 @@ async fn run() -> Result<Stop> {
             .map_err(anyhow::Error::msg)?;
         let secret = (!config.manifest_secret.is_empty())
             .then(|| Zeroizing::new(std::mem::take(&mut config.manifest_secret)));
+        let capacity_for_manifest = services.capacity.clone();
+        let metrics_for_manifest = metrics.clone();
+        let requires_upstream = config.upstream.is_some() && !config.local_exit;
+        let self_origin = config.acme_domain.as_ref().map(|domain| {
+            if config.behind_proxy || public_address.port() == 443 {
+                format!("https://{domain}")
+            } else {
+                format!("https://{domain}:{}", public_address.port())
+            }
+        });
         let publisher = ManifestPublisher::new(
             signing_key,
             secret,
@@ -510,7 +545,16 @@ async fn run() -> Result<Stop> {
             config.manifest_doh_urls.clone(),
             config.manifest_ttl,
         )
-        .map_err(anyhow::Error::msg)?;
+        .and_then(|pub_init| pub_init.with_extra_signing_keys(extra_signing_keys))
+        .map_err(anyhow::Error::msg)?
+        .with_local_load(
+            self_origin,
+            Arc::new(move || LocalNodeLoad {
+                active_tunnels: capacity_for_manifest.active_tunnels(),
+                max_tunnels: capacity_for_manifest.max_tunnels(),
+                healthy: !requires_upstream || metrics_for_manifest.is_upstream_connected(),
+            }),
+        );
         portal.set_manifest(Some(Arc::new(publisher)));
     }
     if let Some(path) = config.sso_users.clone() {

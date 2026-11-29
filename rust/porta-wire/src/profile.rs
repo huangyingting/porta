@@ -6,7 +6,7 @@
 //! `manifest_key`, optional `manifest_secret`, and DoH resolvers.
 
 use crate::manifest::{
-    parse_verifying_key, valid_bootstrap_source, valid_https_origin, valid_https_url,
+    parse_verifying_keys, valid_bootstrap_source, valid_https_origin, valid_https_url,
     ManifestTransport,
 };
 use std::str::FromStr;
@@ -113,7 +113,7 @@ impl ProfileUri {
             {
                 return Err(ProfileUriError::InvalidManifest);
             }
-            if !self.manifest_key.is_empty() && parse_verifying_key(&self.manifest_key).is_err() {
+            if !self.manifest_key.is_empty() && parse_verifying_keys(&self.manifest_key).is_err() {
                 return Err(ProfileUriError::InvalidManifest);
             }
             if !self.manifest_urls.is_empty() && self.manifest_key.is_empty() {
@@ -217,7 +217,20 @@ impl ProfileUri {
                         profile.manifest_urls.push(value);
                     }
                 }
-                "manifest_key" => profile.manifest_key = value,
+                "manifest_key" => {
+                    for item in value.split(',') {
+                        let trimmed = item.trim();
+                        if trimmed.is_empty() {
+                            continue;
+                        }
+                        if profile.manifest_key.is_empty() {
+                            profile.manifest_key = trimmed.to_owned();
+                        } else if !profile.manifest_key.split(',').any(|k| k == trimmed) {
+                            profile.manifest_key.push(',');
+                            profile.manifest_key.push_str(trimmed);
+                        }
+                    }
+                }
                 "manifest_secret" => profile.manifest_secret = value,
                 "doh" if !value.is_empty() && !profile.doh_urls.contains(&value) => {
                     profile.doh_urls.push(value);
@@ -335,5 +348,22 @@ mod tests {
         };
         let uri = decentralized.to_uri().unwrap();
         assert_eq!(ProfileUri::parse(&uri).unwrap(), decentralized);
+
+        let rotated_key = SigningKey::from_bytes((&[0x22_u8; 32]).into()).unwrap();
+        let rotated_pub = encode_verifying_key(rotated_key.verifying_key()).unwrap();
+        let mut manifest_only = ProfileUri {
+            name: "Manifest Only".into(),
+            token: "0123456789abcdef0123456789abcdef".into(),
+            manifest_urls: vec!["dns:_porta.example.com".into()],
+            manifest_key: format!("{},{}", decentralized.manifest_key, rotated_pub),
+            ..ProfileUri::default()
+        };
+        let rotated_uri = manifest_only.to_uri().unwrap();
+        assert_eq!(ProfileUri::parse(&rotated_uri).unwrap(), manifest_only);
+        manifest_only.manifest_key.push_str(",not-a-valid-key");
+        assert_eq!(
+            manifest_only.validate(),
+            Err(ProfileUriError::InvalidManifest)
+        );
     }
 }

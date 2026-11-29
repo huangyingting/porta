@@ -21,8 +21,8 @@ use bytes::{Bytes, BytesMut};
 use http::{Method, Request, StatusCode};
 use p256::ecdsa::SigningKey;
 use porta_wire::manifest::{
-    sign_payload, verify_signed_payload, EncryptedManifest, Manifest, ManifestError,
-    SignedManifest, ENCRYPTED_MANIFEST_AAD, ENCRYPTED_MANIFEST_HKDF_INFO, MANIFEST_DNS_TXT_PREFIX,
+    verify_signed_payload, EncryptedManifest, Manifest, ManifestError, SignedManifest,
+    ENCRYPTED_MANIFEST_AAD, ENCRYPTED_MANIFEST_HKDF_INFO, MANIFEST_DNS_TXT_PREFIX,
     MANIFEST_VERSION, MAX_MANIFEST_BYTES,
 };
 use rand::Rng as _;
@@ -101,9 +101,24 @@ pub fn encode_manifest_document(
     signing_key: &SigningKey,
     secret: Option<&[u8]>,
 ) -> Result<String, ManifestClientError> {
+    encode_manifest_document_with_extra_keys(manifest, signing_key, &[], secret)
+}
+
+/// Like [`encode_manifest_document`], attaching additional ECDSA P-256
+/// signatures from `extra_signing_keys` for zero-downtime key rotation.
+pub fn encode_manifest_document_with_extra_keys(
+    manifest: &Manifest,
+    signing_key: &SigningKey,
+    extra_signing_keys: &[SigningKey],
+    secret: Option<&[u8]>,
+) -> Result<String, ManifestClientError> {
     let payload_bytes =
         serde_json::to_vec(manifest).map_err(|err| ManifestClientError::Json(err.to_string()))?;
-    let signed = sign_payload(signing_key, &payload_bytes)?;
+    let signed = porta_wire::manifest::sign_payload_with_extra_keys(
+        signing_key,
+        extra_signing_keys,
+        &payload_bytes,
+    )?;
     let signed_json =
         serde_json::to_vec(&signed).map_err(|err| ManifestClientError::Json(err.to_string()))?;
     let Some(secret) = secret else {
@@ -392,7 +407,7 @@ pub async fn resolve_manifest_with_protector(
     protector: Option<&Arc<dyn SocketProtector>>,
     cancellation: &CancellationToken,
 ) -> Result<Manifest, ManifestClientError> {
-    let _ = porta_wire::manifest::parse_verifying_key(trusted_public_key_b64)?;
+    let _ = porta_wire::manifest::parse_verifying_keys(trusted_public_key_b64)?;
     let now_unix = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_err(|_| ManifestClientError::Fetch("system clock is before 1970".to_owned()))?

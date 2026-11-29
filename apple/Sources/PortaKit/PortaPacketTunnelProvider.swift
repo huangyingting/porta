@@ -22,6 +22,7 @@ import Security
 open class PortaPacketTunnelProvider: NEPacketTunnelProvider {
     private let lock = NSLock()
     private var session: TunnelSession?
+    private var manifestRefreshTask: Task<Void, Never>?
     private var running = false
     private var connectedAt: Date?
     private var bytesSent: UInt64 = 0
@@ -41,7 +42,12 @@ open class PortaPacketTunnelProvider: NEPacketTunnelProvider {
                         completionHandler(error)
                         return
                     }
+                    let refresher = session.manifestRefresh.map { spec in
+                        Self.startManifestRefresher(spec)
+                    }
                     self.lock.withLock {
+                        self.manifestRefreshTask?.cancel()
+                        self.manifestRefreshTask = refresher
                         self.session = session.session
                         self.running = true
                         self.connectedAt = Date()
@@ -59,11 +65,14 @@ open class PortaPacketTunnelProvider: NEPacketTunnelProvider {
 
     open override func stopTunnel(with reason: NEProviderStopReason, completionHandler: @escaping () -> Void) {
         record("Disconnected (reason \(reason.rawValue))")
-        let session = lock.withLock { () -> TunnelSession? in
+        let (session, refresher) = lock.withLock { () -> (TunnelSession?, Task<Void, Never>?) in
             running = false
             connectedAt = nil
-            return self.session
+            let task = self.manifestRefreshTask
+            self.manifestRefreshTask = nil
+            return (self.session, task)
         }
+        refresher?.cancel()
         session?.cancel()
         connectQueue.async {
             self.lock.withLock { self.session = nil }
@@ -107,9 +116,44 @@ open class PortaPacketTunnelProvider: NEPacketTunnelProvider {
         return parts.count == 2 ? String(parts[0]) : relay
     }
 
+    private struct ManifestRefreshSpec: Sendable {
+        let serverUrls: [String]
+        let relays: [String]
+        let manifestSources: [String]
+        let manifestKey: String
+        let manifestSecret: String?
+        let dohUrls: [String]
+        let transport: String
+        let cachePath: String?
+        let warmStart: Bool
+    }
+
     private struct Connected {
         let session: TunnelSession
         let remoteAddress: String
+        let manifestRefresh: ManifestRefreshSpec?
+    }
+
+    private static func startManifestRefresher(_ spec: ManifestRefreshSpec) -> Task<Void, Never> {
+        Task.detached(priority: .utility) {
+            var firstPass = true
+            while !Task.isCancelled {
+                let delaySeconds: UInt64 = (firstPass && spec.warmStart) ? 15 : 30 * 60
+                firstPass = false
+                try? await Task.sleep(nanoseconds: delaySeconds * 1_000_000_000)
+                if Task.isCancelled { break }
+                _ = try? TunnelSession.resolveCandidates(
+                    serverUrls: spec.serverUrls,
+                    relays: spec.relays,
+                    manifestSources: spec.manifestSources,
+                    manifestKey: spec.manifestKey,
+                    manifestSecret: spec.manifestSecret,
+                    dohUrls: spec.dohUrls,
+                    transport: spec.transport,
+                    cacheDir: spec.cachePath
+                )
+            }
+        }
     }
 
     /// Connects to the first gateway that accepts the device, trying the
@@ -158,6 +202,22 @@ open class PortaPacketTunnelProvider: NEPacketTunnelProvider {
             if let cacheDir {
                 try? FileManager.default.createDirectory(at: cacheDir, withIntermediateDirectories: true)
             }
+            let cacheWasEmpty = cacheDir.map {
+                ((try? FileManager.default.contentsOfDirectory(atPath: $0.path)) ?? []).isEmpty
+            } ?? false
+            let refreshSpec: ManifestRefreshSpec? = (!manifestUrls.isEmpty && !(manifestPublicKey ?? "").isEmpty)
+                ? ManifestRefreshSpec(
+                    serverUrls: initialServers,
+                    relays: combinedRelays,
+                    manifestSources: manifestUrls,
+                    manifestKey: manifestPublicKey ?? "",
+                    manifestSecret: manifestSecret,
+                    dohUrls: dohUrls,
+                    transport: rawTransport,
+                    cachePath: cacheDir?.path,
+                    warmStart: cacheWasEmpty
+                )
+                : nil
             let candidates = try TunnelSession.resolveCandidates(
                 serverUrls: initialServers,
                 relays: combinedRelays,
@@ -187,7 +247,8 @@ open class PortaPacketTunnelProvider: NEPacketTunnelProvider {
                     recordConnected(session)
                     return Connected(
                         session: session,
-                        remoteAddress: Self.relayHost(candidate.remoteAddress)
+                        remoteAddress: Self.relayHost(candidate.remoteAddress),
+                        manifestRefresh: refreshSpec
                     )
                 } catch let error as PortaError {
                     record("\(candidate.server): \(error)")
@@ -211,7 +272,7 @@ open class PortaPacketTunnelProvider: NEPacketTunnelProvider {
                 transport: transport
             )
             recordConnected(session)
-            return Connected(session: session, remoteAddress: Self.relayHost(singleRelay))
+            return Connected(session: session, remoteAddress: Self.relayHost(singleRelay), manifestRefresh: nil)
         }
         var lastError: Error = PortaError.retryable("no gateway answered")
         for gateway in [server] + backups {
@@ -232,7 +293,7 @@ open class PortaPacketTunnelProvider: NEPacketTunnelProvider {
                     transport: transport
                 )
                 recordConnected(session)
-                return Connected(session: session, remoteAddress: address)
+                return Connected(session: session, remoteAddress: address, manifestRefresh: nil)
             } catch let error as PortaError {
                 record("\(gateway): \(error)")
                 lastError = error

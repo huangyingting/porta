@@ -19,6 +19,7 @@ use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
 pub use error::{AccountDenial, ClientError};
+pub use h2::random_h2_chaff as h2_chaff_frame;
 pub(crate) use h2::tcp_socket_descriptor;
 pub use peer::{direct_summary, DirectPeer};
 
@@ -375,18 +376,82 @@ impl Drop for CancellationGuard {
     }
 }
 
+#[derive(Clone, Debug)]
+struct EndpointHealthTracker {
+    origin_url: String,
+    remote_address: SocketAddr,
+    connected_at: std::time::Instant,
+}
+
+/// Duration a tunnel session must stay alive before a subsequent drop is
+/// treated as a normal network blip rather than a broken/flapping endpoint.
+const STABLE_SESSION_WINDOW: Duration = Duration::from_secs(15);
+
+/// Maximum time `Transport::Auto` spends attempting QUIC/HTTP3 before falling
+/// back to TCP HTTP/2 or WebSocket when UDP/443 is silently dropped (e.g. GFW
+/// or restrictive enterprise Wi-Fi).
+const AUTO_H3_MAX_TIMEOUT: Duration = Duration::from_millis(2500);
+
+fn auto_h3_timeout(total: Duration) -> Duration {
+    let floor = Duration::from_millis(400).min(total);
+    (total / 5).max(floor).min(AUTO_H3_MAX_TIMEOUT).min(total)
+}
+
+fn fallback_step_timeout(total: Duration, divisor: u32) -> Duration {
+    let floor = Duration::from_millis(400).min(total);
+    (total / divisor).max(floor).min(total)
+}
+
 #[derive(Default)]
 struct FailureSignal {
     failed: AtomicBool,
     error: StdMutex<Option<ClientError>>,
     changed: Notify,
+    health: std::sync::OnceLock<EndpointHealthTracker>,
 }
 
 impl FailureSignal {
+    fn arm_health_tracker(&self, origin_url: String, remote_address: SocketAddr) {
+        let _ = self.health.set(EndpointHealthTracker {
+            origin_url,
+            remote_address,
+            connected_at: std::time::Instant::now(),
+        });
+    }
+
+    fn report_clean_close(&self) {
+        if self.failed.load(Ordering::Acquire) {
+            return;
+        }
+        if let Some(tracker) = self.health.get() {
+            if tracker.connected_at.elapsed() >= STABLE_SESSION_WINDOW {
+                crate::failover::record_endpoint_success(
+                    &tracker.origin_url,
+                    Some(tracker.remote_address),
+                );
+            }
+        }
+    }
+
     fn set(&self, error: ClientError) -> bool {
         let mut current = self.error.lock().expect("tunnel failure lock poisoned");
         if current.is_some() {
             return false;
+        }
+        if !matches!(error, ClientError::Closed) {
+            if let Some(tracker) = self.health.get() {
+                if tracker.connected_at.elapsed() < STABLE_SESSION_WINDOW {
+                    crate::failover::record_endpoint_failure(
+                        &tracker.origin_url,
+                        Some(tracker.remote_address),
+                    );
+                } else {
+                    crate::failover::record_endpoint_success(
+                        &tracker.origin_url,
+                        Some(tracker.remote_address),
+                    );
+                }
+            }
         }
         *current = Some(error);
         self.failed.store(true, Ordering::Release);
@@ -533,6 +598,7 @@ impl Connection {
     }
 
     pub async fn close(&self) {
+        self.inner.failure.report_clean_close();
         if !self.inner.closed.swap(true, Ordering::AcqRel) {
             self.inner.cancellation.cancel();
             self.inner.tasks.close();
@@ -654,32 +720,76 @@ pub async fn connect(config: ClientConfig) -> Result<Connection, ClientError> {
     if config.timeout.is_zero() {
         config.timeout = Duration::from_secs(15);
     }
-    match config.transport {
+    let origin_url = config.url.clone();
+    let dial_address = config.dial_address;
+    let total_timeout = config.timeout;
+
+    let result = match config.transport {
         Transport::Http3 => h3::connect(config).await,
         Transport::Http2 => h2::connect(config).await,
         Transport::WebSocket => ws::connect(config).await,
-        Transport::Auto => match h3::connect(config.clone()).await {
-            Ok(connection) => Ok(connection),
-            Err(error) if error.is_transport_unavailable() => {
-                match h2::connect(config.clone()).await {
-                    Ok(connection) => Ok(connection),
-                    Err(h2_err) if h2_err.is_transport_unavailable() => ws::connect(config).await,
-                    Err(h2_err) => Err(h2_err),
+        Transport::Auto => {
+            let started = std::time::Instant::now();
+            let mut h3_cfg = config.clone();
+            h3_cfg.timeout = auto_h3_timeout(total_timeout);
+            match h3::connect(h3_cfg).await {
+                Ok(connection) => Ok(connection),
+                Err(error) if error.is_transport_unavailable() => {
+                    let mut h2_cfg = config.clone();
+                    h2_cfg.timeout = fallback_step_timeout(total_timeout, 2);
+                    match h2::connect(h2_cfg).await {
+                        Ok(connection) => Ok(connection),
+                        Err(h2_err) if h2_err.is_transport_unavailable() => {
+                            let remaining = total_timeout.saturating_sub(started.elapsed());
+                            config.timeout = remaining.max(fallback_step_timeout(total_timeout, 3));
+                            ws::connect(config).await
+                        }
+                        Err(h2_err) => Err(h2_err),
+                    }
                 }
+                Err(error) => Err(error),
             }
-            Err(error) => Err(error),
-        },
-        Transport::PreferHttp2 => match h2::connect(config.clone()).await {
-            Ok(connection) => Ok(connection),
-            Err(h2_err) if h2_err.is_transport_unavailable() => {
-                match ws::connect(config.clone()).await {
-                    Ok(connection) => Ok(connection),
-                    Err(ws_err) if ws_err.is_transport_unavailable() => h3::connect(config).await,
-                    Err(ws_err) => Err(ws_err),
+        }
+        Transport::PreferHttp2 => {
+            let started = std::time::Instant::now();
+            let mut h2_cfg = config.clone();
+            h2_cfg.timeout = fallback_step_timeout(total_timeout, 2);
+            match h2::connect(h2_cfg).await {
+                Ok(connection) => Ok(connection),
+                Err(h2_err) if h2_err.is_transport_unavailable() => {
+                    let mut ws_cfg = config.clone();
+                    ws_cfg.timeout = fallback_step_timeout(total_timeout, 2);
+                    match ws::connect(ws_cfg).await {
+                        Ok(connection) => Ok(connection),
+                        Err(ws_err) if ws_err.is_transport_unavailable() => {
+                            let remaining = total_timeout.saturating_sub(started.elapsed());
+                            config.timeout = remaining.max(auto_h3_timeout(total_timeout));
+                            h3::connect(config).await
+                        }
+                        Err(ws_err) => Err(ws_err),
+                    }
                 }
+                Err(h2_err) => Err(h2_err),
             }
-            Err(h2_err) => Err(h2_err),
-        },
+        }
+    };
+
+    match result {
+        Ok(connection) => {
+            connection
+                .inner
+                .failure
+                .arm_health_tracker(origin_url, connection.remote_address);
+            Ok(connection)
+        }
+        Err(error) => {
+            if !error.is_permanent()
+                && !matches!(error, ClientError::Closed | ClientError::Intercepted(_))
+            {
+                crate::failover::record_endpoint_failure(&origin_url, dial_address);
+            }
+            Err(error)
+        }
     }
 }
 
@@ -914,6 +1024,33 @@ mod tests {
         assert!(parse_routing(&headers).is_err());
         headers.insert(HEADER_ROUTES, "10.0.0.0/8,::/0".parse().unwrap());
         assert!(parse_routing(&headers).is_err());
+    }
+
+    #[test]
+    fn auto_transport_caps_quic_blackhole_stall_and_scales_short_budgets() {
+        assert_eq!(
+            auto_h3_timeout(Duration::from_secs(15)),
+            Duration::from_millis(2500)
+        );
+        assert_eq!(
+            auto_h3_timeout(Duration::from_secs(20)),
+            Duration::from_millis(2500)
+        );
+        assert_eq!(
+            auto_h3_timeout(Duration::from_secs(5)),
+            Duration::from_secs(1)
+        );
+        assert_eq!(
+            auto_h3_timeout(Duration::from_millis(900)),
+            Duration::from_millis(400)
+        );
+        assert_eq!(
+            auto_h3_timeout(Duration::from_millis(150)),
+            Duration::from_millis(150)
+        );
+        let chaff = h2_chaff_frame(24);
+        assert!(!chaff.is_empty() && chaff.len() <= 48 && chaff.len().is_multiple_of(2));
+        assert!(chaff.iter().all(|&b| b == 0));
     }
 
     #[test]

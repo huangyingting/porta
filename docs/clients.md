@@ -110,17 +110,24 @@ public hosts, or using manifest-supplied clean dial IPs directly without DNS),
 probe candidates with a browser-impersonated TLS preconnect, and score healthy
 gateways by RTT and manifest weight (`effective_rtt_ms = rtt_ms * 100 / weight`,
 plus jitter within near-ties) to spread load across regions while preferring
-nearby nodes. If the original manifest URLs are later blocked after a cached
+nearby nodes (`weight=0` keeps a gateway in standby/drain behind positive-weight
+nodes, and `manifest_key` accepts comma-separated SPKI keys during key
+rotation). In `auto` mode, QUIC handshakes cap at 2.5 seconds before falling
+back to HTTP/2 and WebSocket so UDP/443 blackholes fail over quickly, startup
+inner-TLS bursts are padded with randomized chaff frames, and endpoints that
+reject or rapidly drop sessions (<15s) enter an automatic cooldown penalty so a
+low-RTT broken CDN edge or post-handshake GFW reset never traps reconnects on
+one gateway. If the original manifest URLs are later blocked after a cached
 manifest expires, clients still verify its signature and try any mirror
-`bootstrap_urls` learned from that signed manifest, and once connected they
-periodically refresh the manifest inside the encrypted tunnel so rotated
-gateways, clean IPs, and pins are ready before the next reconnect. Bidirectional
-keepalive frames and idle-read watchdogs on HTTP/2 and WebSocket tunnels detect
-silent cross-border TCP blackholes or NAT drops within ~75–95 seconds and
-fail over cleanly. When a gateway returns `503` (`server-overloaded` from
-`--max-tunnels`, or an unknown device on a non-proxying replica), clients
-immediately fail over to the next candidate without waiting for backoff,
-keeping fail-closed leak protection on throughout.
+`bootstrap_urls` learned from that signed manifest, and once connected on Linux,
+Windows, Android, or Apple they periodically refresh the manifest inside the
+encrypted tunnel so rotated gateways, clean IPs, and pins are ready before the
+next reconnect. Bidirectional jittered keepalive frames and idle-read watchdogs
+on HTTP/2 and WebSocket tunnels detect silent cross-border TCP blackholes or NAT
+drops within ~75–95 seconds and fail over cleanly. When a gateway returns `503`
+(`server-overloaded` from `--max-tunnels`, or an unknown device on a
+non-proxying replica), clients immediately fail over to the next candidate
+without waiting for backoff, keeping fail-closed leak protection on throughout.
 
 ## Hardware-protected keys
 

@@ -470,7 +470,19 @@ sudo --preserve-env=PORTA_MANIFEST_SECRET ./scripts/deploy.sh \
 
 - `--max-tunnels COUNT` sheds excess distinct native tunnel leases with `503`
   (`server-overloaded`) so clients immediately select the next healthy gateway
-  by RTT and `weight`.
+  by RTT and `weight`. When `GET /v1/manifest` is enabled on a gateway, its own
+  advertised `weight` also scales down automatically above 70% of
+  `--max-tunnels` and drops to `0` (drain/standby mode) at 100% capacity or
+  whenever a required `--upstream` cascade relay disconnects, steering new
+  clients away before they encounter a `503`. Set `weight=0` explicitly in any
+  gateway spec to place a node in manual drain/standby mode.
+- Zero-downtime manifest key rotation: attach `--manifest-extra-signing-key
+  ./manifest-next.key` on `porta-server`, `deploy.sh`, or `porta-keygen
+  --sign-manifest` to dual-sign manifests with both the retiring and incoming
+  P-256 keys while portal `porta://profile` links embed comma-separated
+  `manifest_key=K_new,K_old` SPKI pins. Once clients have refreshed, promote the
+  new key to `--manifest-signing-key` and clear `--manifest-extra-signing-key=`
+  without re-importing profiles.
 - Offline manifest signing and DNS TXT publishing require no running origin at
   all: edit an unsigned `GatewayManifest` JSON file (including per-gateway
   `dial` IPs, `transport`, `weight`, and optional SHA-256 `thumbprint` pins) and

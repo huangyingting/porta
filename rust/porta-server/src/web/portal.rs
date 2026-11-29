@@ -91,6 +91,7 @@ pub struct Portal {
     federation_hub: Option<Arc<crate::ops::federation::FederationHub>>,
     download_base_url: Option<String>,
     manifest: Option<Arc<ManifestPublisher>>,
+    metrics: Option<Arc<crate::ops::metrics::Metrics>>,
     profile_options: PortalProfileOptions,
 }
 
@@ -105,10 +106,55 @@ pub struct PortalProfileOptions {
     pub manifest_only: bool,
 }
 
+/// Live capacity and cascade-relay health snapshot used by [`ManifestPublisher`]
+/// to scale down or drain (`weight = 0`) this gateway in `GET /v1/manifest`
+/// before clients encounter `503 server-overloaded` or a dead upstream hop.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct LocalNodeLoad {
+    pub active_tunnels: usize,
+    pub max_tunnels: Option<usize>,
+    /// `false` when this node requires an `--upstream` relay that is currently
+    /// disconnected.
+    pub healthy: bool,
+}
+
+impl Default for LocalNodeLoad {
+    fn default() -> Self {
+        Self {
+            active_tunnels: 0,
+            max_tunnels: None,
+            healthy: true,
+        }
+    }
+}
+
+pub type LocalNodeLoadProvider = Arc<dyn Fn() -> LocalNodeLoad + Send + Sync>;
+
+pub fn scale_gateway_weight(base_weight: u16, load: LocalNodeLoad) -> u16 {
+    if !load.healthy {
+        return 0;
+    }
+    let Some(max) = load.max_tunnels.filter(|&m| m > 0) else {
+        return base_weight;
+    };
+    if load.active_tunnels >= max {
+        return 0;
+    }
+    // Begin smoothly shifting new clients to sibling gateways above 70% load.
+    if load.active_tunnels.saturating_mul(10) > max.saturating_mul(7) {
+        let remaining = max.saturating_sub(load.active_tunnels) as u64;
+        let window = (max.saturating_mul(3)).div_ceil(10).max(1) as u64;
+        return ((u64::from(base_weight).saturating_mul(remaining)) / window)
+            .clamp(1, u64::from(base_weight)) as u16;
+    }
+    base_weight
+}
+
 /// Signs (and optionally AES-256-GCM encrypts) dynamic gateway manifests at
 /// `GET /v1/manifest`.
 pub struct ManifestPublisher {
     signing_key: p256::ecdsa::SigningKey,
+    extra_signing_keys: Vec<p256::ecdsa::SigningKey>,
     public_key_b64: String,
     secret: Option<Zeroizing<String>>,
     gateways: Vec<porta_wire::manifest::ManifestGateway>,
@@ -116,6 +162,8 @@ pub struct ManifestPublisher {
     doh_urls: Vec<String>,
     ttl_seconds: u64,
     last_sequence: std::sync::atomic::AtomicU64,
+    self_origin: Option<String>,
+    local_load: Option<LocalNodeLoadProvider>,
 }
 
 impl ManifestPublisher {
@@ -132,6 +180,7 @@ impl ManifestPublisher {
                 .map_err(|err| err.to_string())?;
         Ok(Self {
             signing_key,
+            extra_signing_keys: Vec::new(),
             public_key_b64,
             secret: secret.filter(|s| !s.is_empty()),
             gateways,
@@ -139,7 +188,47 @@ impl ManifestPublisher {
             doh_urls,
             ttl_seconds: ttl.as_secs().max(60),
             last_sequence: std::sync::atomic::AtomicU64::new(0),
+            self_origin: None,
+            local_load: None,
         })
+    }
+
+    /// Attaches secondary P-256 signing keys for zero-downtime key rotation and
+    /// exports all active public keys in portal `manifest_key` URIs.
+    pub fn with_extra_signing_keys(
+        mut self,
+        extra_keys: Vec<p256::ecdsa::SigningKey>,
+    ) -> Result<Self, String> {
+        let mut pub_keys =
+            vec![
+                porta_wire::manifest::encode_verifying_key(self.signing_key.verifying_key())
+                    .map_err(|err| err.to_string())?,
+            ];
+        let mut deduped = Vec::new();
+        for key in extra_keys {
+            let encoded = porta_wire::manifest::encode_verifying_key(key.verifying_key())
+                .map_err(|err| err.to_string())?;
+            if !pub_keys.contains(&encoded) {
+                pub_keys.push(encoded);
+                deduped.push(key);
+            }
+        }
+        self.extra_signing_keys = deduped;
+        self.public_key_b64 = pub_keys.join(",");
+        Ok(self)
+    }
+
+    /// Dynamically scales or drains (`weight = 0`) this gateway's advertised
+    /// weight in `GET /v1/manifest` based on live `--max-tunnels` utilization
+    /// and `--upstream` relay health.
+    pub fn with_local_load(
+        mut self,
+        self_origin: Option<String>,
+        provider: LocalNodeLoadProvider,
+    ) -> Self {
+        self.self_origin = self_origin.and_then(|o| client_access_origin(&o).ok());
+        self.local_load = Some(provider);
+        self
     }
 
     pub fn public_key_base64(&self) -> &str {
@@ -147,7 +236,7 @@ impl ManifestPublisher {
     }
 
     pub fn render(&self, fallback_origin: Option<&str>, now_unix: u64) -> Result<String, String> {
-        let gateways = if !self.gateways.is_empty() {
+        let mut gateways = if !self.gateways.is_empty() {
             self.gateways.clone()
         } else if let Some(origin) = fallback_origin {
             vec![porta_wire::manifest::ManifestGateway {
@@ -161,6 +250,18 @@ impl ManifestPublisher {
         } else {
             return Err("no manifest gateways configured".into());
         };
+        if let Some(load_fn) = &self.local_load {
+            let load = load_fn();
+            let fallback_norm = fallback_origin.and_then(|o| client_access_origin(o).ok());
+            for gw in &mut gateways {
+                let gw_origin = client_access_origin(&gw.url).ok();
+                let matches_self = gw_origin.is_some()
+                    && (gw_origin == self.self_origin || gw_origin == fallback_norm);
+                if matches_self {
+                    gw.weight = scale_gateway_weight(gw.weight, load);
+                }
+            }
+        }
         let mut sequence = now_unix.max(1);
         let prev = self
             .last_sequence
@@ -184,9 +285,10 @@ impl ManifestPublisher {
         manifest
             .validate(issued_at, None)
             .map_err(|err| err.to_string())?;
-        porta_client::manifest::encode_manifest_document(
+        porta_client::manifest::encode_manifest_document_with_extra_keys(
             &manifest,
             &self.signing_key,
+            &self.extra_signing_keys,
             self.secret.as_ref().map(|s| s.as_bytes()),
         )
         .map_err(|err| err.to_string())
@@ -250,6 +352,7 @@ impl Portal {
             federation_hub: None,
             download_base_url: None,
             manifest: None,
+            metrics: None,
             profile_options: PortalProfileOptions::default(),
         })
     }
@@ -307,6 +410,10 @@ impl Portal {
     /// embeds manifest discovery metadata in portal setup profiles.
     pub fn set_manifest(&mut self, manifest: Option<Arc<ManifestPublisher>>) {
         self.manifest = manifest;
+    }
+
+    pub fn set_metrics(&mut self, metrics: Option<Arc<crate::ops::metrics::Metrics>>) {
+        self.metrics = metrics;
     }
 
     /// Configures backup servers, transport mode, and DoH hints embedded into
@@ -387,6 +494,9 @@ impl Portal {
         .ok();
         match publisher.render(fallback_origin.as_deref(), now) {
             Ok(document) => {
+                if let Some(metrics) = &self.metrics {
+                    metrics.manifest_served(true);
+                }
                 let mut response = Response::json(200, document.into_bytes());
                 response.set_header("Cache-Control", "public, max-age=60");
                 response.set_header("Access-Control-Allow-Origin", "*");
@@ -394,6 +504,9 @@ impl Portal {
                 Some(response.without_body_for_head(request))
             }
             Err(error) => {
+                if let Some(metrics) = &self.metrics {
+                    metrics.manifest_served(false);
+                }
                 tracing::warn!(%error, "could not render /v1/manifest");
                 Some(Response::text(
                     503,
@@ -3462,5 +3575,117 @@ mod tests {
         assert_eq!(parsed.manifest_key, public_b64);
         assert_eq!(parsed.manifest_secret, secret);
         assert_eq!(parsed.manifest_urls.len(), 3);
+    }
+
+    #[test]
+    fn manifest_publisher_scales_load_drains_on_upstream_loss_and_dual_signs_rotations() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let old_key = p256::ecdsa::SigningKey::from_bytes((&[0x31_u8; 32]).into()).unwrap();
+        let new_key = p256::ecdsa::SigningKey::from_bytes((&[0x32_u8; 32]).into()).unwrap();
+        let old_pub = porta_wire::manifest::encode_verifying_key(old_key.verifying_key()).unwrap();
+        let new_pub = porta_wire::manifest::encode_verifying_key(new_key.verifying_key()).unwrap();
+
+        let hk = crate::config::parse_manifest_gateway_spec(
+            "https://hk1.porta.example:443;region=hk;weight=300;transport=prefer-h2",
+        )
+        .unwrap();
+        let jp = crate::config::parse_manifest_gateway_spec(
+            "https://jp1.porta.example:443;region=jp;weight=100;transport=auto",
+        )
+        .unwrap();
+
+        let active = Arc::new(AtomicUsize::new(20));
+        let healthy = Arc::new(AtomicBool::new(true));
+        let active_ref = Arc::clone(&active);
+        let healthy_ref = Arc::clone(&healthy);
+        let publisher = ManifestPublisher::new(
+            new_key,
+            None,
+            vec![hk, jp],
+            Vec::new(),
+            Vec::new(),
+            Duration::from_secs(3600),
+        )
+        .unwrap()
+        .with_extra_signing_keys(vec![old_key])
+        .unwrap()
+        .with_local_load(
+            Some("https://hk1.porta.example".into()),
+            Arc::new(move || LocalNodeLoad {
+                active_tunnels: active_ref.load(Ordering::Relaxed),
+                max_tunnels: Some(100),
+                healthy: healthy_ref.load(Ordering::Relaxed),
+            }),
+        );
+        assert_eq!(
+            publisher.public_key_base64(),
+            format!("{new_pub},{old_pub}")
+        );
+
+        let now = 1_700_000_500_u64;
+        // 1. At 20% load: full configured weight (300), verifiable by both old & new keys.
+        let doc_normal = publisher.render(None, now).unwrap();
+        let decoded_old = porta_client::manifest::decode_manifest_document(
+            doc_normal.as_bytes(),
+            &old_pub,
+            None,
+            now as i64,
+            None,
+        )
+        .unwrap();
+        let decoded_new = porta_client::manifest::decode_manifest_document(
+            doc_normal.as_bytes(),
+            &new_pub,
+            None,
+            now as i64,
+            None,
+        )
+        .unwrap();
+        assert_eq!(decoded_old, decoded_new);
+        assert_eq!(decoded_new.gateways[0].weight, 300);
+        assert_eq!(decoded_new.gateways[1].weight, 100);
+
+        // 2. At 85% load (> 70% threshold): local weight scales down (~150) while sibling stays 100.
+        active.store(85, Ordering::Relaxed);
+        let doc_busy = publisher.render(None, now + 1).unwrap();
+        let busy = porta_client::manifest::decode_manifest_document(
+            doc_busy.as_bytes(),
+            &old_pub,
+            None,
+            (now + 1) as i64,
+            None,
+        )
+        .unwrap();
+        assert_eq!(busy.gateways[0].weight, 150);
+        assert_eq!(busy.gateways[1].weight, 100);
+
+        // 3. At 100% saturation: local gateway advertises weight=0 (drain/standby).
+        active.store(100, Ordering::Relaxed);
+        let doc_full = publisher.render(None, now + 2).unwrap();
+        let full = porta_client::manifest::decode_manifest_document(
+            doc_full.as_bytes(),
+            &new_pub,
+            None,
+            (now + 2) as i64,
+            None,
+        )
+        .unwrap();
+        assert_eq!(full.gateways[0].weight, 0);
+        assert_eq!(full.gateways[1].weight, 100);
+
+        // 4. Disconnected upstream relay also drains local gateway (weight=0) even at low load.
+        active.store(5, Ordering::Relaxed);
+        healthy.store(false, Ordering::Relaxed);
+        let doc_unhealthy = publisher.render(None, now + 3).unwrap();
+        let unhealthy = porta_client::manifest::decode_manifest_document(
+            doc_unhealthy.as_bytes(),
+            &new_pub,
+            None,
+            (now + 3) as i64,
+            None,
+        )
+        .unwrap();
+        assert_eq!(unhealthy.gateways[0].weight, 0);
     }
 }

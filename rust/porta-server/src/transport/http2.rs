@@ -179,7 +179,7 @@ impl Http2Handler {
 
         let (sender, receiver) = mpsc::channel(self.config.response_queue_chunks);
         sender
-            .try_send(Bytes::from_static(&[0, 0]))
+            .try_send(porta_client::tunnel::h2_chaff_frame(24))
             .expect("new response queue has room for initial frame");
         let cancellation = session.cancellation.clone();
         let body = ChannelBody {
@@ -825,6 +825,15 @@ where
 {
     use porta_wire::ws::{decode_frame, encode_frame, Opcode, MAX_WS_FRAME_PAYLOAD};
 
+    struct WsMetricGuard<'a>(&'a dyn crate::transport::session::Metrics);
+    impl Drop for WsMetricGuard<'_> {
+        fn drop(&mut self) {
+            self.0.websocket_disconnected();
+        }
+    }
+    session.services().metrics.websocket_connected();
+    let _ws_guard = WsMetricGuard(session.services().metrics.as_ref());
+
     let (mut reader, mut writer) = tokio::io::split(io);
     let mut input = BytesMut::with_capacity(usize::from(mtu) * 2 + 256);
     let mut read_buffer = vec![0_u8; usize::from(mtu) * 2 + 256];
@@ -832,11 +841,8 @@ where
     let mut icmp_after = Instant::now();
     let idle_timeout = keepalive_interval.saturating_mul(3);
     let mut idle_deadline = tokio::time::Instant::now() + idle_timeout;
-    let mut ping_timer = tokio::time::interval_at(
-        tokio::time::Instant::now() + keepalive_interval,
-        keepalive_interval,
-    );
-    ping_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut next_ping = tokio::time::Instant::now()
+        + porta_client::tunnel::ws::jitter_keepalive(keepalive_interval);
 
     let result: Result<()> = async {
         loop {
@@ -907,9 +913,12 @@ where
                     )
                     .await?;
                 }
-                _ = ping_timer.tick() => {
+                _ = tokio::time::sleep_until(next_ping) => {
+                    next_ping = tokio::time::Instant::now()
+                        + porta_client::tunnel::ws::jitter_keepalive(keepalive_interval);
                     out_buffer.clear();
-                    encode_frame(Opcode::Ping, b"porta", None, &mut out_buffer)
+                    let payload = porta_client::tunnel::ws::random_ping_payload();
+                    encode_frame(Opcode::Ping, &payload, None, &mut out_buffer)
                         .map_err(anyhow::Error::new)?;
                     write_masque_output(&mut writer, &out_buffer, &session).await?;
                 }
@@ -1031,9 +1040,8 @@ where
     B::Error: std::error::Error + Send + Sync + 'static,
 {
     let mut input = BytesMut::with_capacity(usize::from(config.mtu) * 2);
-    let mut keepalive = tokio::time::interval(config.keepalive_interval);
-    keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    keepalive.tick().await;
+    let mut next_keepalive = tokio::time::Instant::now()
+        + porta_client::tunnel::ws::jitter_keepalive(config.keepalive_interval);
     loop {
         tokio::select! {
             biased;
@@ -1058,8 +1066,10 @@ where
                     return Ok(());
                 }
             }
-            _ = keepalive.tick() => {
-                if !send_output(&output, Bytes::from_static(&[0, 0]), &session).await {
+            _ = tokio::time::sleep_until(next_keepalive) => {
+                next_keepalive = tokio::time::Instant::now()
+                    + porta_client::tunnel::ws::jitter_keepalive(config.keepalive_interval);
+                if !send_output(&output, porta_client::tunnel::h2_chaff_frame(24), &session).await {
                     return Ok(());
                 }
             }

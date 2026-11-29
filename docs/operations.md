@@ -78,6 +78,13 @@ What to do when an alert fires:
 - **PortaDnsUpstreamFailing**
   - The built-in resolver's upstreams time out.
   - Check `--dns-upstreams` reachability from the host.
+- **PortaTunnelCapacityHigh** / **PortaTunnelCapacityRejections**
+  - The gateway is above 85% of `--max-tunnels` (`porta_active_tunnels /
+    porta_max_tunnels`) or shedding new sessions (`porta_tunnel_capacity_rejections_total`).
+  - Add replica capacity or raise `--manifest-gateways` weights on sibling
+    regions; check `porta_websocket_tunnels_active` and
+    `porta_manifest_requests_total` to see whether regional UDP/TCP blocking
+    concentrated rescue traffic onto one edge.
 
 ## Backups
 

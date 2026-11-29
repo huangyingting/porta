@@ -52,11 +52,12 @@ public struct Profile: Equatable {
         else { throw invalid("surrounding whitespace or control characters") }
         let prefix = "porta://profile?"
         guard setupLink.hasPrefix(prefix) else { throw invalid("not a Porta profile") }
-        let singleFields: Set<String> = ["v", "server", "token", "name", "manifest_key", "manifest_secret", "transport"]
-        let repeatableFields: Set<String> = ["backup", "manifest", "doh", "relay"]
+        let singleFields: Set<String> = ["v", "server", "token", "name", "manifest_secret", "transport"]
+        let repeatableFields: Set<String> = ["backup", "manifest", "manifest_key", "doh", "relay"]
         var fields: [String: String] = [:]
         var backups: [String] = []
         var manifests: [String] = []
+        var manifestKeys: [String] = []
         var dohs: [String] = []
         var rawRelays: [String] = []
         for pair in setupLink.dropFirst(prefix.count).split(separator: "&", omittingEmptySubsequences: false) {
@@ -72,6 +73,14 @@ public struct Profile: Equatable {
                 switch key {
                 case "backup": backups.append(value)
                 case "manifest": manifests.append(value)
+                case "manifest_key":
+                    for part in value.split(separator: ",", omittingEmptySubsequences: false) {
+                        let trimmed = part.trimmingCharacters(in: .whitespaces)
+                        if trimmed.isEmpty { throw invalid("empty manifest_key entry") }
+                        if !manifestKeys.contains(trimmed) {
+                            manifestKeys.append(trimmed)
+                        }
+                    }
                 case "doh": dohs.append(value)
                 case "relay": rawRelays.append(value)
                 default: break
@@ -84,18 +93,22 @@ public struct Profile: Equatable {
         guard let token = fields["token"] else {
             throw invalid("token is required")
         }
+        let joinedManifestKey: String? = manifestKeys.isEmpty ? nil : manifestKeys.joined(separator: ",")
         if !manifests.isEmpty {
-            guard let key = fields["manifest_key"], (32 ... 256).contains(key.utf8.count),
-                  key.unicodeScalars.allSatisfy({
-                      ("0"..."9").contains($0) || ("a"..."z").contains($0) || ("A"..."Z").contains($0) || $0 == "-" || $0 == "_"
+            guard (1 ... 8).contains(manifestKeys.count),
+                  manifestKeys.allSatisfy({ key in
+                      (32 ... 256).contains(key.utf8.count) &&
+                          key.unicodeScalars.allSatisfy({
+                              ("0"..."9").contains($0) || ("a"..."z").contains($0) || ("A"..."Z").contains($0) || $0 == "-" || $0 == "_"
+                          })
                   })
-            else { throw invalid("manifest URLs require a base64url manifest_key") }
+            else { throw invalid("manifest URLs require 1..8 base64url manifest_key values") }
             for manifest in manifests {
                 guard !manifest.isEmpty, manifest.utf8.count <= 512,
                       manifest.hasPrefix("https://") || manifest.hasPrefix("dns:")
                 else { throw invalid("manifest must be an https:// URL or dns: domain") }
             }
-        } else if fields["manifest_key"] != nil || fields["manifest_secret"] != nil {
+        } else if joinedManifestKey != nil || fields["manifest_secret"] != nil {
             throw invalid("manifest_key and manifest_secret require a manifest URL")
         }
         let server: String
@@ -156,7 +169,7 @@ public struct Profile: Equatable {
             relayAddress: singleRelay,
             relays: originRelays,
             manifestUrls: manifests,
-            manifestPublicKey: fields["manifest_key"],
+            manifestPublicKey: joinedManifestKey,
             manifestSecret: fields["manifest_secret"],
             dohUrls: dohs,
             transport: normalizedTransport

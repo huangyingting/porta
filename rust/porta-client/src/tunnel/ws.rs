@@ -21,7 +21,7 @@ use rand::Rng as _;
 use rustls::pki_types::ServerName;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::sync::{mpsc, Mutex};
-use tokio::time::{interval_at, timeout, Instant as TokioInstant, MissedTickBehavior};
+use tokio::time::{sleep_until, timeout, Instant as TokioInstant};
 use tokio_rustls::TlsConnector;
 use tokio_util::task::TaskTracker;
 use url::Url;
@@ -39,6 +39,28 @@ const WRITE_BATCH_MAX_BYTES: usize = 32 * 1024;
 const MAX_HANDSHAKE_HEAD: usize = 16 * 1024;
 const PING_INTERVAL: Duration = Duration::from_secs(25);
 const READ_IDLE_TIMEOUT: Duration = Duration::from_secs(75);
+const STARTUP_CHAFF_BATCHES: usize = 16;
+const SMALL_BATCH_THRESHOLD: usize = 600;
+
+/// Jitters a keepalive interval to `75%..=112.5%` of `base` so idle WebSocket
+/// tunnels never emit fixed-cadence beacons to passive DPI observers while
+/// remaining well under half of [`READ_IDLE_TIMEOUT`].
+pub fn jitter_keepalive(base: Duration) -> Duration {
+    let mut seed = [0_u8; 2];
+    rand::rng().fill_bytes(&mut seed);
+    let permille = 750_u64 + u64::from(u16::from_le_bytes(seed) % 376);
+    Duration::from_nanos((base.as_nanos() as u64).saturating_mul(permille) / 1000)
+        .max(Duration::from_millis(5))
+}
+
+/// Generates an opaque random RFC 6455 `Ping` payload (`8..=55` bytes) with no
+/// fixed protocol identifier string.
+pub fn random_ping_payload() -> Vec<u8> {
+    let mut buf = [0_u8; 56];
+    rand::rng().fill_bytes(&mut buf);
+    let len = 8 + usize::from(buf[0]) % 48;
+    buf[1..=len].to_vec()
+}
 
 /// Computes the RFC 6455 `Sec-WebSocket-Accept` value for `client_key`.
 pub fn ws_accept_key(client_key: &str) -> String {
@@ -346,8 +368,8 @@ async fn run_ws_writer<W>(
     W: tokio::io::AsyncWrite + Unpin,
 {
     let mut batch = Vec::with_capacity(WRITE_BATCH_MAX_BYTES + 2048);
-    let mut ping_timer = interval_at(TokioInstant::now() + PING_INTERVAL, PING_INTERVAL);
-    ping_timer.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    let mut next_ping = TokioInstant::now() + jitter_keepalive(PING_INTERVAL);
+    let mut chaff_remaining = STARTUP_CHAFF_BATCHES;
 
     let fail_with = |error: ClientError| {
         failure.set(error);
@@ -375,10 +397,12 @@ async fn run_ws_writer<W>(
                     return;
                 }
             }
-            _ = ping_timer.tick() => {
+            _ = sleep_until(next_ping) => {
+                next_ping = TokioInstant::now() + jitter_keepalive(PING_INTERVAL);
                 let mut mask = [0_u8; 4];
                 rand::rng().fill_bytes(&mut mask);
-                let _ = encode_frame(Opcode::Ping, b"porta", Some(mask), &mut batch);
+                let payload = random_ping_payload();
+                let _ = encode_frame(Opcode::Ping, &payload, Some(mask), &mut batch);
             }
             item = outbound.recv() => {
                 let Some(first) = item else {
@@ -392,6 +416,22 @@ async fn run_ws_writer<W>(
                         Ok(more) => enqueue_outbound_frame(more, &mut batch, &mut pending_acks),
                         Err(_) => break,
                     }
+                }
+                // Coalesce an unsolicited RFC 6455 Pong chaff frame into the
+                // same TLS record during early small handshake packets (DNS,
+                // TCP SYN, inner TLS ClientHello) to defeat packet-size DPI.
+                if chaff_remaining > 0 && !batch.is_empty() && batch.len() < SMALL_BATCH_THRESHOLD {
+                    chaff_remaining -= 1;
+                    let mut random_buf = [0_u8; 100];
+                    rand::rng().fill_bytes(&mut random_buf);
+                    let mask = [random_buf[0], random_buf[1], random_buf[2], random_buf[3]];
+                    let pad_len = 12 + usize::from(random_buf[4]) % 80;
+                    let _ = encode_frame(
+                        Opcode::Pong,
+                        &random_buf[5..5 + pad_len],
+                        Some(mask),
+                        &mut batch,
+                    );
                 }
             }
         }
@@ -624,5 +664,59 @@ mod tests {
             inbound_rx.try_recv(),
             Ok(Inbound::Failure(ClientError::Retryable(_)))
         ));
+    }
+
+    #[tokio::test]
+    async fn writer_coalesces_startup_chaff_and_randomizes_ping_payloads() {
+        let mut distinct_lengths = std::collections::HashSet::new();
+        for _ in 0..32 {
+            let p = random_ping_payload();
+            assert!((8..=55).contains(&p.len()));
+            assert_ne!(&p[..], b"porta");
+            distinct_lengths.insert(p.len());
+            let j = jitter_keepalive(Duration::from_secs(25));
+            assert!(j >= Duration::from_millis(18_700) && j <= Duration::from_millis(28_200));
+        }
+        assert!(distinct_lengths.len() > 2);
+
+        let (mut server_io, client_writer) = tokio::io::duplex(8192);
+        let (outbound_tx, outbound_rx) = mpsc::channel(8);
+        let (_ctrl_tx, ctrl_rx) = mpsc::channel(8);
+        let failure = Arc::new(FailureSignal::default());
+        let cancellation = tokio_util::sync::CancellationToken::new();
+        let writer_task = tokio::spawn(run_ws_writer(
+            client_writer,
+            outbound_rx,
+            ctrl_rx,
+            failure,
+            cancellation.clone(),
+        ));
+
+        let mut pkt = vec![0_u8; 40];
+        pkt[0] = 0x45;
+        pkt[2..4].copy_from_slice(&40_u16.to_be_bytes());
+        let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
+        outbound_tx
+            .send(Outbound::Packet {
+                packet: Bytes::from(pkt.clone()),
+                result: ack_tx,
+            })
+            .await
+            .unwrap();
+        ack_rx.await.unwrap().unwrap();
+
+        let mut wire = BytesMut::with_capacity(512);
+        let n = server_io.read_buf(&mut wire).await.unwrap();
+        assert!(n > 46 + 12, "coalesced TLS write includes startup chaff");
+        let (first, c1) = decode_frame(&wire, true).unwrap().unwrap();
+        wire.advance(c1);
+        let (second, _) = decode_frame(&wire, true).unwrap().unwrap();
+        assert_eq!(first.opcode, Opcode::Binary);
+        assert_eq!(first.payload, pkt);
+        assert_eq!(second.opcode, Opcode::Pong);
+        assert!((12..=91).contains(&second.payload.len()));
+
+        cancellation.cancel();
+        writer_task.await.unwrap();
     }
 }

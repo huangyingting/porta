@@ -46,6 +46,19 @@ const RETRY_INITIAL: Duration = Duration::from_millis(100);
 const RETRY_MAXIMUM: Duration = Duration::from_secs(2);
 const LANE_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(25);
 const LANE_IDLE_TIMEOUT: Duration = Duration::from_secs(95);
+const STARTUP_CHAFF_BATCHES: usize = 16;
+const SMALL_BATCH_THRESHOLD: usize = 600;
+static ZERO_FRAME_CHAFF: [u8; 64] = [0_u8; 64];
+
+/// Returns `1..=max_frames` coalesced zero-length frame headers (`[0, 0]`,
+/// skipped by Porta v2 decoders) with zero heap allocation.
+pub fn random_h2_chaff(max_frames: usize) -> Bytes {
+    let mut seed = [0_u8; 1];
+    rand::rng().fill_bytes(&mut seed);
+    let max_capped = max_frames.clamp(1, ZERO_FRAME_CHAFF.len() / 2);
+    let count = 1 + usize::from(seed[0]) % max_capped;
+    Bytes::from_static(&ZERO_FRAME_CHAFF[..count * 2])
+}
 
 #[derive(Clone, Copy)]
 struct FlowEntry {
@@ -993,9 +1006,11 @@ async fn upload_lane(
     lane: &Lane,
     sender: &mut ::h2::SendStream<Bytes>,
 ) -> Result<(), ClientError> {
+    let mut chaff_remaining = STARTUP_CHAFF_BATCHES;
     loop {
+        let wait_interval = super::ws::jitter_keepalive(LANE_KEEPALIVE_INTERVAL);
         let batch = match timeout(
-            LANE_KEEPALIVE_INTERVAL,
+            wait_interval,
             lane.upload.take_batch(
                 &group.cancellation,
                 UPLOAD_BATCH_PACKETS,
@@ -1007,17 +1022,22 @@ async fn upload_lane(
             Ok(Some(batch)) => batch,
             Ok(None) => return Err(ClientError::Closed),
             Err(_) => {
-                send_h2_data(sender, Bytes::from_static(&[0, 0]), &group.cancellation).await?;
+                send_h2_data(sender, random_h2_chaff(24), &group.cancellation).await?;
                 continue;
             }
         };
         let mut framed =
-            Vec::with_capacity(batch.iter().map(|packet| packet.len() + 2).sum::<usize>());
+            Vec::with_capacity(batch.iter().map(|packet| packet.len() + 2).sum::<usize>() + 64);
         for packet in batch {
             let size = u16::try_from(packet.len())
                 .map_err(|_| ClientError::permanent("packet exceeds HTTP/2 frame size"))?;
             framed.extend_from_slice(&size.to_be_bytes());
             framed.extend_from_slice(&packet);
+        }
+        if chaff_remaining > 0 && framed.len() < SMALL_BATCH_THRESHOLD {
+            chaff_remaining -= 1;
+            let chaff = random_h2_chaff(32);
+            framed.extend_from_slice(&chaff);
         }
         send_h2_data(sender, Bytes::from(framed), &group.cancellation).await?;
     }

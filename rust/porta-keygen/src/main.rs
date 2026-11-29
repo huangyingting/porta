@@ -45,6 +45,11 @@ struct Arguments {
     )]
     manifest_signing_key: Option<PathBuf>,
     #[arg(
+        long = "manifest-extra-signing-key",
+        help = "Additional ECDSA P-256 manifest signing private key path for zero-downtime key rotation (repeatable, used with --sign-manifest)"
+    )]
+    manifest_extra_signing_keys: Vec<PathBuf>,
+    #[arg(
         long,
         help = "Output path for the base64url SPKI manifest public key (used with --manifest-signing-key)"
     )]
@@ -96,6 +101,7 @@ fn main() {
         match sign_manifest_file(SignManifestOptions {
             input_path,
             signing_key_path,
+            extra_signing_key_paths: &arguments.manifest_extra_signing_keys,
             output_path,
             secret_path: arguments.manifest_secret_file.as_deref(),
             dns_txt_output_path: arguments.manifest_dns_txt.as_deref(),

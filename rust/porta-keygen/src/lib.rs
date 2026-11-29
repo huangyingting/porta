@@ -8,8 +8,9 @@ use aws_lc_rs::hkdf::{KeyType, Salt, HKDF_SHA256};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
 use porta_wire::manifest::{
-    sign_payload, EncryptedManifest, Manifest, ManifestGateway, ENCRYPTED_MANIFEST_AAD,
-    ENCRYPTED_MANIFEST_HKDF_INFO, MANIFEST_DNS_TXT_PREFIX, MANIFEST_VERSION,
+    sign_payload_with_extra_keys, EncryptedManifest, Manifest, ManifestGateway,
+    ENCRYPTED_MANIFEST_AAD, ENCRYPTED_MANIFEST_HKDF_INFO, MANIFEST_DNS_TXT_PREFIX,
+    MANIFEST_VERSION,
 };
 use rand::RngExt as _;
 use rcgen::{
@@ -196,6 +197,7 @@ impl KeyType for Aes256KeyLen {
 pub struct SignManifestOptions<'a> {
     pub input_path: &'a Path,
     pub signing_key_path: &'a Path,
+    pub extra_signing_key_paths: &'a [std::path::PathBuf],
     pub output_path: &'a Path,
     pub secret_path: Option<&'a Path>,
     pub dns_txt_output_path: Option<&'a Path>,
@@ -222,6 +224,17 @@ pub fn sign_manifest_file(options: SignManifestOptions<'_>) -> Result<Manifest, 
         })?;
     let signing_key = porta_wire::manifest::parse_signing_key(&key_pem)
         .map_err(|err| GenerateError::Manifest(err.to_string()))?;
+    let mut extra_signing_keys = Vec::with_capacity(options.extra_signing_key_paths.len());
+    for extra_path in options.extra_signing_key_paths {
+        let extra_pem = fs::read_to_string(extra_path).map_err(|source| GenerateError::Read {
+            path: extra_path.display().to_string(),
+            source,
+        })?;
+        extra_signing_keys.push(
+            porta_wire::manifest::parse_signing_key(&extra_pem)
+                .map_err(|err| GenerateError::Manifest(err.to_string()))?,
+        );
+    }
 
     let secret = match options.secret_path {
         Some(path) => {
@@ -280,7 +293,7 @@ pub fn sign_manifest_file(options: SignManifestOptions<'_>) -> Result<Manifest, 
 
     let payload = serde_json::to_vec(&manifest)
         .map_err(|err| GenerateError::Manifest(format!("serialize manifest: {err}")))?;
-    let signed = sign_payload(&signing_key, &payload)
+    let signed = sign_payload_with_extra_keys(&signing_key, &extra_signing_keys, &payload)
         .map_err(|err| GenerateError::Manifest(err.to_string()))?;
     let signed_json = serde_json::to_vec(&signed)
         .map_err(|err| GenerateError::Manifest(format!("serialize signed envelope: {err}")))?;
@@ -483,11 +496,16 @@ mod tests {
         )
         .unwrap();
 
+        let extra_priv_path = dir.path().join("manifest-next.key");
+        let extra_pub_path = dir.path().join("manifest-next.pub");
+        let extra_pub_key = generate_manifest_keypair(&extra_priv_path, &extra_pub_path).unwrap();
+
         let signed_out = dir.path().join("manifest.signed.json");
         let txt_out = dir.path().join("manifest.txt");
         let signed_manifest = sign_manifest_file(SignManifestOptions {
             input_path: &unsigned_path,
             signing_key_path: &priv_path,
+            extra_signing_key_paths: std::slice::from_ref(&extra_priv_path),
             output_path: &signed_out,
             secret_path: None,
             dns_txt_output_path: Some(&txt_out),
@@ -498,7 +516,11 @@ mod tests {
         let raw_signed = fs::read_to_string(&signed_out).unwrap();
         let parsed_env: porta_wire::manifest::SignedManifest =
             serde_json::from_str(&raw_signed).unwrap();
+        assert_eq!(parsed_env.signatures.len(), 1);
         let payload = porta_wire::manifest::verify_signed_payload(&parsed_env, &pub_key).unwrap();
+        let payload_next =
+            porta_wire::manifest::verify_signed_payload(&parsed_env, &extra_pub_key).unwrap();
+        assert_eq!(payload, payload_next);
         let decoded: Manifest = serde_json::from_slice(&payload).unwrap();
         assert_eq!(decoded, signed_manifest);
         let txt = fs::read_to_string(&txt_out).unwrap();
@@ -510,6 +532,7 @@ mod tests {
         sign_manifest_file(SignManifestOptions {
             input_path: &unsigned_path,
             signing_key_path: &priv_path,
+            extra_signing_key_paths: &[],
             output_path: &enc_out,
             secret_path: Some(&secret_path),
             dns_txt_output_path: None,

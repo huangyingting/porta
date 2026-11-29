@@ -2515,6 +2515,8 @@ mkdir porta
         deploy = self.prepare_deploy(timer=False)
         manifest_key = self.root / "manifest.key"
         manifest_key.write_text("-----BEGIN PRIVATE KEY-----\nmock\n-----END PRIVATE KEY-----\n")
+        extra_manifest_key = self.root / "manifest-next.key"
+        extra_manifest_key.write_text("-----BEGIN PRIVATE KEY-----\nmock-next\n-----END PRIVATE KEY-----\n")
         fed_token = "federation-token-0123456789abcdefghij"
         manifest_secret = "manifest-secret-0123456789"
         self.env["PORTA_FEDERATION_TOKEN"] = fed_token
@@ -2529,6 +2531,7 @@ mkdir porta
             "--federation-primary", "https://primary.example/",
             "--federation-proxy-enrollment",
             "--manifest-signing-key", manifest_key,
+            "--manifest-extra-signing-key", extra_manifest_key,
             "--manifest-gateways",
             "https://hk.example.com;region=hk;weight=100;transport=prefer_h2,"
             "https://sg.example.com;region=sg;weight=50;dial=1.2.3.4:443",
@@ -2543,12 +2546,16 @@ mkdir porta
         unit_path = self.root / "system/etc/systemd/system/porta.service"
         unit = unit_path.read_text()
         installed_key = self.root / "system/etc/porta/manifest-signing.key"
+        installed_extra_key = self.root / "system/etc/porta/manifest-extra-signing.key"
         self.assertTrue(installed_key.is_file())
+        self.assertTrue(installed_extra_key.is_file())
         self.assertEqual(installed_key.stat().st_mode & 0o777, 0o640)
+        self.assertEqual(installed_extra_key.stat().st_mode & 0o777, 0o640)
         self.assertIn(f"--federation-primary https://primary.example --federation-proxy-enrollment", unit)
         self.assertIn("--max-tunnels 250", unit)
         self.assertIn("--download-base-url https://cdn.example.com/releases", unit)
         self.assertIn(f"--manifest-signing-key {installed_key}", unit)
+        self.assertIn(f"--manifest-extra-signing-key {installed_extra_key}", unit)
         self.assertIn("--manifest-gateway https://hk.example.com+region=hk+weight=100+transport=prefer_h2", unit)
         self.assertIn("--manifest-gateway https://sg.example.com+region=sg+weight=50+dial=1.2.3.4:443", unit)
         self.assertIn("--manifest-bootstrap-url https://mirror.example.com/v1/manifest", unit)
@@ -2594,9 +2601,11 @@ mkdir porta
         )
         cleared_unit = unit_path.read_text()
         self.assertFalse(installed_key.exists())
+        self.assertFalse(installed_extra_key.exists())
         self.assertNotIn("PORTA_MANIFEST_SECRET", (self.root / "system/etc/porta/porta.env").read_text())
         for removed in ("--max-tunnels", "--download-base-url", "--federation-primary",
                         "--federation-proxy-enrollment", "--manifest-signing-key",
+                        "--manifest-extra-signing-key",
                         "--manifest-gateway", "--profile-backup-server",
                         "--profile-transport", "--profile-doh",
                         "--profile-manifest-only", "--profile-relay", "--allow-smtp"):
@@ -2604,6 +2613,7 @@ mkdir porta
 
         for invalid in (
             ("--federation-proxy-enrollment",),
+            ("--manifest-extra-signing-key", str(extra_manifest_key)),
             ("--manifest-gateways", "https://hk.example.com"),
             ("--profile-manifest-only",),
             ("--profile-relays", "bad relay"),

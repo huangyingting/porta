@@ -214,7 +214,7 @@ pub async fn run(
                     "manifest_key is required when manifest_sources are set".to_owned(),
                 )
             })?;
-        let _ = porta_wire::manifest::parse_verifying_key(raw_key)
+        let _ = porta_wire::manifest::parse_verifying_keys(raw_key)
             .map_err(|err| RunError::Invalid(err.to_string()))?;
         let secret_bytes = config
             .manifest_secret
@@ -699,6 +699,8 @@ pub async fn run(
                 }
                 if session_started.elapsed() >= STABLE_CONNECTION {
                     failures = 0;
+                } else {
+                    endpoint_index = endpoint_index.wrapping_add(1);
                 }
                 let delay = reconnect_delay(failures, config.reconnect_max_delay);
                 failures = failures.saturating_add(1);
@@ -1087,9 +1089,10 @@ async fn ordered_candidates(
         cancellation,
     )
     .await;
+    let penalized = failover::penalize_latencies(gateways, &candidates, &latencies);
     Ok(failover::order_weighted(
         &candidates,
-        &latencies,
+        &penalized,
         gateway_weights,
     ))
 }

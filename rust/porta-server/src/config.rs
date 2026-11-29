@@ -49,6 +49,11 @@ pub struct Config {
     /// setup profiles.
     #[arg(long, value_parser = parse_path)]
     pub manifest_signing_key: Option<PathBuf>,
+    /// Additional ECDSA P-256 PKCS#8 private key files attached to
+    /// `GET /v1/manifest` and embedded in portal `manifest_key` for
+    /// zero-downtime key rotation (repeatable).
+    #[arg(long = "manifest-extra-signing-key", value_parser = parse_path)]
+    pub manifest_extra_signing_keys: Vec<PathBuf>,
     /// Optional secret file used to encrypt `GET /v1/manifest` with
     /// AES-256-GCM (can also be supplied via `PORTA_MANIFEST_SECRET`).
     #[arg(long, value_parser = parse_path)]
@@ -342,6 +347,10 @@ impl fmt::Debug for Config {
             .field("download_base_url", &self.download_base_url)
             .field("max_tunnels", &self.max_tunnels)
             .field("manifest_signing_key", &self.manifest_signing_key)
+            .field(
+                "manifest_extra_signing_keys",
+                &self.manifest_extra_signing_keys,
+            )
             .field("manifest_secret_file", &self.manifest_secret_file)
             .field("manifest_secret", &redacted(&self.manifest_secret))
             .field("manifest_gateways", &self.manifest_gateways)
@@ -728,18 +737,35 @@ impl Config {
             self.manifest_secret = secret;
         }
         if self.manifest_signing_key.is_none()
-            && (!self.manifest_gateways.is_empty()
+            && (!self.manifest_extra_signing_keys.is_empty()
+                || !self.manifest_gateways.is_empty()
                 || !self.manifest_bootstrap_urls.is_empty()
                 || !self.manifest_doh_urls.is_empty()
                 || !self.manifest_secret.is_empty())
         {
-            bail!("--manifest-gateway, --manifest-bootstrap-url, --manifest-doh-url, and manifest secrets require --manifest-signing-key");
+            bail!("--manifest-extra-signing-key, --manifest-gateway, --manifest-bootstrap-url, --manifest-doh-url, and manifest secrets require --manifest-signing-key");
         }
         if let Some(key_path) = &self.manifest_signing_key {
             let raw = std::fs::read_to_string(key_path)
                 .with_context(|| format!("read --manifest-signing-key {}", key_path.display()))?;
             porta_wire::manifest::parse_signing_key(&raw)
                 .context("--manifest-signing-key is not a valid P-256 PKCS#8 private key")?;
+            if self.manifest_extra_signing_keys.len()
+                > porta_wire::manifest::MAX_MANIFEST_SIGNATURES
+            {
+                bail!(
+                    "at most {} --manifest-extra-signing-key values are supported",
+                    porta_wire::manifest::MAX_MANIFEST_SIGNATURES
+                );
+            }
+            for extra_path in &self.manifest_extra_signing_keys {
+                let extra_raw = std::fs::read_to_string(extra_path).with_context(|| {
+                    format!("read --manifest-extra-signing-key {}", extra_path.display())
+                })?;
+                porta_wire::manifest::parse_signing_key(&extra_raw).context(
+                    "--manifest-extra-signing-key is not a valid P-256 PKCS#8 private key",
+                )?;
+            }
             if self.manifest_ttl < Duration::from_secs(60)
                 || self.manifest_ttl > Duration::from_secs(30 * 24 * 3600)
             {
@@ -1373,8 +1399,8 @@ pub fn parse_manifest_gateway_spec(
             }
             "weight" => {
                 let parsed: u16 = val.parse().map_err(|_| format!("invalid weight {val:?}"))?;
-                if !(1..=1000).contains(&parsed) {
-                    return Err("weight must be between 1 and 1000".into());
+                if parsed > 1000 {
+                    return Err("weight must be between 0 and 1000".into());
                 }
                 weight = parsed;
             }

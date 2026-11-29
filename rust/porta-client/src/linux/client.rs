@@ -397,7 +397,7 @@ pub async fn run(
                     "--manifest-key is required when --manifest sources are configured".to_owned(),
                 )
             })?;
-        let _ = porta_wire::manifest::parse_verifying_key(raw_key)
+        let _ = porta_wire::manifest::parse_verifying_keys(raw_key)
             .map_err(|err| RunError::Invalid(err.to_string()))?;
         let secret_bytes = config
             .manifest_secret
@@ -916,8 +916,10 @@ async fn run_loop(
                                 cancellation,
                             )
                             .await;
+                            let penalized =
+                                failover::penalize_latencies(gateways, &resolved, &latencies);
                             let ordered =
-                                failover::order_weighted(&resolved, &latencies, gateway_weights);
+                                failover::order_weighted(&resolved, &penalized, gateway_weights);
                             observer(runtime.event(
                                 State::Connecting,
                                 format!(
@@ -1140,6 +1142,8 @@ async fn run_loop(
         }
         if started.elapsed() >= STABLE_CONNECTION {
             failures = 0;
+        } else {
+            attempts = attempts.wrapping_add(1);
         }
         match error {
             RunError::Tunnel(error) => retry_error = Some(error),

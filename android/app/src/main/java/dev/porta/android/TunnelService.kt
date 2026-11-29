@@ -378,6 +378,8 @@ class TunnelService : VpnService() {
         var unavailable: Exception? = null
         var retryable: Exception? = null
         var connected = false
+        var manifestRefreshConfig: String? = null
+        var manifestCacheWasEmpty = false
         try {
             val relay = currentRelay
             val useNativeResolver = currentManifestUrls.isNotEmpty() ||
@@ -391,6 +393,7 @@ class TunnelService : VpnService() {
                     addAll(currentRelays)
                 }
                 val cacheDir = filesDir.resolve("manifests").apply { mkdirs() }
+                manifestCacheWasEmpty = cacheDir.listFiles().isNullOrEmpty()
                 val resolveConfig = JSONObject()
                     .put("serverUrls", JSONArray(servers))
                     .put("relays", JSONArray(combinedRelays))
@@ -401,6 +404,9 @@ class TunnelService : VpnService() {
                     .put("transport", currentTransport)
                     .put("cacheDir", cacheDir.absolutePath)
                     .toString()
+                if (currentManifestUrls.isNotEmpty() && currentManifestKey.isNotBlank()) {
+                    manifestRefreshConfig = resolveConfig
+                }
                 dialer.resolveCandidates(resolveConfig, protector).also { ordered ->
                     if (ordered.size > 1) {
                         logEvent("Gateway order: " + ordered.joinToString { endpoint ->
@@ -614,33 +620,69 @@ class TunnelService : VpnService() {
             formatConnectedEvents(details).forEach(::logEvent)
             updateConnectionStatus("Connected over $transport", runGeneration)
             sender.start()
-            var directPeers = ""
-            var directCheckedAt = System.nanoTime()
-            while (isRunActive(runGeneration) && attemptActive.get()) {
-                val now = System.nanoTime()
-                if (now - directCheckedAt >= DIRECT_PEERS_CHECK_NANOS) {
-                    directCheckedAt = now
-                    val current = activeSession.directPeers()
-                    if (current != directPeers) {
-                        directPeers = current
-                        logEvent(
-                            if (current.isEmpty()) "Direct paths: none; peers are reached through the gateway"
-                            else "Direct paths: ${current.replace(",", ", ")}"
-                        )
+            val manifestRefresher = manifestRefreshConfig?.let { refreshJson ->
+                val warmStart = manifestCacheWasEmpty
+                Thread({
+                    var firstPass = true
+                    while (isRunActive(runGeneration) && attemptActive.get()) {
+                        val waitMillis = if (firstPass && warmStart) {
+                            15_000L
+                        } else {
+                            MANIFEST_REFRESH_INTERVAL_MILLIS
+                        }
+                        firstPass = false
+                        try {
+                            Thread.sleep(waitMillis)
+                        } catch (_: InterruptedException) {
+                            break
+                        }
+                        if (!isRunActive(runGeneration) || !attemptActive.get()) break
+                        val refreshDialer = Portamobile.newDialer()
+                        try {
+                            // Pass null protector intentionally so sockets route inside
+                            // the encrypted VPN tunnel, shielded from ISP/GFW inspection.
+                            refreshDialer.resolveCandidates(refreshJson, null)
+                        } catch (_: Exception) {
+                        } finally {
+                            closeDialer(refreshDialer)
+                        }
                     }
-                }
-                val packet = try {
-                    activeSession.receive()
-                } catch (error: Exception) {
-                    throw classifyNativeSessionFailure(error, "Native tunnel receive stopped")
-                }
-                if (!isRunActive(runGeneration) || !attemptActive.get()) break
-                tunnelOutput.write(packet)
-                if (isRunActive(runGeneration)) {
-                    downloadedBytes.addAndGet(packet.size.toLong())
+                }, "porta-manifest-refresh").apply {
+                    isDaemon = true
+                    start()
                 }
             }
-            if (isRunActive(runGeneration)) throw IOException("Gateway closed the native tunnel")
+            try {
+                var directPeers = ""
+                var directCheckedAt = System.nanoTime()
+                while (isRunActive(runGeneration) && attemptActive.get()) {
+                    val now = System.nanoTime()
+                    if (now - directCheckedAt >= DIRECT_PEERS_CHECK_NANOS) {
+                        directCheckedAt = now
+                        val current = activeSession.directPeers()
+                        if (current != directPeers) {
+                            directPeers = current
+                            logEvent(
+                                if (current.isEmpty()) "Direct paths: none; peers are reached through the gateway"
+                                else "Direct paths: ${current.replace(",", ", ")}"
+                            )
+                        }
+                    }
+                    val packet = try {
+                        activeSession.receive()
+                    } catch (error: Exception) {
+                        throw classifyNativeSessionFailure(error, "Native tunnel receive stopped")
+                    }
+                    if (!isRunActive(runGeneration) || !attemptActive.get()) break
+                    tunnelOutput.write(packet)
+                    if (isRunActive(runGeneration)) {
+                        downloadedBytes.addAndGet(packet.size.toLong())
+                    }
+                }
+                if (isRunActive(runGeneration)) throw IOException("Gateway closed the native tunnel")
+            } finally {
+                manifestRefresher?.interrupt()
+            }
         } catch (error: Exception) {
             val uploadError = senderError.get()
             if (uploadError != null) {
@@ -1286,6 +1328,7 @@ class TunnelService : VpnService() {
         const val EXTRA_DOH_URLS = "dohUrls"
         const val EXTRA_TRANSPORT = "transport"
         private const val ATTESTATION_PREFERENCES = "porta-attestation"
+        private const val MANIFEST_REFRESH_INTERVAL_MILLIS = 30L * 60L * 1000L
 
         /** Multicast and broadcast that local discovery (mDNS, SSDP) uses. */
         private val LOCAL_DISCOVERY = listOf(

@@ -40,9 +40,9 @@ internal class ProfileQr private constructor(
         const val MAX_RAW_LENGTH = 4096
 
         private val SINGLE_KEYS = setOf(
-            "v", "server", "token", "name", "manifest_key", "manifest_secret", "transport",
+            "v", "server", "token", "name", "manifest_secret", "transport",
         )
-        private val REPEATABLE_KEYS = setOf("backup", "manifest", "doh", "relay")
+        private val REPEATABLE_KEYS = setOf("backup", "manifest", "manifest_key", "doh", "relay")
 
         fun parse(payload: String?): ProfileQr? {
             if (payload == null || payload.length !in 1..MAX_RAW_LENGTH || payload.any { it.code > 127 }) return null
@@ -58,6 +58,7 @@ internal class ProfileQr private constructor(
             val parameters = mutableMapOf<String, String>()
             val backups = mutableListOf<String>()
             val manifests = mutableListOf<String>()
+            val manifestKeys = mutableListOf<String>()
             val dohs = mutableListOf<String>()
             val rawRelays = mutableListOf<String>()
             for (part in query.split('&')) {
@@ -72,6 +73,13 @@ internal class ProfileQr private constructor(
                     }
                     "backup" -> backups += value
                     "manifest" -> manifests += value
+                    "manifest_key" -> {
+                        for (item in value.split(',')) {
+                            val trimmed = item.trim()
+                            if (trimmed.isEmpty()) return null
+                            if (trimmed !in manifestKeys) manifestKeys += trimmed
+                        }
+                    }
                     "doh" -> dohs += value
                     "relay" -> rawRelays += value
                     else -> return null
@@ -80,11 +88,14 @@ internal class ProfileQr private constructor(
             if (parameters["v"] != "1") return null
             val token = parameters["token"] ?: return null
             val name = parameters["name"].orEmpty()
-            val manifestKey = parameters["manifest_key"]
+            val manifestKey = manifestKeys.takeIf { it.isNotEmpty() }?.joinToString(",")
             val manifestSecret = parameters["manifest_secret"]
             if (manifests.isNotEmpty()) {
-                if (manifestKey == null || manifestKey.length !in 32..256 ||
-                    !manifestKey.all { it in '0'..'9' || it in 'a'..'z' || it in 'A'..'Z' || it == '-' || it == '_' }
+                if (manifestKeys.size !in 1..8 ||
+                    manifestKeys.any { part ->
+                        part.length !in 32..256 ||
+                            !part.all { it in '0'..'9' || it in 'a'..'z' || it in 'A'..'Z' || it == '-' || it == '_' }
+                    }
                 ) return null
                 if (manifests.any {
                         it.isEmpty() || it.toByteArray(Charsets.UTF_8).size > 512 ||

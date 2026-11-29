@@ -28,6 +28,7 @@ pub const MAX_MANIFEST_GATEWAYS: usize = 32;
 pub const MAX_GATEWAY_DIALS: usize = 8;
 pub const MAX_BOOTSTRAP_URLS: usize = 16;
 pub const MAX_DOH_URLS: usize = 8;
+pub const MAX_MANIFEST_SIGNATURES: usize = 8;
 pub const MAX_CLOCK_SKEW_SECONDS: i64 = 5 * 60;
 pub const ENCRYPTED_MANIFEST_AAD: &[u8] = b"porta/manifest-enc/v1";
 pub const ENCRYPTED_MANIFEST_HKDF_INFO: &[u8] = b"porta/manifest-key/v1";
@@ -102,7 +103,8 @@ pub struct ManifestGateway {
     /// Optional region tag (e.g. `hk`, `jp`, `sg`, `us`) for observability.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub region: String,
-    /// Relative capacity weight in `1..=1000` (default `100`).
+    /// Relative capacity weight in `0..=1000` (default `100`; `0` places the
+    /// gateway in drain/standby mode behind positive-weight gateways).
     #[serde(default = "default_weight")]
     pub weight: u16,
     /// Recommended transport mode for reaching this gateway.
@@ -141,6 +143,17 @@ pub struct Manifest {
     pub doh_urls: Vec<String>,
 }
 
+/// Additional signature entry attached during zero-downtime manifest key
+/// rotation so profiles pinning either the retiring or incoming key verify.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ManifestSignature {
+    /// Base64url-encoded (no padding) SPKI DER P-256 public key.
+    pub public_key: String,
+    /// Base64url-encoded (no padding) DER ECDSA P-256 SHA-256 signature.
+    pub signature: String,
+}
+
 /// Detached-style P-256 signed manifest envelope.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -151,6 +164,10 @@ pub struct SignedManifest {
     pub public_key: String,
     /// Base64url-encoded (no padding) DER ECDSA P-256 SHA-256 signature.
     pub signature: String,
+    /// Optional additional signatures for seamless key rotation; omitted when
+    /// empty so single-key manifests stay wire-identical for older clients.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub signatures: Vec<ManifestSignature>,
 }
 
 /// Optional outer AES-256-GCM envelope hiding gateway hostnames and IPs on
@@ -192,7 +209,7 @@ pub enum ManifestError {
     InvalidGatewayCount,
     #[error("manifest gateway URL is invalid: {0}")]
     InvalidGatewayUrl(String),
-    #[error("manifest gateway weight must be between 1 and 1000")]
+    #[error("manifest gateway weight must be between 0 and 1000")]
     InvalidWeight,
     #[error("manifest gateway dial address is invalid")]
     InvalidDialAddress,
@@ -239,7 +256,7 @@ impl Manifest {
             if gateway.region.len() > 32 || gateway.region.chars().any(char::is_control) {
                 return Err(ManifestError::InvalidGatewayUrl(gateway.url.clone()));
             }
-            if !(1..=1000).contains(&gateway.weight) {
+            if gateway.weight > 1000 {
                 return Err(ManifestError::InvalidWeight);
             }
             if gateway.dial.len() > MAX_GATEWAY_DIALS
@@ -317,36 +334,100 @@ pub fn parse_verifying_key(encoded: &str) -> Result<(VerifyingKey, Vec<u8>), Man
     Ok((key, canonical))
 }
 
+/// Parses one or more comma-separated base64url SPKI DER P-256 verifying keys
+/// (`K1` or `K1,K2` during key rotation, up to [`MAX_MANIFEST_SIGNATURES`]).
+pub fn parse_verifying_keys(encoded: &str) -> Result<Vec<(VerifyingKey, Vec<u8>)>, ManifestError> {
+    let mut keys = Vec::new();
+    for item in encoded.split(',') {
+        let trimmed = item.trim();
+        if trimmed.is_empty() {
+            return Err(ManifestError::InvalidPublicKey);
+        }
+        if keys.len() >= MAX_MANIFEST_SIGNATURES {
+            return Err(ManifestError::InvalidPublicKey);
+        }
+        let (key, canonical) = parse_verifying_key(trimmed)?;
+        if !keys.iter().any(|(_, existing)| existing == &canonical) {
+            keys.push((key, canonical));
+        }
+    }
+    if keys.is_empty() {
+        return Err(ManifestError::InvalidPublicKey);
+    }
+    Ok(keys)
+}
+
 /// Signs raw JSON `payload_bytes` with `signing_key`.
 pub fn sign_payload(
     signing_key: &SigningKey,
     payload_bytes: &[u8],
 ) -> Result<SignedManifest, ManifestError> {
+    sign_payload_with_extra_keys(signing_key, &[], payload_bytes)
+}
+
+/// Signs raw JSON `payload_bytes` with `signing_key` and optional `extra_keys`
+/// so rolling key rotations keep both older and newer pinned profiles working.
+pub fn sign_payload_with_extra_keys(
+    signing_key: &SigningKey,
+    extra_keys: &[SigningKey],
+    payload_bytes: &[u8],
+) -> Result<SignedManifest, ManifestError> {
     if payload_bytes.is_empty() || payload_bytes.len() > MAX_MANIFEST_BYTES {
         return Err(ManifestError::TooLarge);
+    }
+    if extra_keys.len() > MAX_MANIFEST_SIGNATURES {
+        return Err(ManifestError::InvalidSigningKey);
     }
     let public_key = encode_verifying_key(signing_key.verifying_key())?;
     let digest = Sha256::digest(signature_message(payload_bytes));
     let signature: Signature = signing_key
         .sign_prehash(&digest)
         .map_err(|_| ManifestError::InvalidSigningKey)?;
+    let mut signatures = Vec::new();
+    for extra in extra_keys {
+        let extra_pub = encode_verifying_key(extra.verifying_key())?;
+        if extra_pub == public_key
+            || signatures
+                .iter()
+                .any(|entry: &ManifestSignature| entry.public_key == extra_pub)
+        {
+            continue;
+        }
+        let extra_sig: Signature = extra
+            .sign_prehash(&digest)
+            .map_err(|_| ManifestError::InvalidSigningKey)?;
+        signatures.push(ManifestSignature {
+            public_key: extra_pub,
+            signature: URL_SAFE_NO_PAD.encode(extra_sig.to_der().as_bytes()),
+        });
+    }
     Ok(SignedManifest {
         payload: URL_SAFE_NO_PAD.encode(payload_bytes),
         public_key,
         signature: URL_SAFE_NO_PAD.encode(signature.to_der().as_bytes()),
+        signatures,
     })
 }
 
-/// Verifies `signed` against `trusted_public_key_b64` and returns the raw
-/// verified payload bytes.
+fn decode_der_signature(encoded: &str) -> Result<Signature, ManifestError> {
+    if encoded.len() > MAX_SIGNATURE_BYTES * 2 {
+        return Err(ManifestError::InvalidSignature);
+    }
+    let signature_der = URL_SAFE_NO_PAD
+        .decode(encoded.trim())
+        .map_err(|_| ManifestError::InvalidSignature)?;
+    Signature::from_der(&signature_der).map_err(|_| ManifestError::InvalidSignature)
+}
+
+/// Verifies `signed` against one or more comma-separated trusted SPKI keys in
+/// `trusted_public_key_b64` and returns the raw verified payload bytes.
 pub fn verify_signed_payload(
     signed: &SignedManifest,
     trusted_public_key_b64: &str,
 ) -> Result<Vec<u8>, ManifestError> {
-    let (trusted_key, trusted_spki) = parse_verifying_key(trusted_public_key_b64)?;
-    let (_, presented_spki) = parse_verifying_key(&signed.public_key)?;
-    if presented_spki != trusted_spki {
-        return Err(ManifestError::UntrustedPublicKey);
+    let trusted_keys = parse_verifying_keys(trusted_public_key_b64)?;
+    if signed.signatures.len() > MAX_MANIFEST_SIGNATURES {
+        return Err(ManifestError::TooLarge);
     }
     if signed.payload.is_empty() || signed.payload.len() > MAX_MANIFEST_BYTES * 4 / 3 + 4 {
         return Err(ManifestError::TooLarge);
@@ -357,18 +438,29 @@ pub fn verify_signed_payload(
     if payload_bytes.is_empty() || payload_bytes.len() > MAX_MANIFEST_BYTES {
         return Err(ManifestError::TooLarge);
     }
-    if signed.signature.len() > MAX_SIGNATURE_BYTES * 2 {
-        return Err(ManifestError::InvalidSignature);
-    }
-    let signature_der = URL_SAFE_NO_PAD
-        .decode(signed.signature.trim())
-        .map_err(|_| ManifestError::InvalidSignature)?;
-    let signature =
-        Signature::from_der(&signature_der).map_err(|_| ManifestError::InvalidSignature)?;
     let digest = Sha256::digest(signature_message(&payload_bytes));
-    trusted_key
-        .verify_prehash(&digest, &signature)
-        .map_err(|_| ManifestError::InvalidSignature)?;
+    let mut verified_any = false;
+    for (pub_b64, sig_b64) in std::iter::once((&signed.public_key, &signed.signature)).chain(
+        signed
+            .signatures
+            .iter()
+            .map(|entry| (&entry.public_key, &entry.signature)),
+    ) {
+        let (_, presented_spki) = parse_verifying_key(pub_b64)?;
+        let signature = decode_der_signature(sig_b64)?;
+        if let Some((trusted_key, _)) = trusted_keys
+            .iter()
+            .find(|(_, trusted_spki)| trusted_spki == &presented_spki)
+        {
+            trusted_key
+                .verify_prehash(&digest, &signature)
+                .map_err(|_| ManifestError::InvalidSignature)?;
+            verified_any = true;
+        }
+    }
+    if !verified_any {
+        return Err(ManifestError::UntrustedPublicKey);
+    }
     Ok(payload_bytes)
 }
 
@@ -559,6 +651,72 @@ xZ8H6Y5t7N2mK0qP4vR8sC1jF9ehRANCAATk9u7L4mP2xQ8vW1nK5rT9yH3jC6fD
         assert_eq!(
             verify_signed_payload(&tampered, &pub_b64),
             Err(ManifestError::InvalidSignature)
+        );
+    }
+
+    #[test]
+    fn dual_signed_manifest_supports_zero_downtime_key_rotation_and_drain_weight() {
+        let old_key = SigningKey::from_bytes((&[0x11_u8; 32]).into()).unwrap();
+        let new_key = SigningKey::from_bytes((&[0x22_u8; 32]).into()).unwrap();
+        let old_pub = encode_verifying_key(old_key.verifying_key()).unwrap();
+        let new_pub = encode_verifying_key(new_key.verifying_key()).unwrap();
+        let dual_pub = format!("{old_pub},{new_pub}");
+
+        let manifest = Manifest {
+            version: 1,
+            sequence: 42,
+            issued_at: 1_700_000_000,
+            expires_at: 1_700_086_400,
+            gateways: vec![
+                ManifestGateway {
+                    url: "https://hk1.example.com".into(),
+                    region: "hk".into(),
+                    weight: 0, // drain/standby
+                    transport: ManifestTransport::PreferH2,
+                    dial: Vec::new(),
+                    thumbprint: String::new(),
+                },
+                ManifestGateway {
+                    url: "https://jp1.example.com".into(),
+                    region: "jp".into(),
+                    weight: 100,
+                    transport: ManifestTransport::Auto,
+                    dial: Vec::new(),
+                    thumbprint: String::new(),
+                },
+            ],
+            bootstrap_urls: Vec::new(),
+            doh_urls: Vec::new(),
+        };
+        manifest.validate(1_700_000_100, None).unwrap();
+        let bytes = serde_json::to_vec(&manifest).unwrap();
+
+        // Phase 1/2: manifest is dual-signed (new primary + retiring secondary).
+        let dual_signed =
+            sign_payload_with_extra_keys(&new_key, std::slice::from_ref(&old_key), &bytes).unwrap();
+        assert_eq!(dual_signed.signatures.len(), 1);
+        assert_eq!(
+            verify_signed_payload(&dual_signed, &old_pub).unwrap(),
+            bytes
+        );
+        assert_eq!(
+            verify_signed_payload(&dual_signed, &new_pub).unwrap(),
+            bytes
+        );
+        assert_eq!(
+            verify_signed_payload(&dual_signed, &dual_pub).unwrap(),
+            bytes
+        );
+
+        // Phase 3: old key retired; dual-pinned clients verify with new key alone.
+        let new_only = sign_payload(&new_key, &bytes).unwrap();
+        assert!(!serde_json::to_string(&new_only)
+            .unwrap()
+            .contains("\"signatures\""));
+        assert_eq!(verify_signed_payload(&new_only, &dual_pub).unwrap(), bytes);
+        assert_eq!(
+            verify_signed_payload(&new_only, &old_pub),
+            Err(ManifestError::UntrustedPublicKey)
         );
     }
 }

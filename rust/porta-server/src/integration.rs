@@ -2128,6 +2128,18 @@ impl Metrics for OperationalMetrics {
         OperationalMetrics::lane_collapsed(self);
     }
 
+    fn capacity_rejected(&self) {
+        OperationalMetrics::capacity_rejected(self);
+    }
+
+    fn websocket_connected(&self) {
+        OperationalMetrics::websocket_connected(self);
+    }
+
+    fn websocket_disconnected(&self) {
+        OperationalMetrics::websocket_disconnected(self);
+    }
+
     fn queue_drop(&self, _lane: i8, reason: QueueDrop) {
         OperationalMetrics::queue_drop(
             self,

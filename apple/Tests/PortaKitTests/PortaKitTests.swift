@@ -22,6 +22,10 @@ final class ProfileTests: XCTestCase {
         XCTAssertEqual(manifestOnly.server, "")
         XCTAssertEqual(manifestOnly.relays, ["https://hk.example.com=203.0.113.7:443", "https://jp.example.com=198.51.100.8:443"])
         XCTAssertEqual(manifestOnly.transport, "ws")
+
+        let key2 = "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE" + String(repeating: "B", count: 86)
+        let rotated = try Profile(setupLink: "porta://profile?v=1&manifest=dns%3A_porta.china.example.com&manifest_key=\(key)%2C\(key2)&token=t0ken")
+        XCTAssertEqual(rotated.manifestPublicKey, "\(key),\(key2)")
     }
 
     func testRejectsMalformedSetupLinks() {

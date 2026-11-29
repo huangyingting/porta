@@ -204,6 +204,14 @@ class ProfileQrTest {
             manifestOnly.relays,
         )
         assertTrue(manifestOnly.hasEndpointOrManifest())
+
+        val key2 = "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE" + "B".repeat(86)
+        val rotated = ProfileQr.parse(
+            "porta://profile?v=1&token=example-token" +
+                "&manifest=${encode("dns:_porta.china.example.com")}" +
+                "&manifest_key=${encode("$key,$key2")}",
+        )!!.newProfile()
+        assertEquals("$key,$key2", rotated.manifestKey)
     }
 
     @Test

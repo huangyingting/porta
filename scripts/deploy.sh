@@ -114,6 +114,10 @@ Options:
                             /etc/porta/manifest-signing.key; set optional
                             $PORTA_MANIFEST_SECRET to AES-256-GCM encrypt it).
                             --manifest-signing-key= turns manifest serving off
+  --manifest-extra-signing-key F
+                            Secondary P-256 PKCS#8 key attached during
+                            zero-downtime manifest key rotation (installed as
+                            /etc/porta/manifest-extra-signing.key; = retires it)
   --manifest-gateways SPECS Comma-separated gateway specs for GET /v1/manifest
                             (HTTPS_ORIGIN[+region=TAG+weight=N+transport=MODE+dial=IP:PORT]);
                             --manifest-gateway SPEC appends one; = clears them
@@ -212,6 +216,7 @@ federation_primary=
 federation_proxy_enrollment=false
 disable_federation=false
 manifest_signing_key=
+manifest_extra_signing_key=
 manifest_gateways=
 manifest_bootstrap_urls=
 manifest_doh_urls=
@@ -239,7 +244,7 @@ saved_option_names=(
   dns_domains exits local_exit dns_resolver dns_upstreams dns_forwards dns_blocklist oidc_issuer
   min_client_version sso_user_domains sso_max_devices
   oidc_client_id federation_primary federation_proxy_enrollment
-  manifest_signing_key manifest_gateways manifest_bootstrap_urls manifest_doh_urls
+  manifest_signing_key manifest_extra_signing_key manifest_gateways manifest_bootstrap_urls manifest_doh_urls
   profile_backup_servers profile_transport profile_doh profile_manifest_only profile_relays
   ipv6_pool ipv6_routed
 )
@@ -332,6 +337,7 @@ while [[ $# -gt 0 ]]; do
     --manifest-signing-key=*)
       manifest_signing_key=${1#*=}
       if [[ -z $manifest_signing_key ]]; then
+        manifest_extra_signing_key=
         manifest_gateways=
         manifest_bootstrap_urls=
         manifest_doh_urls=
@@ -339,6 +345,8 @@ while [[ $# -gt 0 ]]; do
       fi
       shift
       ;;
+    --manifest-extra-signing-key) require_value "$@"; manifest_extra_signing_key=$2; shift 2 ;;
+    --manifest-extra-signing-key=*) manifest_extra_signing_key=${1#*=}; shift ;;
     --manifest-gateways) require_value "$@"; manifest_gateways=$2; shift 2 ;;
     --manifest-gateways=*) manifest_gateways=${1#*=}; shift ;;
     --manifest-gateway)
@@ -703,6 +711,11 @@ if [[ -n $manifest_signing_key ]]; then
   [[ $manifest_signing_key == /* && -f $manifest_signing_key && $manifest_signing_key =~ ^/[A-Za-z0-9_./:@+-]+$ ]] ||
     die "--manifest-signing-key must name an existing absolute path"
   distribution_arguments+=" --manifest-signing-key /etc/porta/manifest-signing.key"
+  if [[ -n $manifest_extra_signing_key ]]; then
+    [[ $manifest_extra_signing_key == /* && -f $manifest_extra_signing_key && $manifest_extra_signing_key =~ ^/[A-Za-z0-9_./:@+-]+$ ]] ||
+      die "--manifest-extra-signing-key must name an existing absolute path"
+    distribution_arguments+=" --manifest-extra-signing-key /etc/porta/manifest-extra-signing.key"
+  fi
   if [[ -n $manifest_gateways ]]; then
     IFS=, read -ra manifest_gateway_list <<<"$manifest_gateways"
     for gw_spec in "${manifest_gateway_list[@]}"; do
@@ -728,8 +741,8 @@ if [[ -n $manifest_signing_key ]]; then
       distribution_arguments+=" --manifest-doh-url $doh_url"
     done
   fi
-elif [[ -n $manifest_gateways || -n $manifest_bootstrap_urls || -n $manifest_doh_urls || -n $manifest_secret ]] || $profile_manifest_only; then
-  die "--manifest-gateways, --manifest-bootstrap-urls, --manifest-doh-urls, --profile-manifest-only and PORTA_MANIFEST_SECRET require --manifest-signing-key"
+elif [[ -n $manifest_extra_signing_key || -n $manifest_gateways || -n $manifest_bootstrap_urls || -n $manifest_doh_urls || -n $manifest_secret ]] || $profile_manifest_only; then
+  die "--manifest-extra-signing-key, --manifest-gateways, --manifest-bootstrap-urls, --manifest-doh-urls, --profile-manifest-only and PORTA_MANIFEST_SECRET require --manifest-signing-key"
 fi
 if $profile_manifest_only; then
   distribution_arguments+=" --profile-manifest-only"
@@ -1230,6 +1243,9 @@ fi
 if [[ -n $manifest_signing_key ]]; then
   effective_options[manifest_signing_key]=/etc/porta/manifest-signing.key
 fi
+if [[ -n $manifest_extra_signing_key ]]; then
+  effective_options[manifest_extra_signing_key]=/etc/porta/manifest-extra-signing.key
+fi
 options_changed=true
 if [[ ${#saved_options[@]} -gt 0 ]]; then
   options_changed=false
@@ -1403,6 +1419,16 @@ if [[ -n $manifest_signing_key ]]; then
   chgrp "$service_user" /etc/porta/manifest-signing.key
 else
   rm -f /etc/porta/manifest-signing.key
+fi
+if [[ -n $manifest_extra_signing_key ]]; then
+  if [[ $(realpath "$manifest_extra_signing_key") != "$(realpath -m /etc/porta/manifest-extra-signing.key)" ]]; then
+    install -m 0640 "$manifest_extra_signing_key" /etc/porta/manifest-extra-signing.key
+  else
+    chmod 0640 /etc/porta/manifest-extra-signing.key
+  fi
+  chgrp "$service_user" /etc/porta/manifest-extra-signing.key
+else
+  rm -f /etc/porta/manifest-extra-signing.key
 fi
 chmod 0600 "$environment_file"
 {

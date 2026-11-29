@@ -3,9 +3,10 @@
 //! accept a TCP connection, which they then use for a browser's TLS
 //! handshake, try the fastest first, and fail over to the next on errors.
 
+use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, LazyLock, Mutex};
+use std::time::{Duration, Instant};
 
 use rand::RngExt as _;
 use rustls::ClientConfig as RustlsClientConfig;
@@ -17,6 +18,138 @@ use crate::tunnel::{SocketProtector, Transport};
 
 /// How long a latency probe waits for one endpoint.
 pub const PROBE_TIMEOUT: Duration = Duration::from_millis(1500);
+
+/// Cooldown window during which failed/overloaded/flapping endpoints receive
+/// an artificial latency penalty so broken low-RTT CDN edges (`502`/`503`) or
+/// GFW-throttled relays do not outrank healthy gateways on reconnect.
+const ENDPOINT_PENALTY_TTL: Duration = Duration::from_secs(90);
+const ENDPOINT_PENALTY_STEP: Duration = Duration::from_millis(500);
+const ENDPOINT_PENALTY_MAX: Duration = Duration::from_millis(4000);
+const MAX_PENALTY_ENTRIES: usize = 256;
+
+#[derive(Clone, Copy, Debug)]
+struct EndpointPenalty {
+    failures: u32,
+    expires_at: Instant,
+}
+
+static ENDPOINT_COOLDOWNS: LazyLock<Mutex<HashMap<String, EndpointPenalty>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn endpoint_key(origin_url: &str, address: Option<SocketAddr>) -> Option<String> {
+    let parsed = Url::parse(origin_url.trim()).ok()?;
+    let host = parsed.host_str()?.to_ascii_lowercase();
+    let port = parsed.port_or_known_default().unwrap_or(443);
+    Some(match address {
+        Some(addr) => format!("{}://{host}:{port}@{addr}", parsed.scheme()),
+        None => format!("{}://{host}:{port}", parsed.scheme()),
+    })
+}
+
+/// Records a transient connection failure, `503 server-overloaded` refusal, or
+/// rapid post-handshake session flap against `origin_url` (and `address` when
+/// known) so subsequent candidate ordering demotes it behind healthy gateways.
+pub fn record_endpoint_failure(origin_url: &str, address: Option<SocketAddr>) {
+    let now = Instant::now();
+    let Ok(mut map) = ENDPOINT_COOLDOWNS.lock() else {
+        return;
+    };
+    map.retain(|_, entry| entry.expires_at > now);
+    for key in [
+        endpoint_key(origin_url, address),
+        address.and_then(|_| endpoint_key(origin_url, None)),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if !map.contains_key(&key) && map.len() >= MAX_PENALTY_ENTRIES {
+            if let Some(oldest) = map
+                .iter()
+                .min_by_key(|(_, entry)| entry.expires_at)
+                .map(|(k, _)| k.clone())
+            {
+                map.remove(&oldest);
+            }
+        }
+        let entry = map.entry(key).or_insert(EndpointPenalty {
+            failures: 0,
+            expires_at: now + ENDPOINT_PENALTY_TTL,
+        });
+        entry.failures = entry.failures.saturating_add(1);
+        entry.expires_at = now + ENDPOINT_PENALTY_TTL;
+    }
+}
+
+/// Clears any active failure cooldown on `origin_url` / `address` once a
+/// tunnel session has proven stable.
+pub fn record_endpoint_success(origin_url: &str, address: Option<SocketAddr>) {
+    let Ok(mut map) = ENDPOINT_COOLDOWNS.lock() else {
+        return;
+    };
+    if let Some(specific) = endpoint_key(origin_url, address) {
+        map.remove(&specific);
+    }
+    if let Some(origin_only) = endpoint_key(origin_url, None) {
+        map.remove(&origin_only);
+    }
+}
+
+/// Returns the active RTT penalty for `(origin_url, address)`, or `ZERO` if
+/// healthy / expired.
+pub fn endpoint_penalty(origin_url: &str, address: SocketAddr) -> Duration {
+    let now = Instant::now();
+    let Ok(mut map) = ENDPOINT_COOLDOWNS.lock() else {
+        return Duration::ZERO;
+    };
+    let specific =
+        endpoint_key(origin_url, Some(address)).and_then(|key| match map.get(&key).copied() {
+            Some(entry) if entry.expires_at > now => Some(entry.failures),
+            Some(_) => {
+                map.remove(&key);
+                None
+            }
+            None => None,
+        });
+    let failures = specific.or_else(|| {
+        let key = endpoint_key(origin_url, None)?;
+        match map.get(&key).copied() {
+            Some(entry) if entry.expires_at > now => Some(entry.failures),
+            Some(_) => {
+                map.remove(&key);
+                None
+            }
+            None => None,
+        }
+    });
+    match failures {
+        Some(count) if count > 0 => ENDPOINT_PENALTY_STEP
+            .saturating_mul(count)
+            .min(ENDPOINT_PENALTY_MAX),
+        _ => Duration::ZERO,
+    }
+}
+
+/// Inflates measured candidate latencies by any active endpoint failure
+/// cooldown so broken low-RTT CDN proxies or overloaded gateways rank behind
+/// healthy alternatives while remaining ahead of completely unreachable (`None`)
+/// endpoints.
+pub fn penalize_latencies(
+    gateways: &[Url],
+    candidates: &[Candidate],
+    latencies: &[Option<Duration>],
+) -> Vec<Option<Duration>> {
+    candidates
+        .iter()
+        .enumerate()
+        .map(|(idx, cand)| {
+            let measured = latencies.get(idx).copied().flatten()?;
+            let penalty = gateways.get(cand.gateway).map_or(Duration::ZERO, |gw| {
+                endpoint_penalty(gw.as_str(), cand.address)
+            });
+            Some(measured.saturating_add(penalty))
+        })
+        .collect()
+}
 
 /// One endpoint of one gateway in a profile.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -182,7 +315,7 @@ pub async fn resolve_profile_candidates(
             .filter(|k| !k.is_empty())
             .ok_or_else(|| "manifest_key is required when manifest sources are set".to_owned())?;
         let _ =
-            porta_wire::manifest::parse_verifying_key(raw_key).map_err(|err| err.to_string())?;
+            porta_wire::manifest::parse_verifying_keys(raw_key).map_err(|err| err.to_string())?;
         let secret_bytes = input
             .manifest_secret
             .as_deref()
@@ -346,7 +479,8 @@ pub async fn resolve_profile_candidates(
             cancellation,
         )
         .await;
-        order_weighted(&candidates, &latencies, &weights)
+        let penalized = penalize_latencies(&gateways, &candidates, &latencies);
+        order_weighted(&candidates, &penalized, &weights)
     } else {
         candidates
     };
@@ -693,5 +827,52 @@ mod tests {
         let head = first_record.await.unwrap();
         assert_eq!(head[0], 0x16, "a TLS handshake record");
         assert_eq!(head[5], 1, "carrying a ClientHello");
+    }
+
+    #[test]
+    fn endpoint_cooldown_demotes_broken_low_rtt_cdn_edge_behind_healthy_gateway() {
+        let gateways = [
+            Url::parse("https://cdn-broken-test.example.com").unwrap(),
+            Url::parse("https://jp-healthy-test.example.com").unwrap(),
+            Url::parse("https://dead-test.example.com").unwrap(),
+        ];
+        let candidates = [
+            Candidate {
+                gateway: 0,
+                address: "198.51.100.10:443".parse().unwrap(),
+            },
+            Candidate {
+                gateway: 1,
+                address: "203.0.113.20:443".parse().unwrap(),
+            },
+            Candidate {
+                gateway: 2,
+                address: "203.0.113.30:443".parse().unwrap(),
+            },
+        ];
+        let raw_latencies = [
+            Some(Duration::from_millis(8)),
+            Some(Duration::from_millis(45)),
+            None,
+        ];
+        let weights = [100_u16, 100, 100];
+
+        record_endpoint_failure(gateways[0].as_str(), Some(candidates[0].address));
+        let penalized = penalize_latencies(&gateways, &candidates, &raw_latencies);
+        assert!(penalized[0].unwrap() >= Duration::from_millis(508));
+        assert_eq!(penalized[1], Some(Duration::from_millis(45)));
+        assert_eq!(penalized[2], None);
+
+        let ordered = order_weighted(&candidates, &penalized, &weights);
+        assert_eq!(ordered[0], candidates[1], "healthy 45ms gateway wins");
+        assert_eq!(
+            ordered[1], candidates[0],
+            "penalized CDN edge stays ahead of dead node"
+        );
+        assert_eq!(ordered[2], candidates[2]);
+
+        record_endpoint_success(gateways[0].as_str(), Some(candidates[0].address));
+        let restored = penalize_latencies(&gateways, &candidates, &raw_latencies);
+        assert_eq!(restored[0], Some(Duration::from_millis(8)));
     }
 }

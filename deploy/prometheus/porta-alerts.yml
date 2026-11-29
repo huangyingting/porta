@@ -88,3 +88,20 @@ groups:
           severity: warning
         annotations:
           summary: "{{ $labels.instance }}'s DNS upstreams fail {{ $value | humanizePercentage }} of forwarded queries"
+
+      - alert: PortaTunnelCapacityHigh
+        expr: porta_max_tunnels > 0 and (porta_active_tunnels / porta_max_tunnels) > 0.85
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $labels.instance }} is above 85% of --max-tunnels ({{ $value | humanizePercentage }}); scale out or rebalance manifest weights"
+
+      - alert: PortaTunnelCapacityRejections
+        expr: rate(porta_tunnel_capacity_rejections_total[5m]) > 0.1
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $labels.instance }} sheds {{ $value | humanize }} tunnel sessions per second at --max-tunnels"
+

@@ -61,6 +61,10 @@ pub struct Metrics {
     upstream_packets_sent: AtomicU64,
     upstream_packets_received: AtomicU64,
     upstream_packets_dropped: AtomicU64,
+    capacity_rejections: AtomicU64,
+    websocket_tunnels_active: AtomicI64,
+    websocket_tunnels_total: AtomicU64,
+    manifest_requests: [AtomicU64; 2],
 }
 
 impl Metrics {
@@ -90,6 +94,30 @@ impl Metrics {
         }
         self.upstream_connected
             .store(i64::from(connected), Ordering::Relaxed);
+    }
+
+    pub fn is_upstream_connected(&self) -> bool {
+        self.upstream_connected.load(Ordering::Relaxed) != 0
+    }
+
+    pub fn capacity_rejected(&self) {
+        self.capacity_rejections.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn websocket_connected(&self) {
+        self.websocket_tunnels_total.fetch_add(1, Ordering::Relaxed);
+        self.websocket_tunnels_active
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn websocket_disconnected(&self) {
+        self.websocket_tunnels_active
+            .fetch_sub(1, Ordering::Relaxed);
+    }
+
+    pub fn manifest_served(&self, ok: bool) {
+        let index = if ok { 0 } else { 1 };
+        self.manifest_requests[index].fetch_add(1, Ordering::Relaxed);
     }
 
     pub fn upstream_sent(&self) {
@@ -507,6 +535,39 @@ impl Metrics {
                 )
             }),
         );
+        metric(
+            &mut output,
+            "porta_tunnel_capacity_rejections_total",
+            "counter",
+            "Tunnel session attempts shed with 503 server-overloaded at --max-tunnels.",
+            self.capacity_rejections.load(Ordering::Relaxed),
+        );
+        metric(
+            &mut output,
+            "porta_websocket_tunnels_active",
+            "gauge",
+            "Current authenticated WebSocket (/v1/ws) rescue tunnels.",
+            self.websocket_tunnels_active.load(Ordering::Relaxed),
+        );
+        metric(
+            &mut output,
+            "porta_websocket_tunnels_total",
+            "counter",
+            "Authenticated WebSocket (/v1/ws) rescue tunnels accepted.",
+            self.websocket_tunnels_total.load(Ordering::Relaxed),
+        );
+        family(
+            &mut output,
+            "porta_manifest_requests_total",
+            "counter",
+            "Dynamic gateway manifest (/v1/manifest) responses by outcome.",
+            ["ok", "error"].into_iter().enumerate().map(|(i, outcome)| {
+                (
+                    format!("outcome={outcome:?}"),
+                    self.manifest_requests[i].load(Ordering::Relaxed),
+                )
+            }),
+        );
         for collector in self.collectors.0.lock().iter() {
             collector(&mut output);
         }
@@ -608,8 +669,27 @@ mod tests {
         assert!(output.contains("porta_upstream_packets_total{direction=\"sent\"} 1"));
         assert!(output.contains("porta_upstream_packets_total{direction=\"dropped\"} 1"));
         metrics.upstream_state(false);
+        assert!(!metrics.is_upstream_connected());
         assert!(metrics
             .render_prometheus()
             .contains("porta_upstream_connected 0"));
+    }
+
+    #[test]
+    fn renders_capacity_websocket_and_manifest_metrics() {
+        let metrics = Metrics::default();
+        metrics.capacity_rejected();
+        metrics.websocket_connected();
+        metrics.manifest_served(true);
+        let output = metrics.render_prometheus();
+        assert!(output.contains("porta_tunnel_capacity_rejections_total 1"));
+        assert!(output.contains("porta_websocket_tunnels_active 1"));
+        assert!(output.contains("porta_websocket_tunnels_total 1"));
+        assert!(output.contains("porta_manifest_requests_total{outcome=\"ok\"} 1"));
+        assert!(output.contains("porta_manifest_requests_total{outcome=\"error\"} 0"));
+        metrics.websocket_disconnected();
+        assert!(metrics
+            .render_prometheus()
+            .contains("porta_websocket_tunnels_active 0"));
     }
 }
