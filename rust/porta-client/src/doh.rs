@@ -6,10 +6,10 @@
 //! `TXT` records over HTTPS to numeric-IP public DoH resolvers (`223.5.5.5`
 //! AliDNS, `1.12.12.12` DNSPod, `1.1.1.1` Cloudflare) or custom DoH URLs.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use bytes::{Bytes, BytesMut};
 use http::{Method, Request, StatusCode};
@@ -42,11 +42,136 @@ pub const DEFAULT_DOH_URLS: &[&str] = &[
 const DOH_CONTENT_TYPE: &str = "application/dns-message";
 const DOH_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_DNS_MESSAGE: usize = 16 * 1024;
+const MIN_CACHE_TTL: Duration = Duration::from_secs(15);
+const DEFAULT_CACHE_TTL: Duration = Duration::from_secs(60);
+const MAX_CACHE_TTL: Duration = Duration::from_secs(300);
+const MAX_CACHE_ENTRIES: usize = 256;
 const QTYPE_A: u16 = 1;
 const QTYPE_CNAME: u16 = 5;
 const QTYPE_TXT: u16 = 16;
 const QTYPE_AAAA: u16 = 28;
 const QCLASS_IN: u16 = 1;
+
+#[derive(Clone)]
+struct CachedDnsIps {
+    ips: Vec<IpAddr>,
+    expires_at: Instant,
+}
+
+type DnsCacheMap = HashMap<(String, String), CachedDnsIps>;
+
+fn dns_ip_cache() -> &'static Mutex<DnsCacheMap> {
+    static CACHE: OnceLock<Mutex<DnsCacheMap>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn cache_resolver_key(doh_urls: &[Url]) -> String {
+    let mut key = String::new();
+    for (idx, url) in doh_urls.iter().enumerate() {
+        if idx > 0 {
+            key.push(',');
+        }
+        key.push_str(url.as_str());
+    }
+    key
+}
+
+fn lookup_cached_ips(doh_urls: &[Url], host: &str) -> Option<Vec<IpAddr>> {
+    let key = (cache_resolver_key(doh_urls), host.to_ascii_lowercase());
+    let now = Instant::now();
+    let mut guard = dns_ip_cache().lock().ok()?;
+    match guard.get(&key) {
+        Some(entry) if entry.expires_at > now => Some(entry.ips.clone()),
+        Some(_) => {
+            guard.remove(&key);
+            None
+        }
+        None => None,
+    }
+}
+
+fn store_cached_ips(doh_urls: &[Url], host: &str, ips: &[IpAddr], min_ttl_secs: Option<u32>) {
+    if ips.is_empty() {
+        return;
+    }
+    let ttl = min_ttl_secs
+        .map(|secs| Duration::from_secs(u64::from(secs)).clamp(MIN_CACHE_TTL, MAX_CACHE_TTL))
+        .unwrap_or(DEFAULT_CACHE_TTL);
+    let now = Instant::now();
+    let Some(expires_at) = now.checked_add(ttl) else {
+        return;
+    };
+    let Ok(mut guard) = dns_ip_cache().lock() else {
+        return;
+    };
+    guard.retain(|_, entry| entry.expires_at > now);
+    if guard.len() >= MAX_CACHE_ENTRIES {
+        if let Some(oldest_key) = guard
+            .iter()
+            .min_by_key(|(_, entry)| entry.expires_at)
+            .map(|(k, _)| k.clone())
+        {
+            guard.remove(&oldest_key);
+        }
+    }
+    guard.insert(
+        (cache_resolver_key(doh_urls), host.to_ascii_lowercase()),
+        CachedDnsIps {
+            ips: ips.to_vec(),
+            expires_at,
+        },
+    );
+}
+
+#[cfg(test)]
+fn clear_dns_ip_cache() {
+    if let Ok(mut guard) = dns_ip_cache().lock() {
+        guard.clear();
+    }
+}
+
+/// Built-in numeric-IP [`DEFAULT_DOH_URLS`] parsed as [`Url`]s.
+pub fn builtin_doh_urls() -> Vec<Url> {
+    DEFAULT_DOH_URLS
+        .iter()
+        .filter_map(|raw| Url::parse(raw).ok())
+        .collect()
+}
+
+/// Shared platform WebPKI TLS configuration used when querying built-in
+/// numeric-IP DoH resolvers (`1.1.1.1`, `223.5.5.5`, etc.) so custom gateway
+/// CA or thumbprint settings never break public DoH certificate verification.
+pub fn default_doh_tls() -> Result<Arc<rustls::ClientConfig>, ClientError> {
+    static TLS: OnceLock<Result<Arc<rustls::ClientConfig>, String>> = OnceLock::new();
+    match TLS.get_or_init(|| crate::tls::platform_config().map_err(|err| err.to_string())) {
+        Ok(cfg) => Ok(cfg.clone()),
+        Err(msg) => Err(ClientError::permanent(msg.clone())),
+    }
+}
+
+/// Returns `true` for local/LAN/RFC 2606 reserved names that must not be sent
+/// to public internet DoH resolvers when no explicit `--doh` was configured.
+pub(crate) fn is_local_or_reserved_domain(host: &str) -> bool {
+    let lower = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    lower == "localhost"
+        || lower.ends_with(".localhost")
+        || lower.ends_with(".local")
+        || lower.ends_with(".internal")
+        || lower.ends_with(".lan")
+        || lower.ends_with(".home.arpa")
+        || lower == "invalid"
+        || lower.ends_with(".invalid")
+        || lower == "test"
+        || lower.ends_with(".test")
+        || lower == "example"
+        || lower.ends_with(".example")
+        || lower == "example.com"
+        || lower.ends_with(".example.com")
+        || lower == "example.net"
+        || lower.ends_with(".example.net")
+        || lower == "example.org"
+        || lower.ends_with(".example.org")
+}
 
 /// Parses `--doh` settings (`"auto"` expands to [`DEFAULT_DOH_URLS`]; comma-
 /// separated or repeated `https://` URLs are validated).
@@ -116,6 +241,12 @@ pub async fn resolve_ips_with_protector(
     if doh_urls.is_empty() {
         return Err(ClientError::permanent("no DoH resolver URLs configured"));
     }
+    if let Some(cached_ips) = lookup_cached_ips(doh_urls, host) {
+        return Ok(cached_ips
+            .into_iter()
+            .map(|ip| SocketAddr::new(ip, port))
+            .collect());
+    }
     let query_a = encode_dns_query(host, QTYPE_A)?;
     let query_aaaa = encode_dns_query(host, QTYPE_AAAA)?;
 
@@ -129,17 +260,28 @@ pub async fn resolve_ips_with_protector(
             query_doh(resolver, &query_aaaa, tls, browser, protector, cancellation),
         );
         let mut raw_ips = Vec::new();
+        let mut min_ttl: Option<u32> = None;
         match res_a {
-            Ok(bytes) => match decode_dns_ips(&bytes, QTYPE_A) {
-                Ok(found) => raw_ips.extend(found),
+            Ok(bytes) => match decode_dns_ips_with_ttl(&bytes, QTYPE_A) {
+                Ok((found, ttl)) => {
+                    if let Some(t) = ttl {
+                        min_ttl = Some(min_ttl.map_or(t, |cur| cur.min(t)));
+                    }
+                    raw_ips.extend(found);
+                }
                 Err(error) => last_error = Some(error),
             },
             Err(ClientError::Closed) => return Err(ClientError::Closed),
             Err(error) => last_error = Some(error),
         }
         match res_aaaa {
-            Ok(bytes) => match decode_dns_ips(&bytes, QTYPE_AAAA) {
-                Ok(found) => raw_ips.extend(found),
+            Ok(bytes) => match decode_dns_ips_with_ttl(&bytes, QTYPE_AAAA) {
+                Ok((found, ttl)) => {
+                    if let Some(t) = ttl {
+                        min_ttl = Some(min_ttl.map_or(t, |cur| cur.min(t)));
+                    }
+                    raw_ips.extend(found);
+                }
                 Err(error) => last_error = Some(error),
             },
             Err(ClientError::Closed) => return Err(ClientError::Closed),
@@ -155,6 +297,8 @@ pub async fn resolve_ips_with_protector(
             .collect::<Vec<_>>();
         addrs.sort_by_key(|addr| if addr.is_ipv4() { 0 } else { 1 });
         if !addrs.is_empty() {
+            let ordered_ips = addrs.iter().map(SocketAddr::ip).collect::<Vec<_>>();
+            store_cached_ips(doh_urls, host, &ordered_ips, min_ttl);
             return Ok(addrs);
         }
         if had_raw {
@@ -165,6 +309,134 @@ pub async fn resolve_ips_with_protector(
     }
     Err(last_error.unwrap_or_else(|| {
         ClientError::unavailable(format!("DoH resolvers returned no addresses for {host}"))
+    }))
+}
+
+/// Resolves `host:port` resiliently across censored networks:
+/// 1. Queries explicit `doh_urls` when configured (with TTL caching and
+///    numeric-IP DoH bootstrap for custom DoH hostnames).
+/// 2. Falls back to system DNS (`lookup_host`) with bogon/sinkhole/fake-IP
+///    filtering ([`is_usable_resolved_ip`]).
+/// 3. If no explicit `doh_urls` were configured and system DNS returned only
+///    sinkhole/bogon/fake-IP addresses (classic GFW UDP/53 poisoning), rescues
+///    resolution automatically via [`DEFAULT_DOH_URLS`].
+pub async fn resolve_host_resilient(
+    doh_urls: &[Url],
+    host: &str,
+    port: u16,
+    doh_tls: Option<&Arc<rustls::ClientConfig>>,
+    browser: Browser,
+    cancellation: &CancellationToken,
+) -> Result<Vec<SocketAddr>, ClientError> {
+    resolve_host_resilient_with_protector(
+        doh_urls,
+        host,
+        port,
+        doh_tls,
+        browser,
+        None,
+        cancellation,
+    )
+    .await
+}
+
+pub async fn resolve_host_resilient_with_protector(
+    doh_urls: &[Url],
+    host: &str,
+    port: u16,
+    doh_tls: Option<&Arc<rustls::ClientConfig>>,
+    browser: Browser,
+    protector: Option<&Arc<dyn SocketProtector>>,
+    cancellation: &CancellationToken,
+) -> Result<Vec<SocketAddr>, ClientError> {
+    let host = host.trim().trim_end_matches('.').trim_matches(['[', ']']);
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        return Ok(vec![SocketAddr::new(ip, port)]);
+    }
+    let mut last_error = None;
+    if !doh_urls.is_empty() {
+        let fallback_tls;
+        let tls = match doh_tls {
+            Some(cfg) => cfg,
+            None => {
+                fallback_tls = default_doh_tls()?;
+                &fallback_tls
+            }
+        };
+        match resolve_ips_with_protector(
+            doh_urls,
+            host,
+            port,
+            tls,
+            browser,
+            protector,
+            cancellation,
+        )
+        .await
+        {
+            Ok(addrs) if !addrs.is_empty() => return Ok(addrs),
+            Ok(_) => {}
+            Err(ClientError::Closed) => return Err(ClientError::Closed),
+            Err(err) => last_error = Some(err),
+        }
+    }
+
+    let mut system_had_raw = false;
+    let system_lookup = tokio::select! {
+        _ = cancellation.cancelled() => return Err(ClientError::Closed),
+        res = tokio::net::lookup_host((host, port)) => res,
+    };
+    match system_lookup {
+        Ok(iter) => {
+            let raw = iter.collect::<Vec<_>>();
+            system_had_raw = !raw.is_empty();
+            let mut seen = HashSet::new();
+            let mut usable = raw
+                .into_iter()
+                .filter(|addr| is_usable_resolved_ip(addr.ip(), host))
+                .filter(|addr| seen.insert(*addr))
+                .collect::<Vec<_>>();
+            usable.sort_by_key(|addr| if addr.is_ipv4() { 0 } else { 1 });
+            if !usable.is_empty() {
+                return Ok(usable);
+            }
+            if system_had_raw {
+                last_error = Some(ClientError::unavailable(format!(
+                    "system DNS returned sinkhole/bogon address for {host}"
+                )));
+            }
+        }
+        Err(err) => {
+            if last_error.is_none() {
+                last_error = Some(ClientError::unavailable(err));
+            }
+        }
+    }
+
+    if doh_urls.is_empty() && system_had_raw && !is_local_or_reserved_domain(host) {
+        if let Ok(platform_tls) = default_doh_tls() {
+            let builtin = builtin_doh_urls();
+            match resolve_ips_with_protector(
+                &builtin,
+                host,
+                port,
+                &platform_tls,
+                browser,
+                protector,
+                cancellation,
+            )
+            .await
+            {
+                Ok(addrs) if !addrs.is_empty() => return Ok(addrs),
+                Ok(_) => {}
+                Err(ClientError::Closed) => return Err(ClientError::Closed),
+                Err(err) => last_error = Some(err),
+            }
+        }
+    }
+
+    Err(last_error.unwrap_or_else(|| {
+        ClientError::unavailable(format!("host {host} resolved to no usable addresses"))
     }))
 }
 
@@ -293,10 +565,38 @@ async fn query_doh(
         let addresses = if let Ok(ip) = host.parse::<IpAddr>() {
             vec![SocketAddr::new(ip, port)]
         } else {
-            tokio::net::lookup_host((host.as_str(), port))
-                .await
-                .map_err(ClientError::unavailable)?
-                .collect::<Vec<_>>()
+            let mut bootstrapped = Vec::new();
+            if !is_local_or_reserved_domain(&host) {
+                if let Ok(platform_tls) = default_doh_tls() {
+                    let builtin = builtin_doh_urls();
+                    if let Ok(found) = Box::pin(resolve_ips_with_protector(
+                        &builtin,
+                        &host,
+                        port,
+                        &platform_tls,
+                        browser,
+                        protector,
+                        cancellation,
+                    ))
+                    .await
+                    {
+                        bootstrapped = found;
+                    }
+                }
+            }
+            if !bootstrapped.is_empty() {
+                bootstrapped
+            } else {
+                let mut seen = HashSet::new();
+                let mut sys = tokio::net::lookup_host((host.as_str(), port))
+                    .await
+                    .map_err(ClientError::unavailable)?
+                    .filter(|addr| is_usable_resolved_ip(addr.ip(), &host))
+                    .filter(|addr| seen.insert(*addr))
+                    .collect::<Vec<_>>();
+                sys.sort_by_key(|addr| if addr.is_ipv4() { 0 } else { 1 });
+                sys
+            }
         };
         if addresses.is_empty() {
             return Err(ClientError::unavailable(
@@ -477,23 +777,34 @@ pub(crate) fn encode_dns_query(name: &str, qtype: u16) -> Result<Vec<u8>, Client
     Ok(buf)
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn decode_dns_ips(
     message: &[u8],
     expected_qtype: u16,
 ) -> Result<Vec<IpAddr>, ClientError> {
+    decode_dns_ips_with_ttl(message, expected_qtype).map(|(ips, _)| ips)
+}
+
+pub(crate) fn decode_dns_ips_with_ttl(
+    message: &[u8],
+    expected_qtype: u16,
+) -> Result<(Vec<IpAddr>, Option<u32>), ClientError> {
     let records = parse_dns_answers(message)?;
     let mut ips = Vec::new();
-    for (rtype, rclass, rdata) in records {
+    let mut min_ttl: Option<u32> = None;
+    for (rtype, rclass, ttl, rdata) in records {
         if rclass != QCLASS_IN {
             continue;
         }
         match (expected_qtype, rtype) {
             (QTYPE_A, QTYPE_A) if rdata.len() == 4 => {
+                min_ttl = Some(min_ttl.map_or(ttl, |cur| cur.min(ttl)));
                 ips.push(IpAddr::V4(Ipv4Addr::new(
                     rdata[0], rdata[1], rdata[2], rdata[3],
                 )));
             }
             (QTYPE_AAAA, QTYPE_AAAA) if rdata.len() == 16 => {
+                min_ttl = Some(min_ttl.map_or(ttl, |cur| cur.min(ttl)));
                 let mut octets = [0_u8; 16];
                 octets.copy_from_slice(rdata);
                 ips.push(IpAddr::V6(Ipv6Addr::from(octets)));
@@ -502,13 +813,13 @@ pub(crate) fn decode_dns_ips(
             _ => {}
         }
     }
-    Ok(ips)
+    Ok((ips, min_ttl))
 }
 
 pub(crate) fn decode_dns_txt(message: &[u8]) -> Result<Vec<String>, ClientError> {
     let records = parse_dns_answers(message)?;
     let mut out = Vec::new();
-    for (rtype, rclass, rdata) in records {
+    for (rtype, rclass, _ttl, rdata) in records {
         if rclass != QCLASS_IN || rtype != QTYPE_TXT || rdata.is_empty() {
             continue;
         }
@@ -534,7 +845,7 @@ pub(crate) fn decode_dns_txt(message: &[u8]) -> Result<Vec<String>, ClientError>
     Ok(out)
 }
 
-type DnsAnswer<'a> = (u16, u16, &'a [u8]);
+type DnsAnswer<'a> = (u16, u16, u32, &'a [u8]);
 
 fn parse_dns_answers(message: &[u8]) -> Result<Vec<DnsAnswer<'_>>, ClientError> {
     if message.len() < 12 || message.len() > MAX_DNS_MESSAGE {
@@ -572,6 +883,12 @@ fn parse_dns_answers(message: &[u8]) -> Result<Vec<DnsAnswer<'_>>, ClientError> 
         }
         let rtype = u16::from_be_bytes([message[offset], message[offset + 1]]);
         let rclass = u16::from_be_bytes([message[offset + 2], message[offset + 3]]);
+        let ttl = u32::from_be_bytes([
+            message[offset + 4],
+            message[offset + 5],
+            message[offset + 6],
+            message[offset + 7],
+        ]);
         let rdlength = usize::from(u16::from_be_bytes([
             message[offset + 8],
             message[offset + 9],
@@ -580,7 +897,7 @@ fn parse_dns_answers(message: &[u8]) -> Result<Vec<DnsAnswer<'_>>, ClientError> 
         if offset + rdlength > message.len() {
             return Err(ClientError::unavailable("DNS answer RDATA truncated"));
         }
-        answers.push((rtype, rclass, &message[offset..offset + rdlength]));
+        answers.push((rtype, rclass, ttl, &message[offset..offset + rdlength]));
         offset += rdlength;
     }
     Ok(answers)
@@ -785,5 +1102,48 @@ mod tests {
         msg.extend_from_slice(&ptr.to_be_bytes());
         msg.extend_from_slice(&[0x00, 0x01, 0x00, 0x01, 0, 0, 0, 60, 0, 4, 1, 2, 3, 4]);
         assert!(decode_dns_ips(&msg, QTYPE_A).is_err());
+    }
+
+    #[test]
+    fn extracts_minimum_rr_ttl_and_serves_cached_ips_across_ports() {
+        clear_dns_ip_cache();
+        let mut msg = encode_dns_query("edge.porta-prod.io", QTYPE_A).unwrap();
+        msg[2] = 0x81;
+        msg[3] = 0x80;
+        msg[6] = 0;
+        msg[7] = 2;
+        // First A RR TTL = 180s
+        msg.extend_from_slice(&[
+            0xc0, 0x0c, 0x00, 0x01, 0x00, 0x01, 0, 0, 0, 180, 0, 4, 198, 51, 100, 10,
+        ]);
+        // Second A RR TTL = 45s
+        msg.extend_from_slice(&[
+            0xc0, 0x0c, 0x00, 0x01, 0x00, 0x01, 0, 0, 0, 45, 0, 4, 198, 51, 100, 11,
+        ]);
+        let (ips, min_ttl) = decode_dns_ips_with_ttl(&msg, QTYPE_A).unwrap();
+        assert_eq!(min_ttl, Some(45));
+        assert_eq!(ips.len(), 2);
+
+        let urls = builtin_doh_urls();
+        store_cached_ips(&urls, "Edge.Porta-Prod.io", &ips, min_ttl);
+        let hit = lookup_cached_ips(&urls, "edge.porta-prod.io").unwrap();
+        assert_eq!(hit, ips);
+
+        // Different DoH resolver key stays isolated (prevents mock test collisions)
+        let other = vec![Url::parse("https://9.9.9.9/dns-query").unwrap()];
+        assert!(lookup_cached_ips(&other, "edge.porta-prod.io").is_none());
+        clear_dns_ip_cache();
+    }
+
+    #[tokio::test]
+    async fn resolve_host_resilient_resolves_localhost_without_external_doh() {
+        let cancel = CancellationToken::new();
+        let addrs = resolve_host_resilient(&[], "localhost", 8443, None, Browser::Chrome, &cancel)
+            .await
+            .unwrap();
+        assert!(!addrs.is_empty());
+        assert!(addrs
+            .iter()
+            .all(|a| a.port() == 8443 && a.ip().is_loopback()));
     }
 }

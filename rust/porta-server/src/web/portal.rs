@@ -78,7 +78,7 @@ pub struct Portal {
     admin_token: Zeroizing<String>,
     downloads_directory: String,
     downloads: DownloadService,
-    trust_proxy_headers: bool,
+    trusted_proxies: crate::config::TrustedProxies,
     download_ticket_key: Zeroizing<[u8; 32]>,
     token_cipher: CredentialCipher,
     sessions: SessionStore,
@@ -339,7 +339,11 @@ impl Portal {
             admin_token: Zeroizing::new(admin_token),
             downloads: DownloadService::new(downloads_directory.clone()),
             downloads_directory,
-            trust_proxy_headers,
+            trusted_proxies: if trust_proxy_headers {
+                crate::config::TrustedProxies::loopback()
+            } else {
+                crate::config::TrustedProxies::empty()
+            },
             download_ticket_key: Zeroizing::new(download_ticket_key),
             token_cipher,
             sessions: SessionStore::default(),
@@ -355,6 +359,10 @@ impl Portal {
             metrics: None,
             profile_options: PortalProfileOptions::default(),
         })
+    }
+
+    pub fn set_trusted_proxies(&mut self, trusted_proxies: crate::config::TrustedProxies) {
+        self.trusted_proxies = trusted_proxies;
     }
 
     /// Lets users sign in with the single sign-on provider; needs the admin
@@ -489,7 +497,7 @@ impl Portal {
         }
         let fallback_origin = client_access_origin(&format!(
             "https://{}",
-            portal_request_host(request, self.trust_proxy_headers)
+            portal_request_host_with_proxies(request, &self.trusted_proxies)
         ))
         .ok();
         match publisher.render(fallback_origin.as_deref(), now) {
@@ -629,7 +637,7 @@ impl Portal {
     fn sign_in(&self, request: &RequestContext, now: u64) -> Response {
         // Without this, another site could sign a visitor in with the
         // attacker's token and show them the attacker's VPN profile.
-        if !same_origin_portal_request(request, self.trust_proxy_headers) {
+        if !same_origin_portal_request_with_proxies(request, &self.trusted_proxies) {
             return self.access_page(request, ACCESS_DENIED, 403);
         }
         let Some(form) = parse_form(&request.body, 4 << 10) else {
@@ -667,11 +675,14 @@ impl Portal {
                 return self.access_page(request, ACCESS_DENIED, 401)
             }
             Err(_) => {
+                if let Some(reservation) = reservation {
+                    reservation.refund();
+                }
                 return Response::text(
                     503,
                     "text/plain; charset=utf-8",
                     b"service unavailable\n".to_vec(),
-                )
+                );
             }
         };
         if let Some(reservation) = reservation {
@@ -682,7 +693,7 @@ impl Portal {
 
     fn admin_sign_in(&self, request: &RequestContext, now: u64) -> Response {
         let sso = self.oidc.is_some();
-        if !same_origin_portal_request(request, self.trust_proxy_headers) {
+        if !same_origin_portal_request_with_proxies(request, &self.trusted_proxies) {
             return admin_sign_in_page(request, sso, "", "Access could not be verified.", 403);
         }
         let Some(store) = &self.admins else {
@@ -1134,7 +1145,7 @@ impl Portal {
     }
 
     fn sign_out(&self, request: &RequestContext) -> Response {
-        if !same_origin_portal_request(request, self.trust_proxy_headers) {
+        if !same_origin_portal_request_with_proxies(request, &self.trusted_proxies) {
             return Response::text(
                 403,
                 "text/plain; charset=utf-8",
@@ -1179,7 +1190,7 @@ impl Portal {
             };
         };
         if !request.is_get_or_head()
-            && !same_origin_portal_request(request, self.trust_proxy_headers)
+            && !same_origin_portal_request_with_proxies(request, &self.trusted_proxies)
         {
             return Some(Response::text(
                 403,
@@ -1222,7 +1233,7 @@ impl Portal {
             };
             let origin = match client_access_origin(&format!(
                 "https://{}",
-                portal_request_host(request, self.trust_proxy_headers)
+                portal_request_host_with_proxies(request, &self.trusted_proxies)
             )) {
                 Ok(origin) => origin,
                 Err(_) => {
@@ -1318,7 +1329,7 @@ impl Portal {
         };
         let body = downloads_page_html(
             &name,
-            &portal_request_host(request, self.trust_proxy_headers),
+            &portal_request_host_with_proxies(request, &self.trusted_proxies),
             &read_download_version(&self.downloads_directory),
             &rows,
             &release_tickets,
@@ -1470,7 +1481,7 @@ impl Portal {
     }
 
     fn redeem_client_access(&self, request: &RequestContext, now: u64) -> Response {
-        if !same_origin_portal_request(request, self.trust_proxy_headers) {
+        if !same_origin_portal_request_with_proxies(request, &self.trusted_proxies) {
             return join_response(request, CLIENT_ACCESS_ERROR, 403);
         }
         if !request.query.is_empty() {
@@ -1484,7 +1495,7 @@ impl Portal {
         }
         let origin = match client_access_origin(&format!(
             "https://{}",
-            portal_request_host(request, self.trust_proxy_headers)
+            portal_request_host_with_proxies(request, &self.trusted_proxies)
         )) {
             Ok(origin) => origin,
             Err(_) => return join_response(request, CLIENT_ACCESS_ERROR, 400),
@@ -1743,6 +1754,18 @@ pub fn profile_qr_code(input: &ProfileQrInput) -> Result<String, &'static str> {
 }
 
 pub fn same_origin_portal_request(request: &RequestContext, trust_proxy_headers: bool) -> bool {
+    let proxies = if trust_proxy_headers {
+        crate::config::TrustedProxies::loopback()
+    } else {
+        crate::config::TrustedProxies::empty()
+    };
+    same_origin_portal_request_with_proxies(request, &proxies)
+}
+
+pub fn same_origin_portal_request_with_proxies(
+    request: &RequestContext,
+    trusted_proxies: &crate::config::TrustedProxies,
+) -> bool {
     // Browsers mark where a request comes from; pages cannot forge this.
     let fetch_site = request.header("sec-fetch-site");
     if fetch_site.is_some_and(|site| !matches!(site, "same-origin" | "none")) {
@@ -1772,11 +1795,26 @@ pub fn same_origin_portal_request(request: &RequestContext, trust_proxy_headers:
             parsed.port.map_or(String::new(), |port| format!(":{port}"))
         )
     };
-    origin_host.eq_ignore_ascii_case(&portal_request_host(request, trust_proxy_headers))
+    origin_host.eq_ignore_ascii_case(&portal_request_host_with_proxies(request, trusted_proxies))
 }
 
 pub fn portal_request_host(request: &RequestContext, trust_proxy_headers: bool) -> String {
-    if trust_proxy_headers && request.peer_ip.is_some_and(|address| address.is_loopback()) {
+    let proxies = if trust_proxy_headers {
+        crate::config::TrustedProxies::loopback()
+    } else {
+        crate::config::TrustedProxies::empty()
+    };
+    portal_request_host_with_proxies(request, &proxies)
+}
+
+pub fn portal_request_host_with_proxies(
+    request: &RequestContext,
+    trusted_proxies: &crate::config::TrustedProxies,
+) -> String {
+    if request
+        .peer_ip
+        .is_some_and(|address| trusted_proxies.contains(address))
+    {
         if let Some(host) = request.header("x-forwarded-host").map(str::trim) {
             if !host.is_empty() && !host.contains(',') {
                 return host.to_owned();

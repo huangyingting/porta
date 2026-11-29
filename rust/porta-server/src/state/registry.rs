@@ -75,6 +75,8 @@ pub enum RegistryError {
     ReadOnly,
     #[error("new devices enroll on the primary gateway first")]
     EnrollOnPrimary,
+    #[error("this replica gateway is still syncing accounts from the primary")]
+    ReplicaSyncing,
     #[error("this account accepts only devices whose key is verified to be in secure hardware")]
     HardwareRequired,
 }
@@ -485,6 +487,9 @@ struct RegistryInner {
     metadata_worker: Mutex<Option<JoinHandle<()>>>,
     /// Accounts are mirrored from a primary gateway and read-only here.
     replica: AtomicBool,
+    /// Set once a replica has either loaded non-empty accounts from disk or
+    /// completed at least one sync from the primary gateway.
+    replica_synced: AtomicBool,
 }
 
 /// Sessions a replica sync ended because their access was revoked.
@@ -620,6 +625,7 @@ impl ClientRegistry {
                 metadata_stop: CancellationToken::new(),
                 metadata_worker: Mutex::new(None),
                 replica: AtomicBool::new(false),
+                replica_synced: AtomicBool::new(true),
             }),
         };
 
@@ -660,12 +666,36 @@ impl ClientRegistry {
             file.sync_all()?;
         }
         let registry = Self::open(path, "").await?;
+        let has_cached_accounts = !registry.inner.state.lock().clients.is_empty();
+        registry
+            .inner
+            .replica_synced
+            .store(has_cached_accounts, Ordering::Release);
         registry.inner.replica.store(true, Ordering::Release);
         Ok(registry)
     }
 
     pub fn is_replica(&self) -> bool {
         self.inner.replica.load(Ordering::Acquire)
+    }
+
+    /// True on primary/standalone gateways, and on replicas once cached
+    /// accounts exist on disk or the first primary sync has succeeded.
+    pub fn is_ready(&self) -> bool {
+        !self.is_replica() || self.inner.replica_synced.load(Ordering::Acquire)
+    }
+
+    fn lookup_client_index(
+        &self,
+        state: &RegistryState,
+        token: &str,
+    ) -> Result<usize, RegistryError> {
+        match client_index_for_token(state, token) {
+            Err(RegistryError::Unauthorized) if !self.is_ready() => {
+                Err(RegistryError::ReplicaSyncing)
+            }
+            other => other,
+        }
     }
 
     fn ensure_writable(&self) -> Result<(), RegistryError> {
@@ -748,6 +778,7 @@ impl ClientRegistry {
             (candidate, previous)
         };
         if candidate == previous {
+            self.inner.replica_synced.store(true, Ordering::Release);
             return Ok(ReplicaSync {
                 clients: candidate.len(),
                 ended_accounts: quota_ended_accounts,
@@ -760,6 +791,7 @@ impl ClientRegistry {
             state.clients.clone_from(&candidate);
             rebuild_token_index(&mut state);
         }
+        self.inner.replica_synced.store(true, Ordering::Release);
         let mut sync = ReplicaSync {
             clients: candidate.len(),
             ended_accounts: quota_ended_accounts,
@@ -822,7 +854,8 @@ impl ClientRegistry {
 
     pub fn authenticate_portal(&self, token: &str) -> Result<PortalIdentity, RegistryError> {
         let state = self.inner.state.lock();
-        let client = client_for_token(&state, token)?;
+        let idx = self.lookup_client_index(&state, token)?;
+        let client = &state.clients[idx];
         Ok(PortalIdentity {
             id: client.id.clone(),
             name: client.name.clone(),
@@ -1733,7 +1766,7 @@ impl ClientRegistry {
         let attempt_epoch = attempt.epoch;
         {
             let state = self.inner.state.lock();
-            client_for_token(&state, token)?;
+            self.lookup_client_index(&state, token)?;
         }
 
         let verified = device_auth::verify(proof, token, method, path, OffsetDateTime::now_utc())
@@ -1743,7 +1776,7 @@ impl ClientRegistry {
         {
             let mut state = self.inner.state.lock();
             self.ensure_open()?;
-            let client_index = client_index_for_token(&state, token)?;
+            let client_index = self.lookup_client_index(&state, token)?;
             let account_id = state.clients[client_index].id.clone();
             let key = DeviceKey::new(&account_id, &proof.device_id);
             if authentication_blocked(&state, &account_id, &key, attempt_epoch) {
@@ -1783,7 +1816,7 @@ impl ClientRegistry {
         self.ensure_open()?;
         let (account_id, candidate, existing_index, is_new) = {
             let mut state = self.inner.state.lock();
-            let client_index = client_index_for_token(&state, token)?;
+            let client_index = self.lookup_client_index(&state, token)?;
             let account_id = state.clients[client_index].id.clone();
             let key = DeviceKey::new(&account_id, &proof.device_id);
             if authentication_blocked(&state, &account_id, &key, attempt_epoch) {
@@ -1961,7 +1994,7 @@ impl ClientRegistry {
         {
             let mut state = self.inner.state.lock();
             self.ensure_open()?;
-            let client_index = client_index_for_token(&state, token)?;
+            let client_index = self.lookup_client_index(&state, token)?;
             if state.clients[client_index].require_hardware {
                 return Err(RegistryError::HardwareRequired);
             }
@@ -2002,7 +2035,7 @@ impl ClientRegistry {
         self.ensure_open()?;
         let (account_id, candidate) = {
             let state = self.inner.state.lock();
-            let client_index = client_index_for_token(&state, token)?;
+            let client_index = self.lookup_client_index(&state, token)?;
             if state.clients[client_index].require_hardware {
                 return Err(RegistryError::HardwareRequired);
             }
@@ -2291,6 +2324,7 @@ fn client_index_for_token(state: &RegistryState, token: &str) -> Result<usize, R
     Ok(index)
 }
 
+#[cfg(test)]
 fn client_for_token<'a>(
     state: &'a RegistryState,
     token: &str,
@@ -3508,11 +3542,17 @@ mod tests {
         let path = directory.path().join("replica").join("clients.json");
         let replica = ClientRegistry::open_replica(&path).await.unwrap();
         assert!(replica.is_replica() && replica.list().is_empty());
+        assert!(!replica.is_ready());
+        assert!(matches!(
+            enroll(&replica, &laptop, 100).await,
+            Err(RegistryError::ReplicaSyncing)
+        ));
         let sync = replica
             .replace_from_primary(primary.export())
             .await
             .unwrap();
         assert_eq!(sync.clients, 1);
+        assert!(replica.is_ready());
 
         // Known devices connect; new devices and changes go to the primary.
         let session = enroll(&replica, &laptop, 2).await.unwrap();
@@ -3569,6 +3609,7 @@ mod tests {
         // The mirrored copy survives a restart without the primary.
         replica.close().await.unwrap();
         let replica = ClientRegistry::open_replica(&path).await.unwrap();
+        assert!(replica.is_ready());
         assert_eq!(replica.list()[0].id, account);
         replica.close().await.unwrap();
         primary.close().await.unwrap();

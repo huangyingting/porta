@@ -22,10 +22,22 @@ pub struct Config {
     pub tls_cert: Option<PathBuf>,
     #[arg(long, num_args = 0..=1, default_missing_value = "", value_parser = parse_path)]
     pub tls_key: Option<PathBuf>,
+    /// Require incoming TLS/QUIC ClientHello SNI to match one of these DNS
+    /// names or single-label wildcards (`*.example.com`), aborting bare-IP or
+    /// mismatched-SNI scans before sending any certificate (repeatable).
+    #[arg(long = "tls-sni", value_name = "DOMAIN_OR_WILDCARD")]
+    pub tls_sni: Vec<String>,
     #[arg(long, action = ArgAction::SetTrue)]
     pub behind_proxy: bool,
     #[arg(long, action = ArgAction::SetTrue)]
     pub trust_proxy_headers: bool,
+    /// Trusted reverse-proxy / CDN peer CIDR, IP, `loopback`, or `cloudflare`
+    /// allowed to supply `CF-Connecting-IP`, `X-Forwarded-For`, `X-Real-IP`,
+    /// and `X-Forwarded-Host` headers (repeatable).
+    #[arg(long = "trusted-proxy", value_name = "CIDR_OR_CLOUDFLARE")]
+    pub trusted_proxies: Vec<String>,
+    #[arg(skip)]
+    pub parsed_trusted_proxies: TrustedProxies,
     #[arg(long, default_value_t = true, action = ArgAction::Set)]
     pub landing_page: bool,
     #[arg(long, num_args = 0..=1, default_missing_value = "", value_parser = parse_path)]
@@ -255,6 +267,20 @@ pub struct Config {
     pub upstream_ca: Option<PathBuf>,
     #[arg(long, default_value = "")]
     pub upstream_thumbprint: String,
+    /// Ordered backup next-hop Porta gateways for automatic cascade failover,
+    /// formatted as `HTTPS_ORIGIN[;transport=MODE;dial=IP:PORT;thumbprint=HEX]`
+    /// (repeatable; shares `PORTA_UPSTREAM_TOKEN` and `--upstream-identity`).
+    #[arg(long = "upstream-backup", value_name = "URL[;ATTR=VAL...]")]
+    pub upstream_backups: Vec<String>,
+    #[arg(skip)]
+    pub parsed_upstream_backups: Vec<UpstreamTargetSpec>,
+    /// Encrypted DNS-over-HTTPS resolver (`auto` or `https://...`) used when
+    /// resolving `--upstream`, `--upstream-backup`, and `--exit` hostnames
+    /// without a fixed `dial` IP (repeatable).
+    #[arg(long = "upstream-doh", value_name = "URL_OR_AUTO")]
+    pub upstream_doh: Vec<String>,
+    #[arg(skip)]
+    pub parsed_upstream_doh: Vec<reqwest::Url>,
     /// Named next-hop gateway that access policies can select as an
     /// account's exit, as `NAME=URL[;transport=MODE;dial=IP:PORT;thumbprint=HEX]`
     /// (repeatable). Its client token is read from `PORTA_EXIT_TOKEN_<NAME>`.
@@ -272,6 +298,127 @@ pub struct Config {
     pub admin_token: String,
     #[arg(skip)]
     pub upstream_token: String,
+}
+
+/// Published Cloudflare IPv4 and IPv6 edge CIDRs (`https://www.cloudflare.com/ips/`).
+pub const CLOUDFLARE_PROXY_CIDRS: &[&str] = &[
+    "173.245.48.0/20",
+    "103.21.244.0/22",
+    "103.22.200.0/22",
+    "103.31.4.0/22",
+    "141.101.64.0/18",
+    "108.162.192.0/18",
+    "190.93.240.0/20",
+    "188.114.96.0/20",
+    "197.234.240.0/22",
+    "198.41.128.0/17",
+    "162.158.0.0/15",
+    "104.16.0.0/13",
+    "104.24.0.0/14",
+    "172.64.0.0/13",
+    "131.0.72.0/22",
+    "2400:cb00::/32",
+    "2606:4700::/32",
+    "2803:f800::/32",
+    "2405:b500::/32",
+    "2405:8100::/32",
+    "2a06:98c0::/29",
+    "2c0f:f248::/32",
+];
+
+/// Peer networks trusted to supply reverse-proxy / CDN client IP and host headers.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct TrustedProxies {
+    networks: Vec<ipnet::IpNet>,
+}
+
+impl TrustedProxies {
+    pub fn empty() -> Self {
+        Self::default()
+    }
+
+    pub fn loopback() -> Self {
+        let mut set = Self::empty();
+        set.add_spec("loopback").expect("static loopback CIDRs");
+        set
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.networks.is_empty()
+    }
+
+    pub fn add_spec(&mut self, raw: &str) -> Result<()> {
+        for token in raw.split(',') {
+            let spec = token.trim();
+            if spec.is_empty() {
+                continue;
+            }
+            if spec.eq_ignore_ascii_case("cloudflare") {
+                for cidr in CLOUDFLARE_PROXY_CIDRS {
+                    let net: ipnet::IpNet = cidr.parse().expect("valid static Cloudflare CIDR");
+                    self.insert_net(net);
+                }
+                continue;
+            }
+            if spec.eq_ignore_ascii_case("loopback") {
+                self.insert_net("127.0.0.0/8".parse().expect("valid IPv4 loopback CIDR"));
+                self.insert_net("::1/128".parse().expect("valid IPv6 loopback CIDR"));
+                continue;
+            }
+            if let Ok(ip) = spec.parse::<IpAddr>() {
+                let normalized = Self::normalize_ip(ip);
+                let net = match normalized {
+                    IpAddr::V4(v4) => ipnet::IpNet::V4(ipnet::Ipv4Net::from(v4)),
+                    IpAddr::V6(v6) => ipnet::IpNet::V6(ipnet::Ipv6Net::from(v6)),
+                };
+                self.insert_net(net);
+                continue;
+            }
+            let net = spec.parse::<ipnet::IpNet>().with_context(|| {
+                format!(
+                    "--trusted-proxy {spec:?} must be an IP address, CIDR prefix, 'loopback', or 'cloudflare'"
+                )
+            })?;
+            if net.prefix_len() == 0 {
+                bail!("--trusted-proxy {spec:?} cannot trust 0.0.0.0/0 or ::/0");
+            }
+            self.insert_net(net.trunc());
+        }
+        Ok(())
+    }
+
+    fn insert_net(&mut self, net: ipnet::IpNet) {
+        if !self.networks.contains(&net) {
+            self.networks.push(net);
+        }
+    }
+
+    pub fn contains(&self, address: IpAddr) -> bool {
+        if self.networks.is_empty() {
+            return false;
+        }
+        let normalized = Self::normalize_ip(address);
+        self.networks.iter().any(|net| net.contains(&normalized))
+    }
+
+    pub fn normalize_ip(address: IpAddr) -> IpAddr {
+        match address {
+            IpAddr::V6(v6) => v6
+                .to_ipv4_mapped()
+                .map(IpAddr::V4)
+                .unwrap_or(IpAddr::V6(v6)),
+            other => other,
+        }
+    }
+}
+
+/// Validated target specification for `--upstream-backup` (and `--exit`).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct UpstreamTargetSpec {
+    pub url: String,
+    pub transport: Option<UpstreamTransport>,
+    pub dial_address: Option<SocketAddr>,
+    pub thumbprint: Option<String>,
 }
 
 /// A next-hop gateway an account can select as its exit.
@@ -338,8 +485,10 @@ impl fmt::Debug for Config {
             .field("acme_http_listen", &self.acme_http_listen)
             .field("tls_cert", &self.tls_cert)
             .field("tls_key", &self.tls_key)
+            .field("tls_sni", &self.tls_sni)
             .field("behind_proxy", &self.behind_proxy)
             .field("trust_proxy_headers", &self.trust_proxy_headers)
+            .field("trusted_proxies", &self.trusted_proxies)
             .field("landing_page", &self.landing_page)
             .field("landing_template_dir", &self.landing_template_dir)
             .field("disable_forward_proxy", &self.disable_forward_proxy)
@@ -391,6 +540,8 @@ impl fmt::Debug for Config {
             .field("upstream_identity", &self.upstream_identity)
             .field("upstream_ca", &self.upstream_ca)
             .field("upstream_thumbprint", &self.upstream_thumbprint)
+            .field("upstream_backups", &self.upstream_backups)
+            .field("upstream_doh", &self.upstream_doh)
             .field("exits", &self.exits)
             .field("exit_tokens", &self.exit_tokens.keys().collect::<Vec<_>>())
             .field("local_exit", &self.local_exit)
@@ -564,8 +715,45 @@ impl Config {
             .map(normalize_domain)
             .unwrap_or_default();
         self.acme_domain = (!domain.is_empty()).then_some(domain.clone());
+        let mut normalized_sni = Vec::new();
+        for raw_sni in &self.tls_sni {
+            for item in raw_sni.split(',') {
+                let normalized = normalize_domain(item);
+                if normalized.is_empty() {
+                    continue;
+                }
+                let valid = if let Some(rest) = normalized.strip_prefix("*.") {
+                    valid_dns_name(rest)
+                } else {
+                    valid_dns_name(&normalized)
+                };
+                if !valid {
+                    bail!(
+                        "--tls-sni {item:?} must be a fully qualified DNS name or single-label wildcard (*.example.com)"
+                    );
+                }
+                if !normalized_sni.contains(&normalized) {
+                    normalized_sni.push(normalized);
+                }
+            }
+        }
+        self.tls_sni = normalized_sni;
+
+        let mut trusted = TrustedProxies::empty();
+        if self.behind_proxy || self.trust_proxy_headers {
+            trusted.add_spec("loopback")?;
+        }
+        for spec in &self.trusted_proxies {
+            trusted.add_spec(spec)?;
+        }
+        self.parsed_trusted_proxies = trusted;
+
         if self.behind_proxy {
-            if self.acme_domain.is_some() || !self.acme_email.trim().is_empty() || has_static_cert {
+            if self.acme_domain.is_some()
+                || !self.acme_email.trim().is_empty()
+                || has_static_cert
+                || !self.tls_sni.is_empty()
+            {
                 bail!("--behind-proxy cannot be combined with ACME or static TLS options");
             }
             validate_loopback_address(&self.listen, "--listen for --behind-proxy")?;
@@ -579,6 +767,11 @@ impl Config {
             }
             if self.acme_cache.as_os_str().is_empty() {
                 bail!("--acme-cache must not be empty when --acme-domain is set");
+            }
+            if self.tls_sni.iter().any(|sni| sni != &domain) {
+                bail!(
+                    "--tls-sni requires --tls-cert and --tls-key (ACME mode already restricts SNI to --acme-domain)"
+                );
             }
         }
         if !self.behind_proxy {
@@ -1096,60 +1289,7 @@ impl Config {
             if exits.iter().any(|exit: &NamedExit| exit.name == name) {
                 bail!("--exit {name} is given twice");
             }
-            let mut parts = rest.split([';', '|', '+']);
-            let raw_url = parts
-                .next()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .with_context(|| format!("--exit {name} requires an HTTPS origin"))?;
-            let url = normalize_https_origin(raw_url).with_context(|| {
-                format!("--exit {name} must name the HTTPS origin of a Porta gateway")
-            })?;
-            let default_port = reqwest::Url::parse(&url)
-                .ok()
-                .and_then(|u| u.port_or_known_default())
-                .unwrap_or(443);
-            let mut transport = None;
-            let mut dial_address = None;
-            let mut thumbprint = None;
-            for attr in parts {
-                let attr = attr.trim();
-                if attr.is_empty() {
-                    continue;
-                }
-                let Some((key, val)) = attr.split_once('=') else {
-                    bail!("--exit {name}: expected key=value in attribute {attr:?}");
-                };
-                let key = key.trim().to_ascii_lowercase();
-                let val = val.trim();
-                match key.as_str() {
-                    "transport" => {
-                        let parsed = match val.to_ascii_lowercase().as_str() {
-                            "auto" => UpstreamTransport::Auto,
-                            "prefer-h2" | "prefer_h2" => UpstreamTransport::PreferH2,
-                            "h3" | "http3" => UpstreamTransport::H3,
-                            "h2" | "http2" => UpstreamTransport::H2,
-                            "ws" | "websocket" => UpstreamTransport::Ws,
-                            _ => bail!(
-                                "--exit {name}: transport must be auto, prefer-h2, h3, h2, or ws"
-                            ),
-                        };
-                        transport = Some(parsed);
-                    }
-                    "dial" => {
-                        let parsed = porta_client::tunnel::parse_dial_address(val, default_port)
-                            .map_err(|err| anyhow::anyhow!("--exit {name} dial {val:?}: {err}"))?;
-                        dial_address = Some(parsed);
-                    }
-                    "thumbprint" => {
-                        porta_client::tls::config(None, Some(val), false).map_err(|err| {
-                            anyhow::anyhow!("--exit {name} thumbprint {val:?}: {err}")
-                        })?;
-                        thumbprint = Some(val.to_owned());
-                    }
-                    other => bail!("--exit {name}: unknown attribute {other:?}"),
-                }
-            }
+            let target = parse_upstream_target_spec(rest, &format!("--exit {name}"))?;
             let suffix = name.to_ascii_uppercase().replace('-', "_");
             let token = self.exit_tokens.remove(&suffix).unwrap_or_default();
             if token.is_empty() {
@@ -1172,14 +1312,14 @@ impl Config {
             }
             exits.push(NamedExit {
                 name,
-                url,
+                url: target.url,
                 interface,
                 address,
                 token,
                 table: FIRST_EXIT_TABLE + offset - 1,
-                transport,
-                dial_address,
-                thumbprint,
+                transport: target.transport,
+                dial_address: target.dial_address,
+                thumbprint: target.thumbprint,
             });
         }
         self.exits = exits;
@@ -1196,9 +1336,18 @@ impl Config {
         } else {
             self.upstream_thumbprint.clear();
         }
+        self.parsed_upstream_doh = porta_client::doh::parse_doh_urls(&self.upstream_doh)
+            .map_err(|err| anyhow::anyhow!("invalid --upstream-doh: {err}"))?;
+
         let Some(upstream) = self.upstream.as_deref() else {
             if self.upstream_dial.is_some() {
                 bail!("--upstream-dial requires --upstream");
+            }
+            if !self.upstream_backups.is_empty() {
+                bail!("--upstream-backup requires --upstream");
+            }
+            if !self.upstream_doh.is_empty() && self.exits.is_empty() {
+                bail!("--upstream-doh requires --upstream or --exit");
             }
             if !self.exits.is_empty() {
                 self.resolve_upstream_identity()?;
@@ -1217,6 +1366,14 @@ impl Config {
                 .map_err(|err| anyhow::anyhow!("--upstream-dial {raw_dial:?}: {err}"))?;
             self.upstream_dial_address = Some(parsed);
         }
+        let mut backups = Vec::with_capacity(self.upstream_backups.len());
+        for spec in &self.upstream_backups {
+            let target = parse_upstream_target_spec(spec, "--upstream-backup")?;
+            if !backups.contains(&target) {
+                backups.push(target);
+            }
+        }
+        self.parsed_upstream_backups = backups;
         self.upstream = Some(normalized_upstream);
         if self.upstream_token.is_empty() {
             bail!("PORTA_UPSTREAM_TOKEN is required with --upstream");
@@ -1439,6 +1596,65 @@ pub fn parse_manifest_gateway_spec(
         weight,
         transport,
         dial,
+        thumbprint,
+    })
+}
+
+fn parse_upstream_target_spec(spec: &str, flag_label: &str) -> Result<UpstreamTargetSpec> {
+    let mut parts = spec.split([';', '|', '+']);
+    let raw_url = parts
+        .next()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .with_context(|| format!("{flag_label} requires an HTTPS origin"))?;
+    let url = normalize_https_origin(raw_url)
+        .with_context(|| format!("{flag_label} must name the HTTPS origin of a Porta gateway"))?;
+    let default_port = reqwest::Url::parse(&url)
+        .ok()
+        .and_then(|u| u.port_or_known_default())
+        .unwrap_or(443);
+    let mut transport = None;
+    let mut dial_address = None;
+    let mut thumbprint = None;
+    for attr in parts {
+        let attr = attr.trim();
+        if attr.is_empty() {
+            continue;
+        }
+        let Some((key, val)) = attr.split_once('=') else {
+            bail!("{flag_label}: expected key=value in attribute {attr:?}");
+        };
+        let key = key.trim().to_ascii_lowercase();
+        let val = val.trim();
+        match key.as_str() {
+            "transport" => {
+                let parsed = match val.to_ascii_lowercase().as_str() {
+                    "auto" => UpstreamTransport::Auto,
+                    "prefer-h2" | "prefer_h2" => UpstreamTransport::PreferH2,
+                    "h3" | "http3" => UpstreamTransport::H3,
+                    "h2" | "http2" => UpstreamTransport::H2,
+                    "ws" | "websocket" => UpstreamTransport::Ws,
+                    _ => bail!("{flag_label}: transport must be auto, prefer-h2, h3, h2, or ws"),
+                };
+                transport = Some(parsed);
+            }
+            "dial" => {
+                let parsed = porta_client::tunnel::parse_dial_address(val, default_port)
+                    .map_err(|err| anyhow::anyhow!("{flag_label} dial {val:?}: {err}"))?;
+                dial_address = Some(parsed);
+            }
+            "thumbprint" => {
+                porta_client::tls::config(None, Some(val), false)
+                    .map_err(|err| anyhow::anyhow!("{flag_label} thumbprint {val:?}: {err}"))?;
+                thumbprint = Some(val.to_owned());
+            }
+            other => bail!("{flag_label}: unknown attribute {other:?}"),
+        }
+    }
+    Ok(UpstreamTargetSpec {
+        url,
+        transport,
+        dial_address,
         thumbprint,
     })
 }
@@ -2035,5 +2251,62 @@ mod tests {
             exit_cfg.exits[0].thumbprint.as_deref(),
             Some("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
         );
+    }
+
+    #[test]
+    fn trusted_proxies_tls_sni_and_upstream_backups_validate_cleanly() {
+        let cfg = Config::try_parse_and_validate_from([
+            "porta-server",
+            "--listen=:8443",
+            "--admin-listen=",
+            "--tls-cert=/etc/porta/server.crt",
+            "--tls-key=/etc/porta/server.key",
+            "--tls-sni=GW1.Example.com.,*.edge.example.com",
+            "--trusted-proxy=cloudflare",
+            "--trusted-proxy=10.10.0.0/16",
+        ])
+        .unwrap();
+        assert_eq!(cfg.tls_sni, vec!["gw1.example.com", "*.edge.example.com"]);
+        assert!(cfg
+            .parsed_trusted_proxies
+            .contains("172.68.10.20".parse().unwrap()));
+        assert!(cfg
+            .parsed_trusted_proxies
+            .contains("::ffff:10.10.5.6".parse().unwrap()));
+        assert!(!cfg
+            .parsed_trusted_proxies
+            .contains("198.51.100.9".parse().unwrap()));
+
+        let zero_cidr = Config::try_parse_and_validate_from([
+            "porta-server",
+            "--behind-proxy",
+            "--listen=127.0.0.1:8443",
+            "--admin-listen=",
+            "--trusted-proxy=0.0.0.0/0",
+        ]);
+        assert!(zero_cidr.is_err());
+
+        let mut cascade = Config::try_parse_from([
+            "porta-server",
+            "--behind-proxy",
+            "--listen=127.0.0.1:8443",
+            "--admin-listen=",
+            "--upstream=https://hk1.example.com",
+            "--upstream-backup=https://sg1.example.com;transport=ws;dial=198.51.100.40:443",
+            "--upstream-doh=auto",
+        ])
+        .unwrap();
+        cascade.upstream_token = "upstream-token-value".into();
+        cascade.validate().unwrap();
+        assert_eq!(cascade.parsed_upstream_backups.len(), 1);
+        assert_eq!(
+            cascade.parsed_upstream_backups[0].url,
+            "https://sg1.example.com"
+        );
+        assert_eq!(
+            cascade.parsed_upstream_backups[0].transport,
+            Some(UpstreamTransport::Ws)
+        );
+        assert!(!cascade.parsed_upstream_doh.is_empty());
     }
 }

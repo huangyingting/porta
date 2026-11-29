@@ -47,9 +47,12 @@ pub struct NativeAuthenticator {
     usage: Option<Arc<usage::Store>>,
     /// Native clients older than this are refused (`--min-client-version`).
     min_client_version: Option<(u64, u64, u64)>,
-    /// Optional federation client used to proxy first-time enrollments on a
-    /// replica gateway when `--federation-proxy-enrollment` is enabled.
-    federation_proxy: Option<crate::ops::federation::FederationClient>,
+    /// Optional federation client used on replicas to perform on-demand syncs
+    /// (preventing cold-boot 401s or stale-token propagation lag) and, when
+    /// `proxy_enrollment` is enabled, to proxy first-time device enrollments.
+    federation_client: Option<crate::ops::federation::FederationClient>,
+    proxy_enrollment: bool,
+    on_demand_sync_gate: Arc<tokio::sync::Mutex<Option<std::time::Instant>>>,
 }
 
 impl NativeAuthenticator {
@@ -59,7 +62,9 @@ impl NativeAuthenticator {
             abuse,
             usage: None,
             min_client_version: None,
-            federation_proxy: None,
+            federation_client: None,
+            proxy_enrollment: false,
+            on_demand_sync_gate: Arc::new(tokio::sync::Mutex::new(None)),
         })
     }
 
@@ -75,7 +80,9 @@ impl NativeAuthenticator {
             abuse,
             usage: Some(usage),
             min_client_version,
-            federation_proxy: None,
+            federation_client: None,
+            proxy_enrollment: false,
+            on_demand_sync_gate: Arc::new(tokio::sync::Mutex::new(None)),
         })
     }
 
@@ -88,12 +95,35 @@ impl NativeAuthenticator {
         min_client_version: Option<(u64, u64, u64)>,
         federation_proxy: Option<crate::ops::federation::FederationClient>,
     ) -> Arc<Self> {
+        let proxy_enrollment = federation_proxy.is_some();
+        Self::with_federation(
+            registry,
+            abuse,
+            usage,
+            min_client_version,
+            federation_proxy,
+            proxy_enrollment,
+        )
+    }
+
+    /// Configures replica federation client for cold-boot / newly-created
+    /// token on-demand syncs and optional enrollment proxying.
+    pub fn with_federation(
+        registry: Arc<StateRegistry>,
+        abuse: Arc<AbuseGuard>,
+        usage: Arc<usage::Store>,
+        min_client_version: Option<(u64, u64, u64)>,
+        federation_client: Option<crate::ops::federation::FederationClient>,
+        proxy_enrollment: bool,
+    ) -> Arc<Self> {
         Arc::new(Self {
             registry,
             abuse,
             usage: Some(usage),
             min_client_version,
-            federation_proxy,
+            federation_client,
+            proxy_enrollment,
+            on_demand_sync_gate: Arc::new(tokio::sync::Mutex::new(None)),
         })
     }
 
@@ -149,7 +179,9 @@ impl Authenticator for NativeAuthenticator {
         let registry = self.registry.clone();
         let abuse = self.abuse.clone();
         let usage = self.usage.clone();
-        let federation_proxy = self.federation_proxy.clone();
+        let federation_client = self.federation_client.clone();
+        let proxy_enrollment = self.proxy_enrollment;
+        let sync_gate = self.on_demand_sync_gate.clone();
         // Standard CONNECT-IP clients are not Porta apps and have no version.
         let outdated = !request.standard && self.outdated(request.client_version.as_deref());
         Box::pin(async move {
@@ -174,23 +206,92 @@ impl Authenticator for NativeAuthenticator {
             // Enrollment must publish its in-memory state even if the HTTP request
             // disappears while the registry's detached persistence task is running.
             let status_registry = registry.clone();
-            let session = tokio::spawn(async move {
+            let auth_outcome = tokio::spawn(async move {
+                let maybe_sync_once = |is_cold_boot: bool| {
+                    let federation_client = federation_client.clone();
+                    let sync_gate = sync_gate.clone();
+                    let registry = registry.clone();
+                    async move {
+                        let Some(fed) = federation_client else {
+                            return false;
+                        };
+                        let mut guard = sync_gate.lock().await;
+                        if is_cold_boot && registry.is_ready() {
+                            return true;
+                        }
+                        let min_interval = if is_cold_boot {
+                            std::time::Duration::from_secs(1)
+                        } else {
+                            std::time::Duration::from_secs(3)
+                        };
+                        if guard.is_some_and(|last| last.elapsed() < min_interval) {
+                            return false;
+                        }
+                        *guard = Some(std::time::Instant::now());
+                        fed.sync().await.is_ok()
+                    }
+                };
+
                 if request.standard {
-                    registry
+                    match registry
                         .authenticate_standard_session(&request.bearer_token)
                         .await
+                    {
+                        Err(StateRegistryError::ReplicaSyncing) => {
+                            if maybe_sync_once(true).await {
+                                registry
+                                    .authenticate_standard_session(&request.bearer_token)
+                                    .await
+                            } else {
+                                Err(StateRegistryError::ReplicaSyncing)
+                            }
+                        }
+                        Err(StateRegistryError::Unauthorized) if registry.is_replica() => {
+                            if maybe_sync_once(false).await {
+                                registry
+                                    .authenticate_standard_session(&request.bearer_token)
+                                    .await
+                            } else {
+                                Err(StateRegistryError::Unauthorized)
+                            }
+                        }
+                        other => other,
+                    }
                 } else {
-                    match registry
+                    let mut first = registry
                         .authenticate_device_session(
                             &request.bearer_token,
                             &proof,
                             request.method.as_str(),
                             &request.path,
                         )
-                        .await
-                    {
-                        Err(StateRegistryError::EnrollOnPrimary) if federation_proxy.is_some() => {
-                            let proxy = federation_proxy.expect("checked Some");
+                        .await;
+                    let sync_mode = match &first {
+                        Err(StateRegistryError::ReplicaSyncing) => Some(true),
+                        Err(StateRegistryError::Unauthorized) if registry.is_replica() => {
+                            Some(false)
+                        }
+                        _ => None,
+                    };
+                    let should_retry = match sync_mode {
+                        Some(cold_boot) => maybe_sync_once(cold_boot).await,
+                        None => false,
+                    };
+                    if should_retry {
+                        first = registry
+                            .authenticate_device_session(
+                                &request.bearer_token,
+                                &proof,
+                                request.method.as_str(),
+                                &request.path,
+                            )
+                            .await;
+                    }
+                    match first {
+                        Err(StateRegistryError::EnrollOnPrimary)
+                            if proxy_enrollment && federation_client.is_some() =>
+                        {
+                            let proxy = federation_client.expect("checked Some");
                             proxy
                                 .enroll_device(
                                     &request.bearer_token,
@@ -216,43 +317,58 @@ impl Authenticator for NativeAuthenticator {
             .map_err(|error| {
                 tracing::error!(%error, "native authentication task failed");
                 AuthenticationError::Unauthorized
-            })?
-            .map_err(|error| match error {
-                StateRegistryError::Expired => {
-                    AuthenticationError::Forbidden(DenialReason::AccountExpired)
-                }
-                StateRegistryError::QuotaExceeded => {
-                    AuthenticationError::Forbidden(DenialReason::QuotaExceeded)
-                }
-                StateRegistryError::DevicePending => {
-                    AuthenticationError::Forbidden(DenialReason::DevicePending)
-                }
-                StateRegistryError::EnrollmentClosed => {
-                    AuthenticationError::Forbidden(DenialReason::EnrollmentClosed)
-                }
-                StateRegistryError::DeviceDenied => {
-                    AuthenticationError::Forbidden(DenialReason::DeviceDenied)
-                }
-                StateRegistryError::StandardClientsDisabled => {
-                    AuthenticationError::Forbidden(DenialReason::StandardClientsDisabled)
-                }
-                StateRegistryError::HardwareRequired => {
-                    AuthenticationError::Forbidden(DenialReason::HardwareRequired)
-                }
-                // A client with several gateways moves on to the primary.
-                StateRegistryError::EnrollOnPrimary => AuthenticationError::Unavailable(
-                    "new devices enroll on the primary gateway first",
-                ),
-                StateRegistryError::Unauthorized
-                | StateRegistryError::Disabled
-                | StateRegistryError::DeviceLimit
-                | StateRegistryError::Draining
-                | StateRegistryError::InvalidDeviceProof => AuthenticationError::Unauthorized,
-                error => {
-                    tracing::error!(%error, "native authentication failed");
-                    AuthenticationError::Unauthorized
-                }
             })?;
+            let session = match auth_outcome {
+                Ok(session) => session,
+                Err(StateRegistryError::ReplicaSyncing) => {
+                    reservation.refund();
+                    return Err(AuthenticationError::Unavailable(
+                        "this replica gateway is still syncing accounts from the primary",
+                    ));
+                }
+                Err(StateRegistryError::EnrollOnPrimary) => {
+                    reservation.refund();
+                    return Err(AuthenticationError::Unavailable(
+                        "new devices enroll on the primary gateway first",
+                    ));
+                }
+                Err(error) => {
+                    return Err(match error {
+                        StateRegistryError::Expired => {
+                            AuthenticationError::Forbidden(DenialReason::AccountExpired)
+                        }
+                        StateRegistryError::QuotaExceeded => {
+                            AuthenticationError::Forbidden(DenialReason::QuotaExceeded)
+                        }
+                        StateRegistryError::DevicePending => {
+                            AuthenticationError::Forbidden(DenialReason::DevicePending)
+                        }
+                        StateRegistryError::EnrollmentClosed => {
+                            AuthenticationError::Forbidden(DenialReason::EnrollmentClosed)
+                        }
+                        StateRegistryError::DeviceDenied => {
+                            AuthenticationError::Forbidden(DenialReason::DeviceDenied)
+                        }
+                        StateRegistryError::StandardClientsDisabled => {
+                            AuthenticationError::Forbidden(DenialReason::StandardClientsDisabled)
+                        }
+                        StateRegistryError::HardwareRequired => {
+                            AuthenticationError::Forbidden(DenialReason::HardwareRequired)
+                        }
+                        StateRegistryError::Unauthorized
+                        | StateRegistryError::Disabled
+                        | StateRegistryError::DeviceLimit
+                        | StateRegistryError::Draining
+                        | StateRegistryError::InvalidDeviceProof => {
+                            AuthenticationError::Unauthorized
+                        }
+                        other => {
+                            tracing::error!(%other, "native authentication failed");
+                            AuthenticationError::Unauthorized
+                        }
+                    });
+                }
+            };
             reservation.refund();
             let account = account_status(
                 &status_registry,

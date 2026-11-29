@@ -567,31 +567,47 @@ async fn fetch_https_manifest(
         .map_err(|_| ManifestClientError::Fetch("invalid manifest TLS host".to_owned()))?;
 
     let exchange = async {
-        let mut addresses = Vec::new();
-        if let Ok(ip) = host.parse::<std::net::IpAddr>() {
-            addresses.push(std::net::SocketAddr::new(ip, port));
+        let addresses = if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+            vec![std::net::SocketAddr::new(ip, port)]
+        } else if !doh_urls.is_empty() {
+            doh::resolve_host_resilient_with_protector(
+                doh_urls,
+                &host,
+                port,
+                Some(tls),
+                browser,
+                protector,
+                cancellation,
+            )
+            .await
+            .map_err(|err| ManifestClientError::Fetch(err.to_string()))?
+        } else if !doh::is_local_or_reserved_domain(&host) {
+            let builtin = doh::builtin_doh_urls();
+            let platform_tls = doh::default_doh_tls().ok();
+            doh::resolve_host_resilient_with_protector(
+                &builtin,
+                &host,
+                port,
+                platform_tls.as_ref().or(Some(tls)),
+                browser,
+                protector,
+                cancellation,
+            )
+            .await
+            .map_err(|err| ManifestClientError::Fetch(err.to_string()))?
         } else {
-            if !doh_urls.is_empty() {
-                if let Ok(doh_addrs) = doh::resolve_ips_with_protector(
-                    doh_urls,
-                    &host,
-                    port,
-                    tls,
-                    browser,
-                    protector,
-                    cancellation,
-                )
-                .await
-                {
-                    addresses.extend(doh_addrs);
-                }
-            }
-            if addresses.is_empty() {
-                if let Ok(sys_addrs) = tokio::net::lookup_host((host.as_str(), port)).await {
-                    addresses.extend(sys_addrs);
-                }
-            }
-        }
+            doh::resolve_host_resilient_with_protector(
+                &[],
+                &host,
+                port,
+                Some(tls),
+                browser,
+                protector,
+                cancellation,
+            )
+            .await
+            .map_err(|err| ManifestClientError::Fetch(err.to_string()))?
+        };
         if addresses.is_empty() {
             return Err(ManifestClientError::Fetch(format!(
                 "manifest host {host} resolved to no addresses"

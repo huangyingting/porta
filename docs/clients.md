@@ -104,9 +104,12 @@ repeatable `--relay ORIGIN=IP:PORT` mappings. Linux and Windows desktop apps,
 Android, and Apple clients support the same fields in saved profiles and
 `porta://profile` setup links.
 
-Before connecting, clients resolve hostnames via DoH when configured (rejecting
-private, CGNAT, `198.18.0.0/15` fake-IP, ULA, and other sinkhole answers for
-public hosts, or using manifest-supplied clean dial IPs directly without DNS),
+Before connecting, clients resolve hostnames via DoH when configured (caching
+positive answers in memory to avoid repeating handshakes on mobile flaps,
+rejecting private, CGNAT, `198.18.0.0/15` fake-IP, ULA, and other sinkhole
+answers for public hosts, automatically rescuing over built-in encrypted DoH
+resolvers when local UDP/53 DNS returns only poisoned/bogon answers, or using
+manifest-supplied clean dial IPs directly without DNS),
 probe candidates with a browser-impersonated TLS preconnect, and score healthy
 gateways by RTT and manifest weight (`effective_rtt_ms = rtt_ms * 100 / weight`,
 plus jitter within near-ties) to spread load across regions while preferring

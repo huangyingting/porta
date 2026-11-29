@@ -31,7 +31,7 @@ pub struct PublicHttpHandler {
     portal: Arc<Portal>,
     landing: Arc<LandingSite>,
     transport: Arc<dyn Handler>,
-    trust_proxy_headers: bool,
+    trusted_proxies: crate::config::TrustedProxies,
     shutdown: CancellationToken,
 }
 
@@ -50,9 +50,18 @@ impl PublicHttpHandler {
             portal,
             landing,
             transport,
-            trust_proxy_headers,
+            trusted_proxies: if trust_proxy_headers {
+                crate::config::TrustedProxies::loopback()
+            } else {
+                crate::config::TrustedProxies::empty()
+            },
             shutdown,
         }
+    }
+
+    pub fn with_trusted_proxies(mut self, trusted_proxies: crate::config::TrustedProxies) -> Self {
+        self.trusted_proxies = trusted_proxies;
+        self
     }
 
     /// Serves the endpoints devices prove their hardware key at.
@@ -69,7 +78,7 @@ impl PublicHttpHandler {
         mut request: Request<Incoming>,
         peer: SocketAddr,
     ) -> Result<Response<ResponseBody>> {
-        let client_ip = client_address(peer.ip(), request.headers(), self.trust_proxy_headers);
+        let client_ip = client_address(peer.ip(), request.headers(), &self.trusted_proxies);
         if request.method() == http::Method::CONNECT && is_masque_path(request.uri().path()) {
             request
                 .extensions_mut()
@@ -307,9 +316,13 @@ fn request_context(
     context
 }
 
-fn client_address(peer: IpAddr, headers: &http::HeaderMap, trust_proxy_headers: bool) -> IpAddr {
+fn client_address(
+    peer: IpAddr,
+    headers: &http::HeaderMap,
+    trusted_proxies: &crate::config::TrustedProxies,
+) -> IpAddr {
     let peer = normalize_address(peer);
-    if !trust_proxy_headers || !peer.is_loopback() {
+    if !trusted_proxies.contains(peer) {
         return peer;
     }
     if let Some(cf_ip) = headers
@@ -323,10 +336,18 @@ fn client_address(peer: IpAddr, headers: &http::HeaderMap, trust_proxy_headers: 
         .get("x-forwarded-for")
         .and_then(|value| value.to_str().ok())
     {
+        let mut leftmost_valid = None;
         for value in forwarded.split(',').rev() {
             if let Ok(address) = value.trim().parse::<IpAddr>() {
-                return normalize_address(address);
+                let normalized = normalize_address(address);
+                if !trusted_proxies.contains(normalized) {
+                    return normalized;
+                }
+                leftmost_valid = Some(normalized);
             }
+        }
+        if let Some(fallback) = leftmost_valid {
+            return fallback;
         }
     }
     headers
@@ -516,16 +537,18 @@ mod tests {
             "x-forwarded-for",
             "198.51.100.1, 203.0.113.2".parse().unwrap(),
         );
+        let loopback = crate::config::TrustedProxies::loopback();
+        let none = crate::config::TrustedProxies::empty();
         assert_eq!(
-            client_address("127.0.0.1".parse().unwrap(), &headers, true),
+            client_address("127.0.0.1".parse().unwrap(), &headers, &loopback),
             "203.0.113.2".parse::<IpAddr>().unwrap()
         );
         assert_eq!(
-            client_address("192.0.2.10".parse().unwrap(), &headers, true),
+            client_address("192.0.2.10".parse().unwrap(), &headers, &loopback),
             "192.0.2.10".parse::<IpAddr>().unwrap()
         );
         assert_eq!(
-            client_address("127.0.0.1".parse().unwrap(), &headers, false),
+            client_address("127.0.0.1".parse().unwrap(), &headers, &none),
             "127.0.0.1".parse::<IpAddr>().unwrap()
         );
     }
@@ -833,5 +856,39 @@ mod tests {
         drain.stop();
         let _ = tokio::time::timeout(Duration::from_secs(2), server_task).await;
         registry.close().await.unwrap();
+    }
+
+    #[test]
+    fn client_address_honors_trusted_proxy_cidrs_and_strips_spoofed_xff_hops() {
+        let mut trusted = crate::config::TrustedProxies::loopback();
+        trusted.add_spec("cloudflare").unwrap();
+
+        let mut headers = http::HeaderMap::new();
+        headers.insert("cf-connecting-ip", "203.0.113.42".parse().unwrap());
+        headers.insert(
+            "x-forwarded-for",
+            "198.51.100.1, 203.0.113.42, 172.68.10.5".parse().unwrap(),
+        );
+
+        // Untrusted direct peer cannot spoof CF-Connecting-IP or X-Forwarded-For.
+        assert_eq!(
+            client_address("198.51.100.99".parse().unwrap(), &headers, &trusted),
+            "198.51.100.99".parse::<IpAddr>().unwrap()
+        );
+
+        // Direct Cloudflare L4 TLS peer (`172.68.10.5`) trusts CF-Connecting-IP.
+        assert_eq!(
+            client_address("172.68.10.5".parse().unwrap(), &headers, &trusted),
+            "203.0.113.42".parse::<IpAddr>().unwrap()
+        );
+
+        // Multi-tier proxy (Cloudflare -> local Caddy on 127.0.0.1) without CF-Connecting-IP
+        // walks X-Forwarded-For right-to-left past trusted Cloudflare hop `172.68.10.5`
+        // and stops at the real client `203.0.113.42`, ignoring spoofed `198.51.100.1`.
+        headers.remove("cf-connecting-ip");
+        assert_eq!(
+            client_address("127.0.0.1".parse().unwrap(), &headers, &trusted),
+            "203.0.113.42".parse::<IpAddr>().unwrap()
+        );
     }
 }

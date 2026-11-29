@@ -832,10 +832,14 @@ async function saveActivity() {
 
 async function saveProfile(event) {
   event.preventDefault();
+  const normalizedServer = $("profile-server").value.trim().replace(/^https:\/\/(?=porta:\/\/)/i, "");
+  if (normalizedServer !== $("profile-server").value.trim()) {
+    $("profile-server").value = normalizedServer;
+  }
   const input = {
     id: state.editorProfile?.id || "",
     name: $("profile-name").value,
-    serverUrl: $("profile-server").value,
+    serverUrl: normalizedServer,
     backupServers: $("profile-backups").value.split(/[\s,]+/).map((value) => value.trim()).filter(Boolean),
     transport: state.editorProfile?.transport || "auto",
     token: $("profile-token").value,
@@ -1136,7 +1140,11 @@ $("add-action").addEventListener("click", () => openEditor());
 $("empty-add").addEventListener("click", () => openEditor());
 $("editor-cancel").addEventListener("click", closeEditor);
 $("profile-server").addEventListener("input", () => {
-  const raw = $("profile-server").value.trim();
+  const normalized = $("profile-server").value.trim().replace(/^https:\/\/(?=porta:\/\/)/i, "");
+  if (normalized !== $("profile-server").value.trim()) {
+    $("profile-server").value = normalized;
+  }
+  const raw = normalized;
   if (!raw.startsWith("porta://") || $("profile-name").value.trim()) return;
   try {
     const parsed = new URL(raw);

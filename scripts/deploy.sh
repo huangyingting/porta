@@ -15,6 +15,9 @@ Required on the first deployment:
 Options:
   --cert PATH               Certificate managed by an external issuer
   --key PATH                Matching private key; required with --cert
+  --tls-sni NAME[,NAME...]  With --cert/--key, abort TLS/QUIC handshakes whose
+                            SNI does not match these DNS names or *.domain
+                            wildcards; --tls-sni= disables SNI filtering
   --acme                    Forget a saved --cert/--key and use Let's Encrypt
   --acme-email EMAIL        Optional Let's Encrypt account contact
   --port PORT               Direct TCP and UDP port (default: 443)
@@ -36,6 +39,9 @@ Options:
   --auto-mtu[=BOOL]         Automatic HTTP/3 MTU selection (default: true)
   --trust-proxy-headers[=BOOL]
                             Trust client IP headers from a loopback reverse proxy
+  --trusted-proxies S[,...] Trust CF-Connecting-IP and X-Forwarded-For from
+                            these reverse-proxy CIDRs, IPs, loopback, or
+                            cloudflare (--trusted-proxy S appends; = clears)
   --forward-proxy=BOOL      Authenticated HTTPS CONNECT proxying (default: true);
                             --disable-forward-proxy is the same as =false
   --reset-leases            Archive leases incompatible with a changed pool
@@ -49,6 +55,11 @@ Options:
   --upstream-dial IP[:PORT] Dial this IP[:PORT] directly for --upstream while
                             preserving TLS SNI and Host
   --upstream-thumbprint HEX Pin --upstream to a 64-hex SHA-256 certificate digest
+  --upstream-backups S[,..] Fail-over next-hop gateways for --upstream
+                            (HTTPS_ORIGIN[+transport=MODE+dial=IP:PORT+thumbprint=HEX];
+                            --upstream-backup S appends; = clears)
+  --upstream-doh U[,U...]   Encrypted DNS-over-HTTPS resolvers (auto or https://
+                            URLs) for next-hop hostnames; = clears
   --no-upstream             Stop relaying and exit traffic from this host again
   --exits NAME=URL[,...]    Named next-hop gateways that access policies can
                             select as an account's exit (supports optional
@@ -182,7 +193,9 @@ gateway_cidr=
 dns=1.1.1.1
 mtu=1400
 auto_mtu=true
+tls_sni=
 trust_proxy_headers=false
+trusted_proxies=
 forward_proxy=true
 release=latest
 build_local=false
@@ -195,6 +208,8 @@ upstream_interface=porta-up0
 upstream_transport=
 upstream_dial=
 upstream_thumbprint=
+upstream_backups=
+upstream_doh=
 client_to_client=false
 peer_to_peer=false
 client_host_access=false
@@ -236,9 +251,10 @@ generate_ipv6=false
 # validated below exactly like command-line input.
 deploy_config=/etc/porta/deploy.conf
 saved_option_names=(
-  domain certificate private_key acme_email port admin_port external_interface
-  tun_interface pool dns mtu auto_mtu trust_proxy_headers forward_proxy upstream
+  domain certificate private_key tls_sni acme_email port admin_port external_interface
+  tun_interface pool dns mtu auto_mtu trust_proxy_headers trusted_proxies forward_proxy upstream
   upstream_ca upstream_interface upstream_transport upstream_dial upstream_thumbprint
+  upstream_backups upstream_doh
   client_to_client peer_to_peer client_host_access
   allow_smtp max_tunnels download_base_url verify_tpm routes
   dns_domains exits local_exit dns_resolver dns_upstreams dns_forwards dns_blocklist oidc_issuer
@@ -256,7 +272,7 @@ if [[ -e $deploy_config || -L $deploy_config ]]; then
   while IFS= read -r line || [[ -n $line ]]; do
     line_number=$((line_number + 1))
     [[ -z $line || $line == \#* ]] && continue
-    [[ $line =~ ^([a-z][a-z0-9_]*)=([][A-Za-z0-9_./:@+,=-]*)$ ]] ||
+    [[ $line =~ ^([a-z][a-z0-9_]*)=([][A-Za-z0-9_./:@+,=*-]*)$ ]] ||
       die "invalid line $line_number in $deploy_config"
     key=${BASH_REMATCH[1]}
     value=${BASH_REMATCH[2]}
@@ -279,6 +295,8 @@ while [[ $# -gt 0 ]]; do
     --domain) require_value "$@"; domain=$2; shift 2 ;;
     --cert) require_value "$@"; certificate=$2; shift 2 ;;
     --key) require_value "$@"; private_key=$2; shift 2 ;;
+    --tls-sni) require_value "$@"; tls_sni=$2; shift 2 ;;
+    --tls-sni=*) tls_sni=${1#*=}; shift ;;
     --acme-email) require_value "$@"; acme_email=$2; shift 2 ;;
     --port) require_value "$@"; port=$2; shift 2 ;;
     --admin-port) require_value "$@"; admin_port=$2; shift 2 ;;
@@ -290,9 +308,24 @@ while [[ $# -gt 0 ]]; do
     --mtu) require_value "$@"; mtu=$2; shift 2 ;;
     --auto-mtu|--auto-mtu=true) auto_mtu=true; shift ;;
     --auto-mtu=false) auto_mtu=false; shift ;;
-    --acme) certificate=; private_key=; shift ;;
+    --acme) certificate=; private_key=; tls_sni=; shift ;;
     --trust-proxy-headers) trust_proxy_headers=true; shift ;;
     --trust-proxy-headers=*) trust_proxy_headers=$(parse_bool --trust-proxy-headers "${1#*=}"); shift ;;
+    --trusted-proxies) require_value "$@"; trusted_proxies=$2; shift 2 ;;
+    --trusted-proxies=*) trusted_proxies=${1#*=}; shift ;;
+    --trusted-proxy)
+      require_value "$@"
+      trusted_proxies="${trusted_proxies:+$trusted_proxies,}$2"
+      shift 2
+      ;;
+    --trusted-proxy=*)
+      if [[ -z ${1#*=} ]]; then
+        trusted_proxies=
+      else
+        trusted_proxies="${trusted_proxies:+$trusted_proxies,}${1#*=}"
+      fi
+      shift
+      ;;
     --disable-forward-proxy) forward_proxy=false; shift ;;
     --forward-proxy=*) forward_proxy=$(parse_bool --forward-proxy "${1#*=}"); shift ;;
     --reset-leases) reset_leases=true; shift ;;
@@ -306,7 +339,27 @@ while [[ $# -gt 0 ]]; do
     --upstream-dial=*) upstream_dial=${1#*=}; shift ;;
     --upstream-thumbprint) require_value "$@"; upstream_thumbprint=$2; shift 2 ;;
     --upstream-thumbprint=*) upstream_thumbprint=${1#*=}; shift ;;
-    --no-upstream) upstream=; upstream_ca=; upstream_transport=; upstream_dial=; upstream_thumbprint=; shift ;;
+    --upstream-backups) require_value "$@"; upstream_backups=${2//[;|]/+}; shift 2 ;;
+    --upstream-backups=*) upstream_backups=${1#*=}; upstream_backups=${upstream_backups//[;|]/+}; shift ;;
+    --upstream-backup)
+      require_value "$@"
+      normalized_ub=${2//[;|]/+}
+      upstream_backups="${upstream_backups:+$upstream_backups,}$normalized_ub"
+      shift 2
+      ;;
+    --upstream-backup=*)
+      if [[ -z ${1#*=} ]]; then
+        upstream_backups=
+      else
+        normalized_ub=${1#*=}
+        normalized_ub=${normalized_ub//[;|]/+}
+        upstream_backups="${upstream_backups:+$upstream_backups,}$normalized_ub"
+      fi
+      shift
+      ;;
+    --upstream-doh) require_value "$@"; upstream_doh=$2; shift 2 ;;
+    --upstream-doh=*) upstream_doh=${1#*=}; shift ;;
+    --no-upstream) upstream=; upstream_ca=; upstream_transport=; upstream_dial=; upstream_thumbprint=; upstream_backups=; upstream_doh=; shift ;;
     --client-to-client) client_to_client=true; shift ;;
     --client-to-client=*) client_to_client=$(parse_bool --client-to-client "${1#*=}"); shift ;;
     --peer-to-peer) peer_to_peer=true; shift ;;
@@ -428,6 +481,76 @@ if [[ -n $certificate || -n $private_key ]]; then
   tls_mode=static
 else
   tls_mode=acme
+  [[ -z $tls_sni ]] ||
+    die "--tls-sni requires --cert and --key; ACME already restricts SNI to $domain"
+fi
+tls_sni_list=()
+if [[ -n $tls_sni ]]; then
+  tls_sni=$(tr 'A-Z' 'a-z' <<<"$tls_sni")
+  IFS=, read -ra raw_tls_snis <<<"$tls_sni"
+  domain_lower=$(tr 'A-Z' 'a-z' <<<"$domain")
+  domain_covered=false
+  normalized_tls_snis=()
+  for sni_entry in "${raw_tls_snis[@]}"; do
+    sni_entry=${sni_entry%.}
+    [[ -n $sni_entry ]] || continue
+    sni_host=${sni_entry#\*.}
+    [[ ${#sni_entry} -le 253 &&
+       ! $sni_host =~ ^[0-9.]+$ &&
+       $sni_host =~ ^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$ ]] ||
+      die "invalid --tls-sni entry: $sni_entry"
+    if [[ $sni_entry == "$domain_lower" ]]; then
+      domain_covered=true
+    elif [[ $sni_entry == \*.* ]]; then
+      sni_suffix=${sni_entry#\*}
+      if [[ $domain_lower == *"$sni_suffix" ]]; then
+        sni_prefix=${domain_lower%"$sni_suffix"}
+        if [[ -n $sni_prefix && $sni_prefix != *.* ]]; then
+          domain_covered=true
+        fi
+      fi
+    fi
+    tls_sni_list+=("$sni_entry")
+    normalized_tls_snis+=("$sni_entry")
+  done
+  (( ${#tls_sni_list[@]} > 0 )) || die "--tls-sni must name at least one DNS hostname or *.domain wildcard"
+  $domain_covered || die "--tls-sni must cover --domain ($domain) so readiness checks succeed"
+  IFS=, eval 'tls_sni="${normalized_tls_snis[*]}"'
+fi
+trusted_proxy_list=()
+if [[ -n $trusted_proxies ]]; then
+  trusted_proxies=$(python3 - "$trusted_proxies" <<'PY'
+import ipaddress
+import sys
+
+normalized = []
+for raw in sys.argv[1].split(","):
+    item = raw.strip().lower()
+    if not item:
+        continue
+    if item in ("cloudflare", "loopback"):
+        if item not in normalized:
+            normalized.append(item)
+        continue
+    try:
+        if "/" in item:
+            net = ipaddress.ip_network(item, strict=False)
+            if net.prefixlen == 0:
+                raise SystemExit("--trusted-proxies must not use a /0 wildcard CIDR")
+            text = str(net)
+        else:
+            addr = ipaddress.ip_address(item)
+            text = str(addr)
+    except ValueError as error:
+        raise SystemExit(f"invalid --trusted-proxies entry {raw!r}: {error}")
+    if text not in normalized:
+        normalized.append(text)
+if not normalized:
+    raise SystemExit("--trusted-proxies must name at least one CIDR, IP, loopback, or cloudflare")
+print(",".join(normalized))
+PY
+) || die "invalid --trusted-proxies"
+  IFS=, read -ra trusted_proxy_list <<<"$trusted_proxies"
 fi
 email_pattern='^[A-Za-z0-9._+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$'
 [[ -z $acme_email || $acme_email =~ $email_pattern ]] ||
@@ -599,6 +722,42 @@ if [[ -n $upstream_thumbprint ]]; then
   upstream_thumbprint=$(tr 'A-F' 'a-f' <<<"$upstream_thumbprint")
   [[ $upstream_thumbprint =~ ^[0-9a-f]{64}$ ]] ||
     die "--upstream-thumbprint must be 64 hexadecimal characters"
+fi
+upstream_backups=${upstream_backups//[;|]/+}
+upstream_backup_list=()
+if [[ -n $upstream_backups ]]; then
+  [[ -n $upstream ]] || die "--upstream-backups requires --upstream"
+  IFS=, read -ra raw_upstream_backups <<<"$upstream_backups"
+  for backup_spec in "${raw_upstream_backups[@]}"; do
+    [[ -n $backup_spec ]] || continue
+    [[ $backup_spec =~ ^https://[A-Za-z0-9.-]+(:[0-9]{1,5})?(\+[A-Za-z0-9_.-]+=[][A-Za-z0-9_.:/-]+)*$ ]] ||
+      die "invalid --upstream-backups entry: $backup_spec"
+    backup_origin=${backup_spec%%+*}
+    backup_origin=${backup_origin%/}
+    [[ ${backup_origin#https://} != "$domain" && ${backup_origin#https://} != "$domain:$port" ]] ||
+      die "--upstream-backups must name another gateway, not this one"
+    upstream_backup_list+=("$backup_spec")
+  done
+  (( ${#upstream_backup_list[@]} > 0 )) || die "--upstream-backups must not be blank"
+  IFS=, eval 'upstream_backups="${upstream_backup_list[*]}"'
+fi
+upstream_doh_list=()
+if [[ -n $upstream_doh ]]; then
+  [[ -n $upstream || ${#exit_names[@]} -gt 0 ]] ||
+    die "--upstream-doh requires --upstream or --exits"
+  IFS=, read -ra raw_upstream_doh <<<"$upstream_doh"
+  for doh_entry in "${raw_upstream_doh[@]}"; do
+    [[ -n $doh_entry ]] || continue
+    if [[ ${doh_entry,,} == auto ]]; then
+      upstream_doh_list+=("auto")
+    elif [[ $doh_entry =~ ^https://[A-Za-z0-9.:-]+(/[A-Za-z0-9._~/-]*)?$ ]]; then
+      upstream_doh_list+=("$doh_entry")
+    else
+      die "invalid --upstream-doh entry: $doh_entry"
+    fi
+  done
+  (( ${#upstream_doh_list[@]} > 0 )) || die "--upstream-doh must not be blank"
+  IFS=, eval 'upstream_doh="${upstream_doh_list[*]}"'
 fi
 if $local_exit && [[ -z $upstream ]]; then
   die "--local-exit requires --upstream; without it traffic already exits from this host"
@@ -1033,8 +1192,20 @@ grep -q -- 'landing-template-dir' <<<"$server_help" ||
 if $trust_proxy_headers && ! grep -q -- 'trust-proxy-headers' <<<"$server_help"; then
   die "selected server release does not support trusted reverse-proxy client addresses"
 fi
+if [[ -n $trusted_proxies ]] && ! grep -q -- '--trusted-proxy' <<<"$server_help"; then
+  die "selected server release does not support --trusted-proxy"
+fi
+if [[ -n $tls_sni ]] && ! grep -q -- '--tls-sni' <<<"$server_help"; then
+  die "selected server release does not support --tls-sni"
+fi
 if [[ -n $upstream ]] && ! grep -q -- '--upstream ' <<<"$server_help"; then
   die "selected server release does not support cascade relays (--upstream)"
+fi
+if [[ -n $upstream_backups ]] && ! grep -q -- '--upstream-backup' <<<"$server_help"; then
+  die "selected server release does not support --upstream-backup"
+fi
+if [[ -n $upstream_doh ]] && ! grep -q -- '--upstream-doh' <<<"$server_help"; then
+  die "selected server release does not support --upstream-doh"
 fi
 
 lease_state=/var/lib/porta/leases.json
@@ -1459,6 +1630,9 @@ if [[ $tls_mode == static ]]; then
   unit_after="After=network-online.target porta-cert-sync.service docker.service"
   unit_wants="Wants=network-online.target porta-cert-sync.service"
   tls_arguments="--tls-cert /etc/porta/tls/server.crt --tls-key /etc/porta/tls/server.key"
+  for sni_entry in "${tls_sni_list[@]}"; do
+    tls_arguments+=" --tls-sni $sni_entry"
+  done
   tls_preflight="ExecStartPre=/bin/sh -c 'test -s /etc/porta/tls/server.crt && test -r /etc/porta/tls/server.key'"
   capabilities=CAP_NET_ADMIN
 else
@@ -1482,6 +1656,9 @@ trust_proxy_argument=
 if $trust_proxy_headers; then
   trust_proxy_argument="--trust-proxy-headers"
 fi
+for proxy_entry in "${trusted_proxy_list[@]}"; do
+  trust_proxy_argument+="${trust_proxy_argument:+ }--trusted-proxy $proxy_entry"
+done
 auto_mtu_argument="--auto-mtu=$auto_mtu"
 upstream_arguments=
 network_up_options=
@@ -1490,6 +1667,9 @@ if [[ -n $upstream ]]; then
   if [[ -n $upstream_dial ]]; then
     upstream_arguments+=" --upstream-dial $upstream_dial"
   fi
+  for backup_spec in "${upstream_backup_list[@]}"; do
+    upstream_arguments+=" --upstream-backup $backup_spec"
+  done
   network_up_options=" --upstream-interface $upstream_interface"
 fi
 if [[ -n $upstream || ${#exit_names[@]} -gt 0 ]]; then
@@ -1501,6 +1681,9 @@ if [[ -n $upstream || ${#exit_names[@]} -gt 0 ]]; then
   if [[ -n $upstream_thumbprint ]]; then
     upstream_arguments+=" --upstream-thumbprint $upstream_thumbprint"
   fi
+  for doh_entry in "${upstream_doh_list[@]}"; do
+    upstream_arguments+=" --upstream-doh $doh_entry"
+  done
   if [[ -n $upstream_ca ]]; then
     upstream_arguments+=" --upstream-ca /etc/porta/upstream-ca.pem"
   fi

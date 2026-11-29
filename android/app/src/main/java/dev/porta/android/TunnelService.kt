@@ -416,6 +416,7 @@ class TunnelService : VpnService() {
                 }
             } else {
                 var resolveFailure: Exception? = null
+                var poisonedSystemDns = false
                 // A relay forwards to the profile's only gateway; every attempt
                 // dials it, never the gateway directly.
                 val resolved = if (relay.isNotEmpty()) {
@@ -425,39 +426,60 @@ class TunnelService : VpnService() {
                     val host = gatewayHost(server)
                         ?: throw PermanentTunnelException("Gateway URL has no hostname")
                     try {
-                        network.getAllByName(host).mapNotNull { it.hostAddress }.distinct()
-                            .map { GatewayCandidate(server, it) }
+                        val raw = network.getAllByName(host)
+                        val usable = raw
+                            .filter { addr -> isUsableResolvedEndpoint(addr, host) }
+                            .mapNotNull { it.hostAddress }
+                            .distinct()
+                        if (raw.isNotEmpty() && usable.isEmpty()) {
+                            poisonedSystemDns = true
+                        }
+                        usable.map { GatewayCandidate(server, it) }
                     } catch (error: UnknownHostException) {
                         // Another gateway of the profile may still resolve.
                         resolveFailure = error
                         emptyList()
                     }
                 }
-                if (resolved.isEmpty()) {
-                    throw IOException("Could not resolve the gateway on the underlying network", resolveFailure)
-                }
-                // Try the fastest gateway first; this app's sockets bypass the VPN.
-                // Each measurement completes a browser's TLS handshake, as the tunnel does.
-                val ordered = if (resolved.size > 1) {
-                    val latencies = probeCandidates(resolved) { candidate ->
-                        Portamobile.probe(candidate.server, candidate.address, GATEWAY_PROBE_TIMEOUT_MILLIS, protector)
-                    }
-                    orderCandidates(resolved, latencies).also { sorted ->
-                        logEvent("Gateway order: " + sorted.joinToString { candidate ->
-                            val latency = latencies[resolved.indexOf(candidate)]
-                            "${gatewayHost(candidate.server)} " + (latency?.let { "$it ms" } ?: "no answer")
-                        })
-                    }
+                if (resolved.isEmpty() && poisonedSystemDns && relay.isEmpty()) {
+                    val rescueConfig = JSONObject()
+                        .put("serverUrls", JSONArray(servers))
+                        .put("relays", JSONArray())
+                        .put("manifestSources", JSONArray())
+                        .put("manifestKey", "")
+                        .put("manifestSecret", "")
+                        .put("dohUrls", JSONArray(listOf("auto")))
+                        .put("transport", currentTransport)
+                        .put("cacheDir", "")
+                        .toString()
+                    dialer.resolveCandidates(rescueConfig, protector)
                 } else {
-                    resolved
-                }
-                ordered.map { item ->
-                    ResolvedEndpoint(
-                        server = item.server,
-                        remoteAddress = item.address,
-                        transport = currentTransport,
-                        thumbprint = "",
-                    )
+                    if (resolved.isEmpty()) {
+                        throw IOException("Could not resolve the gateway on the underlying network", resolveFailure)
+                    }
+                    // Try the fastest gateway first; this app's sockets bypass the VPN.
+                    // Each measurement completes a browser's TLS handshake, as the tunnel does.
+                    val ordered = if (resolved.size > 1) {
+                        val latencies = probeCandidates(resolved) { candidate ->
+                            Portamobile.probe(candidate.server, candidate.address, GATEWAY_PROBE_TIMEOUT_MILLIS, protector)
+                        }
+                        orderCandidates(resolved, latencies).also { sorted ->
+                            logEvent("Gateway order: " + sorted.joinToString { candidate ->
+                                val latency = latencies[resolved.indexOf(candidate)]
+                                "${gatewayHost(candidate.server)} " + (latency?.let { "$it ms" } ?: "no answer")
+                            })
+                        }
+                    } else {
+                        resolved
+                    }
+                    ordered.map { item ->
+                        ResolvedEndpoint(
+                            server = item.server,
+                            remoteAddress = item.address,
+                            transport = currentTransport,
+                            thumbprint = "",
+                        )
+                    }
                 }
             }
 

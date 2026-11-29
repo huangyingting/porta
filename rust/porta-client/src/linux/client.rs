@@ -1363,52 +1363,33 @@ async fn resolve_endpoints(
     let port = endpoint
         .port_or_known_default()
         .ok_or_else(|| ClientError::permanent("gateway URL has no port"))?;
+    let is_ip_literal = host.parse::<IpAddr>().is_ok();
     let mut addresses = if let Ok(address) = host.parse::<IpAddr>() {
         vec![SocketAddr::new(normalize_ip(address), port)]
     } else {
-        let mut resolved: Option<Vec<SocketAddr>> = None;
-        if !doh_urls.is_empty() {
-            match crate::doh::resolve_ips(
-                doh_urls,
-                host,
-                port,
-                bootstrap_tls,
-                browser,
-                cancellation,
-            )
-            .await
-            {
-                Ok(addrs) if !addrs.is_empty() => {
-                    resolved = Some(
-                        addrs
-                            .into_iter()
-                            .map(|a| SocketAddr::new(normalize_ip(a.ip()), a.port()))
-                            .collect(),
-                    );
-                }
-                Err(ClientError::Closed) => return Err(ClientError::Closed),
-                Ok(_) | Err(_) => {}
-            }
-        }
-        match resolved {
-            Some(addrs) => addrs,
-            None => tokio::select! {
-                _ = cancellation.cancelled() => return Err(ClientError::Closed),
-                result = tokio::net::lookup_host((host, port)) => result
-                    .map_err(ClientError::unavailable)?
-                    .map(|address| SocketAddr::new(normalize_ip(address.ip()), address.port()))
-                    .collect(),
-            },
-        }
+        crate::doh::resolve_host_resilient(
+            doh_urls,
+            host,
+            port,
+            Some(bootstrap_tls),
+            browser,
+            cancellation,
+        )
+        .await?
+        .into_iter()
+        .map(|a| SocketAddr::new(normalize_ip(a.ip()), a.port()))
+        .collect()
     };
     addresses.retain(|address| usable_endpoint(address.ip()));
     addresses.sort_by_key(|address| if address.is_ipv4() { 0 } else { 1 });
     let mut seen = HashSet::new();
     addresses.retain(|address| seen.insert(*address));
     if addresses.is_empty() {
-        return Err(ClientError::permanent(
-            "gateway has no supported unscoped unicast IP endpoint",
-        ));
+        return Err(if is_ip_literal {
+            ClientError::permanent("gateway has no supported unscoped unicast IP endpoint")
+        } else {
+            ClientError::unavailable("gateway resolved to no usable unicast IP endpoints")
+        });
     }
     Ok(addresses)
 }

@@ -417,42 +417,19 @@ pub async fn resolve_profile_candidates(
         if let Ok(ip) = host.parse::<std::net::IpAddr>() {
             addrs.push(SocketAddr::new(ip, port));
         } else {
-            if !doh_urls.is_empty() {
-                match crate::doh::resolve_ips_with_protector(
-                    &doh_urls,
-                    host,
-                    port,
-                    &bootstrap_tls,
-                    input.browser,
-                    protector,
-                    cancellation,
-                )
-                .await
-                {
-                    Ok(found) if !found.is_empty() => addrs.extend(found),
-                    Ok(_) => {}
-                    Err(err) => last_resolve_err = Some(err.to_string()),
-                }
-            }
-            if addrs.is_empty() {
-                match tokio::net::lookup_host((host, port)).await {
-                    Ok(found) => {
-                        let mut v4 = Vec::new();
-                        let mut v6 = Vec::new();
-                        for addr in found {
-                            if addr.is_ipv4() {
-                                if !v4.contains(&addr) {
-                                    v4.push(addr);
-                                }
-                            } else if !v6.contains(&addr) {
-                                v6.push(addr);
-                            }
-                        }
-                        addrs.extend(v4);
-                        addrs.extend(v6);
-                    }
-                    Err(err) => last_resolve_err = Some(err.to_string()),
-                }
+            match crate::doh::resolve_host_resilient_with_protector(
+                &doh_urls,
+                host,
+                port,
+                Some(&bootstrap_tls),
+                input.browser,
+                protector,
+                cancellation,
+            )
+            .await
+            {
+                Ok(found) => addrs.extend(found),
+                Err(err) => last_resolve_err = Some(err.to_string()),
             }
         }
         for addr in addrs {

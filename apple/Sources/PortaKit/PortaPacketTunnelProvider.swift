@@ -189,7 +189,7 @@ open class PortaPacketTunnelProvider: NEPacketTunnelProvider {
         let transport = TunnelTransport.from(code: rawTransport)
         let singleRelay = (options["relayAddress"] as? String) ?? ""
 
-        if !manifestUrls.isEmpty || !dohUrls.isEmpty || !originRelays.isEmpty {
+        if singleRelay.isEmpty || !manifestUrls.isEmpty || !dohUrls.isEmpty || !originRelays.isEmpty {
             let initialServers: [String] = (server.isEmpty ? [] : [server]) + backups
             var combinedRelays = originRelays
             if !singleRelay.isEmpty, initialServers.count == 1 {

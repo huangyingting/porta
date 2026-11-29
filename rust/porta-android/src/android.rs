@@ -666,15 +666,22 @@ pub extern "system" fn Java_portamobile_Portamobile_nativeProbe(
             protector: env.new_global_ref(protector)?,
         });
         let tls = tls::platform_config()?;
-        let latency = runtime()?.block_on(porta_client::tunnel::measure(
-            &url,
-            remote,
-            &tls,
-            porta_client::fingerprint::Browser::platform_default(),
-            Some(&socket_protector),
-            Duration::from_millis(u64::try_from(timeout_millis.max(0)).unwrap_or_default()),
-            &CancellationToken::new(),
-        ));
+        let latency = runtime()?
+            .block_on(porta_client::tunnel::measure(
+                &url,
+                remote,
+                &tls,
+                porta_client::fingerprint::Browser::platform_default(),
+                Some(&socket_protector),
+                Duration::from_millis(u64::try_from(timeout_millis.max(0)).unwrap_or_default()),
+                &CancellationToken::new(),
+            ))
+            .map(|measured| {
+                measured.saturating_add(porta_client::failover::endpoint_penalty(
+                    url.as_str(),
+                    remote,
+                ))
+            });
         Ok(latency.map_or(-1, |latency| {
             jlong::try_from(latency.as_millis()).unwrap_or(jlong::MAX)
         }))

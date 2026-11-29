@@ -84,6 +84,69 @@ impl ResolvesServerCert for ExpiryRecordingResolver {
     }
 }
 
+/// Checks whether a TLS ClientHello SNI hostname matches an exact domain or
+/// an RFC 6125 single-label wildcard (`*.example.com`).
+pub fn sni_matches_pattern(server_name: &str, pattern: &str) -> bool {
+    let name = server_name.trim().trim_end_matches('.');
+    let pat = pattern.trim().trim_end_matches('.');
+    if name.is_empty() || pat.is_empty() || name.parse::<std::net::IpAddr>().is_ok() {
+        return false;
+    }
+    if let Some(suffix_domain) = pat.strip_prefix("*.") {
+        if suffix_domain.is_empty() || !suffix_domain.contains('.') {
+            return false;
+        }
+        let dot_suffix = &pat[1..]; // ".example.com"
+        if name.len() <= dot_suffix.len() {
+            return false;
+        }
+        let split_idx = name.len() - dot_suffix.len();
+        if !name.is_char_boundary(split_idx) {
+            return false;
+        }
+        let (left_label, right_suffix) = name.split_at(split_idx);
+        !left_label.is_empty()
+            && !left_label.contains('.')
+            && right_suffix.eq_ignore_ascii_case(dot_suffix)
+    } else {
+        name.eq_ignore_ascii_case(pat)
+    }
+}
+
+/// Rejects bare-IP or wrong-SNI TLS/QUIC ClientHellos before sending any
+/// X.509 certificate, preventing active GFW / Censys / Shodan IP scans from
+/// discovering the gateway's domain name.
+#[derive(Debug)]
+pub struct SniFilterResolver {
+    inner: Arc<dyn ResolvesServerCert>,
+    allowed_patterns: Vec<String>,
+}
+
+impl SniFilterResolver {
+    pub fn new(inner: Arc<dyn ResolvesServerCert>, allowed_patterns: Vec<String>) -> Arc<Self> {
+        Arc::new(Self {
+            inner,
+            allowed_patterns,
+        })
+    }
+}
+
+impl ResolvesServerCert for SniFilterResolver {
+    fn resolve(&self, client_hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
+        if !self.allowed_patterns.is_empty() {
+            let sni = client_hello.server_name()?;
+            if !self
+                .allowed_patterns
+                .iter()
+                .any(|pattern| sni_matches_pattern(sni, pattern))
+            {
+                return None;
+            }
+        }
+        self.inner.resolve(client_hello)
+    }
+}
+
 pub struct StaticCertificateResolver {
     certificate_path: PathBuf,
     private_key_path: PathBuf,
@@ -91,6 +154,7 @@ pub struct StaticCertificateResolver {
     current: ArcSwap<CertifiedKey>,
     digest: Mutex<[u8; 32]>,
     stamps: Mutex<FileStamps>,
+    allowed_sni: Vec<String>,
 }
 
 impl fmt::Debug for StaticCertificateResolver {
@@ -108,6 +172,14 @@ impl StaticCertificateResolver {
         certificate_path: impl Into<PathBuf>,
         private_key_path: impl Into<PathBuf>,
     ) -> Result<Arc<Self>> {
+        Self::open_with_sni(certificate_path, private_key_path, Vec::new())
+    }
+
+    pub fn open_with_sni(
+        certificate_path: impl Into<PathBuf>,
+        private_key_path: impl Into<PathBuf>,
+        allowed_sni: Vec<String>,
+    ) -> Result<Arc<Self>> {
         let certificate_path = certificate_path.into();
         let private_key_path = private_key_path.into();
         let loaded = load_key_pair(&certificate_path, &private_key_path)?;
@@ -121,6 +193,7 @@ impl StaticCertificateResolver {
             current: ArcSwap::from(loaded.key),
             digest: Mutex::new(loaded.digest),
             stamps: Mutex::new(stamps),
+            allowed_sni,
         }))
     }
 
@@ -195,7 +268,17 @@ impl StaticCertificateResolver {
 }
 
 impl ResolvesServerCert for StaticCertificateResolver {
-    fn resolve(&self, _client_hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
+    fn resolve(&self, client_hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
+        if !self.allowed_sni.is_empty() {
+            let sni = client_hello.server_name()?;
+            if !self
+                .allowed_sni
+                .iter()
+                .any(|pattern| sni_matches_pattern(sni, pattern))
+            {
+                return None;
+            }
+        }
         Some(self.current.load_full())
     }
 }
@@ -382,5 +465,62 @@ mod tests {
         replace(&certificate_path, "invalid certificate");
         assert!(resolver.reload_if_changed().is_err());
         assert_eq!(resolver.current.load().cert[0].as_ref(), second);
+    }
+
+    #[tokio::test]
+    async fn sni_cloaking_aborts_bare_ip_and_wrong_sni_handshakes_without_leaking_cert() {
+        assert!(sni_matches_pattern("gw1.example.com", "GW1.Example.Com."));
+        assert!(sni_matches_pattern("gw1.example.com", "*.example.com"));
+        assert!(!sni_matches_pattern("example.com", "*.example.com"));
+        assert!(!sni_matches_pattern("sub.gw1.example.com", "*.example.com"));
+        assert!(!sni_matches_pattern("127.0.0.1", "127.0.0.1"));
+
+        let directory = tempfile::tempdir().unwrap();
+        let certificate_path = directory.path().join("server.crt");
+        let private_key_path = directory.path().join("server.key");
+        let (certificate, private_key) = generate("gw1.example.com");
+        std::fs::write(&certificate_path, &certificate).unwrap();
+        std::fs::write(&private_key_path, &private_key).unwrap();
+
+        let resolver = StaticCertificateResolver::open_with_sni(
+            &certificate_path,
+            &private_key_path,
+            vec!["gw1.example.com".into(), "*.edge.example.com".into()],
+        )
+        .unwrap();
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(
+            resolver.server_config(vec![b"http/1.1".to_vec()]),
+        ));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accept_task = tokio::spawn(async move {
+            for _ in 0..3 {
+                let (tcp, _) = listener.accept().await.unwrap();
+                let acceptor = acceptor.clone();
+                tokio::spawn(async move {
+                    let _ = acceptor.accept(tcp).await;
+                });
+            }
+        });
+
+        let client_tls = porta_client::tls::config(None, None, true).unwrap();
+        let connector = tokio_rustls::TlsConnector::from(client_tls);
+
+        // 1. Bare IP handshake (no SNI extension) must fail with unrecognized_name alert.
+        let tcp_ip = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let ip_name = rustls::pki_types::ServerName::IpAddress(addr.ip().into());
+        assert!(connector.connect(ip_name, tcp_ip).await.is_err());
+
+        // 2. Wrong SNI hostname must fail before receiving any certificate.
+        let tcp_wrong = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let wrong_name = rustls::pki_types::ServerName::try_from("scanner.invalid").unwrap();
+        assert!(connector.connect(wrong_name, tcp_wrong).await.is_err());
+
+        // 3. Matching SNI (`gw1.example.com`) completes handshake cleanly.
+        let tcp_ok = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let ok_name = rustls::pki_types::ServerName::try_from("gw1.example.com").unwrap();
+        assert!(connector.connect(ok_name, tcp_ok).await.is_ok());
+
+        let _ = accept_task.await;
     }
 }

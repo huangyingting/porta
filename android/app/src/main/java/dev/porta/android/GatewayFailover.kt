@@ -1,5 +1,9 @@
 package dev.porta.android
 
+import java.net.Inet4Address
+import java.net.Inet6Address
+import java.net.InetAddress
+import java.util.Locale
 import java.util.concurrent.Callable
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
@@ -45,3 +49,54 @@ internal fun parseBackupServers(text: String): List<String>? {
     if (servers.size > 7 || servers.any { !isHttpsOrigin(it) }) return null
     return servers.distinct()
 }
+
+private val IPV4_LITERAL_REGEX = Regex("""^\d{1,3}(\.\d{1,3}){3}$""")
+
+/**
+ * Filters DNS sinkhole, bogon, RFC 1918, CGNAT, and `198.18.0.0/15` fake-IP
+ * answers injected by censored UDP/53 resolvers while allowing literal IP
+ * gateway URLs and explicit local hostnames (`localhost`, `.local`, `.internal`).
+ */
+internal fun isUsableResolvedEndpoint(address: InetAddress, host: String): Boolean {
+    val cleanHost = host.trim().trimEnd('.').removeSurrounding("[", "]")
+    val lower = cleanHost.lowercase(Locale.ROOT)
+    val isLiteralIp = IPV4_LITERAL_REGEX.matches(cleanHost) || cleanHost.contains(':')
+    val allowLocal = isLiteralIp ||
+        lower == "localhost" ||
+        lower.endsWith(".localhost") ||
+        lower.endsWith(".local") ||
+        lower.endsWith(".internal") ||
+        lower.endsWith(".lan") ||
+        lower.endsWith(".home.arpa")
+    if (address.isAnyLocalAddress || address.isMulticastAddress || address.isLinkLocalAddress) {
+        return false
+    }
+    return when (address) {
+        is Inet4Address -> {
+            val b = address.address
+            val o0 = b[0].toInt() and 0xff
+            val o1 = b[1].toInt() and 0xff
+            val o2 = b[2].toInt() and 0xff
+            if (o0 == 0 || o0 >= 240 || (o0 == 255 && o1 == 255 && o2 == 255 && (b[3].toInt() and 0xff) == 255)) {
+                return false
+            }
+            val isCgnat = o0 == 100 && (o1 and 0xc0) == 64
+            val isBenchmark = o0 == 198 && (o1 == 18 || o1 == 19)
+            val isIetfProtocol = o0 == 192 && o1 == 0 && o2 == 0
+            allowLocal || !(address.isLoopbackAddress || address.isSiteLocalAddress || isCgnat || isBenchmark || isIetfProtocol)
+        }
+        is Inet6Address -> {
+            val b = address.address
+            val s0 = ((b[0].toInt() and 0xff) shl 8) or (b[1].toInt() and 0xff)
+            val s1 = ((b[2].toInt() and 0xff) shl 8) or (b[3].toInt() and 0xff)
+            val s2 = ((b[4].toInt() and 0xff) shl 8) or (b[5].toInt() and 0xff)
+            val s3 = ((b[6].toInt() and 0xff) shl 8) or (b[7].toInt() and 0xff)
+            val isDiscard = s0 == 0x0100 && s1 == 0 && s2 == 0 && s3 == 0
+            if (isDiscard) return false
+            val isUniqueLocal = (s0 and 0xfe00) == 0xfc00
+            allowLocal || !(address.isLoopbackAddress || isUniqueLocal)
+        }
+        else -> false
+    }
+}
+

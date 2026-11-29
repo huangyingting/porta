@@ -1351,6 +1351,46 @@ class AutomationTests(unittest.TestCase):
         self.assertIn("--listen :8443", unit)
         self.assertIn("upstream=\n", config.read_text())
 
+    def test_deploy_trusted_proxies_tls_sni_and_upstream_failover_options(self):
+        deploy = self.prepare_deploy(timer=False)
+        cert, key = self.certificate_pair("source", "new")
+        self.env["PORTA_UPSTREAM_TOKEN"] = "relay-account-token-0123456789"
+        self.run_deploy(
+            deploy,
+            "--build-local",
+            "--cert", cert,
+            "--key", key,
+            "--tls-sni", "vpn.example,*.edge.example",
+            "--trusted-proxies", "cloudflare,10.10.0.0/16",
+            "--upstream", "https://exit1.example",
+            "--upstream-backups", "https://exit2.example+transport=ws+dial=198.51.100.8:443",
+            "--upstream-doh", "auto,https://1.1.1.1/dns-query",
+        )
+        del self.env["PORTA_UPSTREAM_TOKEN"]
+        unit_path = self.root / "system/etc/systemd/system/porta.service"
+        unit = unit_path.read_text()
+        self.assertIn("--tls-sni vpn.example --tls-sni *.edge.example", unit)
+        self.assertIn("--trusted-proxy cloudflare --trusted-proxy 10.10.0.0/16", unit)
+        self.assertIn("--upstream-backup https://exit2.example+transport=ws+dial=198.51.100.8:443", unit)
+        self.assertIn("--upstream-doh auto --upstream-doh https://1.1.1.1/dns-query", unit)
+
+        # Persisted in deploy.conf including wildcard *.edge.example and survives upgrade.
+        self.run_deploy(deploy, "--build-local")
+        self.assertEqual(unit_path.read_text(), unit)
+
+        # Validation rejects unsafe /0 proxy CIDRs, uncovered --tls-sni, and --tls-sni on ACME.
+        self.run_deploy(deploy, "--build-local", "--trusted-proxies", "0.0.0.0/0", success=False)
+        self.run_deploy(deploy, "--build-local", "--tls-sni", "other.example", success=False)
+        self.run_deploy(deploy, "--build-local", "--acme", "--tls-sni", "vpn.example", success=False)
+
+        # Clearing options removes flags cleanly.
+        self.run_deploy(deploy, "--build-local", "--acme", "--trusted-proxies=", "--no-upstream")
+        cleared = unit_path.read_text()
+        self.assertNotIn("--tls-sni", cleared)
+        self.assertNotIn("--trusted-proxy", cleared)
+        self.assertNotIn("--upstream-backup", cleared)
+        self.assertNotIn("--upstream-doh", cleared)
+
     def test_deploy_rejects_invalid_saved_configuration_before_stopping_service(self):
         deploy = self.prepare_deploy(timer=False)
         config = self.root / "system/etc/porta/deploy.conf"

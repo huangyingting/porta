@@ -31,6 +31,14 @@ const MAX_RECONNECT_DELAY: Duration = Duration::from_secs(30);
 /// Interface MTU used until the first upstream lease is known.
 const INITIAL_MTU: usize = 1280;
 
+#[derive(Clone, Debug)]
+pub struct UpstreamTarget {
+    pub url: String,
+    pub transport: Transport,
+    pub dial_address: Option<SocketAddr>,
+    pub thumbprint: Option<String>,
+}
+
 #[derive(Clone)]
 pub struct UpstreamConfig {
     pub url: String,
@@ -44,6 +52,8 @@ pub struct UpstreamConfig {
     pub identity_path: PathBuf,
     pub ca_path: Option<PathBuf>,
     pub thumbprint: Option<String>,
+    pub backups: Vec<UpstreamTarget>,
+    pub doh_urls: Vec<reqwest::Url>,
 }
 
 /// Connection state shared with readiness and logging.
@@ -54,7 +64,7 @@ pub struct UpstreamStatus {
 
 #[derive(Default)]
 struct StatusInner {
-    connected: Option<(Lease, Transport)>,
+    connected: Option<(String, Lease, Transport)>,
     error: Option<String>,
 }
 
@@ -71,7 +81,11 @@ impl UpstreamStatus {
     }
 
     pub fn lease(&self) -> Option<Lease> {
-        self.inner.lock().connected.map(|(lease, _)| lease)
+        self.inner
+            .lock()
+            .connected
+            .as_ref()
+            .map(|(_, lease, _)| *lease)
     }
 
     /// Current next-hop state for operators.
@@ -79,17 +93,30 @@ impl UpstreamStatus {
         let inner = self.inner.lock();
         UpstreamSnapshot {
             connected: inner.connected.is_some(),
+            url: inner
+                .connected
+                .as_ref()
+                .and_then(|(url, _, _)| (!url.is_empty()).then(|| url.clone())),
             address: inner
                 .connected
-                .map(|(lease, _)| lease.address.addr().to_string()),
-            transport: inner.connected.map(|(_, transport)| transport.as_str()),
+                .as_ref()
+                .map(|(_, lease, _)| lease.address.addr().to_string()),
+            transport: inner
+                .connected
+                .as_ref()
+                .map(|(_, _, transport)| transport.as_str()),
             error: inner.error.clone(),
         }
     }
 
+    #[cfg(test)]
     fn connected(&self, lease: Lease, transport: Transport) {
+        self.connected_to(String::new(), lease, transport);
+    }
+
+    fn connected_to(&self, url: String, lease: Lease, transport: Transport) {
         let mut inner = self.inner.lock();
-        inner.connected = Some((lease, transport));
+        inner.connected = Some((url, lease, transport));
         inner.error = None;
     }
 
@@ -103,16 +130,81 @@ impl UpstreamStatus {
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct UpstreamSnapshot {
     pub connected: bool,
+    pub url: Option<String>,
     pub address: Option<String>,
     pub transport: Option<&'static str>,
     pub error: Option<String>,
 }
 
+struct PreparedTarget {
+    url: String,
+    transport: Transport,
+    dial_address: Option<SocketAddr>,
+    tls: Arc<rustls::ClientConfig>,
+}
+
+struct TargetSelector {
+    cooldowns: Vec<Option<Instant>>,
+    strikes: Vec<u32>,
+}
+
+impl TargetSelector {
+    fn new(count: usize) -> Self {
+        Self {
+            cooldowns: vec![None; count.max(1)],
+            strikes: vec![0; count.max(1)],
+        }
+    }
+
+    fn select(&self, now: Instant) -> usize {
+        for (idx, cooldown) in self.cooldowns.iter().enumerate() {
+            if cooldown.is_none_or(|until| until <= now) {
+                return idx;
+            }
+        }
+        self.cooldowns
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, cooldown)| cooldown.unwrap_or(now))
+            .map(|(idx, _)| idx)
+            .unwrap_or(0)
+    }
+
+    fn has_ready_alternative(&self, current: usize, now: Instant) -> bool {
+        self.cooldowns
+            .iter()
+            .enumerate()
+            .any(|(idx, cooldown)| idx != current && cooldown.is_none_or(|until| until <= now))
+    }
+
+    fn record_failure(&mut self, index: usize, now: Instant, retryable: bool) {
+        if index >= self.cooldowns.len() {
+            return;
+        }
+        self.strikes[index] = self.strikes[index].saturating_add(1);
+        let duration = if !retryable {
+            MAX_RECONNECT_DELAY
+        } else {
+            let exp = self.strikes[index].saturating_sub(1).min(2);
+            Duration::from_secs(15_u64 << exp).min(Duration::from_secs(60))
+        };
+        self.cooldowns[index] = Some(now + duration);
+    }
+
+    fn record_stable(&mut self, index: usize) {
+        if index < self.cooldowns.len() {
+            self.strikes[index] = 0;
+            self.cooldowns[index] = None;
+        }
+    }
+}
+
 pub struct Upstream {
     config: UpstreamConfig,
+    targets: Vec<PreparedTarget>,
+    doh_tls: Option<Arc<rustls::ClientConfig>>,
     device: Arc<NativeTun>,
     identity: Arc<Identity>,
-    tls: Arc<rustls::ClientConfig>,
     status: Arc<UpstreamStatus>,
     metrics: Arc<Metrics>,
 }
@@ -121,12 +213,52 @@ impl Upstream {
     /// Validates credentials and opens the upstream interface. Call this
     /// before the network helper runs: it installs routes through the device.
     pub fn open(config: UpstreamConfig, metrics: Arc<Metrics>) -> Result<Self> {
-        let tls = porta_client::tls::config(
+        let doh_tls = match config.ca_path.as_deref() {
+            Some(ca) => Some(
+                porta_client::tls::config(Some(ca), None, false)
+                    .context("configure next-hop DoH TLS verification")?,
+            ),
+            None => None,
+        };
+        let mut targets = Vec::with_capacity(1 + config.backups.len());
+        let primary_tls = porta_client::tls::config(
             config.ca_path.as_deref(),
             config.thumbprint.as_deref(),
             false,
         )
         .context("configure next-hop TLS verification")?;
+        targets.push(PreparedTarget {
+            url: config.url.clone(),
+            transport: config.transport,
+            dial_address: config.dial_address,
+            tls: primary_tls,
+        });
+        for backup in &config.backups {
+            if targets.iter().any(|existing| {
+                existing.url == backup.url
+                    && existing.dial_address == backup.dial_address
+                    && existing.transport == backup.transport
+            }) {
+                continue;
+            }
+            let backup_tls = porta_client::tls::config(
+                config.ca_path.as_deref(),
+                backup.thumbprint.as_deref(),
+                false,
+            )
+            .with_context(|| {
+                format!(
+                    "configure backup next-hop TLS verification for {}",
+                    backup.url
+                )
+            })?;
+            targets.push(PreparedTarget {
+                url: backup.url.clone(),
+                transport: backup.transport,
+                dial_address: backup.dial_address,
+                tls: backup_tls,
+            });
+        }
         let identity = porta_client::identity::current_at(Some(&config.identity_path))
             .context("load next-hop device identity")?;
         let device = NativeTun::open(&config.interface, INITIAL_MTU)
@@ -139,6 +271,7 @@ impl Upstream {
             .with_context(|| format!("bring up upstream TUN {}", config.interface))?;
         tracing::info!(
             upstream = %config.url,
+            backups = config.backups.len(),
             interface = device.name(),
             device_id = %identity.id,
             device_name = %identity.name,
@@ -146,9 +279,10 @@ impl Upstream {
         );
         Ok(Self {
             config,
+            targets,
+            doh_tls,
             device: Arc::new(device),
             identity: Arc::new(identity),
-            tls,
             status: Arc::new(UpstreamStatus::default()),
             metrics,
         })
@@ -166,30 +300,43 @@ impl Upstream {
         &self.config.url
     }
 
-    /// Maintains the next-hop tunnel until cancelled, reconnecting with
-    /// bounded exponential backoff. Traffic is dropped while disconnected;
-    /// kernel policy routing keeps it from leaving through another interface.
+    /// Maintains the next-hop tunnel until cancelled, failing over across
+    /// configured backup exits immediately on unreachable/flapping links and
+    /// reconnecting with bounded exponential backoff when all targets fail.
     pub async fn run(&self, cancellation: CancellationToken) -> Result<()> {
         let mut failures = 0_u32;
         let mut configured_mtu = None;
+        let mut selector = TargetSelector::new(self.targets.len());
         loop {
+            let target_idx = selector.select(Instant::now());
+            let target = &self.targets[target_idx];
             let result = tokio::select! {
                 biased;
                 _ = cancellation.cancelled() => return Ok(()),
-                result = tunnel::connect(self.client_config(&cancellation)) => result,
+                result = self.connect_target(target, &cancellation) => result,
             };
             let connection = match result {
                 Ok(connection) => connection,
                 Err(error) => {
+                    let now = Instant::now();
+                    selector.record_failure(target_idx, now, error.is_retryable());
+                    self.status.failed(error.to_string());
+                    if error.is_retryable() && selector.has_ready_alternative(target_idx, now) {
+                        tracing::warn!(
+                            upstream = %target.url,
+                            error = %error,
+                            "next-hop tunnel connection failed; failing over to backup exit"
+                        );
+                        continue;
+                    }
                     let delay = reconnect_delay(failures, &error);
                     failures = failures.saturating_add(1);
                     tracing::warn!(
-                        upstream = %self.config.url,
+                        upstream = %target.url,
                         error = %error,
                         retry_in = %crate::wire::duration::format_duration(delay),
                         "next-hop tunnel connection failed"
                     );
-                    self.status.failed(error.to_string());
                     if !sleep_or_cancel(delay, &cancellation).await {
                         return Ok(());
                     }
@@ -213,7 +360,7 @@ impl Upstream {
             }
             configured_mtu = Some(connection.lease.mtu);
             tracing::info!(
-                upstream = %self.config.url,
+                upstream = %target.url,
                 address = %connection.lease.address,
                 mtu = connection.lease.mtu,
                 transport = ?connection.transport,
@@ -221,7 +368,7 @@ impl Upstream {
                 "next-hop tunnel connected"
             );
             self.status
-                .connected(connection.lease, connection.transport);
+                .connected_to(target.url.clone(), connection.lease, connection.transport);
             self.metrics.upstream_state(true);
             let started = Instant::now();
             let reason = self.relay(connection, &cancellation).await;
@@ -232,11 +379,23 @@ impl Upstream {
             self.status.failed(reason.clone());
             if started.elapsed() >= STABLE_CONNECTION {
                 failures = 0;
+                selector.record_stable(target_idx);
+            } else {
+                let now = Instant::now();
+                selector.record_failure(target_idx, now, true);
+                if selector.has_ready_alternative(target_idx, now) {
+                    tracing::warn!(
+                        upstream = %target.url,
+                        reason = %reason,
+                        "next-hop tunnel dropped quickly; failing over to backup exit"
+                    );
+                    continue;
+                }
             }
             let delay = reconnect_delay(failures, &ClientError::Closed);
             failures = failures.saturating_add(1);
             tracing::warn!(
-                upstream = %self.config.url,
+                upstream = %target.url,
                 reason = %reason,
                 retry_in = %crate::wire::duration::format_duration(delay),
                 "next-hop tunnel interrupted"
@@ -247,16 +406,69 @@ impl Upstream {
         }
     }
 
-    fn client_config(&self, cancellation: &CancellationToken) -> ClientConfig {
+    async fn connect_target(
+        &self,
+        target: &PreparedTarget,
+        cancellation: &CancellationToken,
+    ) -> std::result::Result<Connection, ClientError> {
+        if let Some(dial) = target.dial_address {
+            return tunnel::connect(self.client_config_for(target, Some(dial), cancellation)).await;
+        }
+        let parsed = reqwest::Url::parse(&target.url)
+            .map_err(|err| ClientError::permanent(format!("invalid upstream URL: {err}")))?;
+        let raw_host = parsed
+            .host_str()
+            .ok_or_else(|| ClientError::permanent("upstream URL has no host"))?;
+        let host = raw_host
+            .strip_prefix('[')
+            .and_then(|s| s.strip_suffix(']'))
+            .unwrap_or(raw_host);
+        let port = parsed.port_or_known_default().unwrap_or(443);
+        if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+            let addr = SocketAddr::new(ip, port);
+            return tunnel::connect(self.client_config_for(target, Some(addr), cancellation)).await;
+        }
+        let addrs = porta_client::doh::resolve_host_resilient(
+            &self.config.doh_urls,
+            host,
+            port,
+            self.doh_tls.as_ref(),
+            porta_client::fingerprint::Browser::Chrome,
+            cancellation,
+        )
+        .await
+        .map_err(|err| ClientError::unavailable(format!("resolve {host}: {err}")))?;
+        let mut last_error = None;
+        for addr in addrs.into_iter().take(4) {
+            match tunnel::connect(self.client_config_for(target, Some(addr), cancellation)).await {
+                Ok(conn) => return Ok(conn),
+                Err(err) => {
+                    if !err.is_retryable() || cancellation.is_cancelled() {
+                        return Err(err);
+                    }
+                    last_error = Some(err);
+                }
+            }
+        }
+        Err(last_error
+            .unwrap_or_else(|| ClientError::unavailable(format!("no reachable IP for {host}"))))
+    }
+
+    fn client_config_for(
+        &self,
+        target: &PreparedTarget,
+        dial_address: Option<SocketAddr>,
+        cancellation: &CancellationToken,
+    ) -> ClientConfig {
         let identity = self.identity.clone();
         let token = self.config.token.clone();
         ClientConfig {
-            url: self.config.url.clone(),
+            url: target.url.clone(),
             token: self.config.token.to_string(),
-            transport: self.config.transport,
-            tls: self.tls.clone(),
+            transport: target.transport,
+            tls: target.tls.clone(),
             timeout: CONNECT_TIMEOUT,
-            dial_address: self.config.dial_address,
+            dial_address,
             proof: Arc::new(move |method: &str, path: &str| {
                 identity
                     .proof(&token, method, path)
@@ -505,5 +717,35 @@ mod tests {
         status.failed("tunnel is closed");
         assert!(status.check().is_err());
         assert_eq!(status.lease(), None);
+    }
+
+    #[test]
+    fn target_selector_fails_over_immediately_and_prefers_primary_after_cooldown() {
+        let mut selector = TargetSelector::new(3);
+        let t0 = Instant::now();
+        assert_eq!(selector.select(t0), 0);
+        assert!(selector.has_ready_alternative(0, t0));
+
+        // Primary fails -> immediately selects backup 1, then backup 2.
+        selector.record_failure(0, t0, true);
+        assert_eq!(selector.select(t0), 1);
+        selector.record_failure(1, t0 + Duration::from_secs(2), true);
+        assert_eq!(selector.select(t0 + Duration::from_secs(2)), 2);
+
+        // Once primary's 15s cooldown expires, primary is preferred again.
+        assert_eq!(selector.select(t0 + Duration::from_secs(16)), 0);
+        selector.record_stable(0);
+        assert_eq!(selector.select(t0 + Duration::from_secs(16)), 0);
+
+        let status = UpstreamStatus::default();
+        status.connected_to(
+            "https://sg-backup.example.com".into(),
+            lease(),
+            Transport::WebSocket,
+        );
+        assert_eq!(
+            status.snapshot().url.as_deref(),
+            Some("https://sg-backup.example.com")
+        );
     }
 }

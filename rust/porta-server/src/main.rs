@@ -23,7 +23,7 @@ use porta_server_rust::ops::federation::{FederationHub, FederationSync};
 use porta_server_rust::ops::metrics::Metrics;
 use porta_server_rust::ops::shutdown::Drain;
 use porta_server_rust::ops::system_readiness::{
-    system_readiness, SystemReadinessConfig, UpstreamReadiness,
+    system_readiness, ReplicaReadiness, SystemReadinessConfig, UpstreamReadiness,
 };
 use porta_server_rust::ops::tls::StaticCertificateResolver;
 use porta_server_rust::proxy::dial::PublicConnector;
@@ -234,10 +234,10 @@ async fn run() -> Result<Stop> {
         )?),
         _ => None,
     };
-    let federation_proxy_client = federation_sync
-        .as_ref()
-        .filter(|_| config.federation_proxy_enrollment)
-        .map(FederationSync::client);
+    let federation_client = federation_sync.as_ref().map(FederationSync::client);
+    let federation_proxy_client = federation_client
+        .clone()
+        .filter(|_| config.federation_proxy_enrollment);
     let abuse = Arc::new(AbuseGuard::default_with_metrics(metrics.clone()));
     let admins = Arc::new(
         AdminStore::open(
@@ -335,7 +335,7 @@ async fn run() -> Result<Stop> {
     let tunnel_shutdown = tokio_util::sync::CancellationToken::new();
     let services = Arc::new(Services {
         shutdown: tunnel_shutdown.clone(),
-        authenticator: NativeAuthenticator::with_federation_proxy(
+        authenticator: NativeAuthenticator::with_federation(
             registry.clone(),
             abuse.clone(),
             usage.clone(),
@@ -343,7 +343,8 @@ async fn run() -> Result<Stop> {
                 .min_client_version
                 .as_deref()
                 .and_then(porta_server_rust::transport::session::parse_version),
-            federation_proxy_client.clone(),
+            federation_client.clone(),
+            config.federation_proxy_enrollment,
         ),
         leases: leases.clone(),
         router: packet_router,
@@ -409,6 +410,18 @@ async fn run() -> Result<Stop> {
             .filter_map(|relay| Some((relay.name()?.to_owned(), relay.readiness())))
             .collect(),
         ipv6: ipv6.map(|ipv6| (ipv6.gateway(), ipv6.prefix())),
+        replica: registry.is_replica().then(|| {
+            let replica_registry = registry.clone();
+            ReplicaReadiness {
+                status: Arc::new(move || {
+                    if replica_registry.is_ready() {
+                        Ok(())
+                    } else {
+                        Err("waiting for initial account sync from primary gateway".to_owned())
+                    }
+                }),
+            }
+        }),
     })?;
     let metrics_token = Zeroizing::new(std::mem::take(&mut config.metrics_token));
     let operations: Arc<dyn Handler> = Arc::new(OperationsHandler::new(
@@ -483,7 +496,10 @@ async fn run() -> Result<Stop> {
         .as_ref()
         .map(|path| path.to_string_lossy().into_owned())
         .unwrap_or_default();
-    let trust_proxy_headers = config.behind_proxy || config.trust_proxy_headers;
+    let trust_proxy_headers = config.behind_proxy
+        || config.trust_proxy_headers
+        || !config.parsed_trusted_proxies.is_empty();
+    let trusted_proxies = config.parsed_trusted_proxies.clone();
     let admin_token = Zeroizing::new(std::mem::take(&mut config.admin_token));
     let mut portal = Portal::new(
         web_registry.clone(),
@@ -492,6 +508,7 @@ async fn run() -> Result<Stop> {
         trust_proxy_headers,
     )
     .map_err(anyhow::Error::msg)?;
+    portal.set_trusted_proxies(trusted_proxies.clone());
     portal.set_abuse_guard(Some(abuse.clone()));
     portal.set_metrics(Some(metrics.clone()));
     portal.set_gateway_status(gateway_status.clone());
@@ -529,8 +546,16 @@ async fn run() -> Result<Stop> {
             .then(|| Zeroizing::new(std::mem::take(&mut config.manifest_secret)));
         let capacity_for_manifest = services.capacity.clone();
         let metrics_for_manifest = metrics.clone();
+        let registry_for_manifest = registry.clone();
         let requires_upstream = config.upstream.is_some() && !config.local_exit;
-        let self_origin = config.acme_domain.as_ref().map(|domain| {
+        let self_domain = config.acme_domain.as_deref().or_else(|| {
+            config
+                .tls_sni
+                .iter()
+                .map(String::as_str)
+                .find(|sni| !sni.starts_with("*."))
+        });
+        let self_origin = self_domain.map(|domain| {
             if config.behind_proxy || public_address.port() == 443 {
                 format!("https://{domain}")
             } else {
@@ -552,7 +577,8 @@ async fn run() -> Result<Stop> {
             Arc::new(move || LocalNodeLoad {
                 active_tunnels: capacity_for_manifest.active_tunnels(),
                 max_tunnels: capacity_for_manifest.max_tunnels(),
-                healthy: !requires_upstream || metrics_for_manifest.is_upstream_connected(),
+                healthy: (!requires_upstream || metrics_for_manifest.is_upstream_connected())
+                    && registry_for_manifest.is_ready(),
             }),
         );
         portal.set_manifest(Some(Arc::new(publisher)));
@@ -616,6 +642,7 @@ async fn run() -> Result<Stop> {
             trust_proxy_headers,
             drain.cancellation(),
         )
+        .with_trusted_proxies(trusted_proxies)
         .with_attestation(attestation),
     );
     let admin_handler: Arc<dyn Handler> = Arc::new(AdminHttpHandler::new(
@@ -691,7 +718,11 @@ async fn run() -> Result<Stop> {
     let (tls, quinn_tls) = if config.behind_proxy {
         (None, None)
     } else if let (Some(certificate), Some(private_key)) = (&config.tls_cert, &config.tls_key) {
-        let resolver = StaticCertificateResolver::open(certificate, private_key)?;
+        let resolver = StaticCertificateResolver::open_with_sni(
+            certificate,
+            private_key,
+            config.tls_sni.clone(),
+        )?;
         resolver.expiry().export(&metrics);
         tls_reload_task = Some(resolver.spawn_reload(Duration::from_secs(1), drain.cancellation()));
         let quinn = resolver.quinn_server_config()?;
@@ -958,7 +989,7 @@ mod upstream {
     use super::*;
     use porta_client::tunnel::Transport;
     use porta_server_rust::config::UpstreamTransport;
-    use porta_server_rust::upstream::{Upstream, UpstreamConfig};
+    use porta_server_rust::upstream::{Upstream, UpstreamConfig, UpstreamTarget};
     use tokio_util::sync::CancellationToken;
 
     /// A next-hop tunnel: the default upstream (no name) or a named exit.
@@ -980,11 +1011,13 @@ mod upstream {
         let identity_path = config.upstream_identity.clone();
         let default_thumbprint =
             (!config.upstream_thumbprint.is_empty()).then(|| config.upstream_thumbprint.clone());
+        let doh_urls = config.parsed_upstream_doh.clone();
         let build = |url: String,
                      token: String,
                      transport: Transport,
                      dial_address: Option<std::net::SocketAddr>,
                      thumbprint: Option<String>,
+                     backups: Vec<UpstreamTarget>,
                      interface: String,
                      local_address| UpstreamConfig {
             url,
@@ -998,9 +1031,24 @@ mod upstream {
                 .expect("validated upstream configuration has an identity path"),
             ca_path: config.upstream_ca.clone(),
             thumbprint,
+            backups,
+            doh_urls: doh_urls.clone(),
         };
         let mut relays = Vec::new();
         if let Some(url) = config.upstream.clone() {
+            let backups = config
+                .parsed_upstream_backups
+                .iter()
+                .map(|spec| UpstreamTarget {
+                    url: spec.url.clone(),
+                    transport: spec.transport.map_or(default_transport, map_transport),
+                    dial_address: spec.dial_address,
+                    thumbprint: spec
+                        .thumbprint
+                        .clone()
+                        .or_else(|| default_thumbprint.clone()),
+                })
+                .collect();
             let upstream = Upstream::open(
                 build(
                     url,
@@ -1008,6 +1056,7 @@ mod upstream {
                     default_transport,
                     config.upstream_dial_address,
                     default_thumbprint.clone(),
+                    backups,
                     config.upstream_interface.clone(),
                     config.upstream_address,
                 ),
@@ -1031,6 +1080,7 @@ mod upstream {
                     exit_transport,
                     exit.dial_address,
                     exit_thumbprint,
+                    Vec::new(),
                     exit.interface.clone(),
                     exit.address,
                 ),
@@ -1067,7 +1117,7 @@ mod upstream {
                     let snapshot = status.snapshot();
                     UpstreamStatus {
                         name: name.clone(),
-                        url: url.clone(),
+                        url: snapshot.url.unwrap_or_else(|| url.clone()),
                         interface: interface.clone(),
                         connected: snapshot.connected,
                         address: snapshot.address,

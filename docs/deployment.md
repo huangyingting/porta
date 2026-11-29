@@ -302,9 +302,14 @@ Deploy from the exit backwards:
    preferred, `--upstream-ca /path/ca.pem` when the next hop uses a private CA,
    `--upstream-transport MODE` (`auto`, `prefer-h2`, `h3`, `h2`, or `ws`),
    `--upstream-dial IP[:PORT]` to dial a clean IP or Cloudflare Anycast address
-   directly while preserving the exit's TLS SNI and `Host`, and
-   `--upstream-thumbprint HEX` to pin its SHA-256 leaf certificate. Upgrades
-   reuse the saved options and token from `/etc/porta/porta.env`.
+   directly while preserving the exit's TLS SNI and `Host`,
+   `--upstream-thumbprint HEX` to pin its SHA-256 leaf certificate,
+   `--upstream-backups SPEC[,...]` (`--upstream-backup` on the daemon, with
+   optional `+transport=MODE+dial=IP:PORT+thumbprint=HEX` per target) to fail
+   over immediately across backup exit gateways when a next hop goes down or
+   flaps, and `--upstream-doh URL_OR_AUTO[,...]` to resolve next-hop hostnames
+   over encrypted RFC 8484 DNS-over-HTTPS. Upgrades reuse the saved options and
+   token from `/etc/porta/porta.env`.
 4. Repeat for each earlier hop, pointing it at the next one.
 
 Clients connect to the first relay exactly as they would to any gateway. Every
@@ -437,6 +442,11 @@ primary is down:
   primary does not need to appear in public client profiles. Without it, a
   device that a replica does not know yet is refused with a retryable `503` so
   the client tries the next gateway.
+- Cold-booting replicas without a cached registry report a required
+  `federation_sync` readiness component on `/readyz`, trigger an immediate
+  coalesced sync when a client arrives early (or when a newly created account
+  token has not polled yet), and return a retryable `503` without consuming
+  abuse-guard budget until the first account sync succeeds.
 - Disabling an account, rotating its token, denying or forgetting a device, or
   exhausting an account's global monthly quota across all federated gateways
   ends the matching sessions on every replica at the next sync.
@@ -919,21 +929,32 @@ For direct manual server runs, pass `--landing-page=false` to replace the landin
 page with normal API 404 responses. Use `--admin-listen` to change or disable
 the loopback health, readiness, metrics, and API listener.
 
-## Reverse proxies
+## Reverse proxies and SNI cloaking
 
 The deployment script deliberately does not edit or reload reverse-proxy
 configuration. When another service owns port 443, deploy Porta with
 `--port 8443`. A reverse proxy may forward HTTP/2 requests to that TLS listener
 for the native multi-lane fallback if it supports unbuffered duplex streaming.
-Add `--trust-proxy-headers` when the proxy connects from loopback so
-authentication limits use each forwarded client address. Porta ignores those
-headers from non-loopback peers. The proxy must replace or safely append
-`X-Forwarded-For`; it must also preserve independent backend TCP connections
-for the logical lanes. Multiplexing them onto one upstream HTTP/2 connection
-defeats most of their loss isolation. Porta logs this condition and increments
-`porta_http2_collapsed_lane_groups_total`. Configure an HTTP/1.1 upstream or
-connect clients directly when the metric increases. Native MASQUE clients
-should use `https://vpn.example.com:8443` directly so UDP traffic reaches Porta.
+Add `--trust-proxy-headers` when the proxy connects from loopback, or
+`--trusted-proxies cloudflare` / `--trusted-proxies CIDR[,...]` (daemon option
+`--trusted-proxy`, repeatable) when fronting an edge with Cloudflare or a
+non-loopback reverse proxy, so authentication rate limits and audit logs extract
+each real client IP from `CF-Connecting-IP` or the rightmost untrusted hop in
+`X-Forwarded-For` while ignoring headers from untrusted peers. The proxy must
+replace or safely append `X-Forwarded-For`; it must also preserve independent
+backend TCP connections for the logical lanes. Multiplexing them onto one
+upstream HTTP/2 connection defeats most of their loss isolation. Porta logs this
+condition and increments `porta_http2_collapsed_lane_groups_total`. Configure an
+HTTP/1.1 upstream or connect clients directly when the metric increases. Native
+MASQUE clients should use `https://vpn.example.com:8443` directly so UDP traffic
+reaches Porta.
+
+To defeat bare-IP and wrong-hostname censorship scanners from harvesting your
+gateway domain out of an X.509 certificate, ACME deployments automatically
+reject TLS and QUIC handshakes whose `ClientHello` SNI does not match
+`--domain`. On static-certificate deployments (`--cert` / `--key`), pass
+`--tls-sni vpn.example.com,*.edge.example.com` (cleared with `--tls-sni=`) to
+abort non-matching or SNI-less handshakes before sending any server certificate.
 
 ## Firewall
 
