@@ -830,6 +830,8 @@ where
     let mut read_buffer = vec![0_u8; usize::from(mtu) * 2 + 256];
     let mut out_buffer = Vec::with_capacity(BATCH_BYTES + 512);
     let mut icmp_after = Instant::now();
+    let idle_timeout = keepalive_interval.saturating_mul(3);
+    let mut idle_deadline = tokio::time::Instant::now() + idle_timeout;
     let mut ping_timer = tokio::time::interval_at(
         tokio::time::Instant::now() + keepalive_interval,
         keepalive_interval,
@@ -852,6 +854,7 @@ where
                     if size == 0 {
                         return Ok(());
                     }
+                    idle_deadline = tokio::time::Instant::now() + idle_timeout;
                     input.extend_from_slice(&read_buffer[..size]);
                     loop {
                         match decode_frame(&input, true) {
@@ -909,6 +912,9 @@ where
                     encode_frame(Opcode::Ping, b"porta", None, &mut out_buffer)
                         .map_err(anyhow::Error::new)?;
                     write_masque_output(&mut writer, &out_buffer, &session).await?;
+                }
+                _ = tokio::time::sleep_until(idle_deadline) => {
+                    anyhow::bail!("WebSocket client keepalive timed out");
                 }
             }
         }

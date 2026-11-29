@@ -299,8 +299,12 @@ Deploy from the exit backwards:
    ```
 
    Use `--upstream-token-file /root/exit.token` instead of the environment if
-   preferred, and `--upstream-ca /path/ca.pem` when the next hop uses a
-   private CA. Upgrades reuse the saved token from `/etc/porta/porta.env`.
+   preferred, `--upstream-ca /path/ca.pem` when the next hop uses a private CA,
+   `--upstream-transport MODE` (`auto`, `prefer-h2`, `h3`, `h2`, or `ws`),
+   `--upstream-dial IP[:PORT]` to dial a clean IP or Cloudflare Anycast address
+   directly while preserving the exit's TLS SNI and `Host`, and
+   `--upstream-thumbprint HEX` to pin its SHA-256 leaf certificate. Upgrades
+   reuse the saved options and token from `/etc/porta/porta.env`.
 4. Repeat for each earlier hop, pointing it at the next one.
 
 Clients connect to the first relay exactly as they would to any gateway. Every
@@ -480,19 +484,30 @@ sudo --preserve-env=PORTA_MANIFEST_SECRET ./scripts/deploy.sh \
     --manifest-output ./manifest.signed.json \
     --manifest-dns-txt _porta.example.com
   ```
-- For GFW/censorship resilience, combine nearby CN2 GIA/CMIN2 entry relays or
-  replicas (`transport=prefer-h2` + optional `dial=IP:PORT` clean IPs), a
-  Cloudflare-proxied WebSocket rescue node (`transport=ws` on `GET /v1/ws`),
-  numeric-IP DoH (`--profile-doh auto`, which queries uncensored numeric-IP DoH
-  resolvers first and discards RFC/bogon/sinkhole `A`/`AAAA` answers before
-  falling back to domestic resolvers), and static mirrors of `/v1/manifest`
-  on Cloudflare R2/Pages or DNS TXT records (`dns:...`). Unauthenticated
-  active-probing requests to `/v1/ws` receive the neutral decoy landing page
-  (`200 OK`), and `--trust-proxy-headers` honors `CF-Connecting-IP` ahead of
-  `X-Forwarded-For` for accurate per-client rate limiting behind Cloudflare.
+- For GFW/censorship resilience and cross-border throughput, `deploy.sh`
+  automatically enables Linux kernel TCP BBR congestion control and `fq` pacing
+  (`/etc/sysctl.d/99-porta-bbr.conf`) whenever the host kernel provides `bbr`.
+  Combine nearby CN2 GIA/CMIN2 entry relays or replicas (`transport=prefer-h2`
+  + optional `dial=IP:PORT` clean IPs), a Cloudflare-proxied WebSocket rescue
+  node (`transport=ws` on `GET /v1/ws`), numeric-IP DoH (`--profile-doh auto`,
+  which queries uncensored numeric-IP DoH resolvers first and discards
+  RFC 1918, CGNAT, `198.18.0.0/15` fake-IP, ULA, and other non-global sinkhole
+  `A`/`AAAA` answers before falling back to domestic resolvers), and static
+  mirrors of `/v1/manifest` on Cloudflare R2/Pages or DNS TXT records
+  (`dns:...`). Unauthenticated active-probing requests to `/v1/ws` receive the
+  neutral decoy landing page (`200 OK`), and `--trust-proxy-headers` honors
+  `CF-Connecting-IP` ahead of `X-Forwarded-For` for accurate per-client rate
+  limiting behind Cloudflare.
+- When the federated control-plane primary should not carry client tunnel
+  traffic itself, pass `--profile-manifest-only` (`deploy.sh
+  --profile-manifest-only`) so portal `porta://profile` links and QR codes omit
+  `server=` and bootstrap exclusively from signed manifests; `--profile-relays
+  [ORIGIN=]IP:PORT[,...]` (`--profile-relay`) embeds clean-IP dial overrides in
+  generated setup links.
 - Clear saved manifest or profile settings on later upgrades with
-  `--no-manifest`, `--max-tunnels=`, `--profile-backup-servers=`,
-  `--profile-transport=`, and `--profile-doh=`. See
+  `--manifest-signing-key=`, `--max-tunnels=`, `--profile-backup-servers=`,
+  `--profile-transport=`, `--profile-doh=`, `--profile-manifest-only=false`,
+  and `--profile-relays=`. See
   [Multi-gateway and decentralized profiles](clients.md#multi-gateway-and-decentralized-profiles).
 
 ## Exit selection
@@ -507,14 +522,16 @@ sudo PORTA_UPSTREAM_TOKEN=... PORTA_EXIT_TOKEN_US=... ./scripts/deploy.sh \
   --upstream https://eu.example.com --exits us=https://us.example.com --local-exit
 ```
 
-The daemon options are `--exit NAME=URL` (repeatable, at most 8) with the
-client token in `PORTA_EXIT_TOKEN_<NAME>` (upper case, `-` as `_`), and
-`--local-exit`. All next hops share `--upstream-ca`, `--upstream-transport`
-and the gateway's upstream device key, which each next hop enrolls like any
-other device. Exit *i* uses the TUN `porta-up<i>` and routing table
-`10066+i`; `server-up.sh` takes the matching `--exit-interface` and
-`--local-exit` options. Without `--upstream`, traffic exits locally by
-default and `local` is selectable next to the named exits.
+The daemon options are `--exit NAME=URL[+transport=MODE+dial=IP:PORT+thumbprint=HEX]`
+(repeatable, at most 8; `;` or `|` delimiters are also accepted on the daemon
+CLI) with the client token in `PORTA_EXIT_TOKEN_<NAME>` (upper case, `-` as
+`_`), and `--local-exit`. Unless overridden per exit, all next hops inherit
+`--upstream-ca`, `--upstream-transport`, `--upstream-thumbprint`, and the
+gateway's upstream device key, which each next hop enrolls like any other
+device. Exit *i* uses the TUN `porta-up<i>` and routing table `10066+i`;
+`server-up.sh` takes the matching `--exit-interface` and `--local-exit`
+options. Without `--upstream`, traffic exits locally by default and `local` is
+selectable next to the named exits.
 
 Pick an account's exit in the admin page's **Network access** section or set
 `exit` with `PUT /api/clients/{id}/access`. The gateway installs a policy

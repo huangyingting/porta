@@ -385,6 +385,7 @@ pub async fn run(
     let mut gateway_weights = config.gateway_weights.clone();
     let mut gateway_transports = config.gateway_transports.clone();
     let mut gateway_tls: Vec<Option<Arc<rustls::ClientConfig>>> = Vec::new();
+    let mut manifest_bootstrapped = false;
 
     if !config.manifest_sources.is_empty() {
         let raw_key = config
@@ -418,6 +419,7 @@ pub async fn run(
         .await
         {
             Ok(manifest) => {
+                manifest_bootstrapped = true;
                 effective_server_urls.clear();
                 gateway_weights.clear();
                 gateway_transports.clear();
@@ -472,7 +474,7 @@ pub async fn run(
         }
     }
 
-    let gateways = effective_server_urls
+    let mut gateways = effective_server_urls
         .iter()
         .map(|url| parse_origin(url))
         .collect::<Result<Vec<_>, _>>()?;
@@ -500,7 +502,7 @@ pub async fn run(
             ));
         }
     }
-    let mapped_relays =
+    let mut mapped_relays =
         failover::relay_map(&gateways, &effective_relays).map_err(RunError::Invalid)?;
     if !config.manual_network {
         for addrs in &mapped_relays {
@@ -605,13 +607,14 @@ pub async fn run(
         &config,
         &identity,
         relay,
-        &mapped_relays,
-        &doh_urls,
+        &mut mapped_relays,
+        &mut doh_urls,
         &bootstrap_tls,
-        &gateway_weights,
-        &gateway_transports,
-        &gateway_tls,
-        &gateways,
+        &mut gateway_weights,
+        &mut gateway_transports,
+        &mut gateway_tls,
+        &mut gateways,
+        manifest_bootstrapped,
         &base_tunnel_config,
         &mut runtime,
         &mut candidates,
@@ -671,18 +674,162 @@ pub async fn run(
     }
 }
 
+const MANIFEST_REFRESH_INTERVAL: Duration = Duration::from_secs(30 * 60);
+const MANIFEST_FALLBACK_REFRESH_DELAY: Duration = Duration::from_secs(10);
+
+struct RefreshedManifestPool {
+    gateways: Vec<Url>,
+    weights: Vec<u16>,
+    transports: Vec<Option<Transport>>,
+    tls: Vec<Option<Arc<rustls::ClientConfig>>>,
+    mapped_relays: Vec<Vec<SocketAddr>>,
+    doh_urls: Vec<Url>,
+    candidates: Vec<Candidate>,
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn refresh_manifest_pool_in_tunnel(
+    config: Config,
+    doh_urls: Vec<Url>,
+    bootstrap_tls: Arc<rustls::ClientConfig>,
+    hot_pool: Arc<std::sync::Mutex<Option<RefreshedManifestPool>>>,
+    fast_initial: bool,
+    cancellation: CancellationToken,
+) {
+    let Some(raw_key) = config
+        .manifest_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|k| !k.is_empty())
+        .map(ToOwned::to_owned)
+    else {
+        return;
+    };
+    let secret_bytes = config
+        .manifest_secret
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.as_bytes().to_vec());
+    let cache = crate::manifest::ManifestCache::beside(&config.network_state, &raw_key);
+    let mut current_doh = doh_urls;
+    let mut next_delay = if fast_initial {
+        MANIFEST_FALLBACK_REFRESH_DELAY
+    } else {
+        MANIFEST_REFRESH_INTERVAL
+    };
+
+    loop {
+        tokio::select! {
+            _ = cancellation.cancelled() => return,
+            _ = tokio::time::sleep(next_delay) => {}
+        }
+        next_delay = MANIFEST_REFRESH_INTERVAL;
+
+        let Ok(manifest) = crate::manifest::resolve_manifest(
+            &config.manifest_sources,
+            &raw_key,
+            secret_bytes.as_deref(),
+            Some(&cache),
+            &current_doh,
+            &bootstrap_tls,
+            config.browser,
+            &cancellation,
+        )
+        .await
+        else {
+            continue;
+        };
+
+        if current_doh.is_empty() && !manifest.doh_urls.is_empty() {
+            if let Ok(parsed) = crate::doh::parse_doh_urls(&manifest.doh_urls) {
+                current_doh = parsed;
+            }
+        }
+        let mut next_gateways = Vec::new();
+        let mut next_weights = Vec::new();
+        let mut next_transports = Vec::new();
+        let mut next_tls = Vec::new();
+        let mut next_relays = config.relays.clone();
+
+        for gw in &manifest.gateways {
+            let Ok(parsed) = parse_origin(&gw.url) else {
+                continue;
+            };
+            let tp = gw.thumbprint.trim();
+            let gw_tls = if tp.is_empty() {
+                None
+            } else {
+                let Ok(cfg) = tls::config(config.ca_path.as_deref(), Some(tp), config.insecure)
+                else {
+                    continue;
+                };
+                Some(cfg)
+            };
+            for dial in &gw.dial {
+                if config.manual_network || usable_endpoint(dial.ip()) {
+                    next_relays.push(format!("{}={dial}", gw.url));
+                }
+            }
+            let hint = match gw.transport {
+                porta_wire::manifest::ManifestTransport::Auto => None,
+                other => Some(Transport::from(other)),
+            };
+            next_gateways.push(parsed);
+            next_weights.push(gw.weight);
+            next_transports.push(hint);
+            next_tls.push(gw_tls);
+        }
+        if next_gateways.is_empty() {
+            continue;
+        }
+        let Ok(next_mapped) = failover::relay_map(&next_gateways, &next_relays) else {
+            continue;
+        };
+        let next_candidates = if config.manual_network {
+            Vec::new()
+        } else {
+            let Ok(resolved) = gateway_candidates(
+                &next_gateways,
+                &next_mapped,
+                &current_doh,
+                &bootstrap_tls,
+                config.browser,
+                &cancellation,
+            )
+            .await
+            else {
+                continue;
+            };
+            resolved
+        };
+        if let Ok(mut guard) = hot_pool.lock() {
+            *guard = Some(RefreshedManifestPool {
+                gateways: next_gateways,
+                weights: next_weights,
+                transports: next_transports,
+                tls: next_tls,
+                mapped_relays: next_mapped,
+                doh_urls: current_doh.clone(),
+                candidates: next_candidates,
+            });
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_loop(
     config: &Config,
     identity: &Arc<identity::Identity>,
     relay: Option<failover::Candidate>,
-    mapped_relays: &[Vec<SocketAddr>],
-    doh_urls: &[Url],
+    mapped_relays: &mut Vec<Vec<SocketAddr>>,
+    doh_urls: &mut Vec<Url>,
     bootstrap_tls: &Arc<rustls::ClientConfig>,
-    gateway_weights: &[u16],
-    gateway_transports: &[Option<Transport>],
-    gateway_tls: &[Option<Arc<rustls::ClientConfig>>],
-    gateways: &[Url],
+    gateway_weights: &mut Vec<u16>,
+    gateway_transports: &mut Vec<Option<Transport>>,
+    gateway_tls: &mut Vec<Option<Arc<rustls::ClientConfig>>>,
+    gateways: &mut Vec<Url>,
+    manifest_bootstrapped: bool,
     base_tunnel_config: &ClientConfig,
     runtime: &mut Runtime,
     candidates: &mut Vec<Candidate>,
@@ -695,6 +842,9 @@ async fn run_loop(
     // A TPM key is proven to the gateway once per run.
     let mut attested = false;
     let mut retry_error: Option<ClientError> = None;
+    let hot_pool: Arc<std::sync::Mutex<Option<RefreshedManifestPool>>> =
+        Arc::new(std::sync::Mutex::new(None));
+    let mut fast_manifest_refresh = !manifest_bootstrapped && !config.manifest_sources.is_empty();
     loop {
         if cancellation.is_cancelled() {
             return Err(RunError::Cancelled);
@@ -724,6 +874,19 @@ async fn run_loop(
                 }
                 _ = tokio::time::sleep(delay) => {}
             }
+        }
+
+        if let Some(refreshed) = hot_pool.lock().ok().and_then(|mut g| g.take()) {
+            *gateways = refreshed.gateways;
+            *gateway_weights = refreshed.weights;
+            *gateway_transports = refreshed.transports;
+            *gateway_tls = refreshed.tls;
+            *mapped_relays = refreshed.mapped_relays;
+            *doh_urls = refreshed.doh_urls;
+            if runtime.network.is_some() && !refreshed.candidates.is_empty() {
+                *candidates = refreshed.candidates;
+            }
+            fast_manifest_refresh = false;
         }
 
         let (gateway, dial_address) = if runtime.network.is_some() {
@@ -954,8 +1117,27 @@ async fn run_loop(
             });
         }
 
+        let refresh_guard = if !config.manifest_sources.is_empty() && relay.is_none() {
+            let token = cancellation.child_token();
+            let handle = tokio::spawn(refresh_manifest_pool_in_tunnel(
+                config.clone(),
+                doh_urls.clone(),
+                Arc::clone(bootstrap_tls),
+                Arc::clone(&hot_pool),
+                fast_manifest_refresh,
+                token.clone(),
+            ));
+            Some((token, handle))
+        } else {
+            None
+        };
+
         let started = Instant::now();
         let error = run_connection(connection, runtime, cancellation, observer).await;
+        if let Some((token, handle)) = refresh_guard {
+            token.cancel();
+            let _ = handle.await;
+        }
         if started.elapsed() >= STABLE_CONNECTION {
             failures = 0;
         }

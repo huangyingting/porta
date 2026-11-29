@@ -18,7 +18,7 @@ use porta_client::identity::Identity;
 use porta_client::tunnel::{self, ClientConfig, ClientError, Connection, Lease, Transport};
 use porta_wire::nat::{translate, Direction};
 use std::io;
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -36,6 +36,7 @@ pub struct UpstreamConfig {
     pub url: String,
     pub token: Zeroizing<String>,
     pub transport: Transport,
+    pub dial_address: Option<SocketAddr>,
     pub interface: String,
     /// Fixed address of the upstream interface; client traffic is
     /// masqueraded to it before translation to the upstream lease.
@@ -255,7 +256,7 @@ impl Upstream {
             transport: self.config.transport,
             tls: self.tls.clone(),
             timeout: CONNECT_TIMEOUT,
-            dial_address: None,
+            dial_address: self.config.dial_address,
             proof: Arc::new(move |method: &str, path: &str| {
                 identity
                     .proof(&token, method, path)

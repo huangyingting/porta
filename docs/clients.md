@@ -104,15 +104,23 @@ repeatable `--relay ORIGIN=IP:PORT` mappings. Linux and Windows desktop apps,
 Android, and Apple clients support the same fields in saved profiles and
 `porta://profile` setup links.
 
-Before connecting, clients resolve hostnames via DoH when configured (or use
-manifest-supplied clean dial IPs directly without DNS), probe candidates with a
-browser-impersonated TLS preconnect, and score healthy gateways by RTT and
-manifest weight (`effective_rtt_ms = rtt_ms * 100 / weight`, plus jitter within
-near-ties) to spread load across regions while preferring nearby nodes. When a
-gateway returns `503` (`server-overloaded` from `--max-tunnels`, or an unknown
-device on a non-proxying replica), clients immediately fail over to the next
-candidate without waiting for backoff, keeping fail-closed leak protection on
-throughout.
+Before connecting, clients resolve hostnames via DoH when configured (rejecting
+private, CGNAT, `198.18.0.0/15` fake-IP, ULA, and other sinkhole answers for
+public hosts, or using manifest-supplied clean dial IPs directly without DNS),
+probe candidates with a browser-impersonated TLS preconnect, and score healthy
+gateways by RTT and manifest weight (`effective_rtt_ms = rtt_ms * 100 / weight`,
+plus jitter within near-ties) to spread load across regions while preferring
+nearby nodes. If the original manifest URLs are later blocked after a cached
+manifest expires, clients still verify its signature and try any mirror
+`bootstrap_urls` learned from that signed manifest, and once connected they
+periodically refresh the manifest inside the encrypted tunnel so rotated
+gateways, clean IPs, and pins are ready before the next reconnect. Bidirectional
+keepalive frames and idle-read watchdogs on HTTP/2 and WebSocket tunnels detect
+silent cross-border TCP blackholes or NAT drops within ~75–95 seconds and
+fail over cleanly. When a gateway returns `503` (`server-overloaded` from
+`--max-tunnels`, or an unknown device on a non-proxying replica), clients
+immediately fail over to the next candidate without waiting for backoff,
+keeping fail-closed leak protection on throughout.
 
 ## Hardware-protected keys
 

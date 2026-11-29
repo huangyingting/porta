@@ -44,6 +44,8 @@ const NO_FLOW_INDEX: u16 = u16::MAX;
 const _: () = assert!(FLOW_LIMIT < NO_FLOW_INDEX as usize);
 const RETRY_INITIAL: Duration = Duration::from_millis(100);
 const RETRY_MAXIMUM: Duration = Duration::from_secs(2);
+const LANE_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(25);
+const LANE_IDLE_TIMEOUT: Duration = Duration::from_secs(95);
 
 #[derive(Clone, Copy)]
 struct FlowEntry {
@@ -992,16 +994,22 @@ async fn upload_lane(
     sender: &mut ::h2::SendStream<Bytes>,
 ) -> Result<(), ClientError> {
     loop {
-        let Some(batch) = lane
-            .upload
-            .take_batch(
+        let batch = match timeout(
+            LANE_KEEPALIVE_INTERVAL,
+            lane.upload.take_batch(
                 &group.cancellation,
                 UPLOAD_BATCH_PACKETS,
                 UPLOAD_BATCH_BYTES,
-            )
-            .await
-        else {
-            return Err(ClientError::Closed);
+            ),
+        )
+        .await
+        {
+            Ok(Some(batch)) => batch,
+            Ok(None) => return Err(ClientError::Closed),
+            Err(_) => {
+                send_h2_data(sender, Bytes::from_static(&[0, 0]), &group.cancellation).await?;
+                continue;
+            }
         };
         let mut framed =
             Vec::with_capacity(batch.iter().map(|packet| packet.len() + 2).sum::<usize>());
@@ -1057,7 +1065,10 @@ async fn download_lane(
     loop {
         let data = tokio::select! {
             _ = group.cancellation.cancelled() => return Err(ClientError::Closed),
-            data = receiver.data() => data,
+            result = timeout(LANE_IDLE_TIMEOUT, receiver.data()) => match result {
+                Ok(data) => data,
+                Err(_) => return Err(ClientError::retryable("HTTP/2 lane timed out waiting for gateway keepalive")),
+            },
         };
         let Some(data) = data else {
             return Err(ClientError::retryable(if framed.is_empty() {

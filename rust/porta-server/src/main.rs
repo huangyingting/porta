@@ -486,6 +486,8 @@ async fn run() -> Result<Stop> {
         backup_servers: config.profile_backup_servers.clone(),
         transport: config.profile_transport.clone(),
         doh_urls: config.profile_doh.clone(),
+        relays: config.profile_relays.clone(),
+        manifest_only: config.profile_manifest_only,
     });
     if let Some(key_path) = &config.manifest_signing_key {
         let raw_key = std::fs::read_to_string(key_path)
@@ -923,33 +925,45 @@ mod upstream {
 
     /// Opens the default upstream, if any, followed by every named exit.
     pub fn open(config: &mut Config, metrics: &Arc<Metrics>) -> Result<Vec<Relay>> {
-        let transport = match config.upstream_transport {
+        let map_transport = |mode: UpstreamTransport| match mode {
             UpstreamTransport::Auto => Transport::Auto,
             UpstreamTransport::PreferH2 => Transport::PreferHttp2,
             UpstreamTransport::H3 => Transport::Http3,
             UpstreamTransport::H2 => Transport::Http2,
             UpstreamTransport::Ws => Transport::WebSocket,
         };
+        let default_transport = map_transport(config.upstream_transport);
         let identity_path = config.upstream_identity.clone();
-        let base = |url: String, token: String, interface: String, local_address| UpstreamConfig {
+        let default_thumbprint =
+            (!config.upstream_thumbprint.is_empty()).then(|| config.upstream_thumbprint.clone());
+        let build = |url: String,
+                     token: String,
+                     transport: Transport,
+                     dial_address: Option<std::net::SocketAddr>,
+                     thumbprint: Option<String>,
+                     interface: String,
+                     local_address| UpstreamConfig {
             url,
             token: Zeroizing::new(token),
             transport,
+            dial_address,
             interface,
             local_address,
             identity_path: identity_path
                 .clone()
                 .expect("validated upstream configuration has an identity path"),
             ca_path: config.upstream_ca.clone(),
-            thumbprint: (!config.upstream_thumbprint.is_empty())
-                .then(|| config.upstream_thumbprint.clone()),
+            thumbprint,
         };
         let mut relays = Vec::new();
         if let Some(url) = config.upstream.clone() {
             let upstream = Upstream::open(
-                base(
+                build(
                     url,
                     std::mem::take(&mut config.upstream_token),
+                    default_transport,
+                    config.upstream_dial_address,
+                    default_thumbprint.clone(),
                     config.upstream_interface.clone(),
                     config.upstream_address,
                 ),
@@ -961,10 +975,18 @@ mod upstream {
             });
         }
         for exit in &mut config.exits {
+            let exit_transport = exit.transport.map_or(default_transport, map_transport);
+            let exit_thumbprint = exit
+                .thumbprint
+                .clone()
+                .or_else(|| default_thumbprint.clone());
             let upstream = Upstream::open(
-                base(
+                build(
                     exit.url.clone(),
                     std::mem::take(&mut exit.token),
+                    exit_transport,
+                    exit.dial_address,
+                    exit_thumbprint,
                     exit.interface.clone(),
                     exit.address,
                 ),

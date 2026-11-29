@@ -177,6 +177,51 @@ pub fn decode_manifest_document(
     Ok(manifest)
 }
 
+fn decode_manifest_ignoring_expiry(
+    raw: &[u8],
+    trusted_public_key_b64: &str,
+    secret: Option<&[u8]>,
+    min_sequence: Option<u64>,
+) -> Result<Manifest, ManifestClientError> {
+    if raw.len() > MAX_MANIFEST_BYTES * 2 {
+        return Err(ManifestClientError::Wire(ManifestError::TooLarge));
+    }
+    let signed_bytes: Vec<u8> = if let Ok(envelope) =
+        serde_json::from_slice::<EncryptedManifest>(raw)
+    {
+        if envelope.v != MANIFEST_VERSION {
+            return Err(ManifestClientError::Wire(ManifestError::UnsupportedVersion));
+        }
+        let secret = secret.ok_or(ManifestClientError::MissingSecret)?;
+        let nonce_bytes = decode_b64(&envelope.nonce).ok_or(ManifestClientError::Decrypt)?;
+        if nonce_bytes.len() != NONCE_LEN {
+            return Err(ManifestClientError::Decrypt);
+        }
+        let mut buffer = decode_b64(&envelope.ciphertext).ok_or(ManifestClientError::Decrypt)?;
+        let key = derive_aead_key(secret, &nonce_bytes)?;
+        let nonce = Nonce::try_assume_unique_for_key(&nonce_bytes)
+            .map_err(|_| ManifestClientError::Decrypt)?;
+        let plaintext = key
+            .open_in_place(nonce, Aad::from(ENCRYPTED_MANIFEST_AAD), &mut buffer)
+            .map_err(|_| ManifestClientError::Decrypt)?;
+        plaintext.to_vec()
+    } else {
+        if secret.is_some() {
+            return Err(ManifestClientError::UnencryptedDowngrade);
+        }
+        raw.to_vec()
+    };
+    let signed: SignedManifest = serde_json::from_slice(&signed_bytes)
+        .map_err(|err| ManifestClientError::Json(err.to_string()))?;
+    let payload_bytes = verify_signed_payload(&signed, trusted_public_key_b64)?;
+    let manifest: Manifest = serde_json::from_slice(&payload_bytes)
+        .map_err(|err| ManifestClientError::Json(err.to_string()))?;
+    // Verify structural invariants and anti-rollback sequence while allowing
+    // expired cached manifests to supply rotated bootstrap mirror URLs.
+    manifest.validate(manifest.issued_at, min_sequence)?;
+    Ok(manifest)
+}
+
 fn decode_b64(value: &str) -> Option<Vec<u8>> {
     let trimmed = value.trim();
     URL_SAFE_NO_PAD
@@ -239,6 +284,31 @@ impl ManifestCache {
             now_unix,
             Some(parsed.highest_sequence),
         )
+    }
+
+    /// Returns verified `bootstrap_urls` advertised by the last signed manifest
+    /// even if that cached manifest's `expires_at` window has since elapsed, so
+    /// clients self-heal if an original profile bootstrap domain is later
+    /// blocked or retired.
+    pub fn learned_bootstrap_urls(
+        &self,
+        trusted_public_key_b64: &str,
+        secret: Option<&[u8]>,
+    ) -> Vec<String> {
+        let Ok(bytes) = fs::read(&self.path) else {
+            return Vec::new();
+        };
+        let Ok(parsed) = serde_json::from_slice::<CachedManifestState>(&bytes) else {
+            return Vec::new();
+        };
+        decode_manifest_ignoring_expiry(
+            parsed.raw_document.as_bytes(),
+            trusted_public_key_b64,
+            secret,
+            Some(parsed.highest_sequence),
+        )
+        .map(|manifest| manifest.bootstrap_urls)
+        .unwrap_or_default()
     }
 
     pub fn save(&self, sequence: u64, raw_document: &str) -> Result<(), ManifestClientError> {
@@ -328,10 +398,24 @@ pub async fn resolve_manifest_with_protector(
         .map_err(|_| ManifestClientError::Fetch("system clock is before 1970".to_owned()))?
         .as_secs() as i64;
     let min_sequence = cache.and_then(ManifestCache::highest_sequence);
+    let mut effective_sources: Vec<String> = sources
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .collect();
+    if let Some(cache) = cache {
+        for learned in cache.learned_bootstrap_urls(trusted_public_key_b64, secret) {
+            let trimmed = learned.trim();
+            if !trimmed.is_empty() && !effective_sources.iter().any(|s| s == trimmed) {
+                effective_sources.push(trimmed.to_owned());
+            }
+        }
+    }
     let mut best: Option<(Manifest, String)> = None;
     let mut last_error: Option<ManifestClientError> = None;
 
-    for source in sources {
+    for source in &effective_sources {
         if cancellation.is_cancelled() {
             return Err(ManifestClientError::Fetch("cancelled".to_owned()));
         }
@@ -778,5 +862,93 @@ mod tests {
                 min: 5
             }))
         ));
+    }
+
+    #[tokio::test]
+    async fn self_heals_via_learned_bootstrap_urls_when_original_source_is_dead() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut seed = [9_u8; 32];
+        seed[0] = 77;
+        let signing = SigningKey::from_bytes((&seed).into()).unwrap();
+        let pub_b64 = encode_verifying_key(signing.verifying_key()).unwrap();
+        let cache = ManifestCache::beside(&dir.path().join("network-state.json"), &pub_b64);
+
+        // Spin up a local TLS HTTP/1.1 mirror serving sequence=2.
+        let certified =
+            rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).expect("cert");
+        let cert_der = rustls::pki_types::CertificateDer::from(certified.cert.der().to_vec());
+        let key_der =
+            rustls::pki_types::PrivateKeyDer::try_from(certified.signing_key.serialize_der())
+                .expect("key");
+        let server_tls = rustls::ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert_der.clone()], key_der)
+            .unwrap();
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server_tls));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let mirror_url = format!("https://localhost:{port}/v1/manifest");
+
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        let mut m2 = sample_manifest(2);
+        m2.issued_at = now - 60;
+        m2.expires_at = now + 3600;
+        let doc2 = encode_manifest_document(&m2, &signing, None).unwrap();
+        let doc2_served = doc2.clone();
+        tokio::spawn(async move {
+            if let Ok((tcp, _)) = listener.accept().await {
+                if let Ok(mut tls_stream) = acceptor.accept(tcp).await {
+                    let mut req_buf = [0_u8; 1024];
+                    let _ = tls_stream.read(&mut req_buf).await;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        doc2_served.len(),
+                        doc2_served
+                    );
+                    let _ = tls_stream.write_all(resp.as_bytes()).await;
+                    let _ = tls_stream.shutdown().await;
+                }
+            }
+        });
+
+        // Seed disk cache with an EXPIRED seq=1 manifest that advertised `mirror_url`.
+        let mut m1_expired = sample_manifest(1);
+        m1_expired.issued_at = 1_700_000_000;
+        m1_expired.expires_at = 1_700_003_600;
+        m1_expired.bootstrap_urls = vec![mirror_url.clone()];
+        let doc1 = encode_manifest_document(&m1_expired, &signing, None).unwrap();
+        cache.save(1, &doc1).unwrap();
+        assert_eq!(
+            cache.learned_bootstrap_urls(&pub_b64, None),
+            vec![mirror_url]
+        );
+
+        let mut root_store = rustls::RootCertStore::empty();
+        root_store.add(cert_der).unwrap();
+        let client_tls = Arc::new(
+            rustls::ClientConfig::builder()
+                .with_root_certificates(root_store)
+                .with_no_client_auth(),
+        );
+        let cancel = CancellationToken::new();
+        let resolved = resolve_manifest(
+            &["https://localhost:1/dead-manifest".to_owned()],
+            &pub_b64,
+            None,
+            Some(&cache),
+            &[],
+            &client_tls,
+            Browser::platform_default(),
+            &cancel,
+        )
+        .await
+        .expect("should self-heal via learned bootstrap URL from expired cached manifest");
+        assert_eq!(resolved.sequence, 2);
+        assert_eq!(cache.highest_sequence(), Some(2));
     }
 }

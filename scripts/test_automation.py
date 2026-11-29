@@ -2537,6 +2537,8 @@ mkdir porta
             "--profile-backup-servers", "https://sg.example.com/",
             "--profile-transport", "prefer_h2",
             "--profile-doh", "auto,https://1.1.1.1/dns-query",
+            "--profile-manifest-only",
+            "--profile-relays", "https://hk.example.com=1.2.3.4:443,104.16.1.2:443",
         )
         unit_path = self.root / "system/etc/systemd/system/porta.service"
         unit = unit_path.read_text()
@@ -2555,6 +2557,9 @@ mkdir porta
         self.assertIn("--profile-backup-server https://sg.example.com", unit)
         self.assertIn("--profile-transport prefer_h2", unit)
         self.assertIn("--profile-doh auto --profile-doh https://1.1.1.1/dns-query", unit)
+        self.assertIn("--profile-manifest-only", unit)
+        self.assertIn("--profile-relay https://hk.example.com=1.2.3.4:443", unit)
+        self.assertIn("--profile-relay 104.16.1.2:443", unit)
         self.assertIn(" --allow-smtp;", unit)
         self.assertIn("Outbound SMTP:   allowed from clients", result.stdout)
         self.assertIn("Tunnel cap:      250", result.stdout)
@@ -2585,6 +2590,7 @@ mkdir porta
             "--profile-backup-servers=",
             "--profile-transport=",
             "--profile-doh=",
+            "--profile-relays=",
         )
         cleared_unit = unit_path.read_text()
         self.assertFalse(installed_key.exists())
@@ -2592,18 +2598,81 @@ mkdir porta
         for removed in ("--max-tunnels", "--download-base-url", "--federation-primary",
                         "--federation-proxy-enrollment", "--manifest-signing-key",
                         "--manifest-gateway", "--profile-backup-server",
-                        "--profile-transport", "--profile-doh", "--allow-smtp"):
+                        "--profile-transport", "--profile-doh",
+                        "--profile-manifest-only", "--profile-relay", "--allow-smtp"):
             self.assertNotIn(removed, cleared_unit)
 
         for invalid in (
             ("--federation-proxy-enrollment",),
             ("--manifest-gateways", "https://hk.example.com"),
+            ("--profile-manifest-only",),
+            ("--profile-relays", "bad relay"),
             ("--max-tunnels", "0"),
             ("--download-base-url", "http://insecure.example.com"),
             ("--profile-transport", "quic"),
         ):
             with self.subTest(invalid=invalid):
                 self.run_deploy(deploy, "--build-local", *invalid, success=False)
+
+    def test_deploy_cascade_relay_options_and_bbr_sysctl_rollback(self):
+        deploy = self.prepare_deploy()
+        sysctl = dict(self.state()["sysctl"])
+        sysctl.update({
+            "net.ipv4.tcp_available_congestion_control": "reno cubic bbr",
+            "net.core.default_qdisc": "pfifo_fast",
+            "net.ipv4.tcp_congestion_control": "cubic",
+        })
+        self.update_state(sysctl=sysctl, fail_health=True)
+        before = self.snapshot()
+
+        # Failed deploy restores original congestion control and removes 99-porta-bbr.conf.
+        self.run_deploy(deploy, "--build-local", success=False)
+        self.assertEqual(self.snapshot(), before)
+        self.assertEqual(self.state()["sysctl"]["net.core.default_qdisc"], "pfifo_fast")
+        self.assertEqual(self.state()["sysctl"]["net.ipv4.tcp_congestion_control"], "cubic")
+        self.assertFalse((self.root / "system/etc/sysctl.d/99-porta-bbr.conf").exists())
+
+        self.update_state(fail_health=False)
+        pin = "AB" * 32
+        self.env["PORTA_UPSTREAM_TOKEN"] = "upstream-account-token-0123456789"
+        self.env["PORTA_EXIT_TOKEN_SG"] = "sg-exit-account-token-0123456789"
+        self.env["PORTA_EXIT_TOKEN_JP"] = "jp-exit-account-token-0123456789"
+        self.run_deploy(
+            deploy,
+            "--build-local",
+            "--upstream", "https://exit.example.com:8443",
+            "--upstream-transport", "ws",
+            "--upstream-dial", "104.16.1.2:443",
+            "--upstream-thumbprint", pin,
+            "--exits", (
+                "sg=https://sg.example.com:8443;transport=ws;dial=104.16.2.3:443,"
+                "jp=https://jp.example.com:8443+transport=prefer-h2"
+            ),
+        )
+        self.assertTrue((self.root / "system/etc/sysctl.d/99-porta-bbr.conf").is_file())
+        self.assertEqual(self.state()["sysctl"]["net.core.default_qdisc"], "fq")
+        self.assertEqual(self.state()["sysctl"]["net.ipv4.tcp_congestion_control"], "bbr")
+
+        unit_path = self.root / "system/etc/systemd/system/porta.service"
+        unit = unit_path.read_text()
+        self.assertIn("--upstream https://exit.example.com:8443", unit)
+        self.assertIn("--upstream-dial 104.16.1.2:443", unit)
+        self.assertIn("--upstream-transport ws", unit)
+        self.assertIn(f"--upstream-thumbprint {pin.lower()}", unit)
+        self.assertIn("--exit sg=https://sg.example.com:8443+transport=ws+dial=104.16.2.3:443", unit)
+        self.assertIn("--exit jp=https://jp.example.com:8443+transport=prefer-h2", unit)
+
+        del self.env["PORTA_UPSTREAM_TOKEN"]
+        del self.env["PORTA_EXIT_TOKEN_SG"]
+        del self.env["PORTA_EXIT_TOKEN_JP"]
+        self.run_deploy(deploy, "--build-local")
+        self.assertEqual(unit_path.read_text(), unit)
+
+        self.run_deploy(deploy, "--build-local", "--no-upstream", "--exits=")
+        cleared = unit_path.read_text()
+        for removed in ("--upstream", "--upstream-dial", "--upstream-transport",
+                        "--upstream-thumbprint", "--exit "):
+            self.assertNotIn(removed, cleared)
 
 
 if __name__ == "__main__":

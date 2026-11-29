@@ -38,6 +38,7 @@ const WRITE_BATCH_MAX_PACKETS: usize = 16;
 const WRITE_BATCH_MAX_BYTES: usize = 32 * 1024;
 const MAX_HANDSHAKE_HEAD: usize = 16 * 1024;
 const PING_INTERVAL: Duration = Duration::from_secs(25);
+const READ_IDLE_TIMEOUT: Duration = Duration::from_secs(75);
 
 /// Computes the RFC 6455 `Sec-WebSocket-Accept` value for `client_key`.
 pub fn ws_accept_key(client_key: &str) -> String {
@@ -169,6 +170,7 @@ pub(super) async fn connect(config: ClientConfig) -> Result<Connection, ClientEr
         routing.clone(),
         inbound_tx,
         ctrl_tx,
+        READ_IDLE_TIMEOUT,
         failure.clone(),
         cancellation.clone(),
     ));
@@ -457,6 +459,7 @@ async fn run_ws_reader<R>(
     routing: super::Routing,
     inbound: mpsc::Sender<Inbound>,
     ctrl: mpsc::Sender<(Opcode, Bytes)>,
+    idle_timeout: Duration,
     failure: Arc<FailureSignal>,
     cancellation: tokio_util::sync::CancellationToken,
 ) where
@@ -498,7 +501,10 @@ async fn run_ws_reader<R>(
                             }
                         }
                         Opcode::Ping => {
-                            let _ = ctrl.try_send((Opcode::Pong, Bytes::from(frame.payload)));
+                            tokio::select! {
+                                _ = cancellation.cancelled() => return,
+                                _ = ctrl.send((Opcode::Pong, Bytes::from(frame.payload))) => {}
+                            }
                         }
                         Opcode::Pong => {}
                         Opcode::Close => {
@@ -525,7 +531,15 @@ async fn run_ws_reader<R>(
 
         let read_res = tokio::select! {
             _ = cancellation.cancelled() => return,
-            res = reader.read(&mut chunk) => res,
+            res = timeout(idle_timeout, reader.read(&mut chunk)) => match res {
+                Ok(res) => res,
+                Err(_) => {
+                    fail(ClientError::retryable(
+                        "WebSocket tunnel timed out waiting for peer",
+                    ));
+                    return;
+                }
+            },
         };
         match read_res {
             Ok(0) => {
@@ -560,5 +574,55 @@ mod tests {
         let err =
             validate_ws_upgrade(StatusCode::SERVICE_UNAVAILABLE, &headers, "unused").unwrap_err();
         assert!(matches!(err, ClientError::Refused(_)));
+    }
+
+    #[tokio::test]
+    async fn reader_detects_silent_tcp_blackhole_and_replies_to_pings() {
+        let (mut server_io, client_reader) = tokio::io::duplex(4096);
+        let lease = super::super::Lease {
+            address: "10.66.0.2/24".parse().unwrap(),
+            gateway: Some("10.66.0.1".parse().unwrap()),
+            dns: None,
+            mtu: 1400,
+            address6: None,
+        };
+        let (inbound_tx, mut inbound_rx) = mpsc::channel(8);
+        let (ctrl_tx, mut ctrl_rx) = mpsc::channel(8);
+        let failure = Arc::new(FailureSignal::default());
+        let cancellation = tokio_util::sync::CancellationToken::new();
+
+        let reader_task = tokio::spawn(run_ws_reader(
+            client_reader,
+            BytesMut::new(),
+            lease,
+            super::super::Routing::default(),
+            inbound_tx,
+            ctrl_tx,
+            Duration::from_millis(60),
+            failure.clone(),
+            cancellation.clone(),
+        ));
+
+        // Send an unmasked server Ping frame and verify Pong is queued and extends deadline.
+        let mut ping_wire = Vec::new();
+        encode_frame(Opcode::Ping, b"hb", None, &mut ping_wire).unwrap();
+        server_io.write_all(&ping_wire).await.unwrap();
+        let (op, payload) = timeout(Duration::from_secs(1), ctrl_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(op, Opcode::Pong);
+        assert_eq!(&payload[..], b"hb");
+
+        // Now keep server_io open without sending anything (simulating GFW TCP blackhole).
+        reader_task.await.unwrap();
+        assert!(cancellation.is_cancelled());
+        let recorded = failure.current().expect("blackhole failure recorded");
+        assert!(recorded.is_retryable());
+        assert!(recorded.to_string().contains("timed out"));
+        assert!(matches!(
+            inbound_rx.try_recv(),
+            Ok(Inbound::Failure(ClientError::Retryable(_)))
+        ));
     }
 }

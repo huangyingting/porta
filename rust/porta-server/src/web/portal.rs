@@ -101,6 +101,8 @@ pub struct PortalProfileOptions {
     pub backup_servers: Vec<String>,
     pub transport: Option<String>,
     pub doh_urls: Vec<String>,
+    pub relays: Vec<String>,
+    pub manifest_only: bool,
 }
 
 /// Signs (and optionally AES-256-GCM encrypts) dynamic gateway manifests at
@@ -1119,8 +1121,22 @@ impl Portal {
                 }
             };
             let setup_result = self.build_portal_profile_uri(&session.client_name, &origin, &token);
+            let display_server = if self.profile_options.manifest_only && self.manifest.is_some() {
+                self.manifest
+                    .as_ref()
+                    .and_then(|m| m.bootstrap_urls.first().cloned())
+                    .unwrap_or_else(|| {
+                        format!(
+                            "{}{}",
+                            origin.trim_end_matches('/'),
+                            porta_wire::manifest::MANIFEST_PATH
+                        )
+                    })
+            } else {
+                origin
+            };
             let mut value = DownloadProfile {
-                server: origin,
+                server: display_server,
                 token,
                 ..DownloadProfile::default()
             };
@@ -1211,6 +1227,8 @@ impl Portal {
         let has_extra = !self.profile_options.backup_servers.is_empty()
             || self.profile_options.transport.is_some()
             || !self.profile_options.doh_urls.is_empty()
+            || !self.profile_options.relays.is_empty()
+            || self.profile_options.manifest_only
             || self.manifest.is_some();
         if !has_extra {
             return profile_qr_payload(&ProfileQrInput {
@@ -1228,6 +1246,7 @@ impl Portal {
         let mut manifest_urls = Vec::new();
         let mut manifest_key = String::new();
         let mut manifest_secret = String::new();
+        let manifest_only = self.profile_options.manifest_only && self.manifest.is_some();
         if let Some(publisher) = &self.manifest {
             if !publisher.bootstrap_urls.is_empty() {
                 manifest_urls.clone_from(&publisher.bootstrap_urls);
@@ -1245,17 +1264,21 @@ impl Portal {
         }
         let uri = porta_wire::profile::ProfileUri {
             name: name.to_owned(),
-            server: origin.to_owned(),
+            server: if manifest_only {
+                String::new()
+            } else {
+                origin.to_owned()
+            },
             backup_servers: self
                 .profile_options
                 .backup_servers
                 .iter()
-                .filter(|b| b.as_str() != origin)
+                .filter(|b| manifest_only || b.as_str() != origin)
                 .cloned()
                 .collect(),
             token: token.to_owned(),
             transport,
-            relays: Vec::new(),
+            relays: self.profile_options.relays.clone(),
             manifest_urls,
             manifest_key,
             manifest_secret,
@@ -3234,6 +3257,8 @@ mod tests {
             backup_servers: vec!["https://jp1.porta.example".into()],
             transport: Some("prefer-h2".into()),
             doh_urls: vec!["https://223.5.5.5/dns-query".into()],
+            relays: Vec::new(),
+            manifest_only: false,
         });
 
         // 1. GET /v1/manifest serves encrypted + signed manifest verifiable with public_b64 & secret.
@@ -3329,5 +3354,113 @@ mod tests {
             .with_header("Cookie", &cookie);
         let bad_resp = portal.handle(&bad_req).await.unwrap();
         assert_eq!(bad_resp.status, 404);
+    }
+
+    #[tokio::test]
+    async fn manifest_only_profile_omits_primary_origin_embeds_relays_and_renders_large_qr() {
+        let client_token = "client-token-0123456789abcdef0123456789abcdef";
+        let registry: Arc<dyn ClientRegistry> = Arc::new(Registry::new(client_token));
+        let mut portal = Portal::new(registry, "admin-token-0123456789", "", false).unwrap();
+
+        let signing_key = p256::ecdsa::SigningKey::from_bytes((&[11_u8; 32]).into()).unwrap();
+        let public_b64 =
+            porta_wire::manifest::encode_verifying_key(signing_key.verifying_key()).unwrap();
+        let secret = "manifest-aes256-secret-key-for-china";
+        let gateway = crate::config::parse_manifest_gateway_spec(
+            "https://hk1.porta.example:443;region=hk;weight=300;transport=prefer-h2;dial=203.0.113.10:443",
+        )
+        .unwrap();
+        let publisher = ManifestPublisher::new(
+            signing_key,
+            Some(Zeroizing::new(secret.to_owned())),
+            vec![gateway],
+            vec![
+                "https://pub-r2.example.net/manifest.json".into(),
+                "https://cdn-mirror.example.org/manifest.json".into(),
+                "dns:_porta.manifest.example.net".into(),
+            ],
+            vec![
+                "https://1.0.0.1/dns-query".into(),
+                "https://223.5.5.5/dns-query".into(),
+            ],
+            Duration::from_secs(3600),
+        )
+        .unwrap();
+        portal.set_manifest(Some(Arc::new(publisher)));
+        portal.set_profile_options(PortalProfileOptions {
+            backup_servers: vec![
+                "https://hk1.porta.example".into(),
+                "https://jp1.porta.example".into(),
+            ],
+            transport: Some("prefer-h2".into()),
+            doh_urls: vec!["auto".into(), "https://223.5.5.5/dns-query".into()],
+            relays: vec![
+                "https://hk1.porta.example=203.0.113.10:443".into(),
+                "https://jp1.porta.example=198.51.100.20:443".into(),
+            ],
+            manifest_only: true,
+        });
+
+        let sign_in = RequestContext::new("POST", "/access")
+            .with_host("control-plane-only.porta.example")
+            .with_header("Origin", "https://control-plane-only.porta.example")
+            .with_body(format!("token={client_token}").into_bytes());
+        let sign_in_resp = portal.handle(&sign_in).await.unwrap();
+        let cookie = sign_in_resp
+            .header("Set-Cookie")
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_owned();
+
+        let dl_resp = portal
+            .handle(
+                &RequestContext::new("GET", "/portal/downloads")
+                    .with_host("control-plane-only.porta.example")
+                    .with_header("Cookie", &cookie),
+            )
+            .await
+            .unwrap();
+        assert_eq!(dl_resp.status, 200);
+        let html = String::from_utf8(dl_resp.body).unwrap();
+
+        let uri_attr = html
+            .split("id=\"setup-uri\" type=\"hidden\" value=\"")
+            .nth(1)
+            .unwrap()
+            .split('"')
+            .next()
+            .unwrap()
+            .replace("&amp;", "&");
+        assert!(
+            uri_attr.len() > 550,
+            "expected multi-mirror decentralized URI > 550 bytes, got {}",
+            uri_attr.len()
+        );
+        // QR PNG must still encode cleanly even for 550+ byte decentralized URIs!
+        assert!(
+            html.contains("id=\"setup-qr\" class=\"setup-qr\" src=\"data:image/png;base64,"),
+            "QR PNG missing for large manifest URI"
+        );
+
+        let parsed = porta_wire::profile::ProfileUri::parse(&uri_attr).unwrap();
+        // Control-plane hostname is NEVER exposed as a tunnel target when manifest_only=true.
+        assert_eq!(parsed.server, "");
+        assert!(!uri_attr.contains("control-plane-only.porta.example"));
+        assert_eq!(
+            parsed.backup_servers,
+            vec!["https://hk1.porta.example", "https://jp1.porta.example"]
+        );
+        assert_eq!(
+            parsed.relays,
+            vec![
+                "https://hk1.porta.example=203.0.113.10:443",
+                "https://jp1.porta.example=198.51.100.20:443",
+            ]
+        );
+        assert_eq!(parsed.manifest_key, public_b64);
+        assert_eq!(parsed.manifest_secret, secret);
+        assert_eq!(parsed.manifest_urls.len(), 3);
     }
 }

@@ -45,11 +45,16 @@ Options:
                             to $PORTA_UPSTREAM_TOKEN, the saved token, or a prompt
   --upstream-ca PATH        PEM CA for a next hop with a private certificate
   --upstream-interface IF   Upstream TUN interface (default: porta-up0)
+  --upstream-transport MODE Next-hop transport: auto, prefer-h2, h3, h2, or ws
+  --upstream-dial IP[:PORT] Dial this IP[:PORT] directly for --upstream while
+                            preserving TLS SNI and Host
+  --upstream-thumbprint HEX Pin --upstream to a 64-hex SHA-256 certificate digest
   --no-upstream             Stop relaying and exit traffic from this host again
   --exits NAME=URL[,...]    Named next-hop gateways that access policies can
-                            select as an account's exit; each token comes from
-                            $PORTA_EXIT_TOKEN_<NAME> or the saved one. --exits=
-                            removes them
+                            select as an account's exit (supports optional
+                            +transport=MODE+dial=IP:PORT+thumbprint=HEX); each
+                            token comes from $PORTA_EXIT_TOKEN_<NAME> or the
+                            saved one. --exits= removes them
   --local-exit[=BOOL]       With --upstream, also offer this host's egress as
                             the "local" exit
   --client-to-client[=BOOL] Let connected clients reach each other's addresses
@@ -124,6 +129,12 @@ Options:
                             embedded in portal porta://profile setup URIs
   --profile-doh U[,U...]    DoH resolvers (auto or https://...) embedded in
                             portal porta://profile setup URIs
+  --profile-manifest-only[=BOOL]
+                            Omit this server's static origin from portal
+                            porta://profile URIs so clients bootstrap solely
+                            from signed manifests (needs --manifest-signing-key)
+  --profile-relays R[,R...] Dial relays ([HTTPS_ORIGIN=]IP:PORT) embedded in
+                            portal porta://profile setup URIs; = clears them
   --release VERSION         GitHub release to deploy (default: latest)
   --build-local             Build the server from the current checkout instead
   --help                    Show this help
@@ -177,6 +188,9 @@ upstream=
 upstream_token_file=
 upstream_ca=
 upstream_interface=porta-up0
+upstream_transport=
+upstream_dial=
+upstream_thumbprint=
 client_to_client=false
 peer_to_peer=false
 client_host_access=false
@@ -204,6 +218,8 @@ manifest_doh_urls=
 profile_backup_servers=
 profile_transport=
 profile_doh=
+profile_manifest_only=false
+profile_relays=
 dns_upstreams=
 dns_forwards=
 dns_blocklist=
@@ -217,13 +233,15 @@ deploy_config=/etc/porta/deploy.conf
 saved_option_names=(
   domain certificate private_key acme_email port admin_port external_interface
   tun_interface pool dns mtu auto_mtu trust_proxy_headers forward_proxy upstream
-  upstream_ca upstream_interface client_to_client peer_to_peer client_host_access
+  upstream_ca upstream_interface upstream_transport upstream_dial upstream_thumbprint
+  client_to_client peer_to_peer client_host_access
   allow_smtp max_tunnels download_base_url verify_tpm routes
   dns_domains exits local_exit dns_resolver dns_upstreams dns_forwards dns_blocklist oidc_issuer
   min_client_version sso_user_domains sso_max_devices
   oidc_client_id federation_primary federation_proxy_enrollment
   manifest_signing_key manifest_gateways manifest_bootstrap_urls manifest_doh_urls
-  profile_backup_servers profile_transport profile_doh ipv6_pool ipv6_routed
+  profile_backup_servers profile_transport profile_doh profile_manifest_only profile_relays
+  ipv6_pool ipv6_routed
 )
 declare -A saved_options=()
 if [[ -e $deploy_config || -L $deploy_config ]]; then
@@ -233,7 +251,7 @@ if [[ -e $deploy_config || -L $deploy_config ]]; then
   while IFS= read -r line || [[ -n $line ]]; do
     line_number=$((line_number + 1))
     [[ -z $line || $line == \#* ]] && continue
-    [[ $line =~ ^([a-z][a-z0-9_]*)=([A-Za-z0-9_./:@+,=-]*)$ ]] ||
+    [[ $line =~ ^([a-z][a-z0-9_]*)=([][A-Za-z0-9_./:@+,=-]*)$ ]] ||
       die "invalid line $line_number in $deploy_config"
     key=${BASH_REMATCH[1]}
     value=${BASH_REMATCH[2]}
@@ -277,7 +295,13 @@ while [[ $# -gt 0 ]]; do
     --upstream-token-file) require_value "$@"; upstream_token_file=$2; shift 2 ;;
     --upstream-ca) require_value "$@"; upstream_ca=$2; shift 2 ;;
     --upstream-interface) require_value "$@"; upstream_interface=$2; shift 2 ;;
-    --no-upstream) upstream=; upstream_ca=; shift ;;
+    --upstream-transport) require_value "$@"; upstream_transport=$2; shift 2 ;;
+    --upstream-transport=*) upstream_transport=${1#*=}; shift ;;
+    --upstream-dial) require_value "$@"; upstream_dial=$2; shift 2 ;;
+    --upstream-dial=*) upstream_dial=${1#*=}; shift ;;
+    --upstream-thumbprint) require_value "$@"; upstream_thumbprint=$2; shift 2 ;;
+    --upstream-thumbprint=*) upstream_thumbprint=${1#*=}; shift ;;
+    --no-upstream) upstream=; upstream_ca=; upstream_transport=; upstream_dial=; upstream_thumbprint=; shift ;;
     --client-to-client) client_to_client=true; shift ;;
     --client-to-client=*) client_to_client=$(parse_bool --client-to-client "${1#*=}"); shift ;;
     --peer-to-peer) peer_to_peer=true; shift ;;
@@ -311,6 +335,7 @@ while [[ $# -gt 0 ]]; do
         manifest_gateways=
         manifest_bootstrap_urls=
         manifest_doh_urls=
+        profile_manifest_only=false
       fi
       shift
       ;;
@@ -332,6 +357,10 @@ while [[ $# -gt 0 ]]; do
     --profile-transport=*) profile_transport=${1#*=}; shift ;;
     --profile-doh) require_value "$@"; profile_doh=$2; shift 2 ;;
     --profile-doh=*) profile_doh=${1#*=}; shift ;;
+    --profile-manifest-only) profile_manifest_only=true; shift ;;
+    --profile-manifest-only=*) profile_manifest_only=$(parse_bool --profile-manifest-only "${1#*=}"); shift ;;
+    --profile-relays) require_value "$@"; profile_relays=$2; shift 2 ;;
+    --profile-relays=*) profile_relays=${1#*=}; shift ;;
     --oidc-issuer) require_value "$@"; oidc_issuer=$2; shift 2 ;;
     --min-client-version) require_value "$@"; min_client_version=$2; shift 2 ;;
     --min-client-version=*) min_client_version=${1#*=}; shift ;;
@@ -371,7 +400,7 @@ while [[ $# -gt 0 ]]; do
 done
 
 [[ $EUID -eq 0 ]] || die "run this script with sudo"
-for option in auto_mtu trust_proxy_headers forward_proxy client_to_client peer_to_peer client_host_access allow_smtp verify_tpm local_exit dns_resolver federation_proxy_enrollment ipv6_routed; do
+for option in auto_mtu trust_proxy_headers forward_proxy client_to_client peer_to_peer client_host_access allow_smtp verify_tpm local_exit dns_resolver federation_proxy_enrollment ipv6_routed profile_manifest_only; do
   [[ ${!option} == true || ${!option} == false ]] || die "invalid saved value for $option"
 done
 [[ -n $domain ]] || die "--domain is required on the first deployment"
@@ -534,27 +563,44 @@ else
 fi
 exit_names=()
 exit_urls=()
+exits=${exits//[;|]/+}
 if [[ -n $exits ]]; then
   IFS=, read -ra exit_specs <<<"$exits"
   for exit_spec in "${exit_specs[@]}"; do
     exit_name=${exit_spec%%=*}
-    exit_url=${exit_spec#*=}
+    exit_rest=${exit_spec#*=}
     [[ $exit_spec == *=* && $exit_name =~ ^[a-z0-9-]{1,16}$ && $exit_name != local ]] ||
       die "--exits entries must be NAME=URL with a lower-case name other than local: $exit_spec"
-    [[ $exit_url =~ ^https://[A-Za-z0-9.-]+(:[0-9]{1,5})?$ ]] ||
-      die "--exits $exit_name must be an HTTPS origin such as https://exit.example.com:8443"
+    [[ $exit_rest =~ ^https://[A-Za-z0-9.-]+(:[0-9]{1,5})?(\+[A-Za-z0-9_.-]+=[][A-Za-z0-9_.:/-]+)*$ ]] ||
+      die "--exits $exit_name must be an HTTPS origin (with optional +transport/dial/thumbprint attributes): $exit_spec"
     [[ " ${exit_names[*]} " != *" $exit_name "* ]] || die "--exits names $exit_name twice"
     exit_names+=("$exit_name")
-    exit_urls+=("$exit_url")
+    exit_urls+=("$exit_rest")
   done
   (( ${#exit_names[@]} <= 8 )) || die "--exits supports at most 8 exits"
+fi
+if [[ -n $upstream_transport ]]; then
+  case "$upstream_transport" in
+    auto|prefer-h2|prefer_h2|h3|h2|ws)
+      upstream_transport=${upstream_transport/_/-}
+      ;;
+    *) die "--upstream-transport must be auto, prefer-h2, h3, h2, or ws" ;;
+  esac
+fi
+if [[ -n $upstream_thumbprint ]]; then
+  upstream_thumbprint=$(tr 'A-F' 'a-f' <<<"$upstream_thumbprint")
+  [[ $upstream_thumbprint =~ ^[0-9a-f]{64}$ ]] ||
+    die "--upstream-thumbprint must be 64 hexadecimal characters"
 fi
 if $local_exit && [[ -z $upstream ]]; then
   die "--local-exit requires --upstream; without it traffic already exits from this host"
 fi
 if [[ -z $upstream ]]; then
   [[ -z $upstream_token_file ]] || die "--upstream-token-file requires --upstream"
+  [[ -z $upstream_dial ]] || die "--upstream-dial requires --upstream"
   [[ -z $upstream_ca || ${#exit_names[@]} -gt 0 ]] || die "--upstream-ca requires --upstream or --exits"
+  [[ -z $upstream_transport || ${#exit_names[@]} -gt 0 ]] || die "--upstream-transport requires --upstream or --exits"
+  [[ -z $upstream_thumbprint || ${#exit_names[@]} -gt 0 ]] || die "--upstream-thumbprint requires --upstream or --exits"
   if [[ -n $upstream_ca ]]; then
     [[ $upstream_ca == /* && -f $upstream_ca ]] || die "--upstream-ca must name an existing absolute path"
   fi
@@ -566,6 +612,11 @@ else
     die "--upstream must name another gateway, not this one"
   [[ $upstream_interface =~ ^[A-Za-z0-9_.-]{1,15}$ && $upstream_interface != "$tun_interface" ]] ||
     die "invalid --upstream-interface"
+  if [[ -n $upstream_dial ]]; then
+    [[ $upstream_dial =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}(:[0-9]{1,5})?$ ||
+       $upstream_dial =~ ^\[[0-9A-Fa-f:]+\](:[0-9]{1,5})?$ ]] ||
+      die "--upstream-dial must be an IP[:PORT] address"
+  fi
   if [[ -n $upstream_token_file ]]; then
     [[ -f $upstream_token_file && -r $upstream_token_file ]] ||
       die "--upstream-token-file must name a readable file"
@@ -677,8 +728,19 @@ if [[ -n $manifest_signing_key ]]; then
       distribution_arguments+=" --manifest-doh-url $doh_url"
     done
   fi
-elif [[ -n $manifest_gateways || -n $manifest_bootstrap_urls || -n $manifest_doh_urls || -n $manifest_secret ]]; then
-  die "--manifest-gateways, --manifest-bootstrap-urls, --manifest-doh-urls and PORTA_MANIFEST_SECRET require --manifest-signing-key"
+elif [[ -n $manifest_gateways || -n $manifest_bootstrap_urls || -n $manifest_doh_urls || -n $manifest_secret ]] || $profile_manifest_only; then
+  die "--manifest-gateways, --manifest-bootstrap-urls, --manifest-doh-urls, --profile-manifest-only and PORTA_MANIFEST_SECRET require --manifest-signing-key"
+fi
+if $profile_manifest_only; then
+  distribution_arguments+=" --profile-manifest-only"
+fi
+if [[ -n $profile_relays ]]; then
+  IFS=, read -ra profile_relay_list <<<"$profile_relays"
+  for relay_spec in "${profile_relay_list[@]}"; do
+    [[ $relay_spec =~ ^(https://[A-Za-z0-9.-]+(:[0-9]{1,5})?=)?([0-9]{1,3}(\.[0-9]{1,3}){3}|\[[0-9A-Fa-f:]+\])(:[0-9]{1,5})?$ ]] ||
+      die "invalid --profile-relays entry: $relay_spec"
+    distribution_arguments+=" --profile-relay $relay_spec"
+  done
 fi
 if [[ -n $profile_backup_servers ]]; then
   normalized_backups=
@@ -1005,7 +1067,21 @@ fi
 if systemctl is-active --quiet porta-cert-sync.timer; then
   had_active_timer=true
 fi
+available_cc=$(sysctl -n net.ipv4.tcp_available_congestion_control 2>/dev/null || true)
+if [[ -n $available_cc && " $available_cc " != *" bbr "* ]] && command -v modprobe >/dev/null 2>&1; then
+  modprobe tcp_bbr >/dev/null 2>&1 || true
+  available_cc=$(sysctl -n net.ipv4.tcp_available_congestion_control 2>/dev/null || true)
+fi
+enable_bbr=false
+if [[ " $available_cc " == *" bbr "* ]] &&
+   sysctl -n net.core.default_qdisc >/dev/null 2>&1 &&
+   sysctl -n net.ipv4.tcp_congestion_control >/dev/null 2>&1; then
+  enable_bbr=true
+fi
 sysctl_keys=(net.core.rmem_max net.core.wmem_max net.ipv4.ip_forward)
+if $enable_bbr; then
+  sysctl_keys+=(net.core.default_qdisc net.ipv4.tcp_congestion_control)
+fi
 sysctl_values=()
 for key in "${sysctl_keys[@]}"; do
   sysctl_values+=("$(sysctl -n "$key")")
@@ -1070,6 +1146,7 @@ rollback() {
       rollback_run restore_file server-down.sh /usr/local/libexec/porta/server-down.sh
       rollback_run restore_file sync-cert.sh /usr/local/libexec/porta/sync-cert.sh
       rollback_run restore_file 99-porta-quic.conf /etc/sysctl.d/99-porta-quic.conf
+      rollback_run restore_file 99-porta-bbr.conf /etc/sysctl.d/99-porta-bbr.conf
       rollback_run restore_file porta-tmpfiles.conf /etc/tmpfiles.d/porta.conf
       rollback_run restore_directory configuration /etc/porta
       rollback_run restore_directory downloads /var/lib/porta/downloads
@@ -1203,6 +1280,7 @@ backup_file /usr/local/libexec/porta/server-up.sh server-up.sh
 backup_file /usr/local/libexec/porta/server-down.sh server-down.sh
 backup_file /usr/local/libexec/porta/sync-cert.sh sync-cert.sh
 backup_file /etc/sysctl.d/99-porta-quic.conf 99-porta-quic.conf
+backup_file /etc/sysctl.d/99-porta-bbr.conf 99-porta-bbr.conf
 backup_file /etc/tmpfiles.d/porta.conf porta-tmpfiles.conf
 backup_directory /etc/porta configuration
 backup_directory /var/lib/porta/downloads downloads
@@ -1233,6 +1311,11 @@ install -m 0755 scripts/porta-tpm-cas.sh /usr/local/sbin/porta-tpm-cas
 install -d -m 0700 /var/backups/porta
 install -m 0644 deploy/porta-backup.service deploy/porta-backup.timer /etc/systemd/system/
 install -m 0644 deploy/99-porta-quic.conf /etc/sysctl.d/99-porta-quic.conf
+if $enable_bbr; then
+  install -m 0644 deploy/99-porta-bbr.conf /etc/sysctl.d/99-porta-bbr.conf
+else
+  rm -f /etc/sysctl.d/99-porta-bbr.conf
+fi
 install -m 0644 deploy/porta-tmpfiles.conf /etc/tmpfiles.d/porta.conf
 systemd-tmpfiles --create /etc/tmpfiles.d/porta.conf
 if ! $build_local; then
@@ -1378,11 +1461,20 @@ upstream_arguments=
 network_up_options=
 if [[ -n $upstream ]]; then
   upstream_arguments="--upstream $upstream --upstream-interface $upstream_interface"
+  if [[ -n $upstream_dial ]]; then
+    upstream_arguments+=" --upstream-dial $upstream_dial"
+  fi
   network_up_options=" --upstream-interface $upstream_interface"
 fi
 if [[ -n $upstream || ${#exit_names[@]} -gt 0 ]]; then
   # Every next hop enrolls this gateway with the same device key.
   upstream_arguments+="${upstream_arguments:+ }--upstream-identity /var/lib/porta/upstream-identity.json"
+  if [[ -n $upstream_transport ]]; then
+    upstream_arguments+=" --upstream-transport $upstream_transport"
+  fi
+  if [[ -n $upstream_thumbprint ]]; then
+    upstream_arguments+=" --upstream-thumbprint $upstream_thumbprint"
+  fi
   if [[ -n $upstream_ca ]]; then
     upstream_arguments+=" --upstream-ca /etc/porta/upstream-ca.pem"
   fi
@@ -1488,6 +1580,9 @@ else
   rm -f /etc/systemd/system/porta-cert-sync.service /etc/systemd/system/porta-cert-sync.timer
 fi
 sysctl -p /etc/sysctl.d/99-porta-quic.conf >/dev/null
+if $enable_bbr; then
+  sysctl -p /etc/sysctl.d/99-porta-bbr.conf >/dev/null
+fi
 systemctl daemon-reload
 systemctl enable porta.service >/dev/null
 systemctl enable --now porta-backup.timer >/dev/null

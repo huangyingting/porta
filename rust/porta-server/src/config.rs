@@ -81,6 +81,15 @@ pub struct Config {
     /// `porta://profile` URIs (repeatable).
     #[arg(long = "profile-doh", value_name = "URL_OR_AUTO")]
     pub profile_doh: Vec<String>,
+    /// Omit a static primary `server` from portal `porta://profile` setup URIs
+    /// so clients bootstrap exclusively via signed manifests (requires
+    /// `--manifest-signing-key`).
+    #[arg(long, default_value_t = false, num_args = 0..=1, default_missing_value = "true", action = ArgAction::Set)]
+    pub profile_manifest_only: bool,
+    /// Dial relay (`HTTPS_ORIGIN=IP:PORT` or `IP:PORT`) embedded in portal
+    /// `porta://profile` setup URIs (repeatable).
+    #[arg(long = "profile-relay", value_name = "[ORIGIN=]IP:PORT")]
+    pub profile_relays: Vec<String>,
     #[arg(long, default_value = "127.0.0.1:9090")]
     pub admin_listen: Option<String>,
     #[arg(long, default_value = "clients.json")]
@@ -226,6 +235,13 @@ pub struct Config {
     pub upstream_address: Ipv4Addr,
     #[arg(long, value_enum, default_value_t = UpstreamTransport::Auto)]
     pub upstream_transport: UpstreamTransport,
+    /// Dial this IP[:PORT] endpoint directly instead of resolving --upstream
+    /// via DNS (for example a CDN Anycast or BGP relay IP while keeping TLS SNI
+    /// and Host set to --upstream).
+    #[arg(long, value_name = "IP[:PORT]")]
+    pub upstream_dial: Option<String>,
+    #[arg(skip)]
+    pub upstream_dial_address: Option<SocketAddr>,
     /// Private device key used to enroll with the next hop. Defaults to
     /// upstream-identity.json beside the client registry.
     #[arg(long, num_args = 0..=1, default_missing_value = "", value_parser = parse_path)]
@@ -235,9 +251,9 @@ pub struct Config {
     #[arg(long, default_value = "")]
     pub upstream_thumbprint: String,
     /// Named next-hop gateway that access policies can select as an
-    /// account's exit, as NAME=URL (repeatable). Its client token is read
-    /// from PORTA_EXIT_TOKEN_<NAME>.
-    #[arg(long = "exit", value_name = "NAME=URL")]
+    /// account's exit, as `NAME=URL[;transport=MODE;dial=IP:PORT;thumbprint=HEX]`
+    /// (repeatable). Its client token is read from `PORTA_EXIT_TOKEN_<NAME>`.
+    #[arg(long = "exit", value_name = "NAME=URL[;ATTR=VAL...]")]
     pub exit_specs: Vec<String>,
     /// With --upstream: also offer this host's own egress as the "local" exit.
     #[arg(long, default_value_t = false, num_args = 0..=1, default_missing_value = "true", action = ArgAction::Set)]
@@ -264,6 +280,9 @@ pub struct NamedExit {
     pub token: String,
     /// Policy routing table holding the exit's default route.
     pub table: u32,
+    pub transport: Option<UpstreamTransport>,
+    pub dial_address: Option<SocketAddr>,
+    pub thumbprint: Option<String>,
 }
 
 impl std::fmt::Debug for NamedExit {
@@ -276,6 +295,9 @@ impl std::fmt::Debug for NamedExit {
             .field("address", &self.address)
             .field("token", &redacted(&self.token))
             .field("table", &self.table)
+            .field("transport", &self.transport)
+            .field("dial_address", &self.dial_address)
+            .field("thumbprint", &self.thumbprint)
             .finish()
     }
 }
@@ -329,6 +351,8 @@ impl fmt::Debug for Config {
             .field("profile_backup_servers", &self.profile_backup_servers)
             .field("profile_transport", &self.profile_transport)
             .field("profile_doh", &self.profile_doh)
+            .field("profile_manifest_only", &self.profile_manifest_only)
+            .field("profile_relays", &self.profile_relays)
             .field("admin_listen", &self.admin_listen)
             .field("client_registry", &self.client_registry)
             .field("usage_state", &self.usage_state)
@@ -353,6 +377,8 @@ impl fmt::Debug for Config {
             .field("upstream_interface", &self.upstream_interface)
             .field("upstream_address", &self.upstream_address)
             .field("upstream_transport", &self.upstream_transport)
+            .field("upstream_dial", &self.upstream_dial)
+            .field("upstream_dial_address", &self.upstream_dial_address)
             .field("upstream_identity", &self.upstream_identity)
             .field("upstream_ca", &self.upstream_ca)
             .field("upstream_thumbprint", &self.upstream_thumbprint)
@@ -442,6 +468,13 @@ impl Config {
             .is_some_and(|value| value.trim().is_empty())
         {
             self.upstream = None;
+        }
+        if self
+            .upstream_dial
+            .as_deref()
+            .is_some_and(|value| value.trim().is_empty())
+        {
+            self.upstream_dial = None;
         }
         if self.usage_state.is_none() {
             self.usage_state = Some(
@@ -749,6 +782,34 @@ impl Config {
                 bail!("--profile-doh {doh:?} must be 'auto' or an https:// URL");
             }
         }
+        if self.profile_manifest_only && self.manifest_signing_key.is_none() {
+            bail!("--profile-manifest-only requires --manifest-signing-key");
+        }
+        let mut normalized_relays = Vec::with_capacity(self.profile_relays.len());
+        for relay in &self.profile_relays {
+            let trimmed = relay.trim();
+            if trimmed.is_empty() {
+                bail!("--profile-relay cannot be empty");
+            }
+            let normalized = if let Some((origin, addr)) = trimmed.split_once('=') {
+                let origin = normalize_https_origin(origin).with_context(|| {
+                    format!("--profile-relay {relay:?}: origin before '=' must be an HTTPS origin")
+                })?;
+                let parsed_origin = reqwest::Url::parse(&origin).expect("validated HTTPS origin");
+                let default_port = parsed_origin.port_or_known_default().unwrap_or(443);
+                let sock = porta_client::tunnel::parse_dial_address(addr.trim(), default_port)
+                    .map_err(|err| anyhow::anyhow!("--profile-relay {relay:?}: {err}"))?;
+                format!("{origin}={sock}")
+            } else {
+                let sock = porta_client::tunnel::parse_dial_address(trimmed, 443)
+                    .map_err(|err| anyhow::anyhow!("--profile-relay {relay:?}: {err}"))?;
+                sock.to_string()
+            };
+            if !normalized_relays.contains(&normalized) {
+                normalized_relays.push(normalized);
+            }
+        }
+        self.profile_relays = normalized_relays;
         Ok(())
     }
 
@@ -993,7 +1054,7 @@ impl Config {
         }
         let mut exits = Vec::new();
         for (index, spec) in self.exit_specs.iter().enumerate() {
-            let (name, url) = spec
+            let (name, rest) = spec
                 .split_once('=')
                 .context("--exit must be NAME=URL, for example --exit us=https://us.example.com")?;
             let name = name.trim().to_ascii_lowercase();
@@ -1009,9 +1070,60 @@ impl Config {
             if exits.iter().any(|exit: &NamedExit| exit.name == name) {
                 bail!("--exit {name} is given twice");
             }
-            let url = normalize_https_origin(url).with_context(|| {
+            let mut parts = rest.split([';', '|', '+']);
+            let raw_url = parts
+                .next()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .with_context(|| format!("--exit {name} requires an HTTPS origin"))?;
+            let url = normalize_https_origin(raw_url).with_context(|| {
                 format!("--exit {name} must name the HTTPS origin of a Porta gateway")
             })?;
+            let default_port = reqwest::Url::parse(&url)
+                .ok()
+                .and_then(|u| u.port_or_known_default())
+                .unwrap_or(443);
+            let mut transport = None;
+            let mut dial_address = None;
+            let mut thumbprint = None;
+            for attr in parts {
+                let attr = attr.trim();
+                if attr.is_empty() {
+                    continue;
+                }
+                let Some((key, val)) = attr.split_once('=') else {
+                    bail!("--exit {name}: expected key=value in attribute {attr:?}");
+                };
+                let key = key.trim().to_ascii_lowercase();
+                let val = val.trim();
+                match key.as_str() {
+                    "transport" => {
+                        let parsed = match val.to_ascii_lowercase().as_str() {
+                            "auto" => UpstreamTransport::Auto,
+                            "prefer-h2" | "prefer_h2" => UpstreamTransport::PreferH2,
+                            "h3" | "http3" => UpstreamTransport::H3,
+                            "h2" | "http2" => UpstreamTransport::H2,
+                            "ws" | "websocket" => UpstreamTransport::Ws,
+                            _ => bail!(
+                                "--exit {name}: transport must be auto, prefer-h2, h3, h2, or ws"
+                            ),
+                        };
+                        transport = Some(parsed);
+                    }
+                    "dial" => {
+                        let parsed = porta_client::tunnel::parse_dial_address(val, default_port)
+                            .map_err(|err| anyhow::anyhow!("--exit {name} dial {val:?}: {err}"))?;
+                        dial_address = Some(parsed);
+                    }
+                    "thumbprint" => {
+                        porta_client::tls::config(None, Some(val), false).map_err(|err| {
+                            anyhow::anyhow!("--exit {name} thumbprint {val:?}: {err}")
+                        })?;
+                        thumbprint = Some(val.to_owned());
+                    }
+                    other => bail!("--exit {name}: unknown attribute {other:?}"),
+                }
+            }
             let suffix = name.to_ascii_uppercase().replace('-', "_");
             let token = self.exit_tokens.remove(&suffix).unwrap_or_default();
             if token.is_empty() {
@@ -1039,6 +1151,9 @@ impl Config {
                 address,
                 token,
                 table: FIRST_EXIT_TABLE + offset - 1,
+                transport,
+                dial_address,
+                thumbprint,
             });
         }
         self.exits = exits;
@@ -1047,15 +1162,36 @@ impl Config {
 
     fn validate_upstream(&mut self) -> Result<()> {
         self.validate_exits()?;
+        if !self.upstream_thumbprint.trim().is_empty() {
+            let trimmed = self.upstream_thumbprint.trim().to_owned();
+            porta_client::tls::config(None, Some(&trimmed), false)
+                .map_err(|err| anyhow::anyhow!("--upstream-thumbprint: {err}"))?;
+            self.upstream_thumbprint = trimmed;
+        } else {
+            self.upstream_thumbprint.clear();
+        }
         let Some(upstream) = self.upstream.as_deref() else {
+            if self.upstream_dial.is_some() {
+                bail!("--upstream-dial requires --upstream");
+            }
             if !self.exits.is_empty() {
                 self.resolve_upstream_identity()?;
             }
             return Ok(());
         };
-        self.upstream = Some(normalize_https_origin(upstream).context(
+        let normalized_upstream = normalize_https_origin(upstream).context(
             "--upstream must be the HTTPS origin of the next-hop gateway, for example https://exit.example.com",
-        )?);
+        )?;
+        let default_port = reqwest::Url::parse(&normalized_upstream)
+            .ok()
+            .and_then(|u| u.port_or_known_default())
+            .unwrap_or(443);
+        if let Some(raw_dial) = &self.upstream_dial {
+            let parsed = porta_client::tunnel::parse_dial_address(raw_dial.trim(), default_port)
+                .map_err(|err| anyhow::anyhow!("--upstream-dial {raw_dial:?}: {err}"))?;
+            self.upstream_dial_address = Some(parsed);
+        }
+        self.upstream = Some(normalized_upstream);
         if self.upstream_token.is_empty() {
             bail!("PORTA_UPSTREAM_TOKEN is required with --upstream");
         }
@@ -1734,6 +1870,31 @@ mod tests {
     fn upstream_requires_a_token_https_origin_and_distinct_interface() {
         for (arguments, token, message) in [
             (
+                vec!["--upstream-dial", "198.51.100.10:443"],
+                "",
+                "requires --upstream",
+            ),
+            (
+                vec![
+                    "--upstream",
+                    "https://exit.example.com",
+                    "--upstream-dial",
+                    "not-an-ip",
+                ],
+                "token",
+                "--upstream-dial",
+            ),
+            (
+                vec!["--profile-manifest-only"],
+                "",
+                "requires --manifest-signing-key",
+            ),
+            (
+                vec!["--profile-relay", "http://bad.example=198.51.100.10:443"],
+                "",
+                "HTTPS origin",
+            ),
+            (
                 vec!["--upstream", "https://exit.example.com"],
                 "",
                 "PORTA_UPSTREAM_TOKEN",
@@ -1800,5 +1961,53 @@ mod tests {
                 "{arguments:?}: {error:#}"
             );
         }
+
+        let dial_cfg = relay_config(
+            &[
+                "--upstream",
+                "https://exit.example.com:8443",
+                "--upstream-transport",
+                "ws",
+                "--upstream-dial",
+                "198.51.100.25",
+                "--profile-relay",
+                "https://Exit.Example.com:8443/=198.51.100.25",
+            ],
+            "upstream-token-value",
+        )
+        .unwrap();
+        assert_eq!(dial_cfg.upstream_transport, UpstreamTransport::Ws);
+        assert_eq!(
+            dial_cfg.upstream_dial_address,
+            Some("198.51.100.25:8443".parse().unwrap())
+        );
+        assert_eq!(
+            dial_cfg.profile_relays,
+            vec!["https://exit.example.com:8443=198.51.100.25:8443"]
+        );
+
+        let mut exit_cfg = Config::try_parse_from([
+            "porta-server",
+            "--behind-proxy",
+            "--listen=127.0.0.1:8443",
+            "--admin-listen=",
+            "--client-registry=/var/lib/porta/clients.json",
+            "--exit",
+            "us=https://us-cdn.example.com+transport=ws+dial=198.51.100.77:443+thumbprint=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        ])
+        .unwrap();
+        exit_cfg
+            .exit_tokens
+            .insert("US".to_owned(), "us-exit-token-1234".to_owned());
+        exit_cfg.validate().unwrap();
+        assert_eq!(exit_cfg.exits[0].transport, Some(UpstreamTransport::Ws));
+        assert_eq!(
+            exit_cfg.exits[0].dial_address,
+            Some("198.51.100.77:443".parse().unwrap())
+        );
+        assert_eq!(
+            exit_cfg.exits[0].thumbprint.as_deref(),
+            Some("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+        );
     }
 }

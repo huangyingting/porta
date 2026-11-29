@@ -168,40 +168,54 @@ pub async fn resolve_ips_with_protector(
     }))
 }
 
-/// Filters out DNS sinkhole and non-routable bogon answers commonly injected or
-/// returned by censored resolvers (`0.0.0.0`, `127.0.0.0/8`, `::`, `::1`,
-/// link-local `169.254.0.0/16` / `fe80::/10`, broadcast, multicast) unless the
-/// queried hostname is explicitly local (`localhost` / `.localhost` / `.local`).
+/// Filters out DNS sinkhole, non-routable bogon, private RFC 1918, CGNAT,
+/// benchmarking/fake-IP (`198.18.0.0/15`), and reserved answers commonly
+/// injected by censored resolvers or transparent DNS hijackers unless the
+/// queried hostname is explicitly local (`localhost`, `.local`, `.internal`,
+/// `.lan`, `.home.arpa`).
 pub(crate) fn is_usable_resolved_ip(ip: IpAddr, host: &str) -> bool {
     let lower = host.trim().trim_end_matches('.').to_ascii_lowercase();
-    let allow_loopback =
-        lower == "localhost" || lower.ends_with(".localhost") || lower.ends_with(".local");
+    let allow_local = lower == "localhost"
+        || lower.ends_with(".localhost")
+        || lower.ends_with(".local")
+        || lower.ends_with(".internal")
+        || lower.ends_with(".lan")
+        || lower.ends_with(".home.arpa");
     match ip {
         IpAddr::V4(v4) => {
+            let octets = v4.octets();
             if v4.is_unspecified()
                 || v4.is_broadcast()
                 || v4.is_multicast()
                 || v4.is_link_local()
-                || v4.octets()[0] == 0
+                || octets[0] == 0
+                || octets[0] >= 240
             {
                 return false;
             }
-            if v4.is_loopback() && !allow_loopback {
-                return false;
-            }
-            true
+            let is_cgnat = octets[0] == 100 && (octets[1] & 0b1100_0000) == 64;
+            let is_benchmark = octets[0] == 198 && (octets[1] == 18 || octets[1] == 19);
+            let is_ietf_protocol = octets[0] == 192 && octets[1] == 0 && octets[2] == 0;
+            allow_local
+                || !(v4.is_loopback()
+                    || v4.is_private()
+                    || is_cgnat
+                    || is_benchmark
+                    || is_ietf_protocol)
         }
         IpAddr::V6(v6) => {
             if let Some(mapped) = v6.to_ipv4_mapped() {
                 return is_usable_resolved_ip(IpAddr::V4(mapped), host);
             }
-            if v6.is_unspecified() || v6.is_multicast() || v6.is_unicast_link_local() {
+            let segments = v6.segments();
+            let is_discard =
+                segments[0] == 0x0100 && segments[1] == 0 && segments[2] == 0 && segments[3] == 0;
+            if v6.is_unspecified() || v6.is_multicast() || v6.is_unicast_link_local() || is_discard
+            {
                 return false;
             }
-            if v6.is_loopback() && !allow_loopback {
-                return false;
-            }
-            true
+            let is_unique_local = (segments[0] & 0xfe00) == 0xfc00;
+            allow_local || !(v6.is_loopback() || is_unique_local)
         }
     }
 }
@@ -684,9 +698,29 @@ mod tests {
             "169.254.1.1".parse().unwrap(),
             "hk1.vpn.example.com"
         ));
+        for poisoned in [
+            "10.10.10.10",
+            "172.16.5.4",
+            "192.168.1.1",
+            "100.64.1.9",
+            "198.18.0.12",
+            "192.0.0.8",
+            "240.0.0.1",
+            "fd00::1",
+            "100::1",
+        ] {
+            assert!(
+                !is_usable_resolved_ip(poisoned.parse().unwrap(), "hk1.vpn.example.com"),
+                "expected {poisoned} to be rejected for public gateway hostname"
+            );
+        }
         assert!(is_usable_resolved_ip(
             "127.0.0.1".parse().unwrap(),
             "localhost"
+        ));
+        assert!(is_usable_resolved_ip(
+            "10.0.0.5".parse().unwrap(),
+            "gw.porta.internal"
         ));
         assert!(is_usable_resolved_ip(
             "198.51.100.42".parse().unwrap(),

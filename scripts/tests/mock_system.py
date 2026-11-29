@@ -137,7 +137,11 @@ elif name == "sysctl":
     values = state.setdefault("sysctl", {})
     operation = [arg for arg in args if arg != "-q"]
     if operation[0] == "-n":
-        print(values[operation[1].replace("/", ".")])
+        key = operation[1].replace("/", ".")
+        if key in values:
+            print(values[key])
+        else:
+            code = 1
     elif operation[0] == "-w":
         key, value = operation[1].split("=", 1)
         values[key.replace("/", ".")] = value

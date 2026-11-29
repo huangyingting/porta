@@ -202,6 +202,7 @@ pub async fn run(
     let mut gateway_tls: Vec<Option<Arc<RustlsClientConfig>>> = vec![None; servers.len()];
     let mut relay_mappings = config.relays.clone();
     let mut doh_urls = crate::doh::parse_doh_urls(&config.doh_urls).map_err(RunError::Invalid)?;
+    let mut manifest_bootstrapped = false;
 
     if !config.manifest_sources.is_empty() {
         let raw_key = config
@@ -237,6 +238,7 @@ pub async fn run(
         .await
         {
             Ok(manifest) => {
+                manifest_bootstrapped = true;
                 if doh_urls.is_empty() && !manifest.doh_urls.is_empty() {
                     doh_urls = crate::doh::parse_doh_urls(&manifest.doh_urls)
                         .map_err(RunError::Invalid)?;
@@ -306,7 +308,7 @@ pub async fn run(
 
     let relay = crate::failover::relay_candidate(&servers, config.relay.as_deref())
         .map_err(RunError::Invalid)?;
-    let endpoints = if let Some(relay) = relay {
+    let mut endpoints = if let Some(relay) = relay {
         if network.as_ref().is_some_and(NetworkManager::needs_cleanup) {
             observer.event(Event::RecoveringNetwork);
         }
@@ -357,6 +359,9 @@ pub async fn run(
     let mut reader = None;
     let (packet_tx, mut packet_rx) = mpsc::channel(PACKET_QUEUE);
     let (device_error_tx, mut device_error_rx) = mpsc::channel(1);
+    let hot_pool: Arc<std::sync::Mutex<Option<RefreshedWindowsPool>>> =
+        Arc::new(std::sync::Mutex::new(None));
+    let mut fast_manifest_refresh = !manifest_bootstrapped && !config.manifest_sources.is_empty();
 
     loop {
         if cancellation.is_cancelled() {
@@ -368,6 +373,15 @@ pub async fn run(
                 &observer,
             )
             .await;
+        }
+
+        if let Some(refreshed) = hot_pool.lock().ok().and_then(|mut g| g.take()) {
+            servers = refreshed.servers;
+            gateway_transports = refreshed.transports;
+            gateway_tls = refreshed.tls;
+            doh_urls = refreshed.doh_urls;
+            endpoints = refreshed.endpoints;
+            fast_manifest_refresh = false;
         }
 
         attempt += 1;
@@ -397,10 +411,13 @@ pub async fn run(
             }
         }
 
-        let effective_transport = gateway_transports
-            .get(candidate.gateway)
-            .and_then(|transport| *transport)
-            .unwrap_or(config.transport);
+        let effective_transport = match config.transport {
+            Transport::Auto => gateway_transports
+                .get(candidate.gateway)
+                .and_then(|transport| *transport)
+                .unwrap_or(Transport::Auto),
+            explicit => explicit,
+        };
         let effective_tls = gateway_tls
             .get(candidate.gateway)
             .and_then(|tls| tls.clone())
@@ -629,6 +646,20 @@ pub async fn run(
             connected_at: Instant::now(),
         }));
 
+        let refresh_guard = if !config.manifest_sources.is_empty() && relay.is_none() {
+            let token = cancellation.child_token();
+            let handle = tokio::spawn(refresh_windows_manifest_in_tunnel(
+                config.clone(),
+                doh_urls.clone(),
+                Arc::clone(&hot_pool),
+                fast_manifest_refresh,
+                token.clone(),
+            ));
+            Some((token, handle))
+        } else {
+            None
+        };
+
         let session_started = Instant::now();
         let session = run_session(
             Arc::clone(&connection),
@@ -639,6 +670,10 @@ pub async fn run(
             &observer,
         )
         .await;
+        if let Some((token, handle)) = refresh_guard {
+            token.cancel();
+            let _ = handle.await;
+        }
         connection.close().await;
         match session {
             SessionEnd::Cancelled => {
@@ -696,6 +731,142 @@ enum SessionEnd {
     Cancelled,
     Retry(String),
     Terminal(Box<dyn std::error::Error + Send + Sync>),
+}
+
+const MANIFEST_REFRESH_INTERVAL: Duration = Duration::from_secs(30 * 60);
+const MANIFEST_FALLBACK_REFRESH_DELAY: Duration = Duration::from_secs(10);
+
+struct RefreshedWindowsPool {
+    servers: Vec<Url>,
+    transports: Vec<Option<Transport>>,
+    tls: Vec<Option<Arc<RustlsClientConfig>>>,
+    doh_urls: Vec<Url>,
+    endpoints: Vec<Candidate>,
+}
+
+async fn refresh_windows_manifest_in_tunnel(
+    config: Config,
+    doh_urls: Vec<Url>,
+    hot_pool: Arc<std::sync::Mutex<Option<RefreshedWindowsPool>>>,
+    fast_initial: bool,
+    cancellation: CancellationToken,
+) {
+    let Some(raw_key) = config
+        .manifest_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|k| !k.is_empty())
+        .map(ToOwned::to_owned)
+    else {
+        return;
+    };
+    let Ok(bootstrap_tls) = crate::tls::config(config.ca_path.as_deref(), None, config.insecure)
+    else {
+        return;
+    };
+    let secret_bytes = config
+        .manifest_secret
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.as_bytes().to_vec());
+    let cache = crate::manifest::ManifestCache::beside(&config.network_state_path, &raw_key);
+    let mut current_doh = doh_urls;
+    let mut next_delay = if fast_initial {
+        MANIFEST_FALLBACK_REFRESH_DELAY
+    } else {
+        MANIFEST_REFRESH_INTERVAL
+    };
+
+    loop {
+        tokio::select! {
+            _ = cancellation.cancelled() => return,
+            _ = tokio::time::sleep(next_delay) => {}
+        }
+        next_delay = MANIFEST_REFRESH_INTERVAL;
+
+        let Ok(manifest) = crate::manifest::resolve_manifest(
+            &config.manifest_sources,
+            &raw_key,
+            secret_bytes.as_deref(),
+            Some(&cache),
+            &current_doh,
+            &bootstrap_tls,
+            config.browser,
+            &cancellation,
+        )
+        .await
+        else {
+            continue;
+        };
+
+        if current_doh.is_empty() && !manifest.doh_urls.is_empty() {
+            if let Ok(parsed) = crate::doh::parse_doh_urls(&manifest.doh_urls) {
+                current_doh = parsed;
+            }
+        }
+        let mut next_servers = Vec::new();
+        let mut next_weights = Vec::new();
+        let mut next_transports = Vec::new();
+        let mut next_tls = Vec::new();
+        let mut next_relays = config.relays.clone();
+
+        for gw in &manifest.gateways {
+            let Ok(parsed) = Url::parse(&gw.url) else {
+                continue;
+            };
+            let tp = gw.thumbprint.trim();
+            let gw_tls = if tp.is_empty() {
+                None
+            } else {
+                let Ok(cfg) =
+                    crate::tls::config(config.ca_path.as_deref(), Some(tp), config.insecure)
+                else {
+                    continue;
+                };
+                Some(cfg)
+            };
+            for dial in &gw.dial {
+                next_relays.push(format!("{}={dial}", gw.url));
+            }
+            let gw_transport = match gw.transport {
+                porta_wire::manifest::ManifestTransport::Auto => None,
+                other => Some(Transport::from(other)),
+            };
+            next_servers.push(parsed);
+            next_weights.push(gw.weight);
+            next_transports.push(gw_transport);
+            next_tls.push(gw_tls);
+        }
+        if next_servers.is_empty() {
+            continue;
+        }
+        let Ok(next_endpoints) = ordered_candidates(
+            &next_servers,
+            &next_tls,
+            &next_weights,
+            &next_relays,
+            &current_doh,
+            &config,
+            &cancellation,
+        )
+        .await
+        else {
+            continue;
+        };
+        if next_endpoints.is_empty() {
+            continue;
+        }
+        if let Ok(mut guard) = hot_pool.lock() {
+            *guard = Some(RefreshedWindowsPool {
+                servers: next_servers,
+                transports: next_transports,
+                tls: next_tls,
+                doh_urls: current_doh.clone(),
+                endpoints: next_endpoints,
+            });
+        }
+    }
 }
 
 async fn run_session(
