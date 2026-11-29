@@ -324,21 +324,6 @@ class TunnelService : VpnService() {
         if (resolved.isEmpty()) {
             throw IOException("Could not resolve the gateway on the underlying network", resolveFailure)
         }
-        // Try the fastest gateway first; this app's sockets bypass the VPN.
-        val candidates = if (resolved.size > 1) {
-            val latencies = probeCandidates(resolved) { candidate ->
-                tcpConnectMillis(network.socketFactory.createSocket(), candidate.address, gatewayPort(candidate.server))
-            }
-            orderCandidates(resolved, latencies).also { ordered ->
-                logEvent("Gateway order: " + ordered.joinToString { candidate ->
-                    val latency = latencies[resolved.indexOf(candidate)]
-                    "${gatewayHost(candidate.server)} " + (latency?.let { "$it ms" } ?: "no answer")
-                })
-            }
-        } else {
-            resolved
-        }
-
         val protector = object : Protector {
             override fun prepare(fd: Int): String {
                 if (!this@TunnelService.protect(fd)) {
@@ -354,6 +339,22 @@ class TunnelService : VpnService() {
                 }
             }
         }
+        // Try the fastest gateway first; this app's sockets bypass the VPN.
+        // Each measurement completes a browser's TLS handshake, as the tunnel does.
+        val candidates = if (resolved.size > 1) {
+            val latencies = probeCandidates(resolved) { candidate ->
+                Portamobile.probe(candidate.server, candidate.address, GATEWAY_PROBE_TIMEOUT_MILLIS, protector)
+            }
+            orderCandidates(resolved, latencies).also { ordered ->
+                logEvent("Gateway order: " + ordered.joinToString { candidate ->
+                    val latency = latencies[resolved.indexOf(candidate)]
+                    "${gatewayHost(candidate.server)} " + (latency?.let { "$it ms" } ?: "no answer")
+                })
+            }
+        } else {
+            resolved
+        }
+
         val proofProvider = ProofProvider { method, path ->
             val proof = deviceIdentity.proof(token, method, path)
             JSONObject()

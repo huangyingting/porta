@@ -15,7 +15,7 @@ use crate::{
     frame::FrameStream,
     proto::{
         coding::Encode,
-        frame::{Frame, Settings},
+        frame::{ChromiumGrease, Frame, Settings},
         stream::StreamType,
         varint::VarInt,
     },
@@ -120,6 +120,8 @@ where
 
 pub enum UniStreamHeader {
     Control(Settings),
+    /// A control stream opening with SETTINGS and a reserved frame, as Chromium's (Porta patch)
+    ChromiumControl(Settings, ChromiumGrease),
     WebTransportUni(SessionId),
     Encoder,
     Decoder,
@@ -131,6 +133,11 @@ impl Encode for UniStreamHeader {
             Self::Control(settings) => {
                 StreamType::CONTROL.encode(buf);
                 settings.encode(buf);
+            }
+            Self::ChromiumControl(settings, grease) => {
+                StreamType::CONTROL.encode(buf);
+                settings.encode(buf);
+                grease.encode(buf);
             }
             Self::WebTransportUni(session_id) => {
                 StreamType::WEBTRANSPORT_UNI.encode(buf);

@@ -100,6 +100,8 @@ pub struct ClientConfig {
     pub proof: Arc<dyn ProofProvider>,
     pub socket_protector: Option<Arc<dyn SocketProtector>>,
     pub cancellation: CancellationToken,
+    /// The browser whose handshakes the connections copy.
+    pub browser: crate::fingerprint::Browser,
 }
 
 /// Account limits reported by the gateway when the tunnel was established.
@@ -554,12 +556,27 @@ pub fn parse_dial_address(value: &str, default_port: u16) -> Result<SocketAddr, 
     Ok(SocketAddr::new(ip, address.port()))
 }
 
+/// Measures how long the gateway at `url` takes to accept a connection at
+/// `address`, shaping the connection as `browser`'s; see [`h2::measure`].
+pub async fn measure(
+    url: &url::Url,
+    address: SocketAddr,
+    tls: &Arc<RustlsClientConfig>,
+    browser: crate::fingerprint::Browser,
+    protector: Option<&Arc<dyn SocketProtector>>,
+    timeout: Duration,
+    cancellation: &CancellationToken,
+) -> Option<Duration> {
+    h2::measure(url, address, tls, browser, protector, timeout, cancellation).await
+}
+
 /// Checks that the gateway at `url` answers with a certificate `tls`
 /// trusts, as it does once a captive network lets it through. It neither
 /// authenticates nor opens a tunnel.
 pub async fn probe(
     url: &str,
     tls: &Arc<RustlsClientConfig>,
+    browser: crate::fingerprint::Browser,
     timeout: Duration,
     cancellation: &CancellationToken,
 ) -> Result<(), ClientError> {
@@ -567,7 +584,7 @@ pub async fn probe(
     if url.scheme() != "https" {
         return Err(ClientError::permanent("gateway URL must use https"));
     }
-    tokio::time::timeout(timeout, h2::probe(&url, tls, cancellation))
+    tokio::time::timeout(timeout, h2::probe(&url, tls, browser, cancellation))
         .await
         .unwrap_or_else(|_| {
             Err(ClientError::unavailable(

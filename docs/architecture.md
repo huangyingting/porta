@@ -3,8 +3,9 @@
 Porta is an authenticated IPv4 tunnel implementing MASQUE `CONNECT-IP` from
 RFC 9484 and the Capsule Protocol/HTTP Datagram conventions from RFC 9297. It
 is intended for remote access to networks that the operator owns or is
-authorized to administer. It does not attempt to impersonate a browser or hide
-its protocol fingerprint.
+authorized to administer. Its clients open connections with a browser's
+handshakes (see [Client handshakes](#client-handshakes)); the tunnel itself
+remains observable as described in the [threat model](threat-model.md#observable-properties).
 
 ## Data path
 
@@ -210,7 +211,10 @@ switching rules above, with its tunnel addresses, public address and
 fingerprint, resent whenever the list changes. Clients share the tunnel's
 UDP socket with their peer connections, so NATs map both to the address the
 gateway saw. Of each pair the lower tunnel address dials, over QUIC with
-ALPN `porta-peer/1` and mutual certificate pinning; the other side sends
+mutual certificate pinning and its tunnel's browser QUIC hello: ALPN `h3`, no
+server name, and the browser's transport parameters, while keeping its own
+eight-second idle timeout. A peer running an older client accepts only ALPN
+`porta-peer/1`, so a dialer refused HTTP/3 retries with it. The other side sends
 throwaway connection attempts of its own to open its NAT, accepts only from
 the address the gateway listed, and confirms the handshake by opening a
 stream, because a TLS client finishes before the server has checked its
@@ -383,6 +387,101 @@ tunnel.
 
 Every awaited client transport close drains its workers, including concurrent
 calls and retries after an earlier close future was cancelled.
+
+## Client handshakes
+
+Every native client opens its gateway connections the way a browser does, from
+values captured from the browsers' own connections on Linux: Chrome 158,
+Edge 158 or Firefox 161. The profiles live in `rust/porta-client/src/fingerprint`
+and drive opt-in hooks in the vendored `rustls`, `quinn-proto`, `h2` and `h3`
+crates.
+
+The gateway connections, the latency probes that order a profile's gateways,
+captive-network checks, and the dialing side of direct peer paths all use the
+profile. A client copies the browser most common on its platform: Edge on Windows,
+Firefox on Linux, and Chrome on Android, macOS and iOS. `--browser chrome`,
+`edge` or `firefox` overrides it for the command-line clients, and a saved
+profile's `browser` setting overrides it for the Linux and Windows desktop
+apps; desktop apps that do not know the setting keep the saved value when they
+save a profile. A cascade relay dials its upstream gateway with its platform's
+browser.
+
+**Chrome and Edge** share Chromium's handshakes; Edge leaves out Chrome's Trust
+Anchor IDs.
+
+- **TLS over TCP:** 16 cipher suites, groups (X25519MLKEM768, X25519, P-256,
+  P-384) and key shares, ML-DSA-first signature algorithms, Brotli
+  certificate compression, ALPS, signed certificate timestamps, renegotiation
+  info, Trust Anchor IDs (Chrome) and a GREASE Encrypted Client Hello, with
+  GREASE in every list. The extensions are shuffled for each connection
+  between a leading and a trailing GREASE extension, and ALPN offers `h2` and
+  `http/1.1`.
+- **TLS over QUIC:** a smaller hello: three TLS 1.3 suites, no GREASE, its own
+  signature algorithms, shuffled extensions.
+- **QUIC:** 1250-byte Initial datagrams, an 8-byte destination connection ID
+  and empty source connection IDs, Chromium's transport parameters (windows,
+  stream limits, a 30-second idle timeout, `version_information` with a
+  GREASE version, `google_connection_options`, a GREASE parameter) in
+  shuffled order, Initial packet numbers from 1, and chaos protection: the
+  ClientHello's start and end in the first packet and its middle in the
+  second, each cut into CRYPTO frames mixed with PING frames and padding.
+  Unanswered Initials are probed after 300 ms, then 600 ms and 1200 ms later,
+  one packet at a time after a skipped packet number.
+- **HTTP/2:** SETTINGS `1:65536;2:0;4:6291456;6:262144`, a connection
+  WINDOW_UPDATE of 15663105, and HEADERS frames with pseudo-headers in the
+  order `:method`, `:authority`, `:scheme`, `:path` and an exclusive
+  dependency on the root with weight 256.
+- **HTTP/3:** a control stream with SETTINGS
+  `1:65536;6:262144;7:100;51:1` and a GREASE setting, followed by a GREASE
+  frame, with the QPACK streams left unopened; requests send `:authority`
+  before `:scheme`. That request order follows curl-impersonate's Chrome
+  profile; the rest was confirmed against Chrome's and Edge's own
+  connections.
+
+**Firefox** uses NSS for TLS and neqo for QUIC.
+
+- **TLS over TCP:** 15 cipher suites in Firefox's order, no GREASE, and one
+  fixed extension order. Its groups add P-521, its three key shares add
+  P-256, and it offers delegated credentials, a record size limit, zlib,
+  Brotli and zstd certificate compression, and a GREASE Encrypted Client
+  Hello with a 240-byte payload.
+- **TLS over QUIC:** three TLS 1.3 suites and shuffled extensions, with the
+  transport parameters and Encrypted Client Hello last.
+- **QUIC:** 1252-byte datagrams in which a single Initial packet is followed
+  by zero padding, a destination connection ID of 8 to 20 bytes (8 more than
+  half the time), 3-byte source connection IDs, a random first packet number
+  that is mostly below 32, and SNI slicing: the first packet carries the
+  ClientHello cut at the middle of its server name, the part after the cut
+  first, and the second packet carries the rest. Transport parameters go in
+  ascending order without GREASE, and include separate windows for the
+  streams each side opens, `reset_stream_at` and the current `min_ack_delay`
+  codepoint. Both Initial packets are resent on each probe timeout.
+- **HTTP/2:** SETTINGS `1:65536;2:0;4:131072;5:16384`, a connection
+  WINDOW_UPDATE of 12517377, and requests from stream 3 with pseudo-headers in
+  the order `:method`, `:path`, `:authority`, `:scheme`, a weight of 42, and a
+  stream WINDOW_UPDATE that grows the window to 12 MiB.
+- **HTTP/3:** SETTINGS `1:65536;7:20` with draft WebTransport off, both HTTP/3
+  Datagram codepoints and Extended CONNECT, then a GREASE frame with an empty
+  payload, and the QPACK encoder and decoder streams opened at once.
+
+Firefox's P-256 key share is a real key exchange that rustls completes if a
+server prefers P-256. One deviation is deliberate: Firefox also lists QUIC
+version 2 in `version_information`, and a server that negotiates compatible
+versions then switches to it, which quinn does not speak. Porta's Firefox
+profile lists only version 1 and a GREASE version.
+
+The clients advertise QPACK tables they never use, as the browsers do, which is
+safe with Porta gateways because their encoder never references one. Every
+random choice for a hello, including GREASE values, the extension order and the
+GREASE Encrypted Client Hello, comes from a generator keyed by a process secret
+and the hello's client random, so a second hello after a HelloRetryRequest
+repeats the first one's choices.
+
+Tests in `fingerprint/tests.rs` check each browser's wire output against its
+captured profile, including real handshakes, HelloRetryRequests, decrypted
+QUIC Initials and their probes, and the HTTP/2 and HTTP/3 connection
+openings. [Development](development.md#browser-profiles) explains how to
+capture newer browsers and compare Porta with them.
 
 ## Platform clients
 

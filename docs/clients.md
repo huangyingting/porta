@@ -90,8 +90,9 @@ A profile can list several gateways that share accounts (see
 [federation](deployment.md#several-gateways-for-one-account-federation)).
 Linux and Windows CLIs take `--server` more than once; the Windows app and
 Android take **Backup gateways**, one per line. Before connecting, clients
-measure how quickly each gateway endpoint accepts a TCP connection and try
-the fastest first; on any retryable failure, including a replica that does
+measure how quickly each gateway endpoint accepts a TCP connection, finishing
+a browser's TLS handshake on it before closing so the probe looks like a
+browser's preconnect, and try the fastest first; on any retryable failure, including a replica that does
 not know the device yet, they move to the next endpoint. Fail-closed
 protection stays on while they fail over: only the profile's gateway endpoints are
 reachable outside the tunnel. While protection is active the order is not
@@ -503,7 +504,10 @@ thumbprint changes at renewal.
 
 The default `--transport auto` tries HTTP/3 MASQUE and falls back to HTTP/2
 packet streams when the transport is unavailable. Explicit `--transport h3` and
-`--transport h2` disable automatic selection. Authentication, certificate,
+`--transport h2` disable automatic selection. Connections copy the handshakes
+of the platform's most common browser, Edge on Windows and Firefox on Linux;
+`--browser chrome`, `edge` or `firefox` picks another (see
+[Client handshakes](architecture.md#client-handshakes)). Authentication, certificate,
 wire-version, malformed-control, and invalid-lease failures never justify
 downgrading. A lease-assignment timeout is retryable without downgrading.
 

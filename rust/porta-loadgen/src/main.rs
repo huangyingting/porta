@@ -407,6 +407,7 @@ async fn connect_all(
                 proof,
                 socket_protector: None,
                 cancellation: connection_cancellation,
+                browser: porta_client::fingerprint::Browser::platform_default(),
             };
             (index, tunnel::connect(config).await)
         });

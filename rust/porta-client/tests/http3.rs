@@ -82,6 +82,7 @@ fn test_pair_with_limits(
         }),
         socket_protector: None,
         cancellation: CancellationToken::new(),
+        browser: porta_client::fingerprint::Browser::Chrome,
     };
     (server, config, proof_calls)
 }

@@ -109,23 +109,20 @@ async fn connect_address(
         protector.prepare(socket_descriptor(&socket))?;
     }
     let mut endpoint = Endpoint::new(
-        Default::default(),
+        config.browser.quic_endpoint(),
         None,
         socket,
         Arc::new(quinn::TokioRuntime),
     )
     .map_err(ClientError::unavailable)?;
-    let mut tls = (*config.tls).clone();
-    tls.alpn_protocols = vec![b"h3".to_vec()];
+    let tls = config.browser.tls(&config.tls, true);
     let crypto = QuicClientConfig::try_from(tls)
         .map_err(|error| ClientError::permanent(format!("configure QUIC TLS: {error}")))?;
     let mut quinn_config = QuinnClientConfig::new(Arc::new(crypto));
     let mut transport = quinn::TransportConfig::default();
-    transport.max_idle_timeout(Some(
-        Duration::from_secs(60)
-            .try_into()
-            .expect("60 seconds is a valid QUIC timeout"),
-    ));
+    config
+        .browser
+        .quic_client(&mut quinn_config, &mut transport);
     transport.keep_alive_interval(Some(Duration::from_secs(20)));
     transport.datagram_receive_buffer_size(Some(1 << 20));
     transport.datagram_send_buffer_size(1 << 20);
@@ -151,10 +148,7 @@ async fn connect_address(
 
     let h3_connection = h3_quinn::Connection::new(quic.clone());
     let mut builder = h3::client::builder();
-    builder
-        .enable_extended_connect(true)
-        .enable_datagram(true)
-        .max_field_section_size(16 << 10);
+    config.browser.h3_client(&mut builder);
     let (mut driver, mut requests) = tokio::select! {
         _ = cancellation.cancelled() => return Err(ClientError::Closed),
         result = timeout_at(deadline, builder.build::<_, _, Bytes>(h3_connection)) => {
@@ -184,6 +178,7 @@ async fn connect_address(
                 .body(())
                 .map_err(ClientError::permanent)?;
             request.extensions_mut().insert(Protocol::CONNECT_IP);
+            config.browser.h3_headers(&mut request);
             apply_headers(&mut request, config)?;
             requests.send_request(request).await.map_err(ClientError::unavailable)
         }) => {
@@ -344,6 +339,7 @@ async fn connect_address(
             lease,
             routing.clone(),
             inbound_tx.clone(),
+            config.browser,
             &tasks,
             cancellation.clone(),
         ) {

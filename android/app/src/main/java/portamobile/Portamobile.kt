@@ -224,6 +224,10 @@ object Portamobile {
         protector: Protector,
     ): String = nativeAttest(dialer, server, token, remoteIP, certificates, proofProvider, protector)
 
+    /** Milliseconds the gateway at [server] takes to accept [remoteIP], or null; see nativeProbe. */
+    internal fun probe(server: String, remoteIP: String, timeoutMillis: Int, protector: Protector): Long? =
+        nativeProbe(server, remoteIP, timeoutMillis, protector).takeIf { it >= 0 }
+
     internal fun closeDialer(handle: Long) = nativeCloseDialer(handle)
     internal fun sessionSend(handle: Long, packet: ByteArray) = nativeSessionSend(handle, packet)
     internal fun sessionReceive(handle: Long): ByteArray = nativeSessionReceive(handle)
@@ -268,6 +272,12 @@ object Portamobile {
         proofProvider: ProofProvider,
         protector: Protector,
     ): String
+    @JvmStatic private external fun nativeProbe(
+        server: String,
+        remoteIP: String,
+        timeoutMillis: Int,
+        protector: Protector,
+    ): Long
     @JvmStatic private external fun nativeDial(
         dialer: Long,
         server: String,

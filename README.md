@@ -20,7 +20,9 @@ walks through the admin console.
 
 - **Tunnels:** a full or split VPN over MASQUE `CONNECT-IP`, HTTP/3 first with
   automatic fallback to HTTP/2 on the same port, automatic MTU selection,
-  IPv4 and IPv6, and an authenticated HTTPS forward proxy.
+  IPv4 and IPv6, and an authenticated HTTPS forward proxy. Clients open
+  connections with the TLS, QUIC, HTTP/2 and HTTP/3 handshakes of Chrome,
+  Edge or Firefox.
 - **Clients:** desktop apps for Windows and Linux with a tray and live
   traffic, command-line clients for Linux and Windows, and an Android app
   with QR setup and per-app tunnelling, in English and Simplified Chinese.

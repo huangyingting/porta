@@ -34,6 +34,8 @@ pub struct Config {
     pub server_urls: Vec<String>,
     pub token: String,
     pub transport: Transport,
+    /// The browser whose handshakes the connections copy.
+    pub browser: crate::fingerprint::Browser,
     pub interface_name: String,
     pub identity_path: Option<PathBuf>,
     pub ca_path: Option<PathBuf>,
@@ -457,6 +459,7 @@ pub async fn run(
         }),
         socket_protector: None,
         cancellation: cancellation.clone(),
+        browser: config.browser,
     };
 
     let result = run_loop(
@@ -579,13 +582,15 @@ async fn run_loop(
                         // Before protection is active, every gateway can be
                         // measured; fail over in that order afterwards.
                         *candidates = if resolved.len() > 1 && !runtime.network_started {
-                            let addresses = resolved
-                                .iter()
-                                .map(|candidate| candidate.address)
-                                .collect::<Vec<_>>();
-                            let latencies =
-                                failover::probe(&addresses, failover::PROBE_TIMEOUT, cancellation)
-                                    .await;
+                            let latencies = failover::probe(
+                                gateways,
+                                &resolved,
+                                &base_tunnel_config.tls,
+                                base_tunnel_config.browser,
+                                failover::PROBE_TIMEOUT,
+                                cancellation,
+                            )
+                            .await;
                             observer(runtime.event(
                                 State::Connecting,
                                 format!(

@@ -58,15 +58,21 @@ val buildRustAndroid by tasks.registering(Exec::class) {
         rootProject.projectDir.parentFile.resolve("rust/porta-android/Cargo.toml"),
         rootProject.projectDir.parentFile.resolve("rust/porta-client/Cargo.toml"),
         rootProject.projectDir.parentFile.resolve("rust/porta-wire/Cargo.toml"),
+        rootProject.projectDir.parentFile.resolve("rust/porta-server/vendor/h2/Cargo.toml"),
         rootProject.projectDir.parentFile.resolve("rust/porta-server/vendor/h3/Cargo.toml"),
         rootProject.projectDir.parentFile.resolve("rust/porta-server/vendor/hyper/Cargo.toml"),
+        rootProject.projectDir.parentFile.resolve("rust/porta-server/vendor/quinn-proto/Cargo.toml"),
+        rootProject.projectDir.parentFile.resolve("rust/porta-server/vendor/rustls/Cargo.toml"),
         rootProject.projectDir.parentFile.resolve("scripts/build-android-rust.sh"),
     )
     inputs.dir(rootProject.projectDir.parentFile.resolve("rust/porta-android/src"))
     inputs.dir(rootProject.projectDir.parentFile.resolve("rust/porta-client/src"))
     inputs.dir(rootProject.projectDir.parentFile.resolve("rust/porta-wire/src"))
+    inputs.dir(rootProject.projectDir.parentFile.resolve("rust/porta-server/vendor/h2/src"))
     inputs.dir(rootProject.projectDir.parentFile.resolve("rust/porta-server/vendor/h3/src"))
     inputs.dir(rootProject.projectDir.parentFile.resolve("rust/porta-server/vendor/hyper/src"))
+    inputs.dir(rootProject.projectDir.parentFile.resolve("rust/porta-server/vendor/quinn-proto/src"))
+    inputs.dir(rootProject.projectDir.parentFile.resolve("rust/porta-server/vendor/rustls/src"))
     outputs.dir(rustJniLibs)
 }
 

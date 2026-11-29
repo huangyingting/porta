@@ -26,6 +26,7 @@ use zeroize::Zeroizing;
 
 use super::client::{self, Event, RunError, State};
 use crate::captive;
+use crate::fingerprint::Browser;
 use crate::tunnel::{AccountStatus, Routing, Transport};
 
 const STORE_VERSION: u8 = 1;
@@ -48,6 +49,8 @@ pub struct DaemonConfig {
     /// Trust for privately signed gateways, applied to every profile.
     pub ca_path: Option<PathBuf>,
     pub thumbprint: Option<String>,
+    /// The browser whose handshakes profiles without their own setting copy.
+    pub browser: Browser,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -67,6 +70,9 @@ struct StoredProfile {
     /// `IP[:PORT]` of a relay that forwards to the gateway.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     relay: String,
+    /// The browser whose handshakes connections copy; empty for the default.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    browser: String,
 }
 
 #[derive(Debug, Default, Deserialize, Serialize)]
@@ -98,6 +104,9 @@ struct ProfileInput {
     connect_at_login: bool,
     #[serde(default)]
     relay: String,
+    /// `auto` or a browser; absent keeps the saved setting.
+    #[serde(default)]
+    browser: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -142,6 +151,8 @@ struct SnapshotProfile {
     allow_lan: bool,
     connect_at_login: bool,
     relay: String,
+    /// `auto` or the browser the profile's connections copy.
+    browser: String,
     selected: bool,
     active: bool,
     status: String,
@@ -370,6 +381,11 @@ impl Daemon {
                 allow_lan: profile.allow_lan,
                 connect_at_login: profile.connect_at_login,
                 relay: profile.relay.clone(),
+                browser: if profile.browser.is_empty() {
+                    "auto".to_owned()
+                } else {
+                    profile.browser.clone()
+                },
                 selected: profile.id == store.selected,
                 active: profile.id == status.active_id && status.running,
                 status: if profile.id == status.active_id {
@@ -489,6 +505,17 @@ impl Daemon {
             _ => return Err("transport must be auto, h2, or h3".to_owned()),
         }
         .to_owned();
+        let browser = match input.browser.as_deref().map(str::trim) {
+            None => None,
+            Some("" | "auto") => Some(String::new()),
+            Some(browser) => Some(
+                browser
+                    .parse::<Browser>()
+                    .map_err(|error| error.to_string())?
+                    .as_str()
+                    .to_owned(),
+            ),
+        };
         let token = Zeroizing::new(input.token.trim().to_owned());
         if !token.is_empty()
             && (token.len() > 512 || !token.bytes().all(|byte| byte.is_ascii_graphic()))
@@ -502,6 +529,10 @@ impl Daemon {
             return Err("profile not found".to_owned());
         }
         let previous_token = index.map(|index| store.profiles[index].token.clone());
+        // An app that does not know the setting keeps the saved one.
+        let browser = browser
+            .or_else(|| index.map(|index| store.profiles[index].browser.clone()))
+            .unwrap_or_default();
         let token = if token.is_empty() {
             previous_token.ok_or_else(|| "token is required for a new profile".to_owned())?
         } else {
@@ -524,6 +555,7 @@ impl Daemon {
             allow_lan: input.allow_lan,
             connect_at_login: input.connect_at_login,
             relay,
+            browser,
         };
         let previous_profiles = store.profiles.clone();
         if profile.connect_at_login {
@@ -648,6 +680,7 @@ impl Daemon {
                     "h2" => Transport::Http2,
                     _ => Transport::Auto,
                 },
+                browser: self.browser(&profile),
                 interface_name: self.config.interface_name.clone(),
                 identity_path: self.config.identity_path.clone(),
                 ca_path: self.config.ca_path.clone(),
@@ -867,6 +900,11 @@ impl Daemon {
     }
 
     /// Starts a sign-in pause for the profile, whose end reconnects it.
+    /// The browser `profile`'s connections copy.
+    fn browser(&self, profile: &StoredProfile) -> Browser {
+        profile.browser.parse().unwrap_or(self.config.browser)
+    }
+
     fn start_sign_in(self: &Arc<Self>, id: &str) {
         let profile = self
             .lock_store()
@@ -908,8 +946,15 @@ impl Daemon {
             let gateways = std::iter::once(profile.server_url.clone())
                 .chain(profile.backup_servers.iter().cloned())
                 .collect::<Vec<_>>();
-            if !captive::wait_for_sign_in(&gateways, &tls, captive::SIGN_IN_PAUSE, &cancellation)
-                .await
+            let browser = daemon.browser(&profile);
+            if !captive::wait_for_sign_in(
+                &gateways,
+                &tls,
+                browser,
+                captive::SIGN_IN_PAUSE,
+                &cancellation,
+            )
+            .await
             {
                 return;
             }
@@ -1270,6 +1315,7 @@ mod tests {
                 group: None,
                 ca_path: None,
                 thumbprint: None,
+                browser: Browser::Firefox,
             };
             let cancellation = cancellation.clone();
             async move { run(config, &cancellation).await }
@@ -1344,6 +1390,31 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(snapshot["profiles"][0]["relay"], "203.0.113.7:9443");
+        assert_eq!(snapshot["profiles"][0]["browser"], "auto");
+        // A browser setting survives an app that does not send it.
+        for (browser, shown) in [
+            (Some("Chrome"), "chrome"),
+            (None, "chrome"),
+            (Some("auto"), "auto"),
+        ] {
+            let mut input = json!({"id": id, "name": "Work", "serverUrl": "https://vpn.example.com",
+                "relay": "203.0.113.7:9443"});
+            if let Some(browser) = browser {
+                input["browser"] = json!(browser);
+            }
+            let snapshot = request(&socket, &json!({"command": "save_profile", "input": input}))
+                .await
+                .unwrap();
+            assert_eq!(snapshot["profiles"][0]["browser"], shown);
+        }
+        let error = request(
+            &socket,
+            &json!({"command": "save_profile", "input": {"id": id, "name": "Work",
+                "serverUrl": "https://vpn.example.com", "browser": "safari"}}),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error, "browser must be auto, chrome, edge, or firefox");
         let error = request(
             &socket,
             &json!({"command": "save_profile", "input": {"id": id, "name": "Work",

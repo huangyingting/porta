@@ -1,12 +1,17 @@
 //! Multi-gateway profiles: a profile may list several gateways that share an
 //! account registry. Clients measure how quickly each gateway's endpoints
-//! accept a TCP connection, try the fastest first, and fail over to the
-//! next on errors.
+//! accept a TCP connection, which they then use for a browser's TLS
+//! handshake, try the fastest first, and fail over to the next on errors.
 
 use std::net::SocketAddr;
-use std::time::{Duration, Instant};
+use std::sync::Arc;
+use std::time::Duration;
 
+use rustls::ClientConfig as RustlsClientConfig;
 use tokio_util::sync::CancellationToken;
+use url::Url;
+
+use crate::fingerprint::Browser;
 
 /// How long a latency probe waits for one endpoint.
 pub const PROBE_TIMEOUT: Duration = Duration::from_millis(1500);
@@ -43,24 +48,31 @@ pub fn relay_candidate(
     }))
 }
 
-/// Measures the TCP connect time of every address concurrently; `None`
-/// marks an endpoint that did not answer in time.
+/// Measures the TCP connect time of every candidate of `gateways`
+/// concurrently, completing a TLS handshake as `browser` on each connection
+/// before closing it; `None` marks an endpoint that did not answer in time.
 pub async fn probe(
-    addresses: &[SocketAddr],
+    gateways: &[Url],
+    candidates: &[Candidate],
+    tls: &Arc<RustlsClientConfig>,
+    browser: Browser,
     timeout: Duration,
     cancellation: &CancellationToken,
 ) -> Vec<Option<Duration>> {
-    let probes = addresses.iter().map(|address| async move {
-        let started = Instant::now();
-        match tokio::time::timeout(timeout, tokio::net::TcpStream::connect(address)).await {
-            Ok(Ok(_)) => Some(started.elapsed()),
-            _ => None,
-        }
+    let probes = candidates.iter().map(|candidate| async move {
+        let url = gateways.get(candidate.gateway)?;
+        crate::tunnel::measure(
+            url,
+            candidate.address,
+            tls,
+            browser,
+            None,
+            timeout,
+            cancellation,
+        )
+        .await
     });
-    tokio::select! {
-        _ = cancellation.cancelled() => vec![None; addresses.len()],
-        latencies = futures_util::future::join_all(probes) => latencies,
-    }
+    futures_util::future::join_all(probes).await
 }
 
 /// Orders candidates fastest first. Unreachable endpoints follow in their
@@ -150,22 +162,49 @@ mod tests {
 
     #[tokio::test]
     async fn probes_measure_listening_endpoints_and_time_out_others() {
+        use tokio::io::AsyncReadExt as _;
+
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let open = listener.local_addr().unwrap();
+        // The endpoint accepts TCP and reads the client's first record, but
+        // never answers TLS, so the probe still measures it.
+        let first_record = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut head = [0; 6];
+            stream.read_exact(&mut head).await.unwrap();
+            head
+        });
         // A bound but never accepting socket still completes the handshake,
         // so use a closed port for the unreachable case.
         let closed = {
             let socket = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
             socket.local_addr().unwrap()
         };
+        let gateways = [Url::parse("https://gateway.example.com").unwrap()];
+        let candidates = [
+            Candidate {
+                gateway: 0,
+                address: open,
+            },
+            Candidate {
+                gateway: 0,
+                address: closed,
+            },
+        ];
+        let tls = crate::tls::config(None, None, true).unwrap();
         let latencies = probe(
-            &[open, closed],
+            &gateways,
+            &candidates,
+            &tls,
+            Browser::Firefox,
             Duration::from_millis(500),
             &CancellationToken::new(),
         )
         .await;
         assert!(latencies[0].is_some());
         assert!(latencies[1].is_none());
-        drop(listener);
+        let head = first_record.await.unwrap();
+        assert_eq!(head[0], 0x16, "a TLS handshake record");
+        assert_eq!(head[5], 1, "carrying a ClientHello");
     }
 }

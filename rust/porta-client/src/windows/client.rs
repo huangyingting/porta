@@ -28,6 +28,8 @@ pub struct Config {
     pub token: String,
     pub tls: Arc<RustlsClientConfig>,
     pub transport: Transport,
+    /// The browser whose handshakes the connections copy.
+    pub browser: crate::fingerprint::Browser,
     pub interface_name: String,
     pub network_state_path: PathBuf,
     pub wintun_path: Option<PathBuf>,
@@ -194,13 +196,13 @@ pub async fn run(
                     ),
                 ));
             }
-            ordered_candidates(&config.servers, &cancellation).await?
+            ordered_candidates(&config.servers, &config, &cancellation).await?
         } else {
             observer.event(Event::RecoveringNetwork);
             restored_candidates(&config.servers, saved)?
         }
     } else {
-        ordered_candidates(&config.servers, &cancellation).await?
+        ordered_candidates(&config.servers, &config, &cancellation).await?
     };
 
     let mut attempt = 0_u64;
@@ -260,6 +262,7 @@ pub async fn run(
             proof: proof.clone(),
             socket_protector: None,
             cancellation: cancellation.child_token(),
+            browser: config.browser,
         };
         let attestation_config = tunnel_config.clone();
         let connected = tunnel::connect(tunnel_config).await;
@@ -694,6 +697,7 @@ fn retained_if_needed(
 /// active, so each can be measured.
 async fn ordered_candidates(
     gateways: &[Url],
+    config: &Config,
     cancellation: &CancellationToken,
 ) -> Result<Vec<Candidate>, RunError> {
     if gateways.is_empty() {
@@ -719,11 +723,15 @@ async fn ordered_candidates(
     if candidates.len() == 1 {
         return Ok(candidates);
     }
-    let addresses = candidates
-        .iter()
-        .map(|candidate| candidate.address)
-        .collect::<Vec<_>>();
-    let latencies = failover::probe(&addresses, failover::PROBE_TIMEOUT, cancellation).await;
+    let latencies = failover::probe(
+        gateways,
+        &candidates,
+        &config.tls,
+        config.browser,
+        failover::PROBE_TIMEOUT,
+        cancellation,
+    )
+    .await;
     Ok(failover::order(&candidates, &latencies))
 }
 

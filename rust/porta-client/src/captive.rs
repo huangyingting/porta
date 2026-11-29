@@ -14,6 +14,8 @@ use rustls::ClientConfig as RustlsClientConfig;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
+use crate::fingerprint::Browser;
+
 /// How long protection stays lifted for network sign-in.
 pub const SIGN_IN_PAUSE: Duration = Duration::from_secs(5 * 60);
 const PROBE_INTERVAL: Duration = Duration::from_secs(5);
@@ -25,15 +27,17 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 pub async fn wait_for_sign_in(
     gateways: &[String],
     tls: &Arc<RustlsClientConfig>,
+    browser: Browser,
     pause: Duration,
     cancellation: &CancellationToken,
 ) -> bool {
-    wait(gateways, tls, pause, PROBE_INTERVAL, cancellation).await
+    wait(gateways, tls, browser, pause, PROBE_INTERVAL, cancellation).await
 }
 
 async fn wait(
     gateways: &[String],
     tls: &Arc<RustlsClientConfig>,
+    browser: Browser,
     pause: Duration,
     interval: Duration,
     cancellation: &CancellationToken,
@@ -51,7 +55,7 @@ async fn wait(
         }
         for gateway in gateways {
             let timeout = PROBE_TIMEOUT.min(deadline.saturating_duration_since(Instant::now()));
-            if crate::tunnel::probe(gateway, tls, timeout, cancellation)
+            if crate::tunnel::probe(gateway, tls, browser, timeout, cancellation)
                 .await
                 .is_ok()
             {
@@ -116,15 +120,27 @@ mod tests {
         let trusted = trusting(&gateway.0);
         let url = serve(gateway).await;
         let cancellation = CancellationToken::new();
-        crate::tunnel::probe(&url, &trusted, PROBE_TIMEOUT, &cancellation)
-            .await
-            .unwrap();
+        crate::tunnel::probe(
+            &url,
+            &trusted,
+            Browser::Chrome,
+            PROBE_TIMEOUT,
+            &cancellation,
+        )
+        .await
+        .unwrap();
 
         // A captive network answering for the gateway has another certificate.
         let portal = serve(certificate("localhost")).await;
-        let error = crate::tunnel::probe(&portal, &trusted, PROBE_TIMEOUT, &cancellation)
-            .await
-            .unwrap_err();
+        let error = crate::tunnel::probe(
+            &portal,
+            &trusted,
+            Browser::Chrome,
+            PROBE_TIMEOUT,
+            &cancellation,
+        )
+        .await
+        .unwrap_err();
         assert!(error.is_intercepted(), "{error}");
         assert!(error.to_string().contains("sign in"), "{error}");
     }
@@ -144,6 +160,7 @@ mod tests {
             wait(
                 &gateways,
                 &trusted,
+                Browser::Chrome,
                 Duration::from_secs(30),
                 interval,
                 &cancellation
@@ -158,6 +175,7 @@ mod tests {
             wait(
                 std::slice::from_ref(&portal),
                 &trusted,
+                Browser::Chrome,
                 pause,
                 interval,
                 &cancellation
@@ -171,6 +189,7 @@ mod tests {
             !wait(
                 &[portal],
                 &trusted,
+                Browser::Chrome,
                 Duration::from_secs(30),
                 interval,
                 &cancellation

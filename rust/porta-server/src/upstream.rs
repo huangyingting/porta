@@ -267,6 +267,7 @@ impl Upstream {
             }),
             socket_protector: None,
             cancellation: cancellation.child_token(),
+            browser: porta_client::fingerprint::Browser::platform_default(),
         }
     }
 

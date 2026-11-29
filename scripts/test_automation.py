@@ -1948,14 +1948,15 @@ class AutomationTests(unittest.TestCase):
 
     def test_android_rust_build_tracks_patched_transport_sources(self):
         gradle = (ROOT / "android/app/build.gradle.kts").read_text()
-        for path in (
-            "rust/porta-server/vendor/h3/Cargo.toml",
-            "rust/porta-server/vendor/h3/src",
-            "rust/porta-server/vendor/hyper/Cargo.toml",
-            "rust/porta-server/vendor/hyper/src",
-        ):
-            self.assertIn(path, gradle)
-        self.assertNotIn("vendor/quinn-proto", gradle)
+        vendored = sorted(
+            path.name
+            for path in (ROOT / "rust/porta-server/vendor").iterdir()
+            if path.is_dir()
+        )
+        self.assertEqual(vendored, ["h2", "h3", "hyper", "quinn-proto", "rustls"])
+        for crate in vendored:
+            self.assertIn(f"rust/porta-server/vendor/{crate}/Cargo.toml", gradle)
+            self.assertIn(f"rust/porta-server/vendor/{crate}/src", gradle)
         build = (ROOT / "scripts/build-android-rust.sh").read_text()
         self.assertIn("max-page-size=16384", build)
         self.assertIn("common-page-size=16384", build)

@@ -5,6 +5,8 @@
 pub mod client;
 
 mod config;
+/// Porta patch: control stream layouts.
+pub use config::{ControlLayout, GreaseFrame};
 //pub mod error;
 pub mod ext;
 pub mod quic;

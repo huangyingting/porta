@@ -26,6 +26,8 @@ use tokio_util::sync::CancellationToken;
 use tokio_util::task::{AbortOnDropHandle, TaskTracker};
 use url::Url;
 
+use crate::fingerprint::Browser;
+
 use super::h2_queue::{EnqueueError, UploadQueue};
 use super::{
     valid_unicast, CancellationGuard, ClientConfig, ClientError, Connection, ConnectionInner,
@@ -446,8 +448,7 @@ async fn establish_lane(group: &Group, index: usize) -> Result<LaneConnection, C
     .await?;
     tcp.set_nodelay(true).map_err(ClientError::unavailable)?;
 
-    let mut tls = (*group.config.tls).clone();
-    tls.alpn_protocols = vec![b"h2".to_vec()];
+    let tls = group.config.browser.tls(&group.config.tls, false);
     let server_name = ServerName::try_from(host.to_owned())
         .map_err(|_| ClientError::permanent("gateway hostname is invalid for TLS"))?;
     let stream = TlsConnector::from(Arc::new(tls))
@@ -458,7 +459,11 @@ async fn establish_lane(group: &Group, index: usize) -> Result<LaneConnection, C
         return Err(ClientError::unavailable("gateway did not negotiate HTTP/2"));
     }
 
-    let (requests, connection) = ::h2::client::handshake(stream)
+    let (requests, connection) = group
+        .config
+        .browser
+        .h2_client()
+        .handshake(stream)
         .await
         .map_err(classify_h2_startup)?;
     let driver = AbortOnDropHandle::new(tokio::spawn(connection));
@@ -523,6 +528,7 @@ fn lane_request(group: &Group, index: usize) -> Result<Request<()>, ClientError>
         .proof
         .proof(Method::POST.as_str(), TUNNEL_PATH)?;
     insert_proof(request.headers_mut(), proof)?;
+    group.config.browser.h2_headers(&mut request);
     Ok(request)
 }
 
@@ -578,15 +584,17 @@ pub(super) async fn post_signed(
             &config.cancellation,
         )
         .await?;
-        let mut tls = (*config.tls).clone();
-        tls.alpn_protocols = vec![b"h2".to_vec()];
+        let tls = config.browser.tls(&config.tls, false);
         let server_name = ServerName::try_from(host)
             .map_err(|_| ClientError::permanent("gateway hostname is invalid for TLS"))?;
         let stream = TlsConnector::from(Arc::new(tls))
             .connect(server_name, tcp)
             .await
             .map_err(classify_tls_error)?;
-        let (requests, connection) = ::h2::client::handshake(stream)
+        let (requests, connection) = config
+            .browser
+            .h2_client()
+            .handshake(stream)
             .await
             .map_err(classify_h2_startup)?;
         let _driver = AbortOnDropHandle::new(tokio::spawn(connection));
@@ -606,6 +614,7 @@ pub(super) async fn post_signed(
             request.headers_mut(),
             config.proof.proof(Method::POST.as_str(), path)?,
         )?;
+        config.browser.h2_headers(&mut request);
         let (response, mut sender) = requests
             .send_request(request, false)
             .map_err(ClientError::retryable)?;
@@ -693,16 +702,6 @@ async fn dial_tcp(
             Ok(stream) => return Ok((stream, address)),
             Err(error) => last_error = Some(error),
         }
-
-        #[cfg(unix)]
-        fn tcp_socket_descriptor(socket: &TcpSocket) -> i64 {
-            i64::from(socket.as_raw_fd())
-        }
-
-        #[cfg(windows)]
-        fn tcp_socket_descriptor(socket: &TcpSocket) -> i64 {
-            socket.as_raw_socket() as i64
-        }
     }
     Err(ClientError::unavailable(
         last_error.expect("at least one TCP address was attempted"),
@@ -714,6 +713,7 @@ async fn dial_tcp(
 pub(super) async fn probe(
     url: &Url,
     tls: &Arc<rustls::ClientConfig>,
+    browser: Browser,
     cancellation: &CancellationToken,
 ) -> Result<(), ClientError> {
     let host = url
@@ -724,8 +724,7 @@ pub(super) async fn probe(
         .port_or_known_default()
         .ok_or_else(|| ClientError::permanent("gateway URL has no port"))?;
     let (tcp, _) = dial_tcp(host, port, None, None, cancellation).await?;
-    let mut tls = (**tls).clone();
-    tls.alpn_protocols = vec![b"h2".to_vec()];
+    let tls = browser.tls(tls, false);
     let server_name = ServerName::try_from(host.to_owned())
         .map_err(|_| ClientError::permanent("gateway hostname is invalid for TLS"))?;
     tokio::select! {
@@ -734,6 +733,58 @@ pub(super) async fn probe(
             result.map(drop).map_err(classify_tls_error)
         }
     }
+}
+
+/// Measures how long the gateway at `url` takes to accept a TCP connection
+/// at `address`, then completes a TLS handshake there as `browser` would
+/// before closing, so the measurement looks like a browser's preconnect.
+/// Returns `None` if the connection was not accepted within `limit`, which
+/// also bounds the handshake.
+pub(super) async fn measure(
+    url: &Url,
+    address: SocketAddr,
+    tls: &Arc<rustls::ClientConfig>,
+    browser: Browser,
+    protector: Option<&Arc<dyn super::SocketProtector>>,
+    limit: Duration,
+    cancellation: &CancellationToken,
+) -> Option<Duration> {
+    let deadline = Instant::now() + limit;
+    let host = url.host_str()?.trim_matches(['[', ']']).to_owned();
+    let server_name = ServerName::try_from(host).ok()?;
+    let socket = match address {
+        SocketAddr::V4(_) => TcpSocket::new_v4(),
+        SocketAddr::V6(_) => TcpSocket::new_v6(),
+    }
+    .ok()?;
+    if let Some(protector) = protector {
+        protector.prepare(tcp_socket_descriptor(&socket)).ok()?;
+    }
+    let started = Instant::now();
+    let tcp = tokio::select! {
+        _ = cancellation.cancelled() => return None,
+        result = tokio::time::timeout_at(deadline, socket.connect(address)) => result.ok()?.ok()?,
+    };
+    let latency = started.elapsed();
+    let _ = tcp.set_nodelay(true);
+    // The handshake only shapes the connection; its outcome does not change
+    // the measurement.
+    let handshake = TlsConnector::from(Arc::new(browser.tls(tls, false))).connect(server_name, tcp);
+    tokio::select! {
+        _ = cancellation.cancelled() => {}
+        _ = tokio::time::timeout_at(deadline, handshake) => {}
+    }
+    Some(latency)
+}
+
+#[cfg(unix)]
+fn tcp_socket_descriptor(socket: &TcpSocket) -> i64 {
+    i64::from(socket.as_raw_fd())
+}
+
+#[cfg(windows)]
+fn tcp_socket_descriptor(socket: &TcpSocket) -> i64 {
+    socket.as_raw_socket() as i64
 }
 
 fn classify_tls_error(error: std::io::Error) -> ClientError {
@@ -1389,6 +1440,7 @@ mod tests {
                     }),
                     socket_protector: None,
                     cancellation: CancellationToken::new(),
+                    browser: crate::fingerprint::Browser::Chrome,
                 },
                 endpoint: Url::parse("https://porta.test/v1/tunnel").unwrap(),
                 session: "test".to_owned(),

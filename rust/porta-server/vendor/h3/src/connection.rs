@@ -196,7 +196,15 @@ where
         let (control, ..) = future::join3(
             stream::write(
                 &mut self.control_send,
-                WriteBuf::from(UniStreamHeader::Control(settings)),
+                WriteBuf::from(
+                    match self.config.control_layout.and_then(|layout| layout.grease_frame) {
+                        Some(style) if self.config.send_grease => UniStreamHeader::ChromiumControl(
+                            settings,
+                            frame::ChromiumGrease::random(style),
+                        ),
+                        _ => UniStreamHeader::Control(settings),
+                    },
+                ),
             ),
             async {
                 if let Some(stream) = &mut decoder_send {
@@ -253,11 +261,20 @@ where
         //# QPACK encoder and decoder streams) first, and then create additional
 
         // start streams
-        let (control_send, qpack_encoder, qpack_decoder) = (
-            future::poll_fn(|cx| conn.poll_open_send(cx)).await,
-            future::poll_fn(|cx| conn.poll_open_send(cx)).await,
-            future::poll_fn(|cx| conn.poll_open_send(cx)).await,
-        );
+        let control_send = future::poll_fn(|cx| conn.poll_open_send(cx)).await;
+        // Porta patch: Chromium opens its QPACK streams only once it has instructions to send,
+        // and the encoder and decoder here never have any.
+        let (qpack_encoder, qpack_decoder) = if config
+            .control_layout
+            .is_some_and(|layout| !layout.qpack_streams)
+        {
+            (None, None)
+        } else {
+            (
+                future::poll_fn(|cx| conn.poll_open_send(cx)).await.ok(),
+                future::poll_fn(|cx| conn.poll_open_send(cx)).await.ok(),
+            )
+        };
 
         let control_send = match control_send {
             Err(StreamErrorIncoming::ConnectionErrorIncoming { connection_error }) => {
@@ -290,9 +307,9 @@ where
         };
 
         let qpack_streams = QpackStreams {
-            decoder_send: qpack_decoder.ok(),
+            decoder_send: qpack_decoder,
             decoder_recv: None,
-            encoder_send: qpack_encoder.ok(),
+            encoder_send: qpack_encoder,
             encoder_recv: None,
         };
 
@@ -310,11 +327,12 @@ where
             handled_connection_error: None,
             pending_recv_streams: Vec::with_capacity(3),
             got_peer_settings: false,
-            send_grease_frame: config.send_grease,
+            // Porta patch: a control layout sends its reserved frame on the control stream instead.
+            send_grease_frame: config.send_grease && config.control_layout.is_none(),
             config,
             accepted_streams: Default::default(),
             // send grease stream if configured
-            send_grease_stream_flag: config.send_grease,
+            send_grease_stream_flag: config.send_grease && config.control_layout.is_none(),
             // start at first step
             grease_step: GreaseStatus::NotStarted(PhantomData),
         };

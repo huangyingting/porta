@@ -54,3 +54,10 @@ impl FromStr for Protocol {
         }
     }
 }
+
+/// Sends a request's `:authority` before `:scheme`, as Chromium does (Porta patch)
+///
+/// Insert it into a request's extensions. Without it, pseudo-headers go in the
+/// order `:method`, `:scheme`, `:authority`, `:path`.
+#[derive(Copy, PartialEq, Debug, Clone)]
+pub struct AuthorityBeforeScheme;

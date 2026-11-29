@@ -49,11 +49,21 @@ pub struct Profile {
     /// `IP[:PORT]` of a relay that forwards to the gateway.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub relay: String,
+    /// The browser whose handshakes connections copy; empty for the default.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub browser: String,
     pub created_at: String,
     pub updated_at: String,
 }
 
 impl Profile {
+    /// The browser this profile's connections copy.
+    pub fn browser(&self) -> crate::fingerprint::Browser {
+        self.browser
+            .parse()
+            .unwrap_or_else(|_| crate::fingerprint::Browser::platform_default())
+    }
+
     pub fn new(
         name: impl Into<String>,
         server_url: impl Into<String>,
@@ -72,6 +82,7 @@ impl Profile {
             allow_lan: false,
             connect_at_login: false,
             relay: String::new(),
+            browser: String::new(),
             created_at: String::new(),
             updated_at: String::new(),
         }

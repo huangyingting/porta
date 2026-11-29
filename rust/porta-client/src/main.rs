@@ -45,6 +45,13 @@ mod linux {
             help = "Tunnel transport: auto (HTTP/3 with safe HTTP/2 fallback), h3, or h2"
         )]
         transport: TransportArgument,
+        #[arg(
+            long,
+            default_value = "auto",
+            value_parser = porta_client::fingerprint::Browser::parse_setting,
+            help = "Browser whose handshakes connections copy: auto (Firefox on Linux, Edge on Windows), chrome, edge, or firefox"
+        )]
+        browser: porta_client::fingerprint::Browser,
         #[arg(long, default_value = "porta0", help = "TUN interface name")]
         interface: String,
         #[arg(
@@ -185,6 +192,7 @@ mod linux {
                     ca_path: arguments.ca,
                     thumbprint: arguments.thumbprint,
                     hardware_key: arguments.hardware_key,
+                    browser: arguments.browser,
                 },
                 &cancellation,
             )
@@ -197,6 +205,7 @@ mod linux {
                     server_urls: arguments.servers,
                     token,
                     transport: arguments.transport.into(),
+                    browser: arguments.browser,
                     interface_name: arguments.interface,
                     identity_path: arguments.identity,
                     ca_path: arguments.ca,
@@ -335,6 +344,13 @@ mod windows {
             help = "Tunnel transport: auto (HTTP/3 with safe HTTP/2 fallback), h3, or h2"
         )]
         transport: TransportArgument,
+        #[arg(
+            long,
+            default_value = "auto",
+            value_parser = porta_client::fingerprint::Browser::parse_setting,
+            help = "Browser whose handshakes connections copy: auto (Firefox on Linux, Edge on Windows), chrome, edge, or firefox"
+        )]
+        browser: porta_client::fingerprint::Browser,
         #[arg(long, default_value = "Porta", help = "Wintun interface name")]
         interface: String,
         #[arg(
@@ -448,6 +464,7 @@ mod windows {
                 token,
                 tls,
                 transport: arguments.transport.into(),
+                browser: arguments.browser,
                 interface_name: arguments.interface,
                 network_state_path: network_state,
                 wintun_path,

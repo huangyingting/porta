@@ -91,13 +91,20 @@
 
 ## Observable properties
 
-Porta is not undetectable. Network operators can observe endpoint IPs, TLS and
-QUIC handshakes, connection duration, packet sizes, timing, and traffic volume.
-Endpoint security software can observe the VPN API, TUN interface, routes, and
-process. The project does not include browser-fingerprint mimicry, domain
-fronting, traffic-shape forgery, or mechanisms intended to defeat an explicit
-security policy. Bundled and operator-provided browser landing templates do
-not conceal transport fingerprints from network inspection.
+Porta is not undetectable. Native clients open their connections with the
+TLS, QUIC, HTTP/2 and HTTP/3 handshakes of Chrome, Edge or Firefox (see
+[Client handshakes](architecture.md#client-handshakes)), so the client's
+half of a handshake matches a captured browser release. Network operators can
+still observe endpoint IPs, the gateway's own handshake and certificate,
+connection duration, packet sizes, timing, and traffic volume, and a tunnel's
+traffic does not look like browsing: one long-lived connection, or four
+parallel HTTP/2 connections, carrying steady two-way packet traffic. Each
+profile follows one browser release and drifts as the browser changes until
+it is refreshed. Endpoint security software can observe the VPN API, TUN interface,
+routes, and process. The project does not include domain fronting,
+traffic-shape forgery, or mechanisms intended to defeat an explicit security
+policy. Bundled and operator-provided browser landing templates do not
+conceal the tunnel from network inspection.
 
 ## Operational boundaries
 

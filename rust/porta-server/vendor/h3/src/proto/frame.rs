@@ -319,6 +319,37 @@ impl FrameType {
     }
 }
 
+/// A reserved frame sent after SETTINGS on the control stream (Porta patch)
+#[derive(Debug, Clone, Copy)]
+pub struct ChromiumGrease {
+    ty: FrameType,
+    payload: [u8; 3],
+    len: usize,
+}
+
+impl ChromiumGrease {
+    pub(crate) fn random(style: crate::config::GreaseFrame) -> Self {
+        match style {
+            crate::config::GreaseFrame::Short => Self {
+                ty: FrameType(u64::from(fastrand::u32(..)) * 0x1f + 0x21),
+                payload: [fastrand::u8(..), fastrand::u8(..), fastrand::u8(..)],
+                len: fastrand::usize(0..=3),
+            },
+            crate::config::GreaseFrame::Wide => Self {
+                ty: FrameType::grease(),
+                payload: [0; 3],
+                len: 0,
+            },
+        }
+    }
+
+    pub(crate) fn encode<B: BufMut>(&self, buf: &mut B) {
+        self.ty.encode(buf);
+        buf.write_var(self.len as u64);
+        buf.put_slice(&self.payload[..self.len]);
+    }
+}
+
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
 pub struct FrameType(u64);
 
@@ -398,6 +429,11 @@ impl SettingId {
     /// format within the range of the Varint implementation
     pub fn grease() -> Self {
         SettingId(fastrand::u64(0..0x210842108421083) * 0x1f + 0x21)
+    }
+
+    /// A reserved setting identifier as Chromium picks them, with a 32-bit N (Porta patch)
+    pub(crate) fn chromium_grease() -> Self {
+        SettingId(u64::from(fastrand::u32(..)) * 0x1f + 0x21)
     }
 
     fn is_supported(self) -> bool {

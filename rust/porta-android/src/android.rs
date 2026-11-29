@@ -443,6 +443,7 @@ pub extern "system" fn Java_portamobile_Portamobile_nativeDial(
             proof: proof_provider,
             socket_protector: Some(socket_protector),
             cancellation: dialer.cancellation.clone(),
+            browser: porta_client::fingerprint::Browser::platform_default(),
         };
         let connection = runtime()?.block_on(porta_client::tunnel::connect(config))?;
         let handles = handles();
@@ -454,6 +455,51 @@ pub extern "system" fn Java_portamobile_Portamobile_nativeDial(
             }),
         );
         Ok(id)
+    })
+    .resolve::<jni::errors::ThrowRuntimeExAndDefault>()
+}
+
+/// Measures how long the gateway at `server` takes to accept a TCP
+/// connection at `remote_ip`, then completes a browser's TLS handshake on it
+/// before closing; returns milliseconds, or -1 without an answer in time.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_portamobile_Portamobile_nativeProbe(
+    mut env: EnvUnowned<'_>,
+    _class: JClass<'_>,
+    server: JString<'_>,
+    remote_ip: JString<'_>,
+    timeout_millis: jint,
+    protector: JObject<'_>,
+) -> jlong {
+    env.with_env(|env| -> Result<jlong, BridgeError> {
+        if !INITIALIZED.load(Ordering::Acquire) {
+            return Err(BridgeError::Message(
+                "native Android TLS is not initialized".to_string(),
+            ));
+        }
+        let server = read_string(env, &server, "server")?;
+        let remote_ip = read_string(env, &remote_ip, "remote IP address")?;
+        let (_server_name, port) = parse_server(&server)?;
+        let remote = parse_remote(&remote_ip, port)?;
+        let url = Url::parse(&server)
+            .map_err(|error| BridgeError::Message(format!("invalid server URL: {error}")))?;
+        let socket_protector: Arc<dyn SocketProtector> = Arc::new(AndroidSocketProtector {
+            vm: Arc::new(env.get_java_vm()?),
+            protector: env.new_global_ref(protector)?,
+        });
+        let tls = tls::platform_config()?;
+        let latency = runtime()?.block_on(porta_client::tunnel::measure(
+            &url,
+            remote,
+            &tls,
+            porta_client::fingerprint::Browser::platform_default(),
+            Some(&socket_protector),
+            Duration::from_millis(u64::try_from(timeout_millis.max(0)).unwrap_or_default()),
+            &CancellationToken::new(),
+        ));
+        Ok(latency.map_or(-1, |latency| {
+            jlong::try_from(latency.as_millis()).unwrap_or(jlong::MAX)
+        }))
     })
     .resolve::<jni::errors::ThrowRuntimeExAndDefault>()
 }
@@ -510,6 +556,7 @@ pub extern "system" fn Java_portamobile_Portamobile_nativeAttest(
             proof: proof_provider,
             socket_protector: Some(socket_protector),
             cancellation: dialer.cancellation.clone(),
+            browser: porta_client::fingerprint::Browser::platform_default(),
         };
         let request = porta_wire::attestation::AttestationRequest::Android { certificates };
         let result = runtime()?.block_on(porta_client::tunnel::attest(&config, &request))?;

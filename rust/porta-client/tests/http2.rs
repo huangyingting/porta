@@ -120,6 +120,7 @@ impl TestServer {
             proof,
             socket_protector: None,
             cancellation: CancellationToken::new(),
+            browser: porta_client::fingerprint::Browser::Chrome,
         }
     }
 

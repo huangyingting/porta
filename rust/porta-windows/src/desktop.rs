@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use chrono::{Local, SecondsFormat, Utc};
+use porta_client::fingerprint::Browser;
 use porta_client::tunnel::Transport;
 use porta_client::windows::client::{self, Event};
 use porta_client::windows::network::NetworkManager;
@@ -44,6 +45,9 @@ struct ProfileInput {
     connect_at_login: bool,
     #[serde(default)]
     relay: String,
+    /// `auto` or a browser; absent keeps the saved setting.
+    #[serde(default)]
+    browser: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -57,6 +61,8 @@ struct DesktopProfile {
     allow_lan: bool,
     connect_at_login: bool,
     relay: String,
+    /// `auto` or the browser the profile's connections copy.
+    browser: String,
     selected: bool,
     active: bool,
     status: String,
@@ -341,6 +347,18 @@ impl Controller {
         profile.allow_lan = input.allow_lan;
         profile.connect_at_login = input.connect_at_login;
         profile.relay = input.relay.trim().to_owned();
+        // An app that does not know the setting keeps the saved one.
+        match input.browser.as_deref().map(str::trim) {
+            None => {}
+            Some("" | "auto") => profile.browser.clear(),
+            Some(browser) => {
+                profile.browser = browser
+                    .parse::<Browser>()
+                    .map_err(|error| error.to_string())?
+                    .as_str()
+                    .to_owned();
+            }
+        }
         let gateways = std::iter::once(&profile.server_url)
             .chain(&profile.backup_servers)
             .map(|server| parse_origin(server))
@@ -579,6 +597,7 @@ impl Controller {
                     token,
                     tls,
                     transport: profile.transport,
+                    browser: profile.browser(),
                     interface_name: "Porta".to_owned(),
                     network_state_path: self.network_state.clone(),
                     wintun_path: None,
@@ -918,7 +937,15 @@ impl Controller {
             let gateways = std::iter::once(profile.server_url.clone())
                 .chain(profile.backup_servers.iter().cloned())
                 .collect::<Vec<_>>();
-            if !captive::wait_for_sign_in(&gateways, &tls, captive::SIGN_IN_PAUSE, &pause).await {
+            if !captive::wait_for_sign_in(
+                &gateways,
+                &tls,
+                profile.browser(),
+                captive::SIGN_IN_PAUSE,
+                &pause,
+            )
+            .await
+            {
                 return;
             }
             let line = {
@@ -1477,6 +1504,11 @@ fn snapshot_from(state: &DesktopState, profiles: Vec<Profile>) -> DesktopSnapsho
                 transport: transport_name(profile.transport).to_owned(),
                 allow_lan: profile.allow_lan,
                 connect_at_login: profile.connect_at_login,
+                browser: if profile.browser.is_empty() {
+                    "auto".to_owned()
+                } else {
+                    profile.browser.clone()
+                },
                 relay: profile.relay,
                 status,
             }

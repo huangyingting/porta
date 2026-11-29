@@ -12,6 +12,10 @@ pub struct Config {
     /// and accommodate future changes without breaking existing implementations.
     pub(crate) send_grease: bool,
 
+    /// Lay out the control stream exactly (Porta patch): see
+    /// [`crate::client::builder::Builder::control_layout`].
+    pub(crate) control_layout: Option<ControlLayout>,
+
     #[cfg(test)]
     pub(crate) send_settings: bool,
 
@@ -76,6 +80,7 @@ impl TryFrom<Config> for frame::Settings {
 
         let Config {
             send_grease,
+            control_layout,
             #[cfg(test)]
                 send_settings: _,
             settings:
@@ -87,6 +92,19 @@ impl TryFrom<Config> for frame::Settings {
                     max_webtransport_sessions,
                 },
         } = value;
+
+        if let Some(layout) = control_layout {
+            for (id, value) in layout.entries() {
+                settings.insert(frame::SettingId(*id), *value)?;
+            }
+            if send_grease && layout.grease_setting {
+                settings.insert(
+                    frame::SettingId::chromium_grease(),
+                    u64::from(fastrand::u32(..)),
+                )?;
+            }
+            return Ok(settings);
+        }
 
         if send_grease {
             //  Grease Settings (https://www.rfc-editor.org/rfc/rfc9114.html#name-defined-settings-parameters)
@@ -171,9 +189,75 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             send_grease: true,
+            control_layout: None,
             #[cfg(test)]
             send_settings: true,
             settings: Default::default(),
         }
+    }
+}
+
+/// How a client opens its HTTP/3 control stream (Porta patch)
+///
+/// SETTINGS lists exactly the given settings in order. The QPACK limits a
+/// layout advertises are never used, because the encoder never references a
+/// dynamic table, so the decoder only ever sees what a stateless encoder
+/// produces. With grease enabled, no reserved stream is opened and no
+/// reserved frame is sent on request streams; the layout decides what is
+/// reserved instead.
+#[derive(Debug, Clone, Copy)]
+pub struct ControlLayout {
+    entries: [(u64, u64); 6],
+    len: usize,
+    grease_setting: bool,
+    pub(crate) grease_frame: Option<GreaseFrame>,
+    pub(crate) qpack_streams: bool,
+}
+
+/// A reserved frame sent after SETTINGS on the control stream (Porta patch)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GreaseFrame {
+    /// A 32-bit N and up to three random payload bytes, as Chromium sends
+    Short,
+    /// A full 62-bit N and an empty payload, as Firefox sends
+    Wide,
+}
+
+impl ControlLayout {
+    /// SETTINGS with these settings, in order, and nothing reserved
+    ///
+    /// Returns `None` for more than six settings.
+    pub fn new(settings: &[(u64, u64)]) -> Option<Self> {
+        let mut entries = [(0, 0); 6];
+        entries.get_mut(..settings.len())?.copy_from_slice(settings);
+        Some(Self {
+            entries,
+            len: settings.len(),
+            grease_setting: false,
+            grease_frame: None,
+            qpack_streams: false,
+        })
+    }
+
+    /// Ends SETTINGS with a reserved setting of random value, as Chromium does
+    pub fn grease_setting(mut self, enabled: bool) -> Self {
+        self.grease_setting = enabled;
+        self
+    }
+
+    /// Follows SETTINGS with a reserved frame
+    pub fn grease_frame(mut self, frame: Option<GreaseFrame>) -> Self {
+        self.grease_frame = frame;
+        self
+    }
+
+    /// Opens the QPACK encoder and decoder streams at once
+    pub fn qpack_streams(mut self, enabled: bool) -> Self {
+        self.qpack_streams = enabled;
+        self
+    }
+
+    fn entries(&self) -> &[(u64, u64)] {
+        &self.entries[..self.len]
     }
 }

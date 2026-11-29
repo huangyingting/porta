@@ -1,7 +1,5 @@
 package dev.porta.android
 
-import java.net.InetSocketAddress
-import java.net.Socket
 import java.util.concurrent.Callable
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
@@ -39,13 +37,6 @@ internal fun probeCandidates(
     } finally {
         executor.shutdownNow()
     }
-}
-
-/** The milliseconds a TCP handshake with [address] takes, or null. */
-internal fun tcpConnectMillis(socket: Socket, address: String, port: Int): Long? = socket.use {
-    val started = System.nanoTime()
-    it.connect(InetSocketAddress(address, port), GATEWAY_PROBE_TIMEOUT_MILLIS)
-    TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started)
 }
 
 /** Parses the backup gateway field: HTTPS origins separated by lines or commas. */

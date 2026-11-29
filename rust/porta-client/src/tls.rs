@@ -46,7 +46,10 @@ pub fn config(
     if insecure && thumbprint.is_some() {
         return Err(TlsConfigError::InsecureWithThumbprint);
     }
-    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let provider = Arc::new(CryptoProvider {
+        kx_groups: crate::fingerprint::key_exchange_groups(),
+        ..rustls::crypto::aws_lc_rs::default_provider()
+    });
     let verifier: Arc<dyn ServerCertVerifier> = if insecure {
         Arc::new(CertificateVerifier::new(provider.clone(), None, None))
     } else {
