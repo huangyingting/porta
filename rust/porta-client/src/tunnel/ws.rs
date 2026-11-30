@@ -128,12 +128,23 @@ pub(super) async fn connect(config: ClientConfig) -> Result<Connection, ClientEr
         let ws_key = STANDARD.encode(key_nonce);
         let expected_accept = ws_accept_key(&ws_key);
 
-        let proof = config.proof.proof("GET", WS_TUNNEL_PATH)?;
+        let ws_path = match config.ws_path.as_deref().map(str::trim) {
+            Some(path) if !path.is_empty() => {
+                if !porta_wire::manifest::valid_ws_path(path) {
+                    return Err(ClientError::permanent(format!(
+                        "invalid WebSocket tunnel path {path:?}"
+                    )));
+                }
+                path
+            }
+            _ => WS_TUNNEL_PATH,
+        };
+        let proof = config.proof.proof("GET", ws_path)?;
         let mut proof_headers = HeaderMap::new();
         insert_proof(&mut proof_headers, proof)?;
 
         let mut req = String::with_capacity(768);
-        req.push_str(&format!("GET {WS_TUNNEL_PATH} HTTP/1.1\r\n"));
+        req.push_str(&format!("GET {ws_path} HTTP/1.1\r\n"));
         req.push_str(&format!("Host: {host_header}\r\n"));
         req.push_str(&format!("User-Agent: {}\r\n", config.browser.user_agent()));
         req.push_str(&format!("Origin: {origin}\r\n"));
@@ -386,17 +397,30 @@ async fn run_ws_writer<W>(
     loop {
         batch.clear();
         let mut pending_acks = Vec::with_capacity(WRITE_BATCH_MAX_PACKETS);
+        let mut closing = false;
 
         tokio::select! {
             _ = cancellation.cancelled() => {
+                let mut close_payload: Option<Bytes> = None;
+                while let Ok((opcode, payload)) = ctrl.try_recv() {
+                    if opcode == Opcode::Close {
+                        close_payload = Some(payload);
+                        break;
+                    }
+                }
+                let payload = close_payload
+                    .unwrap_or_else(|| Bytes::copy_from_slice(&1000_u16.to_be_bytes()));
                 let mut mask = [0_u8; 4];
                 rand::rng().fill_bytes(&mut mask);
-                let _ = encode_frame(Opcode::Close, &[], Some(mask), &mut batch);
+                let _ = encode_frame(Opcode::Close, &payload, Some(mask), &mut batch);
                 let _ = writer.write_all(&batch).await;
                 let _ = writer.flush().await;
                 return;
             }
             Some((opcode, payload)) = ctrl.recv() => {
+                if opcode == Opcode::Close {
+                    closing = true;
+                }
                 let mut mask = [0_u8; 4];
                 rand::rng().fill_bytes(&mut mask);
                 if let Err(err) = encode_frame(opcode, &payload, Some(mask), &mut batch) {
@@ -462,6 +486,9 @@ async fn run_ws_writer<W>(
             Ok(()) => {
                 for ack in pending_acks {
                     let _ = ack.send(Ok(()));
+                }
+                if closing {
+                    return;
                 }
             }
             Err(io_err) => {
@@ -564,7 +591,12 @@ async fn run_ws_reader<R>(
                         Opcode::Close => {
                             let close_code = (frame.payload.len() >= 2)
                                 .then(|| u16::from_be_bytes([frame.payload[0], frame.payload[1]]));
-                            if matches!(close_code, Some(1000 | 1001)) {
+                            let echo_code = close_code.unwrap_or(1000);
+                            let _ = ctrl.try_send((
+                                Opcode::Close,
+                                Bytes::copy_from_slice(&echo_code.to_be_bytes()),
+                            ));
+                            if matches!(close_code, Some(1000 | 1001) | None) {
                                 let err = ClientError::retryable(
                                     "gateway closed WebSocket tunnel (going away)",
                                 );

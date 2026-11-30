@@ -41,6 +41,7 @@ pub struct Config {
     pub ca_path: Option<PathBuf>,
     pub thumbprint: Option<String>,
     pub tls_sni: Option<String>,
+    pub ws_path: Option<String>,
     pub insecure: bool,
     pub reconnect: bool,
     pub reconnect_max_delay: Duration,
@@ -71,6 +72,8 @@ pub struct Config {
     pub gateway_transports: Vec<Option<Transport>>,
     /// Optional per-gateway TLS `ClientHello` SNI overrides from a manifest.
     pub gateway_snis: Vec<Option<String>>,
+    /// Optional per-gateway WebSocket upgrade path overrides from a manifest.
+    pub gateway_ws_paths: Vec<Option<String>>,
     /// Full-tunnel prefixes bypassed locally (`--exclude-route`, `--bypass-china`).
     pub exclude_routes: Vec<ipnet::IpNet>,
     /// Keep the device key in the computer's TPM, so that the gateway can
@@ -375,6 +378,12 @@ pub async fn run(
     mut observer: impl FnMut(Event),
 ) -> Result<(), RunError> {
     validate_config(&config)?;
+    failover::set_lkg_cache_dir(
+        config
+            .network_state
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty()),
+    );
     let mut doh_urls = crate::doh::parse_doh_urls(&config.doh_urls).map_err(RunError::Invalid)?;
     let tls = tls::config(
         config.ca_path.as_deref(),
@@ -390,6 +399,7 @@ pub async fn run(
     let mut gateway_weights = config.gateway_weights.clone();
     let mut gateway_transports = config.gateway_transports.clone();
     let mut gateway_snis = config.gateway_snis.clone();
+    let mut gateway_ws_paths = config.gateway_ws_paths.clone();
     let mut gateway_tls: Vec<Option<Arc<rustls::ClientConfig>>> = Vec::new();
     let mut manifest_bootstrapped = false;
 
@@ -430,6 +440,7 @@ pub async fn run(
                 gateway_weights.clear();
                 gateway_transports.clear();
                 gateway_snis.clear();
+                gateway_ws_paths.clear();
                 gateway_tls.clear();
                 for gw in &manifest.gateways {
                     effective_server_urls.push(gw.url.clone());
@@ -444,6 +455,12 @@ pub async fn run(
                         None
                     } else {
                         Some(sni.to_ascii_lowercase())
+                    });
+                    let ws = gw.ws_path.trim();
+                    gateway_ws_paths.push(if ws.is_empty() {
+                        None
+                    } else {
+                        Some(ws.to_owned())
                     });
                     let tp = gw.thumbprint.trim();
                     if tp.is_empty() {
@@ -605,6 +622,7 @@ pub async fn run(
         transport: config.transport,
         tls,
         tls_sni: config.tls_sni.clone(),
+        ws_path: config.ws_path.clone(),
         timeout: CONNECT_TIMEOUT,
         dial_address: None,
         proof: Arc::new(move |method: &str, path: &str| {
@@ -627,6 +645,7 @@ pub async fn run(
         &mut gateway_weights,
         &mut gateway_transports,
         &mut gateway_snis,
+        &mut gateway_ws_paths,
         &mut gateway_tls,
         &mut gateways,
         manifest_bootstrapped,
@@ -697,6 +716,7 @@ struct RefreshedManifestPool {
     weights: Vec<u16>,
     transports: Vec<Option<Transport>>,
     snis: Vec<Option<String>>,
+    ws_paths: Vec<Option<String>>,
     tls: Vec<Option<Arc<rustls::ClientConfig>>>,
     mapped_relays: Vec<Vec<SocketAddr>>,
     doh_urls: Vec<Url>,
@@ -766,6 +786,7 @@ async fn refresh_manifest_pool_in_tunnel(
         let mut next_weights = Vec::new();
         let mut next_transports = Vec::new();
         let mut next_snis = Vec::new();
+        let mut next_ws_paths = Vec::new();
         let mut next_tls = Vec::new();
         let mut next_relays = config.relays.clone();
 
@@ -793,6 +814,7 @@ async fn refresh_manifest_pool_in_tunnel(
                 other => Some(Transport::from(other)),
             };
             let sni = gw.sni.trim();
+            let ws = gw.ws_path.trim();
             next_gateways.push(parsed);
             next_weights.push(gw.weight);
             next_transports.push(hint);
@@ -800,6 +822,11 @@ async fn refresh_manifest_pool_in_tunnel(
                 None
             } else {
                 Some(sni.to_ascii_lowercase())
+            });
+            next_ws_paths.push(if ws.is_empty() {
+                None
+            } else {
+                Some(ws.to_owned())
             });
             next_tls.push(gw_tls);
         }
@@ -832,6 +859,7 @@ async fn refresh_manifest_pool_in_tunnel(
                 weights: next_weights,
                 transports: next_transports,
                 snis: next_snis,
+                ws_paths: next_ws_paths,
                 tls: next_tls,
                 mapped_relays: next_mapped,
                 doh_urls: current_doh.clone(),
@@ -852,6 +880,7 @@ async fn run_loop(
     gateway_weights: &mut Vec<u16>,
     gateway_transports: &mut Vec<Option<Transport>>,
     gateway_snis: &mut Vec<Option<String>>,
+    gateway_ws_paths: &mut Vec<Option<String>>,
     gateway_tls: &mut Vec<Option<Arc<rustls::ClientConfig>>>,
     gateways: &mut Vec<Url>,
     manifest_bootstrapped: bool,
@@ -906,6 +935,7 @@ async fn run_loop(
             *gateway_weights = refreshed.weights;
             *gateway_transports = refreshed.transports;
             *gateway_snis = refreshed.snis;
+            *gateway_ws_paths = refreshed.ws_paths;
             *gateway_tls = refreshed.tls;
             *mapped_relays = refreshed.mapped_relays;
             *doh_urls = refreshed.doh_urls;
@@ -1004,6 +1034,9 @@ async fn run_loop(
         }
         if let Some(Some(custom_sni)) = gateway_snis.get(gateway) {
             tunnel_config.tls_sni = Some(custom_sni.clone());
+        }
+        if let Some(Some(custom_ws_path)) = gateway_ws_paths.get(gateway) {
+            tunnel_config.ws_path = Some(custom_ws_path.clone());
         }
         if tunnel_config.transport == Transport::Auto {
             if let Some(Some(override_transport)) = gateway_transports.get(gateway) {
@@ -1350,6 +1383,18 @@ fn validate_config(config: &Config) -> Result<(), RunError> {
         return Err(RunError::Invalid(
             "TUN interface name is required".to_owned(),
         ));
+    }
+    if let Some(ws_path) = config
+        .ws_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if !porta_wire::manifest::valid_ws_path(ws_path) {
+            return Err(RunError::Invalid(format!(
+                "--ws-path {ws_path:?} must start with '/' and contain only URL-safe path segments"
+            )));
+        }
     }
     if config.subnet_router && config.manual_network {
         return Err(RunError::Invalid(

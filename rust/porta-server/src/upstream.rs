@@ -47,6 +47,7 @@ pub struct UpstreamTarget {
     pub transport: Transport,
     pub dial_address: Option<SocketAddr>,
     pub tls_sni: Option<String>,
+    pub ws_path: Option<String>,
     pub thumbprint: Option<String>,
 }
 
@@ -57,6 +58,7 @@ pub struct UpstreamConfig {
     pub transport: Transport,
     pub dial_address: Option<SocketAddr>,
     pub tls_sni: Option<String>,
+    pub ws_path: Option<String>,
     pub interface: String,
     /// Fixed address of the upstream interface; client traffic is
     /// masqueraded to it before translation to the upstream lease.
@@ -153,6 +155,7 @@ struct PreparedTarget {
     transport: Transport,
     dial_address: Option<SocketAddr>,
     tls_sni: Option<String>,
+    ws_path: Option<String>,
     tls: Arc<rustls::ClientConfig>,
 }
 
@@ -284,6 +287,7 @@ impl Upstream {
             transport: config.transport,
             dial_address: config.dial_address,
             tls_sni: config.tls_sni.clone(),
+            ws_path: config.ws_path.clone(),
             tls: primary_tls,
         });
         for backup in &config.backups {
@@ -292,6 +296,7 @@ impl Upstream {
                     && existing.dial_address == backup.dial_address
                     && existing.transport == backup.transport
                     && existing.tls_sni == backup.tls_sni
+                    && existing.ws_path == backup.ws_path
             }) {
                 continue;
             }
@@ -311,6 +316,7 @@ impl Upstream {
                 transport: backup.transport,
                 dial_address: backup.dial_address,
                 tls_sni: backup.tls_sni.clone(),
+                ws_path: backup.ws_path.clone(),
                 tls: backup_tls,
             });
         }
@@ -620,6 +626,7 @@ impl Upstream {
             transport: target.transport,
             tls: target.tls.clone(),
             tls_sni: target.tls_sni.clone(),
+            ws_path: target.ws_path.clone(),
             timeout: CONNECT_TIMEOUT,
             dial_address,
             proof: Arc::new(move |method: &str, path: &str| {

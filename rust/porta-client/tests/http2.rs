@@ -116,6 +116,7 @@ impl TestServer {
             transport,
             tls: Arc::new(tls),
             tls_sni: None,
+            ws_path: None,
             timeout,
             dial_address: Some(self.address),
             proof,
@@ -319,4 +320,194 @@ async fn socket_protector_errors_keep_their_transport_classification() {
     assert!(error.is_transport_unavailable(), "{error}");
     assert!(protector.calls.load(Ordering::Relaxed) >= 1);
     server.close().await;
+}
+
+#[tokio::test]
+async fn prefer_http2_rescues_via_websocket_on_cdn_h2_rejection_and_echoes_graceful_close() {
+    use porta_wire::ws::{decode_frame, encode_frame, Opcode, WS_TUNNEL_PATH};
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    let CertifiedKey { cert, signing_key } =
+        generate_simple_self_signed(vec!["localhost".to_owned()]).unwrap();
+    let certificate = cert.der().clone();
+    let private_key = PrivatePkcs8KeyDer::from(signing_key.serialize_der());
+    let mut server_config = rustls::ServerConfig::builder()
+        .with_no_client_auth()
+        .with_single_cert(vec![certificate.clone()], private_key.into())
+        .unwrap();
+    server_config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    let acceptor = TlsAcceptor::from(Arc::new(server_config));
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let (close_echo_tx, mut close_echo_rx) = mpsc::channel::<u16>(1);
+
+    let server_task = tokio::spawn(async move {
+        loop {
+            let Ok((tcp, _)) = listener.accept().await else {
+                break;
+            };
+            let acceptor = acceptor.clone();
+            let close_echo_tx = close_echo_tx.clone();
+            tokio::spawn(async move {
+                let Ok(mut stream) = acceptor.accept(tcp).await else {
+                    return;
+                };
+                if stream.get_ref().1.alpn_protocol() == Some(b"h2") {
+                    // Simulate Cloudflare/CDN rejecting streaming H2 POST with 411 Length Required.
+                    let Ok(mut h2_conn) = ::h2::server::handshake(stream).await else {
+                        return;
+                    };
+                    while let Some(Ok((_req, mut respond))) = h2_conn.accept().await {
+                        let resp = http::Response::builder()
+                            .status(http::StatusCode::LENGTH_REQUIRED)
+                            .body(())
+                            .unwrap();
+                        let _ = respond.send_response(resp, true);
+                    }
+                    return;
+                }
+
+                // HTTP/1.1 WebSocket upgrade rescue path.
+                let mut req_buf = Vec::new();
+                let mut tmp = [0_u8; 1024];
+                let head_end = loop {
+                    let Ok(n) = stream.read(&mut tmp).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        return;
+                    }
+                    req_buf.extend_from_slice(&tmp[..n]);
+                    if let Some(pos) = req_buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break pos + 4;
+                    }
+                };
+                let head = std::str::from_utf8(&req_buf[..head_end]).unwrap();
+                let ws_key = head
+                    .lines()
+                    .find_map(|l| {
+                        let (k, v) = l.split_once(':')?;
+                        k.eq_ignore_ascii_case("Sec-WebSocket-Key")
+                            .then(|| v.trim().to_owned())
+                    })
+                    .unwrap();
+                let accept = porta_client::tunnel::ws::ws_accept_key(&ws_key);
+                let upgrade_resp = format!(
+                    "HTTP/1.1 101 Switching Protocols\r\n\
+                     Upgrade: websocket\r\n\
+                     Connection: Upgrade\r\n\
+                     Sec-WebSocket-Accept: {accept}\r\n\
+                     {}: {}\r\n\
+                     x-porta-address: 10.66.0.2/29\r\n\
+                     x-porta-gateway: 10.66.0.1\r\n\
+                     x-porta-dns: 1.1.1.1\r\n\
+                     x-porta-mtu: 1300\r\n\r\n",
+                    frame::HEADER_VERSION,
+                    frame::VERSION
+                );
+                stream.write_all(upgrade_resp.as_bytes()).await.unwrap();
+                stream.flush().await.unwrap();
+
+                let mut ws_in = BytesMut::from(&req_buf[head_end..]);
+                loop {
+                    while let Some((f, consumed)) = decode_frame(&ws_in, true).unwrap() {
+                        ws_in.advance(consumed);
+                        if f.opcode == Opcode::Binary && f.payload.len() >= 20 {
+                            let mut reply = f.payload.clone();
+                            reply.copy_within(12..16, 16);
+                            reply[12..16].copy_from_slice(&f.payload[16..20]);
+                            let mut out = Vec::new();
+                            encode_frame(Opcode::Binary, &reply, None, &mut out).unwrap();
+                            // Immediately follow with graceful 1001 Going Away drain Close!
+                            let mut close_payload = Vec::new();
+                            close_payload.extend_from_slice(&1001_u16.to_be_bytes());
+                            close_payload.extend_from_slice(b"gateway restarting");
+                            encode_frame(Opcode::Close, &close_payload, None, &mut out).unwrap();
+                            stream.write_all(&out).await.unwrap();
+                            stream.flush().await.unwrap();
+                        } else if f.opcode == Opcode::Close && f.payload.len() >= 2 {
+                            let code = u16::from_be_bytes([f.payload[0], f.payload[1]]);
+                            let _ = close_echo_tx.send(code).await;
+                            return;
+                        }
+                    }
+                    let Ok(n) = stream.read(&mut tmp).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        return;
+                    }
+                    ws_in.extend_from_slice(&tmp[..n]);
+                }
+            });
+        }
+    });
+
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(certificate).unwrap();
+    let tls = Arc::new(
+        rustls::ClientConfig::builder()
+            .with_root_certificates(roots)
+            .with_no_client_auth(),
+    );
+    let proof: Arc<dyn ProofProvider> = Arc::new(move |method: &str, path: &str| {
+        assert!(
+            (method == "POST" && path == TUNNEL_PATH)
+                || (method == "GET" && path == WS_TUNNEL_PATH),
+            "unexpected proof call: {method} {path}"
+        );
+        Ok(Proof {
+            device_id: "d-AAAAAAAAAAAAAAAAAAAAAA".to_owned(),
+            name: "rust-test".to_owned(),
+            public_key: "AA".to_owned(),
+            timestamp: "1800000000".to_owned(),
+            nonce: "proof-ws-rescue".to_owned(),
+            signature: "AA".to_owned(),
+        })
+    });
+    let origin = format!("https://localhost:{}", address.port());
+    let config = ClientConfig {
+        url: origin.clone(),
+        token: "0123456789abcdef0123456789abcdef".to_owned(),
+        transport: Transport::PreferHttp2,
+        tls,
+        tls_sni: None,
+        ws_path: None,
+        timeout: Duration::from_secs(4),
+        dial_address: Some(address),
+        proof,
+        socket_protector: None,
+        cancellation: CancellationToken::new(),
+        browser: porta_client::fingerprint::Browser::Chrome,
+    };
+
+    let started = std::time::Instant::now();
+    let conn = tunnel::connect(config).await.unwrap();
+    assert_eq!(conn.transport, Transport::WebSocket);
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "PreferHttp2 -> WebSocket rescue took too long: {:?}",
+        started.elapsed()
+    );
+
+    conn.send(&packet()).await.unwrap();
+    let echoed = tokio::time::timeout(Duration::from_secs(2), conn.receive())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&echoed[12..16], &[1, 1, 1, 1]);
+
+    // Next receive surfaces graceful peer drain AND client echoes masked Close(1001)!
+    let drain_err = tokio::time::timeout(Duration::from_secs(2), conn.receive())
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert!(drain_err.to_string().contains("going away"), "{drain_err}");
+    let echoed_code = tokio::time::timeout(Duration::from_secs(2), close_echo_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(echoed_code, 1001);
+    conn.close().await;
+    server_task.abort();
 }

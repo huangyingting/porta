@@ -19,6 +19,7 @@ internal class ProfileQr private constructor(
     val manifestSecret: String? = null,
     val dohUrls: List<String> = emptyList(),
     val transport: String = "auto",
+    val wsPath: String = "",
     val bypassChina: Boolean = false,
     val excludeRoutes: List<String> = emptyList(),
 ) {
@@ -36,6 +37,7 @@ internal class ProfileQr private constructor(
         manifestKey = manifestKey.orEmpty(),
         manifestSecret = manifestSecret.orEmpty(),
         dohUrls = dohUrls,
+        wsPath = wsPath,
         bypassChina = bypassChina,
         excludeRoutes = excludeRoutes,
     )
@@ -44,7 +46,7 @@ internal class ProfileQr private constructor(
         const val MAX_RAW_LENGTH = 4096
 
         private val SINGLE_KEYS = setOf(
-            "v", "server", "token", "name", "manifest_secret", "transport", "bypass_china",
+            "v", "server", "token", "name", "manifest_secret", "transport", "ws_path", "bypass_china",
         )
         private val REPEATABLE_KEYS = setOf("backup", "manifest", "manifest_key", "doh", "relay", "exclude")
 
@@ -160,6 +162,7 @@ internal class ProfileQr private constructor(
                 "h3", "h2", "ws" -> raw
                 else -> return null
             }
+            val wsPath = parameters["ws_path"]?.also { if (!isWsPath(it)) return null }.orEmpty()
             val bypassChina = when (parameters["bypass_china"]) {
                 null, "0", "false" -> false
                 "1", "true" -> true
@@ -186,6 +189,7 @@ internal class ProfileQr private constructor(
                 manifestSecret = manifestSecret,
                 dohUrls = dohs,
                 transport = transport,
+                wsPath = wsPath,
                 bypassChina = bypassChina,
                 excludeRoutes = excludeRoutes,
             )

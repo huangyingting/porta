@@ -56,6 +56,8 @@ typedef struct PortaConfig {
   const char *thumbprint;
   /* Optional TLS ClientHello SNI hostname override (DNS name). */
   const char *tls_sni;
+  /* Optional custom HTTP/1.1 WebSocket upgrade path (defaults to "/v1/ws"). */
+  const char *ws_path;
   /* Optional comma-separated IPv4/IPv6 CIDRs bypassed outside a full tunnel. */
   const char *exclude_routes;
   /* Non-zero to bypass Mainland China domestic IPv4/IPv6 supernets. */
@@ -153,6 +155,12 @@ char *porta_resolve_candidates(const char *config_json, int32_t *status,
 
 /* Frees a string returned by porta_resolve_candidates(); safe on NULL. */
 void porta_string_free(char *value);
+
+/*
+ * Clears transient per-network DNS, NAT64, QUIC blackhole, and circuit-breaker
+ * state after switching physical networks (such as Wi-Fi <-> cellular).
+ */
+void porta_notify_network_change(void);
 
 #ifdef __cplusplus
 }

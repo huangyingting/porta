@@ -97,9 +97,11 @@ profiles (see
 
 Both Linux and Windows CLIs accept `--profile-file` (`PORTA_PROFILE`),
 repeatable `--server`, `--transport` (`auto`, `prefer-h2`, `h3`, `h2`, `ws`),
-repeatable `--manifest`, `--manifest-key`, `--manifest-secret-file`
-(`PORTA_MANIFEST_SECRET`), repeatable `--doh` (`auto` queries uncensored IPv4
-and IPv6 numeric-IP DoH resolvers first and filters sinkholed/bogon responses,
+`--ws-path PATH` (`PORTA_WS_PATH`, default `/v1/ws`), repeatable `--manifest`,
+`--manifest-key`, `--manifest-secret-file` (`PORTA_MANIFEST_SECRET`), repeatable
+`--doh` (`auto` multiplexes `A` + `AAAA` over a single shared HTTP/2 DoH
+connection to uncensored IPv4 and IPv6 numeric-IP resolvers first, cools down
+unreachable/poisoned resolvers for 90s, and filters sinkholed/bogon responses,
 including NAT64-embedded bogons), repeatable `--relay ORIGIN=IP:PORT` mappings,
 repeatable `--exclude-route CIDR`, and `--bypass-china` (to bypass Mainland
 China domestic prefixes locally in full-tunnel mode while keeping DNS protected
@@ -107,13 +109,16 @@ inside the tunnel). Linux and Windows desktop apps, Android, and Apple clients
 support the same fields in saved profiles and `porta://profile` setup links.
 
 Before connecting, clients resolve hostnames via DoH when configured (caching
-positive answers in memory to avoid repeating handshakes on mobile flaps,
-rejecting private, CGNAT, `198.18.0.0/15` fake-IP, ULA, NAT64-embedded bogons,
-and other sinkhole answers for public hosts, automatically rescuing over
-built-in encrypted DoH resolvers whenever local UDP/53 DNS is either dropped or
-poisoned, synthesizing RFC 7050 / RFC 6052 NAT64 IPv6 targets on IPv6-only
-mobile networks such as China Mobile/Unicom/Telecom 5G when a gateway or `dial=`
-IP is IPv4-only, or using manifest-supplied clean dial IPs directly without DNS),
+positive answers in memory, serving 24-hour RFC 8767 `stale-if-error` DNS records
+and a persistent 7-day Last-Known-Good (`porta-lkg-endpoints.json`) verified
+endpoint cache during total DNS/DoH blackouts, rejecting private, CGNAT,
+`198.18.0.0/15` fake-IP, ULA, NAT64-embedded bogons, and other sinkhole answers
+for public hosts, automatically rescuing over built-in encrypted DoH resolvers
+whenever local UDP/53 DNS is either dropped or poisoned, racing dual-stack TCP
+targets via RFC 8305 Happy Eyeballs v2 (`250ms` family-interleaved stagger) while
+synthesizing RFC 7050 / RFC 6052 NAT64 IPv6 targets on IPv6-only mobile networks
+such as China Mobile/Unicom/Telecom 5G when a gateway or `dial=` IP is IPv4-only,
+or using manifest-supplied clean dial IPs directly without DNS),
 probe candidates with a browser-impersonated TLS preconnect, and score healthy
 gateways by RTT and manifest weight (`effective_rtt_ms = rtt_ms * 100 / weight`,
 plus jitter within near-ties) to spread load across regions while preferring
@@ -122,16 +127,19 @@ nodes, `manifest_key` accepts comma-separated SPKI keys during key rotation,
 bounded concurrent DoH lookups + jittered TLS latency probes avoid burst
 fingerprints across large fleets, and congestion-cushioned RTT scoring smoothly
 steers new sessions away from heavily loaded nodes before `503` shedding).
-Manifest entries and `porta://profile` imports also support per-gateway
-`tls_sni` (`sni=HOST` on `--manifest-gateways`), `bypass_china`, and
-`exclude_routes` across Linux, Windows, macOS, iOS, and Android. In `auto`
-mode, QUIC handshakes cap at 2.5 seconds before falling
-back to HTTP/2 and WebSocket so UDP/443 blackholes fail over quickly; if a QUIC
-session establishes and is then throttled or dropped mid-session (<45s) by an
-ISP QoS policer, the client automatically demotes that endpoint to TCP HTTP/2
-for 10 minutes (while ignoring clean `SIGHUP` zero-downtime server restarts),
-startup inner-TLS bursts are padded with randomized chaff frames up to 512 bytes,
-and endpoints that reject or rapidly drop sessions (<15s) enter an automatic
+Manifest entries and `porta://profile` imports are forward-compatible with newer
+gateway releases and support per-gateway `tls_sni` (`sni=HOST`) and `ws_path`
+(`ws_path=/custom/path`), `bypass_china`, and `exclude_routes` across Linux,
+Windows, macOS, iOS, and Android. In `auto` and `prefer-h2` modes, QUIC
+handshakes cap at 2.5 seconds and CDN/reverse-proxy HTTP/2 body-streaming or
+ALPN rejections (`RST_STREAM`, `411`/`415`, or TLS `no_application_protocol`)
+automatically rescue to HTTP/1.1 WebSocket (`ws`); if a QUIC session establishes
+and is then throttled or dropped mid-session (<45s) by an ISP QoS policer, the
+client automatically demotes that endpoint to TCP HTTP/2 for 10 minutes (while
+ignoring clean `SIGHUP` zero-downtime server restarts), mobile Wi-Fi <-> 5G
+roaming invalidates stale NAT64/QUIC/cooldown state immediately, startup
+inner-TLS bursts are padded with randomized chaff frames up to 512 bytes, and
+endpoints that reject or rapidly drop sessions (<15s) enter an automatic
 cooldown penalty so a low-RTT broken CDN edge or post-handshake GFW reset never
 traps reconnects on one gateway. If the original manifest URLs are later blocked
 after a cached manifest expires, clients still verify its signature from
@@ -140,9 +148,10 @@ multi-record `<=255`-byte chunked `dns:` TXT manifests) learned from that signed
 manifest, and once connected on Linux, Windows, Android, or Apple they
 periodically refresh the manifest inside the encrypted tunnel so rotated
 gateways, clean IPs, and pins are ready before the next reconnect. Bidirectional
-jittered keepalive frames and idle-read watchdogs on HTTP/3 (~24s), HTTP/2, and
-WebSocket tunnels detect silent cross-border blackholes or NAT drops and fail
-over cleanly. When a gateway returns `503` (`server-overloaded` from
+jittered keepalive frames, OS TCP keepalive + `TCP_USER_TIMEOUT`, high-BDP
+HTTP/2 adaptive receive windows, and idle-read watchdogs on HTTP/3 (~24s),
+HTTP/2, and WebSocket tunnels detect silent cross-border blackholes or NAT drops
+and fail over cleanly. When a gateway returns `503` (`server-overloaded` from
 `--max-tunnels` or `--max-monthly-bytes`, or an unknown device on a non-proxying
 replica), clients immediately fail over to the next candidate without waiting
 for backoff, keeping fail-closed leak protection on throughout.

@@ -108,17 +108,26 @@ public struct ResolvedCandidate: Codable, Equatable {
     public var transport: String
     public var thumbprint: String
     public var sni: String
+    public var wsPath: String
 
     private enum CodingKeys: String, CodingKey {
-        case server, remoteAddress, transport, thumbprint, sni
+        case server, remoteAddress, transport, thumbprint, sni, wsPath
     }
 
-    public init(server: String, remoteAddress: String, transport: String, thumbprint: String, sni: String = "") {
+    public init(
+        server: String,
+        remoteAddress: String,
+        transport: String,
+        thumbprint: String,
+        sni: String = "",
+        wsPath: String = ""
+    ) {
         self.server = server
         self.remoteAddress = remoteAddress
         self.transport = transport
         self.thumbprint = thumbprint
         self.sni = sni
+        self.wsPath = wsPath
     }
 
     public init(from decoder: Decoder) throws {
@@ -128,6 +137,7 @@ public struct ResolvedCandidate: Codable, Equatable {
         transport = try container.decode(String.self, forKey: .transport)
         thumbprint = try container.decode(String.self, forKey: .thumbprint)
         sni = try container.decodeIfPresent(String.self, forKey: .sni) ?? ""
+        wsPath = try container.decodeIfPresent(String.self, forKey: .wsPath) ?? ""
     }
 }
 
@@ -140,6 +150,7 @@ private struct ResolveCandidatesRequest: Encodable {
     var dohUrls: [String]
     var caPath: String
     var thumbprint: String
+    var wsPath: String
     var transport: String
     var cacheDir: String
 }
@@ -163,6 +174,7 @@ public final class TunnelSession {
         dohUrls: [String] = [],
         caPath: String? = nil,
         thumbprint: String? = nil,
+        wsPath: String? = nil,
         transport: String = "auto",
         cacheDir: String? = nil
     ) throws -> [ResolvedCandidate] {
@@ -175,6 +187,7 @@ public final class TunnelSession {
             dohUrls: dohUrls,
             caPath: caPath ?? "",
             thumbprint: thumbprint ?? "",
+            wsPath: wsPath ?? "",
             transport: transport,
             cacheDir: cacheDir ?? ""
         )
@@ -205,13 +218,14 @@ public final class TunnelSession {
         caPath: String? = nil,
         thumbprint: String? = nil,
         tlsSni: String? = nil,
+        wsPath: String? = nil,
         excludeRoutes: [String] = [],
         bypassChina: Bool = false,
         transport: TunnelTransport = .automatic,
         timeout: TimeInterval = 15
     ) throws -> TunnelSession {
         let joinedExcludes: String? = excludeRoutes.isEmpty ? nil : excludeRoutes.joined(separator: ",")
-        let strings = [server, token, remoteAddress, caPath, thumbprint, tlsSni, joinedExcludes].map { value in
+        let strings = [server, token, remoteAddress, caPath, thumbprint, tlsSni, wsPath, joinedExcludes].map { value in
             value.map { strdup($0) } ?? nil
         }
         defer { strings.forEach { free($0) } }
@@ -222,7 +236,8 @@ public final class TunnelSession {
             ca_path: strings[3],
             thumbprint: strings[4],
             tls_sni: strings[5],
-            exclude_routes: strings[6],
+            ws_path: strings[6],
+            exclude_routes: strings[7],
             bypass_china: bypassChina ? 1 : 0,
             transport: transport.rawValue,
             timeout_ms: UInt32(max(1, timeout * 1000))
@@ -289,5 +304,11 @@ public final class TunnelSession {
     /// Ends the tunnel; blocked and later calls fail.
     public func cancel() {
         porta_cancel(handle)
+    }
+
+    /// Clears transient per-network DNS, NAT64, QUIC blackhole, and endpoint
+    /// penalty caches after a physical network handoff (Wi-Fi <-> cellular).
+    public static func notifyNetworkChange() {
+        porta_notify_network_change()
     }
 }

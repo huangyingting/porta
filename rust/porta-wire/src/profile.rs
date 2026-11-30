@@ -7,7 +7,7 @@
 
 use crate::manifest::{
     parse_verifying_keys, valid_bootstrap_source, valid_https_origin, valid_https_url,
-    ManifestTransport,
+    valid_ws_path, ManifestTransport,
 };
 use std::str::FromStr;
 use thiserror::Error;
@@ -38,6 +38,8 @@ pub struct ProfileUri {
     pub bypass_china: bool,
     /// Optional non-default unicast IPv4/IPv6 CIDRs bypassed outside a full tunnel.
     pub exclude_routes: Vec<String>,
+    /// Optional custom WebSocket upgrade path (e.g. `/api/v2/realtime`).
+    pub ws_path: String,
 }
 
 #[derive(Clone, Debug, Error, Eq, PartialEq)]
@@ -66,6 +68,8 @@ pub enum ProfileUriError {
     InvalidDohUrl,
     #[error("invalid bypass_china or exclude CIDR in profile URI")]
     InvalidExcludeRoute,
+    #[error("invalid WebSocket path in profile URI")]
+    InvalidWsPath,
     #[error("malformed percent-encoding in profile URI")]
     InvalidEncoding,
 }
@@ -145,6 +149,9 @@ impl ProfileUri {
         {
             return Err(ProfileUriError::InvalidExcludeRoute);
         }
+        if !self.ws_path.is_empty() && !valid_ws_path(&self.ws_path) {
+            return Err(ProfileUriError::InvalidWsPath);
+        }
         Ok(())
     }
 
@@ -187,6 +194,9 @@ impl ProfileUri {
         }
         for cidr in &self.exclude_routes {
             params.push(format!("exclude={}", urlencode(cidr.trim())));
+        }
+        if !self.ws_path.is_empty() {
+            params.push(format!("ws_path={}", urlencode(&self.ws_path)));
         }
         params.push("v=1".to_owned());
         let uri = format!("{PROFILE_URI_PREFIX}{}", params.join("&"));
@@ -273,6 +283,7 @@ impl ProfileUri {
                         }
                     }
                 }
+                "ws_path" => profile.ws_path = value,
                 _ => {}
             }
         }
@@ -409,6 +420,7 @@ mod tests {
             doh_urls: vec!["https://1.1.1.1/dns-query".into()],
             bypass_china: true,
             exclude_routes: vec!["36.0.0.0/10".into(), "240e::/18".into()],
+            ws_path: "/api/v2/realtime".into(),
         };
         let uri = decentralized.to_uri().unwrap();
         assert_eq!(ProfileUri::parse(&uri).unwrap(), decentralized);

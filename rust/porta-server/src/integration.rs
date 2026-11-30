@@ -148,17 +148,21 @@ pub fn account_status(
     let Some(policy) = registry.account_policy(account_id) else {
         return AccountStatus::default();
     };
+    let snapshot = usage.map(usage::Store::snapshot);
+    let local_lifetime = snapshot
+        .as_ref()
+        .map(|snap| account_usage_bytes(snap, account_id));
+    let current_month = usage_month(time::OffsetDateTime::now_utc());
     let quota_used_bytes = policy.limits.monthly_quota_bytes.and_then(|_| {
-        registry.federated_quota_used(account_id).or_else(|| {
-            policy
-                .usage_period
-                .as_ref()
-                .zip(usage)
-                .map(|(period, usage)| {
-                    account_usage_bytes(&usage.snapshot(), account_id)
-                        .saturating_sub(period.baseline_bytes)
-                })
-        })
+        registry
+            .effective_federated_quota_used(account_id, local_lifetime, Some(&current_month))
+            .or_else(|| {
+                policy
+                    .usage_period
+                    .as_ref()
+                    .zip(local_lifetime)
+                    .map(|(period, local)| local.saturating_sub(period.baseline_bytes))
+            })
     });
     AccountStatus {
         expires_at: policy
@@ -707,18 +711,36 @@ impl AccountPolicyEnforcer {
                 }
             };
             let used = total.saturating_sub(period.baseline_bytes);
-            if !self.registry.is_replica() {
+            let effective_used = if self.registry.is_replica() {
+                self.registry
+                    .effective_federated_quota_used(&policy.id, Some(local_total), Some(&month))
+                    .unwrap_or(used)
+                    .max(used)
+            } else {
                 self.registry
                     .set_federated_quota_used(&policy.id, Some(used));
-            }
-            let blocked = used >= quota
+                used
+            };
+            let blocked = effective_used >= quota
                 || (self.registry.is_replica()
-                    && self.registry.is_primary_quota_blocked(&policy.id));
+                    && self
+                        .registry
+                        .is_primary_quota_blocked_in_month(&policy.id, &month));
             if self.registry.set_quota_blocked(&policy.id, blocked).await {
                 if blocked {
-                    tracing::info!(account_id = %policy.id, used, quota, "monthly data quota exhausted; sessions ended");
+                    tracing::info!(
+                        account_id = %policy.id,
+                        used = effective_used,
+                        quota,
+                        "monthly data quota exhausted; sessions ended"
+                    );
                 } else {
-                    tracing::info!(account_id = %policy.id, used, quota, "account is within its monthly data quota again");
+                    tracing::info!(
+                        account_id = %policy.id,
+                        used = effective_used,
+                        quota,
+                        "account is within its monthly data quota again"
+                    );
                 }
             }
         }

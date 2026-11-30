@@ -273,6 +273,11 @@ elif name in ("iptables", "ip6tables"):
 elif name == "openssl":
     if args[:2] == ["rand", "-hex"]:
         print("a" * 64)
+    elif args[:2] == ["rand", "-base64"]:
+        print("bW9jay1tYW5pZmVzdC1zZWNyZXQtMTIzNDU2Nzg=")
+    elif args and args[0] == "genpkey":
+        out_path = safe(args[args.index("-out") + 1])
+        out_path.write_text("-----BEGIN PRIVATE KEY-----\ngenerated-mock-p256\n-----END PRIVATE KEY-----\n")
     elif "-checkhost" in args:
         pass
     elif args and args[0] == "x509" and "-fingerprint" in args:
@@ -336,7 +341,7 @@ elif name == "ss":
 elif name == "make":
     binary = safe(Path.cwd() / "bin/porta-server")
     binary.parent.mkdir(exist_ok=True)
-    binary.write_text("#!/bin/sh\nprintf 'client-downloads\\nlanding-template-dir\\ntrust-proxy-headers\\n  --trusted-proxy <CIDR_OR_CLOUDFLARE>\\n  --tls-sni <DOMAIN_OR_WILDCARD>\\n  --upstream [<UPSTREAM>]\\n  --upstream-tls-sni <HOSTNAME>\\n  --upstream-backup <URL>\\n  --upstream-doh <URL_OR_AUTO>\\n  --max-monthly-bytes <BYTES>\\n  --max-egress-mbps <MBPS>\\n  --public-origin <HTTPS_ORIGIN>\\n  --camouflage-upstream <URL>\\n  --dns-china-upstream <AUTO_OR_ADDRESS>\\n  --exclude-route <CIDR>\\n  --bypass-china\\n  --profile-bypass-china\\n  --profile-exclude-route <CIDR>\\n  --federation-backup <URL>\\n  --federation-dial <SPEC>\\n'\n")
+    binary.write_text("#!/bin/sh\nprintf 'client-downloads\\nlanding-template-dir\\ntrust-proxy-headers\\n  --trusted-proxy <CIDR_OR_CLOUDFLARE>\\n  --tls-sni <DOMAIN_OR_WILDCARD>\\n  --upstream [<UPSTREAM>]\\n  --upstream-tls-sni <HOSTNAME>\\n  --upstream-ws-path <PATH>\\n  --upstream-backup <URL>\\n  --upstream-doh <URL_OR_AUTO>\\n  --max-monthly-bytes <BYTES>\\n  --max-egress-mbps <MBPS>\\n  --public-origin <HTTPS_ORIGIN>\\n  --camouflage-upstream <URL>\\n  --ws-path <PATH>\\n  --manifest-path <PATH>\\n  --dns-china-upstream <AUTO_OR_ADDRESS>\\n  --exclude-route <CIDR>\\n  --bypass-china\\n  --profile-bypass-china\\n  --profile-exclude-route <CIDR>\\n  --profile-ws-path <PATH>\\n  --federation-backup <URL>\\n  --federation-dial <SPEC>\\n'\n")
     binary.chmod(0o755)
 elif name == "mv":
     source, destination = map(safe, args[-2:])

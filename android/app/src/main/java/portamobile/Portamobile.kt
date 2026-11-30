@@ -35,6 +35,7 @@ data class ResolvedEndpoint(
     val transport: String = "",
     val thumbprint: String = "",
     val sni: String = "",
+    val wsPath: String = "",
 )
 
 class Dialer internal constructor(handle: Long) : AutoCloseable {
@@ -58,6 +59,7 @@ class Dialer internal constructor(handle: Long) : AutoCloseable {
                 transport = obj.optString("transport"),
                 thumbprint = obj.optString("thumbprint"),
                 sni = obj.optString("sni"),
+                wsPath = obj.optString("wsPath"),
             )
         }
     }
@@ -71,6 +73,7 @@ class Dialer internal constructor(handle: Long) : AutoCloseable {
         transport: String = "auto",
         thumbprint: String = "",
         tlsSni: String = "",
+        wsPath: String = "",
         bypassChina: Boolean = false,
         excludeRoutes: List<String> = emptyList(),
     ): Session {
@@ -86,6 +89,7 @@ class Dialer internal constructor(handle: Long) : AutoCloseable {
                     transport,
                     thumbprint,
                     tlsSni,
+                    wsPath,
                     bypassChina,
                     excludeRoutes,
                     proofProvider,
@@ -206,6 +210,8 @@ object Portamobile {
 
     fun newDialer(): Dialer = Dialer(callNative { nativeNewDialer() })
 
+    fun notifyNetworkChange() = callNative { nativeNotifyNetworkChange() }
+
     fun deviceID(publicKey: ByteArray): String =
         callNative { nativeDeviceIDFromPublicKey(publicKey) }
 
@@ -256,12 +262,13 @@ object Portamobile {
         transport: String,
         thumbprint: String,
         tlsSni: String,
+        wsPath: String,
         bypassChina: Boolean,
         excludeRoutes: List<String>,
         proofProvider: ProofProvider,
         protector: Protector,
     ): Long = when {
-        tlsSni.isNotEmpty() || bypassChina || excludeRoutes.isNotEmpty() -> nativeDialWithFullOptions(
+        tlsSni.isNotEmpty() || wsPath.isNotEmpty() || bypassChina || excludeRoutes.isNotEmpty() -> nativeDialWithFullOptions(
             dialer,
             server,
             token,
@@ -269,6 +276,7 @@ object Portamobile {
             transport.ifEmpty { "auto" },
             thumbprint,
             tlsSni,
+            wsPath,
             bypassChina,
             excludeRoutes.joinToString(","),
             proofProvider,
@@ -358,6 +366,7 @@ object Portamobile {
     @JvmStatic private external fun nativeVersion(): String
     @JvmStatic private external fun nativeNewDialer(): Long
     @JvmStatic private external fun nativeCloseDialer(handle: Long)
+    @JvmStatic private external fun nativeNotifyNetworkChange()
     @JvmStatic private external fun nativeDeviceIDFromPublicKey(publicKey: ByteArray): String
     @JvmStatic private external fun nativeDeviceProofMessage(
         token: String,
@@ -434,6 +443,7 @@ object Portamobile {
         transport: String,
         thumbprint: String,
         tlsSni: String,
+        wsPath: String,
         bypassChina: Boolean,
         excludeRoutesCsv: String,
         proofProvider: ProofProvider,

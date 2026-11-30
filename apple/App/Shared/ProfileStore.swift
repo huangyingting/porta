@@ -108,6 +108,7 @@ final class ProfileStore: ObservableObject {
             manifestPublicKey: options["manifestPublicKey"] as? String ?? "",
             dohUrls: options["dohUrls"] as? [String] ?? [],
             transport: options["transport"] as? String ?? "auto",
+            wsPath: options["wsPath"] as? String ?? "",
             bypassChina: options["bypassChina"] as? Bool ?? false,
             excludeRoutes: options["excludeRoutes"] as? [String] ?? [],
             allowLocalNetwork: protocolConfiguration.excludeLocalNetworks,
@@ -147,6 +148,7 @@ final class ProfileStore: ObservableObject {
         if !draft.manifestUrls.isEmpty { options["manifestUrls"] = draft.manifestUrls }
         if !draft.manifestPublicKey.isEmpty { options["manifestPublicKey"] = draft.manifestPublicKey }
         if !draft.dohUrls.isEmpty { options["dohUrls"] = draft.dohUrls }
+        if Profile.isWsPath(draft.wsPath) { options["wsPath"] = draft.wsPath }
         if draft.bypassChina { options["bypassChina"] = true }
         if !draft.excludeRoutes.isEmpty { options["excludeRoutes"] = draft.excludeRoutes }
         if !draft.manifestSecret.isEmpty {

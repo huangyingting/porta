@@ -15,6 +15,7 @@ struct VPNProfile: Identifiable, Equatable {
     var manifestPublicKey: String = ""
     var dohUrls: [String] = []
     var transport: String = "auto"
+    var wsPath: String = ""
     var bypassChina: Bool = false
     var excludeRoutes: [String] = []
     var allowLocalNetwork: Bool
@@ -55,6 +56,7 @@ struct ProfileDraft: Identifiable, Equatable {
     var manifestSecret = ""
     var dohUrls: [String] = []
     var transport = "auto"
+    var wsPath = ""
     var bypassChina = false
     var excludeRoutes: [String] = []
     var token = ""
@@ -76,6 +78,7 @@ struct ProfileDraft: Identifiable, Equatable {
         manifestPublicKey = profile.manifestPublicKey
         dohUrls = profile.dohUrls
         transport = profile.transport
+        wsPath = profile.wsPath
         bypassChina = profile.bypassChina
         excludeRoutes = profile.excludeRoutes
         allowLocalNetwork = profile.allowLocalNetwork
@@ -107,6 +110,7 @@ struct ProfileDraft: Identifiable, Equatable {
         manifestSecret = setup.manifestSecret ?? ""
         dohUrls = setup.dohUrls
         transport = setup.transport ?? "auto"
+        wsPath = setup.wsPath ?? ""
         bypassChina = setup.bypassChina
         excludeRoutes = setup.excludeRoutes
         token = setup.token

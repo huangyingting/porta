@@ -98,6 +98,7 @@ async fn public_gateway_uses_platform_trust_over_tcp_and_quic() {
                 transport,
                 tls: Arc::clone(&base),
                 tls_sni: None,
+                ws_path: None,
                 timeout: limit,
                 dial_address: Some(remote),
                 proof: Arc::new(move |method: &str, path: &str| {

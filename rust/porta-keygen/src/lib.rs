@@ -168,7 +168,6 @@ pub fn generate_manifest_keypair(
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct UnsignedManifestInput {
     #[serde(default)]
     version: u8,

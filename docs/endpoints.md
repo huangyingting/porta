@@ -25,14 +25,18 @@
   native clients. A group declares two through four lanes.
   Every lane carries an independent signed native-device proof; requests
   without valid lane metadata or a supported protocol version are rejected.
-- `GET /v1/ws` is the authenticated RFC 6455 WebSocket tunnel endpoint over
-  HTTP/1.1 TLS (usable directly or behind a CDN such as Cloudflare). Requests
-  without `Upgrade: websocket` receive a `200 OK` neutral HTML landing page to
-  defeat active probing; upgraded connections carry one IPv4 or IPv6 packet per
-  binary WebSocket frame.
-- `GET /v1/manifest` serves the gateway's ECDSA P-256 signed (and optionally
-  AES-256-GCM encrypted) dynamic gateway manifest when `--manifest-signing-key`
-  is configured.
+- `GET /v1/ws` (customizable via `--ws-path PATH` / `PORTA_WS_PATH`) is the
+  authenticated RFC 6455 WebSocket tunnel endpoint over HTTP/1.1 TLS (usable
+  directly or behind a CDN such as Cloudflare). Requests without
+  `Upgrade: websocket` receive a `200 OK` neutral HTML landing page (or reverse
+  proxy to `--camouflage-upstream`) to defeat active probing; upgraded
+  connections carry one IPv4 or IPv6 packet per binary WebSocket frame and echo
+  RFC 6455 §5.5.1 status-code `Close` handshakes cleanly on shutdown.
+- `GET /v1/manifest` (customizable via `--manifest-path PATH` /
+  `PORTA_MANIFEST_PATH`; when customized, unauthenticated `GET /v1/manifest`
+  requests fall through to landing/camouflage) serves the gateway's ECDSA P-256
+  signed (and optionally AES-256-GCM encrypted) dynamic gateway manifest when
+  `--manifest-signing-key` is configured.
 - Standard HTTP `CONNECT` requests over HTTP/1.1 or HTTP/2 form the
   authenticated HTTPS forward proxy. HTTP/3 is reserved for native MASQUE
   CONNECT-IP. The Basic-auth username is ignored and the password is a client
@@ -189,6 +193,8 @@ clients:
 - `transport`: `auto`, `prefer-h2`, `h3`, `h2`, or `ws`;
 - `sni`: benign TLS `ClientHello` SNI override verified against the gateway's
   true X.509 certificate;
+- `ws_path`: custom WebSocket tunnel URI path matching the gateway's `--ws-path`
+  (default `/v1/ws`);
 - `bypass_china`: `1`/`true` to route domestic Mainland China supernets directly
   outside full tunnels;
 - `exclude` (repeatable): non-default routable IPv4/IPv6 CIDRs kept on the local

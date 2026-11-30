@@ -41,10 +41,31 @@ const MAX_PENALTY_ENTRIES: usize = 256;
 pub(crate) const QUIC_BLACKHOLE_SESSION_WINDOW: Duration = Duration::from_secs(45);
 const QUIC_DEMOTION_TTL: Duration = Duration::from_secs(600);
 
+/// Persistent Last-Known-Good (`LKG`) endpoint retention window (`7 days`) so
+/// clients restarting on networks where all DoH resolvers and UDP/53 are
+/// simultaneously blocked/poisoned can still dial previously authenticated
+/// gateway IPs with full TLS certificate/thumbprint verification.
+const LKG_MAX_AGE_SECS: u64 = 7 * 24 * 60 * 60;
+const MAX_LKG_ORIGINS: usize = 64;
+const MAX_LKG_ADDRS_PER_ORIGIN: usize = 4;
+const LKG_CACHE_FILENAME: &str = "porta-lkg-endpoints.json";
+
 #[derive(Clone, Copy, Debug)]
 struct EndpointPenalty {
     failures: u32,
     expires_at: Instant,
+}
+
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+struct LkgEndpointEntry {
+    addresses: Vec<SocketAddr>,
+    verified_at_unix: u64,
+}
+
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+struct PersistedLkgState {
+    #[serde(default)]
+    origins: HashMap<String, LkgEndpointEntry>,
 }
 
 static ENDPOINT_COOLDOWNS: LazyLock<Mutex<HashMap<String, EndpointPenalty>>> =
@@ -52,6 +73,208 @@ static ENDPOINT_COOLDOWNS: LazyLock<Mutex<HashMap<String, EndpointPenalty>>> =
 
 static QUIC_DEMOTIONS: LazyLock<Mutex<HashMap<String, Instant>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
+
+static LAST_KNOWN_GOOD: LazyLock<Mutex<HashMap<String, LkgEndpointEntry>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+static LKG_CACHE_PATH: LazyLock<Mutex<Option<std::path::PathBuf>>> =
+    LazyLock::new(|| Mutex::new(None));
+
+fn now_unix_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// Resets transient network-path failover penalties and QUIC blackhole
+/// demotions when the client roams across Wi-Fi / cellular networks.
+pub fn clear_runtime_endpoint_state() {
+    if let Ok(mut cooldowns) = ENDPOINT_COOLDOWNS.lock() {
+        cooldowns.clear();
+    }
+    if let Ok(mut demotions) = QUIC_DEMOTIONS.lock() {
+        demotions.clear();
+    }
+}
+
+/// Configures the directory where cryptographically verified Last-Known-Good
+/// gateway `SocketAddr`s are persisted (`porta-lkg-endpoints.json`) and merges
+/// any unexpired entries from disk into memory.
+pub fn set_lkg_cache_dir(dir: Option<&std::path::Path>) {
+    let Some(dir) = dir.filter(|p| !p.as_os_str().is_empty()) else {
+        return;
+    };
+    let file_path = dir.join(LKG_CACHE_FILENAME);
+    if let Ok(mut guard) = LKG_CACHE_PATH.lock() {
+        *guard = Some(file_path.clone());
+    }
+    let Ok(bytes) = std::fs::read(&file_path) else {
+        return;
+    };
+    let Ok(parsed) = serde_json::from_slice::<PersistedLkgState>(&bytes) else {
+        return;
+    };
+    let now = now_unix_secs();
+    let Ok(mut map) = LAST_KNOWN_GOOD.lock() else {
+        return;
+    };
+    map.retain(|_, entry| now.saturating_sub(entry.verified_at_unix) <= LKG_MAX_AGE_SECS);
+    for (origin, mut disk_entry) in parsed.origins {
+        if now.saturating_sub(disk_entry.verified_at_unix) > LKG_MAX_AGE_SECS {
+            continue;
+        }
+        let Some(parsed_origin) = Url::parse(&origin).ok() else {
+            continue;
+        };
+        let Some(host) = parsed_origin.host_str() else {
+            continue;
+        };
+        disk_entry
+            .addresses
+            .retain(|addr| crate::doh::is_usable_resolved_ip(addr.ip(), host));
+        disk_entry.addresses.truncate(MAX_LKG_ADDRS_PER_ORIGIN);
+        if disk_entry.addresses.is_empty() {
+            continue;
+        }
+        match map.get_mut(&origin) {
+            Some(existing) if existing.verified_at_unix >= disk_entry.verified_at_unix => {
+                for addr in disk_entry.addresses {
+                    if existing.addresses.len() < MAX_LKG_ADDRS_PER_ORIGIN
+                        && !existing.addresses.contains(&addr)
+                    {
+                        existing.addresses.push(addr);
+                    }
+                }
+            }
+            _ => {
+                if map.len() < MAX_LKG_ORIGINS || map.contains_key(&origin) {
+                    map.insert(origin, disk_entry);
+                }
+            }
+        }
+    }
+}
+
+/// Records a gateway `(origin_url, address)` pair after TLS verification and
+/// authenticated session establishment succeed so future cold boots survive
+/// simultaneous DoH + UDP/53 blackouts.
+pub fn record_verified_endpoint(origin_url: &str, address: SocketAddr) {
+    let Ok(parsed) = Url::parse(origin_url.trim()) else {
+        return;
+    };
+    if parsed.scheme() != "https" {
+        return;
+    }
+    let Some(raw_host) = parsed.host_str() else {
+        return;
+    };
+    let host = raw_host
+        .trim()
+        .trim_end_matches('.')
+        .trim_matches(['[', ']'])
+        .to_ascii_lowercase();
+    if host.is_empty()
+        || host == "localhost"
+        || host.parse::<std::net::IpAddr>().is_ok()
+        || !crate::doh::is_usable_resolved_ip(address.ip(), &host)
+    {
+        return;
+    }
+    let port = parsed.port_or_known_default().unwrap_or(443);
+    let key = format!("https://{host}:{port}");
+    let now = now_unix_secs();
+
+    let snapshot = {
+        let Ok(mut map) = LAST_KNOWN_GOOD.lock() else {
+            return;
+        };
+        map.retain(|_, entry| now.saturating_sub(entry.verified_at_unix) <= LKG_MAX_AGE_SECS);
+        if !map.contains_key(&key) && map.len() >= MAX_LKG_ORIGINS {
+            if let Some(oldest) = map
+                .iter()
+                .min_by_key(|(_, e)| e.verified_at_unix)
+                .map(|(k, _)| k.clone())
+            {
+                map.remove(&oldest);
+            }
+        }
+        let entry = map.entry(key).or_default();
+        entry.addresses.retain(|existing| *existing != address);
+        entry.addresses.insert(0, address);
+        entry.addresses.truncate(MAX_LKG_ADDRS_PER_ORIGIN);
+        entry.verified_at_unix = now;
+        PersistedLkgState {
+            origins: map.clone(),
+        }
+    };
+
+    let target_path = LKG_CACHE_PATH.lock().ok().and_then(|g| g.clone());
+    if let Some(path) = target_path {
+        let _ = persist_lkg_state(&path, &snapshot);
+    }
+}
+
+fn persist_lkg_state(path: &std::path::Path, state: &PersistedLkgState) -> std::io::Result<()> {
+    use std::io::Write as _;
+
+    let mut serialized = serde_json::to_vec_pretty(state).map_err(std::io::Error::other)?;
+    serialized.push(b'\n');
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)?;
+    }
+    let suffix: u64 = rand::rng().random();
+    let temp = path.with_extension(format!("tmp-{suffix:016x}"));
+    let write_res = (|| -> std::io::Result<()> {
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&temp)?;
+        file.write_all(&serialized)?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&temp, path)
+    })();
+    if write_res.is_err() {
+        let _ = std::fs::remove_file(&temp);
+    }
+    write_res
+}
+
+/// Returns non-expired Last-Known-Good `SocketAddr`s previously authenticated
+/// for `https://{host}:{port}`.
+pub fn lookup_lkg_addresses_for_host(host: &str, port: u16) -> Vec<SocketAddr> {
+    let clean = host
+        .trim()
+        .trim_end_matches('.')
+        .trim_matches(['[', ']'])
+        .to_ascii_lowercase();
+    if clean.is_empty() || clean == "localhost" || clean.parse::<std::net::IpAddr>().is_ok() {
+        return Vec::new();
+    }
+    let key = format!("https://{clean}:{port}");
+    let now = now_unix_secs();
+    let Ok(mut map) = LAST_KNOWN_GOOD.lock() else {
+        return Vec::new();
+    };
+    match map.get(&key) {
+        Some(entry) if now.saturating_sub(entry.verified_at_unix) <= LKG_MAX_AGE_SECS => entry
+            .addresses
+            .iter()
+            .copied()
+            .filter(|addr| crate::doh::is_usable_resolved_ip(addr.ip(), &clean))
+            .collect(),
+        Some(_) => {
+            map.remove(&key);
+            Vec::new()
+        }
+        None => Vec::new(),
+    }
+}
 
 /// Records a mid-session HTTP/3 QUIC drop so subsequent `Transport::Auto`
 /// connections to `origin_url` / `address` skip UDP/QUIC and dial TCP HTTP/2
@@ -403,6 +626,8 @@ pub struct ResolvedCandidate {
     pub thumbprint: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub sni: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub ws_path: String,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -416,6 +641,7 @@ pub struct ResolveCandidatesInput {
     pub ca_path: Option<std::path::PathBuf>,
     pub thumbprint: Option<String>,
     pub tls_sni: Option<String>,
+    pub ws_path: Option<String>,
     pub transport: Transport,
     pub browser: Browser,
     pub cache_dir: Option<std::path::PathBuf>,
@@ -429,6 +655,7 @@ pub async fn resolve_profile_candidates(
     protector: Option<&Arc<dyn SocketProtector>>,
     cancellation: &CancellationToken,
 ) -> Result<Vec<ResolvedCandidate>, String> {
+    set_lkg_cache_dir(input.cache_dir.as_deref());
     let mut doh_raw = input.doh_urls.clone();
     if doh_raw.is_empty() && !input.manifest_sources.is_empty() {
         doh_raw.push("auto".to_owned());
@@ -454,11 +681,22 @@ pub async fn resolve_profile_candidates(
     let mut transports: Vec<Option<Transport>> = Vec::new();
     let mut thumbprints: Vec<Option<String>> = Vec::new();
     let mut gateway_snis: Vec<Option<String>> = Vec::new();
+    let mut gateway_ws_paths: Vec<Option<String>> = Vec::new();
     let default_sni = input
         .tls_sni
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty());
+    let default_ws_path = input
+        .ws_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if let Some(ws_path) = default_ws_path {
+        if !porta_wire::manifest::valid_ws_path(ws_path) {
+            return Err(format!("invalid WebSocket tunnel path {ws_path:?}"));
+        }
+    }
     let mut relays: Vec<String> = input
         .relays
         .iter()
@@ -503,6 +741,7 @@ pub async fn resolve_profile_candidates(
                 transports.clear();
                 thumbprints.clear();
                 gateway_snis.clear();
+                gateway_ws_paths.clear();
                 if manifest.gateways.len() > 1 {
                     relays.retain(|entry| entry.contains('='));
                 }
@@ -524,6 +763,12 @@ pub async fn resolve_profile_candidates(
                         None
                     } else {
                         Some(sni.to_ascii_lowercase())
+                    });
+                    let ws = gw.ws_path.trim();
+                    gateway_ws_paths.push(if ws.is_empty() {
+                        None
+                    } else {
+                        Some(ws.to_owned())
                     });
                     for dial in &gw.dial {
                         relays.push(format!("{}={dial}", gw.url));
@@ -663,12 +908,18 @@ pub async fn resolve_profile_candidates(
                 .and_then(|sni| sni.clone())
                 .or_else(|| default_sni.map(str::to_owned))
                 .unwrap_or_default();
+            let effective_ws_path = gateway_ws_paths
+                .get(cand.gateway)
+                .and_then(|ws| ws.clone())
+                .or_else(|| default_ws_path.map(str::to_owned))
+                .unwrap_or_default();
             ResolvedCandidate {
                 server: effective_urls[cand.gateway].clone(),
                 remote_address: cand.address.to_string(),
                 transport: effective_transport.as_str().to_owned(),
                 thumbprint: effective_thumbprint,
                 sni: effective_sni,
+                ws_path: effective_ws_path,
             }
         })
         .collect())
@@ -1004,6 +1255,7 @@ mod tests {
 
     #[test]
     fn endpoint_cooldown_demotes_broken_low_rtt_cdn_edge_behind_healthy_gateway() {
+        let _guard = crate::test_global_state_lock().blocking_lock();
         let gateways = [
             Url::parse("https://cdn-broken-test.example.com").unwrap(),
             Url::parse("https://jp-healthy-test.example.com").unwrap(),
@@ -1051,6 +1303,7 @@ mod tests {
 
     #[test]
     fn quic_blackhole_demotes_auto_to_http2_until_cleared() {
+        let _guard = crate::test_global_state_lock().blocking_lock();
         let origin = "https://quic-qos-test.example.com";
         let addr: SocketAddr = "198.51.100.77:443".parse().unwrap();
         assert!(!is_quic_demoted(origin, Some(addr)));
@@ -1098,5 +1351,45 @@ mod tests {
             sg_first >= 240,
             "expected unloaded nearby Singapore gateway to absorb majority of sessions, got {sg_first}/300"
         );
+    }
+
+    #[tokio::test]
+    async fn persistent_lkg_endpoint_cache_rescues_cold_boot_under_total_dns_blackout() {
+        let _guard = crate::test_global_state_lock().lock().await;
+        let temp_dir = tempfile::tempdir().unwrap();
+        set_lkg_cache_dir(Some(temp_dir.path()));
+
+        let origin = "https://lkg-coldboot-gw.porta-edge.io:8443";
+        let verified_addr: SocketAddr = "198.51.100.212:8443".parse().unwrap();
+        record_verified_endpoint(origin, verified_addr);
+        assert!(temp_dir.path().join(LKG_CACHE_FILENAME).is_file());
+
+        // Simulate a cold app restart by wiping in-memory LKG state and reloading from disk.
+        LAST_KNOWN_GOOD.lock().unwrap().clear();
+        assert!(lookup_lkg_addresses_for_host("lkg-coldboot-gw.porta-edge.io", 8443).is_empty());
+
+        let dead_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dead_doh = dead_listener.local_addr().unwrap();
+        drop(dead_listener);
+
+        let cancel = CancellationToken::new();
+        let resolved = resolve_profile_candidates(
+            &ResolveCandidatesInput {
+                server_urls: vec![origin.to_owned()],
+                doh_urls: vec![format!("https://{dead_doh}/dns-query")],
+                cache_dir: Some(temp_dir.path().to_path_buf()),
+                ..ResolveCandidatesInput::default()
+            },
+            None,
+            &cancel,
+        )
+        .await
+        .unwrap();
+        assert_eq!(resolved.len(), 1);
+        assert_eq!(resolved[0].server, origin);
+        assert_eq!(resolved[0].remote_address, verified_addr.to_string());
+
+        LAST_KNOWN_GOOD.lock().unwrap().clear();
+        *LKG_CACHE_PATH.lock().unwrap() = None;
     }
 }

@@ -66,6 +66,7 @@ fn test_pair_with_limits(
         transport: Transport::Http3,
         tls: Arc::new(tls),
         tls_sni: None,
+        ws_path: None,
         timeout: Duration::from_secs(3),
         dial_address: Some(address),
         proof: Arc::new(move |method: &str, path: &str| {

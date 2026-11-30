@@ -2571,6 +2571,7 @@ mkdir porta
             "--max-egress-mbps", "300",
             "--public-origin", "https://hk-edge.example.com/",
             "--camouflage-upstream", "https://decoy.example.org/",
+            "--ws-path", "/cdn-assets/live",
             "--dns-resolver",
             "--dns-china-upstreams", "auto,114.114.114.114:53",
             "--exclude-routes", "198.51.100.0/24",
@@ -2581,9 +2582,10 @@ mkdir porta
             "--federation-dials", "primary.example=198.51.100.10:443",
             "--federation-proxy-enrollment",
             "--manifest-signing-key", manifest_key,
+            "--manifest-path", "/static/config.v1.json",
             "--manifest-extra-signing-key", extra_manifest_key,
             "--manifest-gateways",
-            "https://hk.example.com;region=hk;weight=100;transport=prefer_h2;sni=cdn-hk.example.net,"
+            "https://hk.example.com;region=hk;weight=100;transport=prefer_h2;sni=cdn-hk.example.net;ws_path=/cdn-assets/live,"
             "https://sg.example.com;region=sg;weight=50;dial=1.2.3.4:443",
             "--manifest-bootstrap-urls", "https://mirror.example.com/v1/manifest,dns:cfg.example.com",
             "--manifest-doh-urls", "https://1.1.1.1/dns-query",
@@ -2594,6 +2596,7 @@ mkdir porta
             "--profile-relays", "https://hk.example.com=1.2.3.4:443,104.16.1.2:443",
             "--profile-bypass-china",
             "--profile-exclude-routes", "203.0.113.0/24",
+            "--profile-ws-path", "/cdn-assets/live",
         )
         unit_path = self.root / "system/etc/systemd/system/porta.service"
         unit = unit_path.read_text()
@@ -2615,12 +2618,14 @@ mkdir porta
         self.assertIn("--max-egress-mbps 300", unit)
         self.assertIn("--public-origin https://hk-edge.example.com", unit)
         self.assertIn("--camouflage-upstream https://decoy.example.org", unit)
+        self.assertIn("--ws-path /cdn-assets/live", unit)
         self.assertIn("--dns-resolver --dns-china-upstream auto --dns-china-upstream 114.114.114.114:53", unit)
         self.assertIn("--exclude-route 198.51.100.0/24 --bypass-china", unit)
         self.assertIn("--download-base-url https://cdn.example.com/releases", unit)
         self.assertIn(f"--manifest-signing-key {installed_key}", unit)
+        self.assertIn("--manifest-path /static/config.v1.json", unit)
         self.assertIn(f"--manifest-extra-signing-key {installed_extra_key}", unit)
-        self.assertIn("--manifest-gateway https://hk.example.com+region=hk+weight=100+transport=prefer_h2+sni=cdn-hk.example.net", unit)
+        self.assertIn("--manifest-gateway https://hk.example.com+region=hk+weight=100+transport=prefer_h2+sni=cdn-hk.example.net+ws_path=/cdn-assets/live", unit)
         self.assertIn("--manifest-gateway https://sg.example.com+region=sg+weight=50+dial=1.2.3.4:443", unit)
         self.assertIn("--manifest-bootstrap-url https://mirror.example.com/v1/manifest", unit)
         self.assertIn("--manifest-bootstrap-url dns:cfg.example.com", unit)
@@ -2633,6 +2638,7 @@ mkdir porta
         self.assertIn("--profile-relay 104.16.1.2:443", unit)
         self.assertIn("--profile-bypass-china", unit)
         self.assertIn("--profile-exclude-route 203.0.113.0/24", unit)
+        self.assertIn("--profile-ws-path /cdn-assets/live", unit)
         self.assertIn(" --allow-smtp;", unit)
         self.assertIn("Outbound SMTP:   allowed from clients", result.stdout)
         self.assertIn("Tunnel cap:      250", result.stdout)
@@ -2662,6 +2668,7 @@ mkdir porta
             "--max-egress-mbps=",
             "--public-origin=",
             "--camouflage-upstream=",
+            "--ws-path=",
             "--dns-china-upstreams=",
             "--dns-resolver=false",
             "--exclude-routes=",
@@ -2675,32 +2682,54 @@ mkdir porta
             "--profile-relays=",
             "--profile-bypass-china=false",
             "--profile-exclude-routes=",
+            "--profile-ws-path=",
         )
         cleared_unit = unit_path.read_text()
         self.assertFalse(installed_key.exists())
         self.assertFalse(installed_extra_key.exists())
         self.assertNotIn("PORTA_MANIFEST_SECRET", (self.root / "system/etc/porta/porta.env").read_text())
         for removed in ("--max-tunnels", "--max-monthly-bytes", "--max-egress-mbps",
-                        "--public-origin", "--camouflage-upstream", "--dns-china-upstream",
+                        "--public-origin", "--camouflage-upstream", "--ws-path", "--dns-china-upstream",
                         "--exclude-route", "--bypass-china", "--download-base-url",
                         "--federation-primary", "--federation-backup", "--federation-dial",
                         "--federation-proxy-enrollment", "--manifest-signing-key",
-                        "--manifest-extra-signing-key",
+                        "--manifest-path", "--manifest-extra-signing-key",
                         "--manifest-gateway", "--profile-backup-server",
                         "--profile-transport", "--profile-doh",
                         "--profile-manifest-only", "--profile-relay",
-                        "--profile-bypass-china", "--profile-exclude-route", "--allow-smtp"):
+                        "--profile-bypass-china", "--profile-exclude-route",
+                        "--profile-ws-path", "--allow-smtp"):
             self.assertNotIn(removed, cleared_unit)
+
+        # Auto-generating P-256 manifest signing key and AES-256-GCM secret on first-time setup.
+        self.run_deploy(
+            deploy,
+            "--build-local",
+            "--generate-manifest-key",
+            "--encrypt-manifest",
+            "--manifest-path", "/assets/bootstrap.json",
+        )
+        self.assertTrue(installed_key.is_file())
+        self.assertEqual(installed_key.stat().st_mode & 0o777, 0o640)
+        self.assertIn("PORTA_MANIFEST_SECRET=", (self.root / "system/etc/porta/porta.env").read_text())
+        self.assertIn("--manifest-path /assets/bootstrap.json", unit_path.read_text())
+        self.run_deploy(deploy, "--build-local", "--manifest-signing-key=")
 
         for invalid in (
             ("--federation-proxy-enrollment",),
             ("--federation-backups", "https://primary-standby.example"),
             ("--federation-dials", "198.51.100.10:443"),
+            ("--manifest-path", "/assets/bootstrap.json"),
+            ("--encrypt-manifest",),
             ("--manifest-extra-signing-key", str(extra_manifest_key)),
             ("--manifest-gateways", "https://hk.example.com"),
             ("--profile-manifest-only",),
             ("--profile-relays", "bad relay"),
             ("--profile-exclude-routes", "0.0.0.0/0"),
+            ("--ws-path", "no-leading-slash"),
+            ("--ws-path", "/double//slash"),
+            ("--profile-ws-path", "/dot/../escape"),
+            ("--upstream-ws-path", "/ws/relay"),
             ("--max-tunnels", "0"),
             ("--max-monthly-bytes", "0"),
             ("--max-monthly-bytes", "5PB"),
@@ -2750,12 +2779,13 @@ mkdir porta
             "--build-local",
             "--upstream", "https://exit.example.com:8443",
             "--upstream-transport", "ws",
+            "--upstream-ws-path", "/cdn-relay/ws",
             "--upstream-dial", "104.16.1.2:443",
             "--upstream-tls-sni", "CDN-Front.Example.net.",
-            "--upstream-backups", "https://backup-exit.example.com:8443;transport=prefer-h2;sni=cdn-bk.example.net",
+            "--upstream-backups", "https://backup-exit.example.com:8443;transport=prefer-h2;sni=cdn-bk.example.net;ws_path=/cdn-bk/ws",
             "--upstream-thumbprint", pin,
             "--exits", (
-                "sg=https://sg.example.com:8443;transport=ws;dial=104.16.2.3:443;sni=cdn-sg.example.net,"
+                "sg=https://sg.example.com:8443;transport=ws;dial=104.16.2.3:443;sni=cdn-sg.example.net;ws_path=/cdn-sg/ws,"
                 "jp=https://jp.example.com:8443+transport=prefer-h2"
             ),
         )
@@ -2773,8 +2803,9 @@ mkdir porta
         self.assertIn("--upstream https://exit.example.com:8443", unit)
         self.assertIn("--upstream-dial 104.16.1.2:443", unit)
         self.assertIn("--upstream-tls-sni cdn-front.example.net", unit)
+        self.assertIn("--upstream-ws-path /cdn-relay/ws", unit)
         self.assertIn(
-            "--upstream-backup https://backup-exit.example.com:8443+transport=prefer-h2+sni=cdn-bk.example.net",
+            "--upstream-backup https://backup-exit.example.com:8443+transport=prefer-h2+sni=cdn-bk.example.net+ws_path=/cdn-bk/ws",
             unit,
         )
         self.assertIn("--upstream-transport ws", unit)

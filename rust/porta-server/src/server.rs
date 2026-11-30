@@ -157,11 +157,14 @@ pub async fn serve_tcp(
                     None
                 };
                 stream.set_nodelay(true)?;
-                SockRef::from(&stream).set_tcp_keepalive(
+                let sock_ref = SockRef::from(&stream);
+                sock_ref.set_tcp_keepalive(
                     &TcpKeepalive::new()
-                        .with_time(std::time::Duration::from_secs(60))
-                        .with_interval(std::time::Duration::from_secs(20)),
+                        .with_time(std::time::Duration::from_secs(30))
+                        .with_interval(std::time::Duration::from_secs(10)),
                 )?;
+                #[cfg(any(target_os = "linux", target_os = "android"))]
+                let _ = sock_ref.set_tcp_user_timeout(Some(std::time::Duration::from_secs(45)));
                 let tls = tls.clone();
                 let handler = handler.clone();
                 let drain = drain.clone();
@@ -288,11 +291,12 @@ where
         .max_concurrent_streams(128)
         .max_frame_size(64 << 10)
         .max_header_list_size(16 << 10)
-        .initial_stream_window_size(1 << 20)
-        .initial_connection_window_size(1 << 20)
+        .initial_stream_window_size(4 << 20)
+        .initial_connection_window_size(16 << 20)
+        .adaptive_window(true)
         .keep_alive_interval(Some(std::time::Duration::from_secs(30)))
         .keep_alive_timeout(std::time::Duration::from_secs(10))
-        .max_send_buf_size(1 << 20)
+        .max_send_buf_size(4 << 20)
         .enable_connect_protocol();
     let connection = builder.serve_connection_with_upgrades(TokioIo::new(stream), service);
     tokio::pin!(connection);

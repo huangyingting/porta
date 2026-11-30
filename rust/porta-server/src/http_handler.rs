@@ -31,6 +31,7 @@ pub struct PublicHttpHandler {
     portal: Arc<Portal>,
     landing: Arc<LandingSite>,
     transport: Arc<dyn Handler>,
+    ws_path: String,
     trusted_proxies: crate::config::TrustedProxies,
     shutdown: CancellationToken,
 }
@@ -50,6 +51,7 @@ impl PublicHttpHandler {
             portal,
             landing,
             transport,
+            ws_path: porta_wire::ws::WS_TUNNEL_PATH.to_owned(),
             trusted_proxies: if trust_proxy_headers {
                 crate::config::TrustedProxies::loopback()
             } else {
@@ -57,6 +59,11 @@ impl PublicHttpHandler {
             },
             shutdown,
         }
+    }
+
+    pub fn with_ws_path(mut self, ws_path: impl Into<String>) -> Self {
+        self.ws_path = ws_path.into();
+        self
     }
 
     pub fn with_trusted_proxies(mut self, trusted_proxies: crate::config::TrustedProxies) -> Self {
@@ -119,7 +126,7 @@ impl PublicHttpHandler {
             }
         }
 
-        if request.uri().path() == porta_wire::ws::WS_TUNNEL_PATH
+        if request.uri().path() == self.ws_path
             && is_websocket_upgrade_request(&request)
             && (!self.landing.enabled
                 || request.headers().contains_key(http::header::AUTHORIZATION)
@@ -726,7 +733,9 @@ mod tests {
                 None,
             ),
             leases: Arc::new(SimpleLeases),
-            router: Arc::new(EchoRouter { downlink }),
+            router: Arc::new(EchoRouter {
+                downlink: downlink.clone(),
+            }),
             usage: Arc::new(NoopUsage),
             metrics: metrics.clone(),
             capacity: Default::default(),
@@ -734,12 +743,13 @@ mod tests {
         });
         let transport = Arc::new(
             Http2Handler::new(
-                services,
+                services.clone(),
                 Http2Config {
                     mtu: 1380,
                     dns: None,
                     keepalive_interval: Duration::from_secs(30),
                     response_queue_chunks: 8,
+                    ..Default::default()
                 },
             )
             .unwrap(),
@@ -756,13 +766,13 @@ mod tests {
         let public_handler: Arc<dyn Handler> = Arc::new(
             PublicHttpHandler::new(
                 None,
-                portal,
-                landing,
+                portal.clone(),
+                landing.clone(),
                 transport,
                 false,
                 drain.cancellation(),
             )
-            .with_attestation(attestation),
+            .with_attestation(attestation.clone()),
         );
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -820,8 +830,9 @@ mod tests {
             url: format!("https://localhost:{}", addr.port()),
             token: client_token.to_owned(),
             transport: porta_client::tunnel::Transport::WebSocket,
-            tls: tls_client,
+            tls: tls_client.clone(),
             tls_sni: None,
+            ws_path: None,
             timeout: Duration::from_secs(5),
             dial_address: Some(addr),
             proof: Arc::new(move |method: &str, path: &str| {
@@ -856,6 +867,132 @@ mod tests {
         conn.close().await;
         drain.stop();
         let _ = tokio::time::timeout(Duration::from_secs(2), server_task).await;
+
+        // 3. Custom --ws-path hides default /v1/ws behind the HTML cover site and binds DeviceProof to the custom path.
+        let custom_transport = Arc::new(
+            Http2Handler::new(
+                services,
+                Http2Config {
+                    mtu: 1380,
+                    dns: None,
+                    keepalive_interval: Duration::from_secs(30),
+                    response_queue_chunks: 8,
+                    ws_path: "/api/v2/realtime".into(),
+                },
+            )
+            .unwrap(),
+        );
+        let custom_drain = Drain::new();
+        let custom_tls_acceptor = TlsAcceptor::from(Arc::new(
+            resolver.server_config(vec![b"h2".to_vec(), b"http/1.1".to_vec()]),
+        ));
+        let custom_handler: Arc<dyn Handler> = Arc::new(
+            PublicHttpHandler::new(
+                None,
+                portal,
+                landing,
+                custom_transport,
+                false,
+                custom_drain.cancellation(),
+            )
+            .with_ws_path("/api/v2/realtime")
+            .with_attestation(attestation),
+        );
+        let custom_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let custom_addr = custom_listener.local_addr().unwrap();
+        let custom_server_drain = custom_drain.clone();
+        let custom_task = tokio::spawn(async move {
+            serve_tcp(
+                custom_listener,
+                Some(custom_tls_acceptor),
+                custom_handler,
+                ServeOptions {
+                    admission: None,
+                    drain: custom_server_drain,
+                    connections: TaskTracker::new(),
+                    initial_timeout: Duration::from_secs(5),
+                    idle_timeout: Duration::from_secs(30),
+                },
+            )
+            .await
+        });
+
+        // Probing /v1/ws EVEN WITH Upgrade: websocket falls through to the landing cover page!
+        {
+            let tcp = tokio::net::TcpStream::connect(custom_addr).await.unwrap();
+            let connector = tokio_rustls::TlsConnector::from(tls_client.clone());
+            let mut tls = connector
+                .connect("localhost".try_into().unwrap(), tcp)
+                .await
+                .unwrap();
+            tls.write_all(
+                b"GET /v1/ws HTTP/1.1\r\nHost: localhost\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n",
+            )
+            .await
+            .unwrap();
+            let mut buf = [0_u8; 512];
+            let n = tls.read(&mut buf).await.unwrap();
+            let head = String::from_utf8_lossy(&buf[..n]);
+            assert!(head.starts_with("HTTP/1.1 200 OK\r\n"), "{head}");
+        }
+
+        // Default /v1/ws client fails, while custom ws_path=/api/v2/realtime authenticates and echoes packets.
+        let proof_default = identity.clone();
+        let tok_default = client_token.to_owned();
+        assert!(
+            porta_client::tunnel::connect(porta_client::tunnel::ClientConfig {
+                url: format!("https://localhost:{}", custom_addr.port()),
+                token: client_token.to_owned(),
+                transport: porta_client::tunnel::Transport::WebSocket,
+                tls: tls_client.clone(),
+                tls_sni: None,
+                ws_path: None,
+                timeout: Duration::from_secs(3),
+                dial_address: Some(custom_addr),
+                proof: Arc::new(move |method: &str, path: &str| {
+                    proof_default
+                        .proof(&tok_default, method, path)
+                        .map_err(porta_client::tunnel::ClientError::permanent)
+                }),
+                socket_protector: None,
+                cancellation: CancellationToken::new(),
+                browser: porta_client::fingerprint::Browser::Chrome,
+            })
+            .await
+            .is_err()
+        );
+
+        let proof_custom = identity.clone();
+        let tok_custom = client_token.to_owned();
+        let custom_conn = porta_client::tunnel::connect(porta_client::tunnel::ClientConfig {
+            url: format!("https://localhost:{}", custom_addr.port()),
+            token: client_token.to_owned(),
+            transport: porta_client::tunnel::Transport::WebSocket,
+            tls: tls_client,
+            tls_sni: None,
+            ws_path: Some("/api/v2/realtime".into()),
+            timeout: Duration::from_secs(5),
+            dial_address: Some(custom_addr),
+            proof: Arc::new(move |method: &str, path: &str| {
+                proof_custom
+                    .proof(&tok_custom, method, path)
+                    .map_err(porta_client::tunnel::ClientError::permanent)
+            }),
+            socket_protector: None,
+            cancellation: CancellationToken::new(),
+            browser: porta_client::fingerprint::Browser::Chrome,
+        })
+        .await
+        .unwrap();
+        custom_conn.send(&pkt).await.unwrap();
+        let custom_echo = tokio::time::timeout(Duration::from_secs(2), custom_conn.receive())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&custom_echo[12..16], &[1, 1, 1, 1]);
+        custom_conn.close().await;
+        custom_drain.stop();
+        let _ = tokio::time::timeout(Duration::from_secs(2), custom_task).await;
         registry.close().await.unwrap();
     }
 
@@ -1040,6 +1177,7 @@ mod tests {
                     dns: None,
                     keepalive_interval: Duration::from_secs(30),
                     response_queue_chunks: 8,
+                    ..Default::default()
                 },
             )
             .unwrap(),
@@ -1099,6 +1237,7 @@ mod tests {
                 transport,
                 tls: tls_client.clone(),
                 tls_sni,
+                ws_path: None,
                 timeout: Duration::from_secs(3),
                 dial_address: Some(addr),
                 proof: Arc::new(move |method: &str, path: &str| {

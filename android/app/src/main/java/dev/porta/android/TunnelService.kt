@@ -135,6 +135,7 @@ class TunnelService : VpnService() {
         currentManifestSecret = manifestSecret
         currentDohUrls = dohUrls
         currentTransport = normalizeProfileTransport(intent.getStringExtra(EXTRA_TRANSPORT))
+        currentWsPath = intent.getStringExtra(EXTRA_WS_PATH)?.trim()?.takeIf(::isWsPath).orEmpty()
         currentBypassChina = intent.getBooleanExtra(EXTRA_BYPASS_CHINA, false)
         currentExcludeRoutes = intent.getStringArrayExtra(EXTRA_EXCLUDE_ROUTES)
             ?.map { it.trim() }
@@ -201,6 +202,7 @@ class TunnelService : VpnService() {
         var deviceIdentity = initialIdentity
         val clientId = deviceIdentity.id
         val backoff = ReconnectBackoff(clientId)
+        var lastAttemptNetwork: Network? = null
         var finalStatus = "Disconnected"
         var retainVpn = false
         try {
@@ -211,6 +213,11 @@ class TunnelService : VpnService() {
                     if (!waitForRetry("Waiting for a network", backoff.nextDelayMillis(), runGeneration)) break
                     continue
                 }
+                if (lastAttemptNetwork != null && lastAttemptNetwork != network) {
+                    runCatching { Portamobile.notifyNetworkChange() }
+                    backoff.reset()
+                }
+                lastAttemptNetwork = network
                 val attemptToken = synchronized(this) {
                     if (!isRunActive(runGeneration)) return
                     selectedNetwork.set(network)
@@ -288,6 +295,11 @@ class TunnelService : VpnService() {
                     }
                     synchronized(this) {
                         if (isRunActive(runGeneration)) selectedNetwork.set(null)
+                    }
+                    if (networkChange.get() != null && preferredNetwork.get() != null) {
+                        runCatching { Portamobile.notifyNetworkChange() }
+                        backoff.reset()
+                        continue
                     }
                     if (!waitForRetry("Connection lost", backoff.nextDelayMillis(), runGeneration)) break
                 } finally {
@@ -409,6 +421,7 @@ class TunnelService : VpnService() {
                     .put("manifestKey", currentManifestKey)
                     .put("manifestSecret", currentManifestSecret)
                     .put("dohUrls", JSONArray(currentDohUrls))
+                    .put("wsPath", currentWsPath)
                     .put("transport", currentTransport)
                     .put("cacheDir", cacheDir.absolutePath)
                     .toString()
@@ -458,6 +471,7 @@ class TunnelService : VpnService() {
                         .put("manifestKey", "")
                         .put("manifestSecret", "")
                         .put("dohUrls", JSONArray(listOf("auto")))
+                        .put("wsPath", currentWsPath)
                         .put("transport", currentTransport)
                         .put("cacheDir", rescueCacheDir.absolutePath)
                         .toString()
@@ -494,6 +508,7 @@ class TunnelService : VpnService() {
                             remoteAddress = item.address,
                             transport = currentTransport,
                             thumbprint = "",
+                            wsPath = currentWsPath,
                         )
                     }
                 }
@@ -505,6 +520,7 @@ class TunnelService : VpnService() {
                 val candidateTransport = candidate.transport.ifEmpty { currentTransport }
                 val candidateThumbprint = candidate.thumbprint
                 val candidateSni = candidate.sni
+                val candidateWsPath = candidate.wsPath.ifEmpty { currentWsPath }
                 try {
                     if (!isRunActive(runGeneration)) throw InterruptedException("Tunnel stopped")
                     if (!attemptActive.get()) {
@@ -520,6 +536,7 @@ class TunnelService : VpnService() {
                             candidateTransport,
                             candidateThumbprint,
                             candidateSni,
+                            candidateWsPath,
                             currentBypassChina,
                             currentExcludeRoutes,
                         )
@@ -547,6 +564,7 @@ class TunnelService : VpnService() {
                             candidateTransport,
                             candidateThumbprint,
                             candidateSni,
+                            candidateWsPath,
                             currentBypassChina,
                             currentExcludeRoutes,
                         )
@@ -1399,6 +1417,7 @@ class TunnelService : VpnService() {
         const val EXTRA_MANIFEST_SECRET = "manifestSecret"
         const val EXTRA_DOH_URLS = "dohUrls"
         const val EXTRA_TRANSPORT = "transport"
+        const val EXTRA_WS_PATH = "wsPath"
         const val EXTRA_BYPASS_CHINA = "bypassChina"
         const val EXTRA_EXCLUDE_ROUTES = "excludeRoutes"
         private const val ATTESTATION_PREFERENCES = "porta-attestation"
@@ -1431,6 +1450,7 @@ class TunnelService : VpnService() {
                 .putExtra(EXTRA_MANIFEST_SECRET, profile.manifestSecret)
                 .putExtra(EXTRA_DOH_URLS, profile.dohUrls.toTypedArray())
                 .putExtra(EXTRA_TRANSPORT, profile.transport)
+                .putExtra(EXTRA_WS_PATH, profile.wsPath)
                 .putExtra(EXTRA_BYPASS_CHINA, profile.bypassChina)
                 .putExtra(EXTRA_EXCLUDE_ROUTES, profile.excludeRoutes.toTypedArray())
         const val EXTRA_TOKEN = "token"
@@ -1455,6 +1475,7 @@ class TunnelService : VpnService() {
         @Volatile private var currentManifestSecret = ""
         @Volatile private var currentDohUrls = emptyList<String>()
         @Volatile private var currentTransport = "auto"
+        @Volatile private var currentWsPath = ""
         @Volatile private var currentBypassChina = false
         @Volatile private var currentExcludeRoutes = emptyList<String>()
         @Volatile private var currentSessionId = NO_SESSION

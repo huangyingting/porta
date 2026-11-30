@@ -59,9 +59,11 @@ What to do when an alert fires:
     there.
 - **PortaFederationStale**
   - The replica cannot reach its primary or is refused.
-  - Warmed replicas keep working with the last mirrored accounts; a cold-booted
-    replica without an initial snapshot holds `/readyz` (`federation_sync`) and
-    returns retryable `503` until its first sync succeeds.
+  - Warmed replicas keep working with the last mirrored accounts (and continue
+    enforcing combined global + unsynced local monthly account quotas in real
+    time); a cold-booted replica without an initial snapshot holds `/readyz`
+    (`federation_sync`) and returns retryable `503` until its first sync
+    succeeds.
   - Check `GET /api/gateway` for the federation `error`, then the
     `PORTA_FEDERATION_TOKEN` on both sides. If the primary sits across a
     censored border, configure `--federation-backups` and `--federation-dials`

@@ -465,6 +465,8 @@ struct RegistryState {
     quota_blocked: HashSet<String>,
     primary_quota_blocked: HashSet<String>,
     federated_quota_used: std::collections::BTreeMap<String, u64>,
+    federated_quota_months: HashMap<String, String>,
+    replica_synced_local_bytes: HashMap<String, u64>,
     replica_usage: HashMap<String, HashMap<String, u64>>,
 }
 
@@ -726,6 +728,19 @@ impl ClientRegistry {
         &self,
         file: RegistryFile,
     ) -> Result<ReplicaSync, RegistryError> {
+        self.replace_from_primary_with_usage(file, None, None).await
+    }
+
+    /// Replaces a replica's accounts with the primary's while recording the
+    /// local lifetime traffic baseline already accounted for in
+    /// `file.quota_used_bytes` so unsynced local traffic can be added without
+    /// double-counting.
+    pub async fn replace_from_primary_with_usage(
+        &self,
+        file: RegistryFile,
+        pushed_local: Option<&HashMap<String, u64>>,
+        current_local: Option<&HashMap<String, u64>>,
+    ) -> Result<ReplicaSync, RegistryError> {
         if file.version != REGISTRY_VERSION {
             return Err(RegistryError::UnsupportedVersion(file.version));
         }
@@ -740,10 +755,40 @@ impl ClientRegistry {
         self.ensure_open()?;
         let _mutation = self.inner.mutations.lock().await;
         self.ensure_open()?;
+        let primary_months: HashMap<String, String> = file
+            .clients
+            .iter()
+            .filter_map(|client| {
+                client
+                    .usage_period
+                    .as_ref()
+                    .map(|period| (client.id.clone(), period.month.clone()))
+            })
+            .collect();
         let incoming_blocked: HashSet<String> = file.quota_blocked.into_iter().collect();
         let (newly_blocked, unblocked) = {
             let mut state = self.inner.state.lock();
             state.federated_quota_used = file.quota_used_bytes;
+            state.federated_quota_months = primary_months;
+            if let Some(pushed) = pushed_local {
+                let tracked_ids: Vec<String> = state.federated_quota_used.keys().cloned().collect();
+                for id in tracked_ids {
+                    state
+                        .replica_synced_local_bytes
+                        .insert(id.clone(), pushed.get(&id).copied().unwrap_or(0));
+                }
+                for (id, bytes) in pushed {
+                    state.replica_synced_local_bytes.insert(id.clone(), *bytes);
+                }
+            } else if let Some(current) = current_local {
+                let tracked_ids: Vec<String> = state.federated_quota_used.keys().cloned().collect();
+                for id in tracked_ids {
+                    state
+                        .replica_synced_local_bytes
+                        .entry(id.clone())
+                        .or_insert_with(|| current.get(&id).copied().unwrap_or(0));
+                }
+            }
             let previous_primary =
                 std::mem::replace(&mut state.primary_quota_blocked, incoming_blocked.clone());
             let newly_blocked = incoming_blocked
@@ -834,17 +879,50 @@ impl ClientRegistry {
     }
 
     fn list_with_optional_usage(&self, snapshot: Option<&usage::Snapshot>) -> Vec<ClientSummary> {
+        let is_replica = self.is_replica();
+        let now_utc = OffsetDateTime::now_utc();
+        let current_month = format!("{:04}-{:02}", now_utc.year(), u8::from(now_utc.month()));
         let state = self.inner.state.lock();
         let mut summaries = state
             .clients
             .iter()
             .map(|client| {
+                let effective_fed_used =
+                    state
+                        .federated_quota_used
+                        .get(&client.id)
+                        .and_then(|&base| {
+                            if is_replica {
+                                if state
+                                    .federated_quota_months
+                                    .get(&client.id)
+                                    .is_some_and(|m| m != &current_month)
+                                {
+                                    return None;
+                                }
+                                if let Some(snap) = snapshot {
+                                    let local_now = snap
+                                        .clients
+                                        .get(&client.id)
+                                        .map_or(0, |c| c.bytes_uploaded + c.bytes_downloaded);
+                                    let synced_local = state
+                                        .replica_synced_local_bytes
+                                        .get(&client.id)
+                                        .copied()
+                                        .unwrap_or(0);
+                                    return Some(
+                                        base.saturating_add(local_now.saturating_sub(synced_local)),
+                                    );
+                                }
+                            }
+                            Some(base)
+                        });
                 summarize_client(
                     client,
                     &self.inner.sessions,
                     snapshot,
                     state.quota_blocked.contains(&client.id),
-                    state.federated_quota_used.get(&client.id).copied(),
+                    effective_fed_used,
                 )
             })
             .collect::<Vec<_>>();
@@ -1478,6 +1556,21 @@ impl ClientRegistry {
         self.inner.state.lock().primary_quota_blocked.contains(id)
     }
 
+    /// Whether the primary gateway blocks this account's quota in `current_month`.
+    /// When the UTC month rolls over before the primary has synced the new
+    /// period, stale blocks from the prior month are ignored.
+    pub fn is_primary_quota_blocked_in_month(&self, id: &str, current_month: &str) -> bool {
+        let state = self.inner.state.lock();
+        if state
+            .federated_quota_months
+            .get(id)
+            .is_some_and(|month| month != current_month)
+        {
+            return false;
+        }
+        state.primary_quota_blocked.contains(id)
+    }
+
     /// Records the global monthly quota usage computed on the primary.
     pub fn set_federated_quota_used(&self, id: &str, used: Option<u64>) {
         let mut state = self.inner.state.lock();
@@ -1487,6 +1580,7 @@ impl ClientRegistry {
             }
             None => {
                 state.federated_quota_used.remove(id);
+                state.federated_quota_months.remove(id);
             }
         }
     }
@@ -1498,6 +1592,38 @@ impl ClientRegistry {
             .federated_quota_used
             .get(id)
             .copied()
+    }
+
+    /// Returns global monthly quota usage for `id`, combining the primary's
+    /// last synced global total with any local traffic accumulated on this
+    /// replica since that sync (`local_lifetime_bytes - synced_local_bytes`).
+    pub fn effective_federated_quota_used(
+        &self,
+        id: &str,
+        local_lifetime_bytes: Option<u64>,
+        current_month: Option<&str>,
+    ) -> Option<u64> {
+        let is_replica = self.is_replica();
+        let state = self.inner.state.lock();
+        let base = state.federated_quota_used.get(id).copied()?;
+        if is_replica {
+            if let (Some(cur_month), Some(fed_month)) =
+                (current_month, state.federated_quota_months.get(id))
+            {
+                if cur_month != fed_month {
+                    return None;
+                }
+            }
+            if let Some(local_now) = local_lifetime_bytes {
+                let synced_local = state
+                    .replica_synced_local_bytes
+                    .get(id)
+                    .copied()
+                    .unwrap_or(0);
+                return Some(base.saturating_add(local_now.saturating_sub(synced_local)));
+            }
+        }
+        Some(base)
     }
 
     /// Records a replica gateway's lifetime per-account traffic totals so the

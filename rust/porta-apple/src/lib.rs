@@ -72,6 +72,8 @@ pub struct PortaConfig {
     pub thumbprint: *const c_char,
     /// Optional TLS `ClientHello` SNI hostname override.
     pub tls_sni: *const c_char,
+    /// Optional custom HTTP/1.1 WebSocket upgrade path (defaults to `/v1/ws`).
+    pub ws_path: *const c_char,
     /// Optional comma-separated IPv4/IPv6 CIDRs bypassed outside a full tunnel.
     pub exclude_routes: *const c_char,
     /// Non-zero to bypass Mainland China domestic IPv4/IPv6 supernets.
@@ -384,6 +386,7 @@ unsafe fn connect(
     let ca_path = optional_string(config.ca_path, "CA path").map_err(permanent)?;
     let thumbprint = optional_string(config.thumbprint, "thumbprint").map_err(permanent)?;
     let tls_sni = optional_string(config.tls_sni, "TLS SNI").map_err(permanent)?;
+    let ws_path = optional_string(config.ws_path, "WebSocket path").map_err(permanent)?;
     let raw_exclude_csv =
         optional_string(config.exclude_routes, "excluded routes").map_err(permanent)?;
     let bypass_china = config.bypass_china != 0;
@@ -436,6 +439,7 @@ unsafe fn connect(
         transport,
         tls,
         tls_sni,
+        ws_path,
         timeout: Duration::from_millis(if config.timeout_ms == 0 {
             15_000
         } else {
@@ -652,6 +656,7 @@ struct ResolveConfigJson {
     ca_path: String,
     thumbprint: String,
     tls_sni: String,
+    ws_path: String,
     transport: String,
     cache_dir: String,
 }
@@ -689,6 +694,7 @@ impl ResolveConfigJson {
             ca_path: string_field("caPath"),
             thumbprint: string_field("thumbprint"),
             tls_sni: string_field("tlsSni"),
+            ws_path: string_field("wsPath"),
             transport: string_field("transport"),
             cache_dir: string_field("cacheDir"),
         })
@@ -739,6 +745,7 @@ pub unsafe extern "C" fn porta_resolve_candidates(
                 .then(|| std::path::PathBuf::from(parsed.ca_path.trim())),
             thumbprint: (!parsed.thumbprint.trim().is_empty()).then_some(parsed.thumbprint),
             tls_sni: (!parsed.tls_sni.trim().is_empty()).then_some(parsed.tls_sni),
+            ws_path: (!parsed.ws_path.trim().is_empty()).then_some(parsed.ws_path),
             transport,
             browser: porta_client::fingerprint::Browser::platform_default(),
             cache_dir: (!parsed.cache_dir.trim().is_empty())
@@ -785,6 +792,13 @@ pub unsafe extern "C" fn porta_string_free(value: *mut c_char) {
     if !value.is_null() {
         drop(std::ffi::CString::from_raw(value));
     }
+}
+
+/// Clears transient per-network DNS, NAT64, QUIC blackhole, and circuit-breaker
+/// state when the underlying physical interface changes.
+#[unsafe(no_mangle)]
+pub extern "C" fn porta_notify_network_change() {
+    porta_client::notify_network_change();
 }
 
 /// Closes the tunnel and frees the session. No other call on the session

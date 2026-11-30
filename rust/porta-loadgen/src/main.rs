@@ -403,6 +403,7 @@ async fn connect_all(
                 transport,
                 tls,
                 tls_sni: None,
+                ws_path: None,
                 timeout: Duration::from_secs(10),
                 dial_address: None,
                 proof,

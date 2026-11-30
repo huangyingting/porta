@@ -70,6 +70,9 @@ pub struct Profile {
     /// Full-tunnel excluded CIDRs imported from a single-profile URI.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub exclude_routes: Vec<String>,
+    /// Custom HTTP/1.1 WebSocket tunnel upgrade path (empty uses `/v1/ws`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub ws_path: String,
     /// The browser whose handshakes connections copy; empty for the default.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub browser: String,
@@ -120,6 +123,7 @@ impl Profile {
             manifest_secret: String::new(),
             bypass_china: false,
             exclude_routes: Vec::new(),
+            ws_path: String::new(),
             browser: String::new(),
             created_at: String::new(),
             updated_at: String::new(),

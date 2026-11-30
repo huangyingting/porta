@@ -145,6 +145,8 @@ pub struct ClientConfig {
     /// Optional TLS `ClientHello` SNI override (RFC 6066 DNS hostname) for SNI
     /// cloaking; the server's X.509 certificate is still verified against `url`.
     pub tls_sni: Option<String>,
+    /// Optional custom HTTP/1.1 WebSocket tunnel upgrade path (defaults to `/v1/ws`).
+    pub ws_path: Option<String>,
     pub timeout: Duration,
     pub dial_address: Option<SocketAddr>,
     pub proof: Arc<dyn ProofProvider>,
@@ -614,15 +616,35 @@ impl FailureSignal {
     }
 
     async fn next(&self, inbound: &mut mpsc::Receiver<Inbound>) -> Result<Inbound, ClientError> {
+        if let Some(error) = self.current() {
+            if !error.is_retryable() && !matches!(error, ClientError::Closed) {
+                return Err(error);
+            }
+        }
+        if let Ok(value) = inbound.try_recv() {
+            return Ok(value);
+        }
         loop {
             let changed = self.changed.notified();
             if let Some(error) = self.current() {
+                if error.is_retryable() || matches!(error, ClientError::Closed) {
+                    if let Ok(value) = inbound.try_recv() {
+                        return Ok(value);
+                    }
+                }
                 return Err(error);
             }
             tokio::select! {
                 biased;
+                value = inbound.recv() => {
+                    if let Some(error) = self.current() {
+                        if !error.is_retryable() && !matches!(error, ClientError::Closed) {
+                            return Err(error);
+                        }
+                    }
+                    return value.ok_or_else(|| self.current().unwrap_or(ClientError::Closed));
+                }
                 _ = changed => {}
-                value = inbound.recv() => return value.ok_or(ClientError::Closed),
             }
         }
     }
@@ -1055,6 +1077,7 @@ pub async fn connect(config: ClientConfig) -> Result<Connection, ClientError> {
 
     match result {
         Ok(connection) => {
+            crate::failover::record_verified_endpoint(&origin_url, connection.remote_address);
             connection.inner.failure.arm_health_tracker(
                 origin_url,
                 connection.remote_address,

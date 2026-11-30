@@ -399,6 +399,18 @@ pub extern "system" fn Java_portamobile_Portamobile_nativeCloseDialer(
     .resolve::<jni::errors::ThrowRuntimeExAndDefault>()
 }
 
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_portamobile_Portamobile_nativeNotifyNetworkChange(
+    mut env: EnvUnowned<'_>,
+    _class: JClass<'_>,
+) {
+    env.with_env(|_env| -> Result<(), BridgeError> {
+        porta_client::notify_network_change();
+        Ok(())
+    })
+    .resolve::<jni::errors::ThrowRuntimeExAndDefault>()
+}
+
 fn parse_transport(raw: &str) -> Result<Transport, BridgeError> {
     match raw.trim() {
         "" | "auto" => Ok(Transport::Auto),
@@ -430,6 +442,8 @@ struct AndroidResolveConfig {
     #[serde(default)]
     tls_sni: String,
     #[serde(default)]
+    ws_path: String,
+    #[serde(default)]
     transport: String,
     #[serde(default)]
     cache_dir: String,
@@ -445,6 +459,7 @@ fn dial_with_transport(
     transport: Transport,
     thumbprint: Option<&str>,
     tls_sni: Option<&str>,
+    ws_path: Option<&str>,
     bypass_china: bool,
     exclude_routes_csv: Option<&str>,
     proof_provider: JObject<'_>,
@@ -491,12 +506,17 @@ fn dial_with_transport(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(ToOwned::to_owned);
+    let ws_path = ws_path
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
     let config = ClientConfig {
         url: server,
         token,
         transport,
         tls: tls_config,
         tls_sni,
+        ws_path,
         timeout: Duration::from_secs(15),
         dial_address: Some(remote),
         proof: proof_provider,
@@ -553,6 +573,7 @@ pub extern "system" fn Java_portamobile_Portamobile_nativeResolveCandidates(
             ca_path: None,
             thumbprint: None,
             tls_sni: (!parsed.tls_sni.trim().is_empty()).then_some(parsed.tls_sni),
+            ws_path: (!parsed.ws_path.trim().is_empty()).then_some(parsed.ws_path),
             transport,
             browser: porta_client::fingerprint::Browser::platform_default(),
             cache_dir: (!parsed.cache_dir.trim().is_empty())
@@ -594,6 +615,7 @@ pub extern "system" fn Java_portamobile_Portamobile_nativeDial(
             Transport::Auto,
             None,
             None,
+            None,
             false,
             None,
             proof_provider,
@@ -625,6 +647,7 @@ pub extern "system" fn Java_portamobile_Portamobile_nativeDialWithTransport(
             &token,
             &remote_ip,
             transport,
+            None,
             None,
             None,
             false,
@@ -663,6 +686,7 @@ pub extern "system" fn Java_portamobile_Portamobile_nativeDialWithOptions(
             transport,
             Some(&raw_thumbprint),
             None,
+            None,
             false,
             None,
             proof_provider,
@@ -684,6 +708,7 @@ pub extern "system" fn Java_portamobile_Portamobile_nativeDialWithFullOptions(
     transport: JString<'_>,
     thumbprint: JString<'_>,
     tls_sni: JString<'_>,
+    ws_path: JString<'_>,
     bypass_china: jni::sys::jboolean,
     exclude_routes_csv: JString<'_>,
     proof_provider: JObject<'_>,
@@ -694,6 +719,7 @@ pub extern "system" fn Java_portamobile_Portamobile_nativeDialWithFullOptions(
         let transport = parse_transport(&raw_transport)?;
         let raw_thumbprint = thumbprint.try_to_string(env)?;
         let raw_sni = tls_sni.try_to_string(env)?;
+        let raw_ws_path = ws_path.try_to_string(env)?;
         let raw_excludes = exclude_routes_csv.try_to_string(env)?;
         dial_with_transport(
             env,
@@ -704,6 +730,7 @@ pub extern "system" fn Java_portamobile_Portamobile_nativeDialWithFullOptions(
             transport,
             Some(&raw_thumbprint),
             Some(&raw_sni),
+            Some(&raw_ws_path),
             bypass_china,
             Some(&raw_excludes),
             proof_provider,
@@ -818,6 +845,7 @@ fn attest_with_options(
         transport: Transport::Http2,
         tls: tls_config,
         tls_sni,
+        ws_path: None,
         timeout: Duration::from_secs(15),
         dial_address: Some(remote),
         proof: proof_provider,

@@ -48,6 +48,11 @@ pub struct Config {
     /// back to static landing templates if unreachable.
     #[arg(long, value_name = "HTTP_OR_HTTPS_URL")]
     pub camouflage_upstream: Option<String>,
+    /// Custom HTTP/1.1 WebSocket tunnel upgrade path (e.g. `/api/v2/realtime`,
+    /// or `PORTA_WS_PATH`) so CDN WAFs and active censors probing `/v1/ws` see
+    /// only decoy/camouflage content.
+    #[arg(long, default_value = porta_wire::ws::WS_TUNNEL_PATH, value_name = "PATH")]
+    pub ws_path: String,
     #[arg(long, action = ArgAction::SetTrue)]
     pub disable_forward_proxy: bool,
     #[arg(long, num_args = 0..=1, default_missing_value = "", value_parser = parse_path)]
@@ -80,10 +85,15 @@ pub struct Config {
     #[arg(long, value_name = "MBPS")]
     pub max_egress_mbps: Option<u32>,
     /// ECDSA P-256 PKCS#8 private key file used to sign dynamic gateway
-    /// manifests at `GET /v1/manifest` and embed `manifest_key` in portal
-    /// setup profiles.
+    /// manifests at `GET /v1/manifest` (or `--manifest-path`) and embed
+    /// `manifest_key` in portal setup profiles.
     #[arg(long, value_parser = parse_path)]
     pub manifest_signing_key: Option<PathBuf>,
+    /// Custom URL path where signed gateway manifests are served (default
+    /// `/v1/manifest`, or `PORTA_MANIFEST_PATH`), so active censors probing
+    /// `/v1/manifest` see only decoy/camouflage content.
+    #[arg(long, default_value = porta_wire::manifest::MANIFEST_PATH, value_name = "PATH")]
+    pub manifest_path: String,
     /// Additional ECDSA P-256 PKCS#8 private key files attached to
     /// `GET /v1/manifest` and embedded in portal `manifest_key` for
     /// zero-downtime key rotation (repeatable).
@@ -139,6 +149,11 @@ pub struct Config {
     /// `porta://profile` setup URIs (repeatable).
     #[arg(long = "profile-exclude-route", value_name = "CIDR")]
     pub profile_exclude_routes: Vec<ipnet::IpNet>,
+    /// Custom WebSocket upgrade path (`ws_path=/...`) embedded in portal
+    /// `porta://profile` setup URIs (automatically inherited when `--ws-path`
+    /// is customized).
+    #[arg(long = "profile-ws-path", value_name = "PATH")]
+    pub profile_ws_path: Option<String>,
     #[arg(long, default_value = "127.0.0.1:9090")]
     pub admin_listen: Option<String>,
     #[arg(long, default_value = "clients.json")]
@@ -333,8 +348,13 @@ pub struct Config {
     /// (`PORTA_UPSTREAM_TLS_SNI`).
     #[arg(long, value_name = "HOSTNAME")]
     pub upstream_tls_sni: Option<String>,
+    /// Custom WebSocket upgrade path (e.g. `/api/v2/realtime`, or
+    /// `PORTA_UPSTREAM_WS_PATH`) dialed when `--upstream` uses WebSocket
+    /// transport.
+    #[arg(long = "upstream-ws-path", value_name = "PATH")]
+    pub upstream_ws_path: Option<String>,
     /// Ordered backup next-hop Porta gateways for automatic cascade failover,
-    /// formatted as `HTTPS_ORIGIN[;transport=MODE;dial=IP:PORT;sni=HOST;thumbprint=HEX]`
+    /// formatted as `HTTPS_ORIGIN[;transport=MODE;dial=IP:PORT;sni=HOST;ws_path=PATH;thumbprint=HEX]`
     /// (repeatable; shares `PORTA_UPSTREAM_TOKEN` and `--upstream-identity`).
     #[arg(long = "upstream-backup", value_name = "URL[;ATTR=VAL...]")]
     pub upstream_backups: Vec<String>,
@@ -485,6 +505,7 @@ pub struct UpstreamTargetSpec {
     pub transport: Option<UpstreamTransport>,
     pub dial_address: Option<SocketAddr>,
     pub tls_sni: Option<String>,
+    pub ws_path: Option<String>,
     pub thumbprint: Option<String>,
 }
 
@@ -502,6 +523,7 @@ pub struct NamedExit {
     pub transport: Option<UpstreamTransport>,
     pub dial_address: Option<SocketAddr>,
     pub tls_sni: Option<String>,
+    pub ws_path: Option<String>,
     pub thumbprint: Option<String>,
 }
 
@@ -518,6 +540,7 @@ impl std::fmt::Debug for NamedExit {
             .field("transport", &self.transport)
             .field("dial_address", &self.dial_address)
             .field("tls_sni", &self.tls_sni)
+            .field("ws_path", &self.ws_path)
             .field("thumbprint", &self.thumbprint)
             .finish()
     }
@@ -561,6 +584,7 @@ impl fmt::Debug for Config {
             .field("landing_page", &self.landing_page)
             .field("landing_template_dir", &self.landing_template_dir)
             .field("camouflage_upstream", &self.camouflage_upstream)
+            .field("ws_path", &self.ws_path)
             .field("disable_forward_proxy", &self.disable_forward_proxy)
             .field("client_downloads", &self.client_downloads)
             .field("download_base_url", &self.download_base_url)
@@ -569,6 +593,7 @@ impl fmt::Debug for Config {
             .field("max_monthly_bytes", &self.max_monthly_bytes)
             .field("max_egress_mbps", &self.max_egress_mbps)
             .field("manifest_signing_key", &self.manifest_signing_key)
+            .field("manifest_path", &self.manifest_path)
             .field(
                 "manifest_extra_signing_keys",
                 &self.manifest_extra_signing_keys,
@@ -586,6 +611,7 @@ impl fmt::Debug for Config {
             .field("profile_relays", &self.profile_relays)
             .field("profile_bypass_china", &self.profile_bypass_china)
             .field("profile_exclude_routes", &self.profile_exclude_routes)
+            .field("profile_ws_path", &self.profile_ws_path)
             .field("admin_listen", &self.admin_listen)
             .field("client_registry", &self.client_registry)
             .field("usage_state", &self.usage_state)
@@ -618,6 +644,7 @@ impl fmt::Debug for Config {
             .field("upstream_ca", &self.upstream_ca)
             .field("upstream_thumbprint", &self.upstream_thumbprint)
             .field("upstream_tls_sni", &self.upstream_tls_sni)
+            .field("upstream_ws_path", &self.upstream_ws_path)
             .field("upstream_backups", &self.upstream_backups)
             .field("upstream_doh", &self.upstream_doh)
             .field("exits", &self.exits)
@@ -716,6 +743,31 @@ impl Config {
                 }
             }
         }
+        if self.ws_path == porta_wire::ws::WS_TUNNEL_PATH {
+            if let Ok(value) = std::env::var("PORTA_WS_PATH") {
+                if !value.trim().is_empty() {
+                    self.ws_path = value;
+                }
+            }
+        }
+        if self.manifest_path == porta_wire::manifest::MANIFEST_PATH {
+            if let Ok(value) = std::env::var("PORTA_MANIFEST_PATH") {
+                if !value.trim().is_empty() {
+                    self.manifest_path = value;
+                }
+            }
+        }
+        if self
+            .upstream_ws_path
+            .as_deref()
+            .is_none_or(|v| v.trim().is_empty())
+        {
+            if let Ok(value) = std::env::var("PORTA_UPSTREAM_WS_PATH") {
+                if !value.trim().is_empty() {
+                    self.upstream_ws_path = Some(value);
+                }
+            }
+        }
         if self.max_egress_mbps.is_none() {
             if let Ok(value) = std::env::var("PORTA_MAX_EGRESS_MBPS") {
                 let trimmed = value.trim();
@@ -800,6 +852,32 @@ impl Config {
         }
         if self.max_egress_mbps == Some(0) {
             bail!("--max-egress-mbps must be at least 1");
+        }
+        self.ws_path = self.ws_path.trim().to_owned();
+        if !porta_wire::manifest::valid_ws_path(&self.ws_path) {
+            bail!(
+                "--ws-path {:?} must start with '/' and contain only URL-safe path segments (2..=128 chars, no trailing '/' or '..')",
+                self.ws_path
+            );
+        }
+        self.manifest_path = self.manifest_path.trim().to_owned();
+        if !porta_wire::manifest::valid_ws_path(&self.manifest_path) {
+            bail!(
+                "--manifest-path {:?} must start with '/' and contain only URL-safe path segments (2..=128 chars, no trailing '/' or '..')",
+                self.manifest_path
+            );
+        }
+        if reserved_server_path(&self.manifest_path) {
+            bail!(
+                "--manifest-path {:?} collides with a built-in Porta server endpoint",
+                self.manifest_path
+            );
+        }
+        if reserved_server_path(&self.ws_path) || self.ws_path == self.manifest_path {
+            bail!(
+                "--ws-path {:?} collides with a built-in Porta server endpoint",
+                self.ws_path
+            );
         }
         self.validate_ipv6()?;
         if self.readiness_timeout.is_zero() {
@@ -1253,6 +1331,22 @@ impl Config {
             }
         }
         self.profile_exclude_routes = normalized_profile_excludes;
+        if let Some(raw_ws_path) = self.profile_ws_path.take() {
+            let trimmed = raw_ws_path.trim();
+            if !trimmed.is_empty() {
+                if !porta_wire::manifest::valid_ws_path(trimmed) {
+                    bail!(
+                        "--profile-ws-path {raw_ws_path:?} must start with '/' and contain only URL-safe path segments"
+                    );
+                }
+                if reserved_server_path(trimmed) || trimmed == self.manifest_path {
+                    bail!(
+                        "--profile-ws-path {raw_ws_path:?} collides with a built-in Porta server endpoint"
+                    );
+                }
+                self.profile_ws_path = Some(trimmed.to_owned());
+            }
+        }
         Ok(())
     }
 
@@ -1614,6 +1708,7 @@ impl Config {
                 transport: target.transport,
                 dial_address: target.dial_address,
                 tls_sni: target.tls_sni,
+                ws_path: target.ws_path,
                 thumbprint: target.thumbprint,
             });
         }
@@ -1642,6 +1737,17 @@ impl Config {
                 self.upstream_tls_sni = Some(normalized);
             }
         }
+        if let Some(raw_ws_path) = self.upstream_ws_path.take() {
+            let trimmed = raw_ws_path.trim();
+            if !trimmed.is_empty() {
+                if !porta_wire::manifest::valid_ws_path(trimmed) {
+                    bail!(
+                        "--upstream-ws-path {raw_ws_path:?} must start with '/' and contain only URL-safe path segments"
+                    );
+                }
+                self.upstream_ws_path = Some(trimmed.to_owned());
+            }
+        }
         self.parsed_upstream_doh = porta_client::doh::parse_doh_urls(&self.upstream_doh)
             .map_err(|err| anyhow::anyhow!("invalid --upstream-doh: {err}"))?;
 
@@ -1651,6 +1757,9 @@ impl Config {
             }
             if self.upstream_tls_sni.is_some() {
                 bail!("--upstream-tls-sni requires --upstream");
+            }
+            if self.upstream_ws_path.is_some() {
+                bail!("--upstream-ws-path requires --upstream");
             }
             if !self.upstream_backups.is_empty() {
                 bail!("--upstream-backup requires --upstream");
@@ -1866,6 +1975,42 @@ fn system_nameservers(text: &str) -> Vec<SocketAddr> {
         .collect()
 }
 
+/// Returns `true` when `path` collides with a built-in Porta portal, admin,
+/// health, attestation, MASQUE, or HTTP/2 tunnel endpoint.
+pub fn reserved_server_path(path: &str) -> bool {
+    matches!(
+        path,
+        "/" | "/join"
+            | "/join/redeem"
+            | "/access"
+            | "/admin"
+            | "/admin/sign-in"
+            | "/healthz"
+            | "/readyz"
+            | "/metrics"
+            | "/api/gateway"
+            | "/api/client-access"
+            | crate::transport::session::TUNNEL_PATH
+            | porta_wire::attestation::ATTESTATION_PATH
+            | porta_wire::attestation::ATTESTATION_CHALLENGE_PATH
+    ) || [
+        "/admin/",
+        "/join/",
+        "/assets/",
+        "/portal/",
+        "/auth/",
+        "/federation/",
+        "/download/",
+        "/.well-known/",
+        "/api/me",
+        "/api/admins",
+        "/api/audit",
+        "/api/clients",
+    ]
+    .iter()
+    .any(|prefix| path.starts_with(prefix))
+}
+
 pub fn parse_manifest_gateway_spec(
     spec: &str,
 ) -> std::result::Result<porta_wire::manifest::ManifestGateway, String> {
@@ -1885,6 +2030,7 @@ pub fn parse_manifest_gateway_spec(
     let mut dial = Vec::new();
     let mut thumbprint = String::new();
     let mut sni = String::new();
+    let mut ws_path = String::new();
     for item in parts {
         let item = item.trim();
         if item.is_empty() {
@@ -1944,6 +2090,14 @@ pub fn parse_manifest_gateway_spec(
                 }
                 sni = normalized;
             }
+            "ws_path" | "ws-path" => {
+                if !porta_wire::manifest::valid_ws_path(val) {
+                    return Err(format!(
+                        "ws_path {val:?} must start with '/' and contain only URL-safe path segments"
+                    ));
+                }
+                ws_path = val.to_owned();
+            }
             other => return Err(format!("unknown gateway attribute {other:?}")),
         }
     }
@@ -1955,6 +2109,7 @@ pub fn parse_manifest_gateway_spec(
         dial,
         thumbprint,
         sni,
+        ws_path,
     })
 }
 
@@ -1974,6 +2129,7 @@ fn parse_upstream_target_spec(spec: &str, flag_label: &str) -> Result<UpstreamTa
     let mut transport = None;
     let mut dial_address = None;
     let mut tls_sni = None;
+    let mut ws_path = None;
     let mut thumbprint = None;
     for attr in parts {
         let attr = attr.trim();
@@ -2011,6 +2167,14 @@ fn parse_upstream_target_spec(spec: &str, flag_label: &str) -> Result<UpstreamTa
                 }
                 tls_sni = Some(normalized);
             }
+            "ws_path" | "ws-path" => {
+                if !porta_wire::manifest::valid_ws_path(val) {
+                    bail!(
+                        "{flag_label} ws_path {val:?}: must start with '/' and contain only URL-safe path segments"
+                    );
+                }
+                ws_path = Some(val.to_owned());
+            }
             "thumbprint" => {
                 porta_client::tls::config(None, Some(val), false)
                     .map_err(|err| anyhow::anyhow!("{flag_label} thumbprint {val:?}: {err}"))?;
@@ -2024,6 +2188,7 @@ fn parse_upstream_target_spec(spec: &str, flag_label: &str) -> Result<UpstreamTa
         transport,
         dial_address,
         tls_sni,
+        ws_path,
         thumbprint,
     })
 }
@@ -2750,13 +2915,17 @@ mod tests {
             "--behind-proxy",
             "--listen=127.0.0.1:8443",
             "--admin-listen=",
+            "--ws-path=/api/v2/realtime",
             "--upstream=https://hk1.example.com",
-            "--upstream-backup=https://sg1.example.com;transport=ws;dial=198.51.100.40:443",
+            "--upstream-ws-path=/cdn/live",
+            "--upstream-backup=https://sg1.example.com;transport=ws;dial=198.51.100.40:443;ws_path=/edge/ws",
             "--upstream-doh=auto",
         ])
         .unwrap();
         cascade.upstream_token = "upstream-token-value".into();
         cascade.validate().unwrap();
+        assert_eq!(cascade.ws_path, "/api/v2/realtime");
+        assert_eq!(cascade.upstream_ws_path.as_deref(), Some("/cdn/live"));
         assert_eq!(cascade.parsed_upstream_backups.len(), 1);
         assert_eq!(
             cascade.parsed_upstream_backups[0].url,
@@ -2766,6 +2935,41 @@ mod tests {
             cascade.parsed_upstream_backups[0].transport,
             Some(UpstreamTransport::Ws)
         );
+        assert_eq!(
+            cascade.parsed_upstream_backups[0].ws_path.as_deref(),
+            Some("/edge/ws")
+        );
         assert!(!cascade.parsed_upstream_doh.is_empty());
+
+        let reserved_ws = Config::try_parse_and_validate_from([
+            "porta-server",
+            "--behind-proxy",
+            "--listen=127.0.0.1:8443",
+            "--admin-listen=",
+            "--ws-path=/admin/dashboard",
+        ]);
+        assert!(reserved_ws.is_err());
+
+        let stealth_manifest = Config::try_parse_and_validate_from([
+            "porta-server",
+            "--behind-proxy",
+            "--listen=127.0.0.1:8443",
+            "--admin-listen=",
+            "--manifest-path=/feeds/v1/catalog.json",
+            "--ws-path=/v1/manifest",
+        ])
+        .unwrap();
+        assert_eq!(stealth_manifest.manifest_path, "/feeds/v1/catalog.json");
+        assert_eq!(stealth_manifest.ws_path, "/v1/manifest");
+
+        let colliding_manifest = Config::try_parse_and_validate_from([
+            "porta-server",
+            "--behind-proxy",
+            "--listen=127.0.0.1:8443",
+            "--admin-listen=",
+            "--manifest-path=/feeds/v1/catalog.json",
+            "--ws-path=/feeds/v1/catalog.json",
+        ]);
+        assert!(colliding_manifest.is_err());
     }
 }

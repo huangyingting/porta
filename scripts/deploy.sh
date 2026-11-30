@@ -60,9 +60,10 @@ Options:
                             preserving TLS SNI and Host
   --upstream-tls-sni HOST   Send benign TLS SNI HOST when dialing --upstream
                             while verifying --upstream's X.509 certificate
+  --upstream-ws-path PATH   Custom WebSocket upgrade path on --upstream; = clears
   --upstream-thumbprint HEX Pin --upstream to a 64-hex SHA-256 certificate digest
   --upstream-backups S[,..] Fail-over next-hop gateways for --upstream
-                            (HTTPS_ORIGIN[+transport=MODE+dial=IP:PORT+sni=HOST+thumbprint=HEX];
+                            (HTTPS_ORIGIN[+transport=MODE+dial=IP:PORT+sni=HOST+ws_path=PATH+thumbprint=HEX];
                             --upstream-backup S appends; = clears)
   --upstream-doh U[,U...]   Encrypted DNS-over-HTTPS resolvers (auto or https://
                             URLs) for next-hop hostnames; = clears
@@ -96,6 +97,8 @@ Options:
                             node in federated load-balancing telemetry; = clears
   --camouflage-upstream URL Reverse-proxy unauthenticated web/probe requests
                             to this decoy HTTP(S) origin; = clears
+  --ws-path PATH            Custom HTTP/1.1 WebSocket tunnel upgrade path
+                            (default: /v1/ws); --ws-path= restores /v1/ws
   --download-base-url URL   Redirect signed-in /download/<artifact> requests to
                             an external HTTPS CDN/bucket URL; --download-base-url=
                             serves local files again
@@ -146,10 +149,19 @@ Options:
                             (Set $PORTA_FEDERATION_TOKEN, at least 32 characters, on the
                             primary and every replica; it is saved.)
   --manifest-signing-key F  Sign dynamic gateway manifests at GET /v1/manifest
-                            with this P-256 PKCS#8 private key (installed as
-                            /etc/porta/manifest-signing.key; set optional
-                            $PORTA_MANIFEST_SECRET to AES-256-GCM encrypt it).
-                            --manifest-signing-key= turns manifest serving off
+                            (or --manifest-path) with this P-256 PKCS#8 private
+                            key (installed as /etc/porta/manifest-signing.key;
+                            set optional $PORTA_MANIFEST_SECRET to AES-256-GCM
+                            encrypt it). --manifest-signing-key= turns it off
+  --generate-manifest-key[=BOOL]
+                            Auto-generate /etc/porta/manifest-signing.key on
+                            first deployment if missing so manifest profiles
+                            work without external key tooling
+  --encrypt-manifest[=BOOL] Auto-generate and persist a random 24-byte
+                            PORTA_MANIFEST_SECRET in /etc/porta/porta.env if
+                            unset so manifests are AES-256-GCM encrypted
+  --manifest-path PATH      Custom URL path for signed gateway manifests
+                            (default: /v1/manifest); = restores /v1/manifest
   --manifest-extra-signing-key F
                             Secondary P-256 PKCS#8 key attached during
                             zero-downtime manifest key rotation (installed as
@@ -180,6 +192,8 @@ Options:
   --profile-exclude-routes C[,C...]
                             Embed excluded CIDRs in portal porta://profile URIs
                             (--profile-exclude-route C appends; = clears)
+  --profile-ws-path PATH    Custom WebSocket upgrade path embedded in portal
+                            porta://profile setup URIs; = clears
   --release VERSION         GitHub release to deploy (default: latest)
   --build-local             Build the server from the current checkout instead
   --help                    Show this help
@@ -238,6 +252,7 @@ upstream_interface=porta-up0
 upstream_transport=
 upstream_dial=
 upstream_tls_sni=
+upstream_ws_path=
 upstream_thumbprint=
 upstream_backups=
 upstream_doh=
@@ -250,6 +265,7 @@ max_monthly_bytes=
 max_egress_mbps=
 public_origin=
 camouflage_upstream=
+ws_path=
 download_base_url=
 verify_tpm=false
 routes=
@@ -270,6 +286,9 @@ federation_dials=
 federation_proxy_enrollment=false
 disable_federation=false
 manifest_signing_key=
+generate_manifest_key=false
+encrypt_manifest=false
+manifest_path=
 manifest_extra_signing_key=
 manifest_gateways=
 manifest_bootstrap_urls=
@@ -281,6 +300,7 @@ profile_manifest_only=false
 profile_relays=
 profile_bypass_china=false
 profile_exclude_routes=
+profile_ws_path=
 dns_upstreams=
 dns_china_upstreams=
 dns_forwards=
@@ -295,17 +315,17 @@ deploy_config=/etc/porta/deploy.conf
 saved_option_names=(
   domain certificate private_key tls_sni acme_email port admin_port external_interface
   tun_interface pool dns mtu auto_mtu trust_proxy_headers trusted_proxies forward_proxy upstream
-  upstream_ca upstream_interface upstream_transport upstream_dial upstream_tls_sni upstream_thumbprint
+  upstream_ca upstream_interface upstream_transport upstream_dial upstream_tls_sni upstream_ws_path upstream_thumbprint
   upstream_backups upstream_doh
   client_to_client peer_to_peer client_host_access
-  allow_smtp max_tunnels max_monthly_bytes max_egress_mbps public_origin camouflage_upstream download_base_url verify_tpm routes
+  allow_smtp max_tunnels max_monthly_bytes max_egress_mbps public_origin camouflage_upstream ws_path download_base_url verify_tpm routes
   exclude_routes bypass_china
   dns_domains exits local_exit dns_resolver dns_upstreams dns_china_upstreams dns_forwards dns_blocklist oidc_issuer
   min_client_version sso_user_domains sso_max_devices
   oidc_client_id federation_primary federation_backups federation_dials federation_proxy_enrollment
-  manifest_signing_key manifest_extra_signing_key manifest_gateways manifest_bootstrap_urls manifest_doh_urls
+  manifest_signing_key manifest_path manifest_extra_signing_key manifest_gateways manifest_bootstrap_urls manifest_doh_urls
   profile_backup_servers profile_transport profile_doh profile_manifest_only profile_relays
-  profile_bypass_china profile_exclude_routes
+  profile_bypass_china profile_exclude_routes profile_ws_path
   ipv6_pool ipv6_routed
 )
 declare -A saved_options=()
@@ -383,6 +403,8 @@ while [[ $# -gt 0 ]]; do
     --upstream-dial=*) upstream_dial=${1#*=}; shift ;;
     --upstream-tls-sni) require_value "$@"; upstream_tls_sni=$2; shift 2 ;;
     --upstream-tls-sni=*) upstream_tls_sni=${1#*=}; shift ;;
+    --upstream-ws-path) require_value "$@"; upstream_ws_path=$2; shift 2 ;;
+    --upstream-ws-path=*) upstream_ws_path=${1#*=}; shift ;;
     --upstream-thumbprint) require_value "$@"; upstream_thumbprint=$2; shift 2 ;;
     --upstream-thumbprint=*) upstream_thumbprint=${1#*=}; shift ;;
     --upstream-backups) require_value "$@"; upstream_backups=${2//[;|]/+}; shift 2 ;;
@@ -405,7 +427,7 @@ while [[ $# -gt 0 ]]; do
       ;;
     --upstream-doh) require_value "$@"; upstream_doh=$2; shift 2 ;;
     --upstream-doh=*) upstream_doh=${1#*=}; shift ;;
-    --no-upstream) upstream=; upstream_ca=; upstream_transport=; upstream_dial=; upstream_tls_sni=; upstream_thumbprint=; upstream_backups=; upstream_doh=; shift ;;
+    --no-upstream) upstream=; upstream_ca=; upstream_transport=; upstream_dial=; upstream_tls_sni=; upstream_ws_path=; upstream_thumbprint=; upstream_backups=; upstream_doh=; shift ;;
     --client-to-client) client_to_client=true; shift ;;
     --client-to-client=*) client_to_client=$(parse_bool --client-to-client "${1#*=}"); shift ;;
     --peer-to-peer) peer_to_peer=true; shift ;;
@@ -424,6 +446,8 @@ while [[ $# -gt 0 ]]; do
     --public-origin=*) public_origin=${1#*=}; shift ;;
     --camouflage-upstream) require_value "$@"; camouflage_upstream=$2; shift 2 ;;
     --camouflage-upstream=*) camouflage_upstream=${1#*=}; shift ;;
+    --ws-path) require_value "$@"; ws_path=$2; shift 2 ;;
+    --ws-path=*) ws_path=${1#*=}; shift ;;
     --download-base-url) require_value "$@"; download_base_url=$2; shift 2 ;;
     --download-base-url=*) download_base_url=${1#*=}; shift ;;
     --verify-tpm) verify_tpm=true; shift ;;
@@ -478,6 +502,9 @@ while [[ $# -gt 0 ]]; do
     --manifest-signing-key=*)
       manifest_signing_key=${1#*=}
       if [[ -z $manifest_signing_key ]]; then
+        generate_manifest_key=false
+        encrypt_manifest=false
+        manifest_path=
         manifest_extra_signing_key=
         manifest_gateways=
         manifest_bootstrap_urls=
@@ -486,6 +513,12 @@ while [[ $# -gt 0 ]]; do
       fi
       shift
       ;;
+    --generate-manifest-key) generate_manifest_key=true; shift ;;
+    --generate-manifest-key=*) generate_manifest_key=$(parse_bool --generate-manifest-key "${1#*=}"); shift ;;
+    --encrypt-manifest) encrypt_manifest=true; shift ;;
+    --encrypt-manifest=*) encrypt_manifest=$(parse_bool --encrypt-manifest "${1#*=}"); shift ;;
+    --manifest-path) require_value "$@"; manifest_path=$2; shift 2 ;;
+    --manifest-path=*) manifest_path=${1#*=}; shift ;;
     --manifest-extra-signing-key) require_value "$@"; manifest_extra_signing_key=$2; shift 2 ;;
     --manifest-extra-signing-key=*) manifest_extra_signing_key=${1#*=}; shift ;;
     --manifest-gateways) require_value "$@"; manifest_gateways=$2; shift 2 ;;
@@ -527,6 +560,8 @@ while [[ $# -gt 0 ]]; do
       fi
       shift
       ;;
+    --profile-ws-path) require_value "$@"; profile_ws_path=$2; shift 2 ;;
+    --profile-ws-path=*) profile_ws_path=${1#*=}; shift ;;
     --oidc-issuer) require_value "$@"; oidc_issuer=$2; shift 2 ;;
     --min-client-version) require_value "$@"; min_client_version=$2; shift 2 ;;
     --min-client-version=*) min_client_version=${1#*=}; shift ;;
@@ -998,6 +1033,7 @@ if [[ -z $upstream ]]; then
   [[ -z $upstream_token_file ]] || die "--upstream-token-file requires --upstream"
   [[ -z $upstream_dial ]] || die "--upstream-dial requires --upstream"
   [[ -z $upstream_tls_sni ]] || die "--upstream-tls-sni requires --upstream"
+  [[ -z $upstream_ws_path ]] || die "--upstream-ws-path requires --upstream"
   [[ -z $upstream_ca || ${#exit_names[@]} -gt 0 ]] || die "--upstream-ca requires --upstream or --exits"
   [[ -z $upstream_transport || ${#exit_names[@]} -gt 0 ]] || die "--upstream-transport requires --upstream or --exits"
   [[ -z $upstream_thumbprint || ${#exit_names[@]} -gt 0 ]] || die "--upstream-thumbprint requires --upstream or --exits"
@@ -1024,6 +1060,12 @@ else
        ! $upstream_tls_sni =~ ^[0-9.]+$ &&
        $upstream_tls_sni =~ ^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$ ]] ||
       die "--upstream-tls-sni must be a DNS hostname"
+  fi
+  if [[ -n $upstream_ws_path ]]; then
+    [[ ${#upstream_ws_path} -ge 2 && ${#upstream_ws_path} -le 128 &&
+       $upstream_ws_path =~ ^/[A-Za-z0-9._~/-]*[A-Za-z0-9._~-]$ &&
+       $upstream_ws_path != *//* && $upstream_ws_path != *..* ]] ||
+      die "--upstream-ws-path must start with '/' and contain URL-safe path segments"
   fi
   if [[ -n $upstream_token_file ]]; then
     [[ -f $upstream_token_file && -r $upstream_token_file ]] ||
@@ -1092,9 +1134,23 @@ if [[ -n $federation_token && ( ${#federation_token} -lt 32 || ! $federation_tok
 fi
 [[ -z $federation_primary || -n $federation_token ]] ||
   die "--federation-primary needs PORTA_FEDERATION_TOKEN, the token the primary uses"
+generated_manifest_key=false
+if $generate_manifest_key && [[ -z $manifest_signing_key ]]; then
+  manifest_signing_key=/etc/porta/manifest-signing.key
+  if [[ ! -s $manifest_signing_key ]]; then
+    generated_manifest_key=true
+  fi
+fi
 manifest_secret=${PORTA_MANIFEST_SECRET:-}
 if [[ -z $manifest_secret && -n $manifest_signing_key && -f /etc/porta/porta.env ]]; then
   manifest_secret=$(sed -n 's/^PORTA_MANIFEST_SECRET=//p' /etc/porta/porta.env | tail -n 1)
+fi
+if $encrypt_manifest; then
+  [[ -n $manifest_signing_key ]] ||
+    die "--encrypt-manifest requires --manifest-signing-key or --generate-manifest-key"
+  if [[ -z $manifest_secret ]]; then
+    manifest_secret=$(openssl rand -base64 24 | tr '+/' '-_' | tr -d '=\r\n')
+  fi
 fi
 if [[ -n $manifest_secret && ( ${#manifest_secret} -lt 12 || ! $manifest_secret =~ ^[[:graph:]]+$ ) ]]; then
   die "PORTA_MANIFEST_SECRET must contain at least 12 printable characters"
@@ -1115,14 +1171,30 @@ fi
 if [[ -n $camouflage_upstream ]]; then
   distribution_arguments+=" --camouflage-upstream $camouflage_upstream"
 fi
+if [[ -n $ws_path ]]; then
+  [[ ${#ws_path} -ge 2 && ${#ws_path} -le 128 &&
+     $ws_path =~ ^/[A-Za-z0-9._~/-]*[A-Za-z0-9._~-]$ &&
+     $ws_path != *//* && $ws_path != *..* ]] ||
+    die "--ws-path must start with '/' and contain URL-safe path segments"
+  distribution_arguments+=" --ws-path $ws_path"
+fi
 if [[ -n $download_base_url ]]; then
   distribution_arguments+=" --download-base-url $download_base_url"
 fi
 manifest_gateways=${manifest_gateways//[;|]/+}
 if [[ -n $manifest_signing_key ]]; then
-  [[ $manifest_signing_key == /* && -f $manifest_signing_key && $manifest_signing_key =~ ^/[A-Za-z0-9_./:@+-]+$ ]] ||
-    die "--manifest-signing-key must name an existing absolute path"
+  if ! $generated_manifest_key; then
+    [[ $manifest_signing_key == /* && -f $manifest_signing_key && $manifest_signing_key =~ ^/[A-Za-z0-9_./:@+-]+$ ]] ||
+      die "--manifest-signing-key must name an existing absolute path"
+  fi
   distribution_arguments+=" --manifest-signing-key /etc/porta/manifest-signing.key"
+  if [[ -n $manifest_path ]]; then
+    [[ ${#manifest_path} -ge 2 && ${#manifest_path} -le 128 &&
+       $manifest_path =~ ^/[A-Za-z0-9._~/-]*[A-Za-z0-9._~-]$ &&
+       $manifest_path != *//* && $manifest_path != *..* ]] ||
+      die "--manifest-path must start with '/' and contain URL-safe path segments"
+    distribution_arguments+=" --manifest-path $manifest_path"
+  fi
   if [[ -n $manifest_extra_signing_key ]]; then
     [[ $manifest_extra_signing_key == /* && -f $manifest_extra_signing_key && $manifest_extra_signing_key =~ ^/[A-Za-z0-9_./:@+-]+$ ]] ||
       die "--manifest-extra-signing-key must name an existing absolute path"
@@ -1131,7 +1203,7 @@ if [[ -n $manifest_signing_key ]]; then
   if [[ -n $manifest_gateways ]]; then
     IFS=, read -ra manifest_gateway_list <<<"$manifest_gateways"
     for gw_spec in "${manifest_gateway_list[@]}"; do
-      [[ $gw_spec =~ ^https://[A-Za-z0-9.-]+(:[0-9]{1,5})?(\+[A-Za-z0-9_.-]+=[A-Za-z0-9_.:/-]+)*$ ]] ||
+      [[ $gw_spec =~ ^https://[A-Za-z0-9.-]+(:[0-9]{1,5})?(\+[A-Za-z0-9_.-]+=[][A-Za-z0-9_.:/-]+)*$ ]] ||
         die "invalid --manifest-gateways entry: $gw_spec"
       distribution_arguments+=" --manifest-gateway $gw_spec"
     done
@@ -1153,8 +1225,8 @@ if [[ -n $manifest_signing_key ]]; then
       distribution_arguments+=" --manifest-doh-url $doh_url"
     done
   fi
-elif [[ -n $manifest_extra_signing_key || -n $manifest_gateways || -n $manifest_bootstrap_urls || -n $manifest_doh_urls || -n $manifest_secret ]] || $profile_manifest_only; then
-  die "--manifest-extra-signing-key, --manifest-gateways, --manifest-bootstrap-urls, --manifest-doh-urls, --profile-manifest-only and PORTA_MANIFEST_SECRET require --manifest-signing-key"
+elif [[ -n $manifest_path || -n $manifest_extra_signing_key || -n $manifest_gateways || -n $manifest_bootstrap_urls || -n $manifest_doh_urls || -n $manifest_secret ]] || $profile_manifest_only; then
+  die "--manifest-path, --manifest-extra-signing-key, --manifest-gateways, --manifest-bootstrap-urls, --manifest-doh-urls, --profile-manifest-only and PORTA_MANIFEST_SECRET require --manifest-signing-key"
 fi
 if $profile_manifest_only; then
   distribution_arguments+=" --profile-manifest-only"
@@ -1195,6 +1267,13 @@ if [[ -n $profile_doh ]]; then
 fi
 if $profile_bypass_china; then
   distribution_arguments+=" --profile-bypass-china"
+fi
+if [[ -n $profile_ws_path ]]; then
+  [[ ${#profile_ws_path} -ge 2 && ${#profile_ws_path} -le 128 &&
+     $profile_ws_path =~ ^/[A-Za-z0-9._~/-]*[A-Za-z0-9._~-]$ &&
+     $profile_ws_path != *//* && $profile_ws_path != *..* ]] ||
+    die "--profile-ws-path must start with '/' and contain URL-safe path segments"
+  distribution_arguments+=" --profile-ws-path $profile_ws_path"
 fi
 if [[ -n $profile_exclude_routes ]]; then
   profile_exclude_routes=$(python3 - "$profile_exclude_routes" <<'PY'
@@ -1528,6 +1607,18 @@ if $profile_bypass_china && ! grep -q -- '--profile-bypass-china' <<<"$server_he
 fi
 if [[ -n $profile_exclude_routes ]] && ! grep -q -- '--profile-exclude-route' <<<"$server_help"; then
   die "selected server release does not support --profile-exclude-route"
+fi
+if [[ -n $ws_path ]] && ! grep -q -- '--ws-path' <<<"$server_help"; then
+  die "selected server release does not support --ws-path"
+fi
+if [[ -n $upstream_ws_path ]] && ! grep -q -- '--upstream-ws-path' <<<"$server_help"; then
+  die "selected server release does not support --upstream-ws-path"
+fi
+if [[ -n $manifest_path ]] && ! grep -q -- '--manifest-path' <<<"$server_help"; then
+  die "selected server release does not support --manifest-path"
+fi
+if [[ -n $profile_ws_path ]] && ! grep -q -- '--profile-ws-path' <<<"$server_help"; then
+  die "selected server release does not support --profile-ws-path"
 fi
 
 lease_state=/var/lib/porta/leases.json
@@ -1925,11 +2016,14 @@ else
   rm -f /etc/porta/dns-blocklist.txt
 fi
 if [[ -n $manifest_signing_key ]]; then
-  if [[ $(realpath "$manifest_signing_key") != "$(realpath -m /etc/porta/manifest-signing.key)" ]]; then
+  if $generated_manifest_key && [[ ! -s /etc/porta/manifest-signing.key ]]; then
+    (umask 077 && openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 \
+      -out /etc/porta/manifest-signing.key >/dev/null 2>&1) ||
+      die "could not generate /etc/porta/manifest-signing.key with openssl"
+  elif [[ $(realpath "$manifest_signing_key") != "$(realpath -m /etc/porta/manifest-signing.key)" ]]; then
     install -m 0640 "$manifest_signing_key" /etc/porta/manifest-signing.key
-  else
-    chmod 0640 /etc/porta/manifest-signing.key
   fi
+  chmod 0640 /etc/porta/manifest-signing.key
   chgrp "$service_user" /etc/porta/manifest-signing.key
 else
   rm -f /etc/porta/manifest-signing.key
@@ -2012,6 +2106,9 @@ if [[ -n $upstream ]]; then
   fi
   if [[ -n $upstream_tls_sni ]]; then
     upstream_arguments+=" --upstream-tls-sni $upstream_tls_sni"
+  fi
+  if [[ -n $upstream_ws_path ]]; then
+    upstream_arguments+=" --upstream-ws-path $upstream_ws_path"
   fi
   for backup_spec in "${upstream_backup_list[@]}"; do
     upstream_arguments+=" --upstream-backup $backup_spec"

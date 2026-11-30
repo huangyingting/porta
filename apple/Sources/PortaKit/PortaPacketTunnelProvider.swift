@@ -20,10 +20,16 @@ import Security
 /// the reason a tunnel stopped with `fetchLastDisconnectError`, which
 /// `PortaError(reported:)` turns back into a `PortaError`.
 open class PortaPacketTunnelProvider: NEPacketTunnelProvider {
+    private static let stableSessionInterval: TimeInterval = 60
+
     private let lock = NSLock()
     private var session: TunnelSession?
     private var manifestRefreshTask: Task<Void, Never>?
+    private var pathObservation: NSKeyValueObservation?
+    private var lastNetworkSignature: String?
     private var running = false
+    private var stopped = false
+    private var reconnecting = false
     private var connectedAt: Date?
     private var bytesSent: UInt64 = 0
     private var bytesReceived: UInt64 = 0
@@ -31,26 +37,52 @@ open class PortaPacketTunnelProvider: NEPacketTunnelProvider {
     private let connectQueue = DispatchQueue(label: "dev.porta.tunnel.connect")
 
     open override func startTunnel(options: [String: NSObject]?, completionHandler: @escaping (Error?) -> Void) {
+        lock.withLock {
+            stopped = false
+            reconnecting = false
+            lastNetworkSignature = Self.networkSignature(defaultPath)
+        }
+        startObservingNetworkPath()
         connectQueue.async {
+            if self.lock.withLock({ self.stopped }) {
+                completionHandler(PortaError.retryable("tunnel was stopped before connecting"))
+                return
+            }
             do {
                 self.record("Porta \(Self.version)")
-                let session = try self.connect()
-                let settings = TunnelSettings.make(info: session.session.info, remoteAddress: session.remoteAddress)
+                let connected = try self.connect()
+                if self.lock.withLock({ self.stopped }) {
+                    connected.session.cancel()
+                    completionHandler(PortaError.retryable("tunnel was stopped during connection"))
+                    return
+                }
+                let settings = TunnelSettings.make(info: connected.session.info, remoteAddress: connected.remoteAddress)
                 self.setTunnelNetworkSettings(settings) { error in
                     if let error {
+                        connected.session.cancel()
                         self.record("Could not apply the tunnel settings: \(error.localizedDescription)")
                         completionHandler(error)
                         return
                     }
-                    let refresher = session.manifestRefresh.map { spec in
+                    let refresher = connected.manifestRefresh.map { spec in
                         Self.startManifestRefresher(spec)
                     }
-                    self.lock.withLock {
+                    let installed = self.lock.withLock { () -> Bool in
+                        if self.stopped {
+                            return false
+                        }
                         self.manifestRefreshTask?.cancel()
                         self.manifestRefreshTask = refresher
-                        self.session = session.session
+                        self.session = connected.session
                         self.running = true
                         self.connectedAt = Date()
+                        return true
+                    }
+                    guard installed else {
+                        refresher?.cancel()
+                        connected.session.cancel()
+                        completionHandler(PortaError.retryable("tunnel was stopped before activation"))
+                        return
                     }
                     self.readPackets()
                     self.startReceiving()
@@ -65,18 +97,61 @@ open class PortaPacketTunnelProvider: NEPacketTunnelProvider {
 
     open override func stopTunnel(with reason: NEProviderStopReason, completionHandler: @escaping () -> Void) {
         record("Disconnected (reason \(reason.rawValue))")
-        let (session, refresher) = lock.withLock { () -> (TunnelSession?, Task<Void, Never>?) in
+        let (session, refresher, observation) = lock.withLock { () -> (TunnelSession?, Task<Void, Never>?, NSKeyValueObservation?) in
+            stopped = true
             running = false
+            reconnecting = false
             connectedAt = nil
             let task = self.manifestRefreshTask
             self.manifestRefreshTask = nil
-            return (self.session, task)
+            let obs = self.pathObservation
+            self.pathObservation = nil
+            return (self.session, task, obs)
         }
+        observation?.invalidate()
         refresher?.cancel()
         session?.cancel()
         connectQueue.async {
-            self.lock.withLock { self.session = nil }
+            let lateSession = self.lock.withLock { () -> TunnelSession? in
+                let active = self.session
+                self.session = nil
+                return active
+            }
+            lateSession?.cancel()
             completionHandler()
+        }
+    }
+
+    private static func networkSignature(_ path: NetworkExtension.NWPath?) -> String? {
+        guard let path else { return nil }
+        return "\(path.status.rawValue)|\(path.isExpensive)|\(path.isConstrained)"
+    }
+
+    private func startObservingNetworkPath() {
+        let observation = observe(\.defaultPath, options: [.new]) { [weak self] provider, _ in
+            guard let self else { return }
+            let path = provider.defaultPath
+            let nextSignature = Self.networkSignature(path)
+            let sessionToCancel: TunnelSession? = self.lock.withLock {
+                let previous = self.lastNetworkSignature
+                self.lastNetworkSignature = nextSignature
+                guard self.running, !self.stopped, previous != nextSignature else {
+                    return nil
+                }
+                guard path?.status == .satisfied else {
+                    return nil
+                }
+                return self.session
+            }
+            if let path, path.status == .satisfied, sessionToCancel != nil || lock.withLock({ self.reconnecting }) {
+                TunnelSession.notifyNetworkChange()
+                self.record("Underlying network changed; refreshing gateway paths")
+                sessionToCancel?.cancel()
+            }
+        }
+        lock.withLock {
+            pathObservation?.invalidate()
+            pathObservation = observation
         }
     }
 
@@ -123,6 +198,7 @@ open class PortaPacketTunnelProvider: NEPacketTunnelProvider {
         let manifestKey: String
         let manifestSecret: String?
         let dohUrls: [String]
+        let wsPath: String?
         let transport: String
         let cachePath: String?
         let warmStart: Bool
@@ -149,6 +225,7 @@ open class PortaPacketTunnelProvider: NEPacketTunnelProvider {
                     manifestKey: spec.manifestKey,
                     manifestSecret: spec.manifestSecret,
                     dohUrls: spec.dohUrls,
+                    wsPath: spec.wsPath,
                     transport: spec.transport,
                     cacheDir: spec.cachePath
                 )
@@ -187,6 +264,7 @@ open class PortaPacketTunnelProvider: NEPacketTunnelProvider {
         )
         let rawTransport = (options["transport"] as? String) ?? "auto"
         let transport = TunnelTransport.from(code: rawTransport)
+        let profileWsPath = (options["wsPath"] as? String).flatMap { Profile.isWsPath($0) ? $0 : nil }
         let singleRelay = (options["relayAddress"] as? String) ?? ""
         let bypassChina = (options["bypassChina"] as? Bool) ?? false
         let excludeRoutes = (options["excludeRoutes"] as? [String] ?? []).filter(Profile.isExcludedPrefix)
@@ -230,6 +308,7 @@ open class PortaPacketTunnelProvider: NEPacketTunnelProvider {
                     manifestKey: manifestPublicKey ?? "",
                     manifestSecret: manifestSecret,
                     dohUrls: dohUrls,
+                    wsPath: profileWsPath,
                     transport: rawTransport,
                     cachePath: cacheDir?.path,
                     warmStart: cacheWasEmpty
@@ -242,6 +321,7 @@ open class PortaPacketTunnelProvider: NEPacketTunnelProvider {
                 manifestKey: manifestPublicKey,
                 manifestSecret: manifestSecret,
                 dohUrls: dohUrls,
+                wsPath: profileWsPath,
                 transport: rawTransport,
                 cacheDir: cacheDir?.path
             )
@@ -252,6 +332,7 @@ open class PortaPacketTunnelProvider: NEPacketTunnelProvider {
                     : TunnelTransport.from(code: candidate.transport)
                 let candidateThumbprint = candidate.thumbprint.isEmpty ? nil : candidate.thumbprint
                 let candidateSni = candidate.sni.isEmpty ? nil : candidate.sni
+                let candidateWsPath = candidate.wsPath.isEmpty ? profileWsPath : candidate.wsPath
                 record("Connecting to \(candidate.server) (\(candidate.remoteAddress))")
                 do {
                     let session = try TunnelSession.connect(
@@ -261,6 +342,7 @@ open class PortaPacketTunnelProvider: NEPacketTunnelProvider {
                         remoteAddress: candidate.remoteAddress,
                         thumbprint: candidateThumbprint,
                         tlsSni: candidateSni,
+                        wsPath: candidateWsPath,
                         excludeRoutes: excludeRoutes,
                         bypassChina: bypassChina,
                         transport: candidateTransport
@@ -290,6 +372,7 @@ open class PortaPacketTunnelProvider: NEPacketTunnelProvider {
                 token: token,
                 identity: identity,
                 remoteAddress: singleRelay,
+                wsPath: profileWsPath,
                 excludeRoutes: excludeRoutes,
                 bypassChina: bypassChina,
                 transport: transport
@@ -313,6 +396,7 @@ open class PortaPacketTunnelProvider: NEPacketTunnelProvider {
                     token: token,
                     identity: identity,
                     remoteAddress: address,
+                    wsPath: profileWsPath,
                     excludeRoutes: excludeRoutes,
                     bypassChina: bypassChina,
                     transport: transport
@@ -350,15 +434,17 @@ open class PortaPacketTunnelProvider: NEPacketTunnelProvider {
         packetFlow.readPackets { [weak self] packets, _ in
             guard let self else { return }
             let (session, running) = self.lock.withLock { (self.session, self.running) }
-            guard running, let session else { return }
-            var sent: UInt64 = 0
-            for packet in packets {
-                // Packets the tunnel does not carry are dropped.
-                if (try? session.send(packet)) != nil {
-                    sent += UInt64(packet.count)
+            guard running else { return }
+            if let session {
+                var sent: UInt64 = 0
+                for packet in packets {
+                    // Packets the tunnel does not carry are dropped.
+                    if (try? session.send(packet)) != nil {
+                        sent += UInt64(packet.count)
+                    }
                 }
+                self.lock.withLock { self.bytesSent += sent }
             }
-            self.lock.withLock { self.bytesSent += sent }
             self.readPackets()
         }
     }
@@ -376,6 +462,7 @@ open class PortaPacketTunnelProvider: NEPacketTunnelProvider {
                     let family = packet.first.map { $0 >> 4 } == 6 ? AF_INET6 : AF_INET
                     self.packetFlow.writePackets([packet], withProtocols: [NSNumber(value: family)])
                 } catch let error as PortaError {
+                    guard self.lock.withLock({ self.running && !self.stopped }) else { return }
                     if case .retryable = error {
                         self.record("Connection lost: \(error)")
                         self.reconnect()
@@ -385,6 +472,7 @@ open class PortaPacketTunnelProvider: NEPacketTunnelProvider {
                     }
                     return
                 } catch {
+                    guard self.lock.withLock({ self.running && !self.stopped }) else { return }
                     self.record("Connection ended: \(error.localizedDescription)")
                     self.cancelTunnelWithError(error)
                     return
@@ -396,33 +484,81 @@ open class PortaPacketTunnelProvider: NEPacketTunnelProvider {
     }
 
     private func reconnect() {
-        lock.withLock { connectedAt = nil }
+        let (shouldStart, oldSession, oldRefresher, wasStable) = lock.withLock {
+            () -> (Bool, TunnelSession?, Task<Void, Never>?, Bool) in
+            guard running, !stopped, !reconnecting else {
+                return (false, nil, nil, false)
+            }
+            reconnecting = true
+            let stable = connectedAt.map { Date().timeIntervalSince($0) >= Self.stableSessionInterval } ?? false
+            connectedAt = nil
+            let previousSession = session
+            session = nil
+            let previousRefresher = manifestRefreshTask
+            manifestRefreshTask = nil
+            return (true, previousSession, previousRefresher, stable)
+        }
+        guard shouldStart else { return }
+        oldRefresher?.cancel()
+        oldSession?.cancel()
         reasserting = true
         connectQueue.async {
-            var delay: TimeInterval = 0.25
-            while self.lock.withLock({ self.running }) {
+            var baseDelay: TimeInterval = 0.25
+            if wasStable {
+                baseDelay = 0.25
+            }
+            while self.lock.withLock({ self.running && !self.stopped }) {
                 do {
                     let connected = try self.connect()
+                    if self.lock.withLock({ !self.running || self.stopped }) {
+                        connected.session.cancel()
+                        return
+                    }
                     let settings = TunnelSettings.make(info: connected.session.info, remoteAddress: connected.remoteAddress)
-                    self.setTunnelNetworkSettings(settings) { _ in
-                        self.lock.withLock {
+                    self.setTunnelNetworkSettings(settings) { error in
+                        if let error {
+                            connected.session.cancel()
+                            self.record("Could not apply reconnected tunnel settings: \(error.localizedDescription)")
+                            self.lock.withLock { self.reconnecting = false }
+                            self.reconnect()
+                            return
+                        }
+                        let refresher = connected.manifestRefresh.map { spec in
+                            Self.startManifestRefresher(spec)
+                        }
+                        let installed = self.lock.withLock { () -> Bool in
+                            guard self.running, !self.stopped else {
+                                return false
+                            }
+                            self.manifestRefreshTask?.cancel()
+                            self.manifestRefreshTask = refresher
                             self.session = connected.session
                             self.connectedAt = Date()
+                            self.reconnecting = false
+                            return true
+                        }
+                        guard installed else {
+                            refresher?.cancel()
+                            connected.session.cancel()
+                            return
                         }
                         self.reasserting = false
                         self.startReceiving()
                     }
                     return
                 } catch PortaError.retryable {
-                    self.record("Reconnecting in \(Int(delay.rounded(.up))) s")
-                    Thread.sleep(forTimeInterval: delay)
-                    delay = min(delay * 2, 30)
+                    let jitteredDelay = baseDelay * Double.random(in: 0.85 ... 1.25)
+                    self.record("Reconnecting in \(max(1, Int(jitteredDelay.rounded(.up)))) s")
+                    Thread.sleep(forTimeInterval: jitteredDelay)
+                    baseDelay = min(baseDelay * 2, 30)
                 } catch {
+                    self.lock.withLock { self.reconnecting = false }
                     self.record("Reconnecting failed: \(error)")
                     self.cancelTunnelWithError(error)
                     return
                 }
             }
+            self.lock.withLock { self.reconnecting = false }
         }
     }
 

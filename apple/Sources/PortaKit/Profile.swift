@@ -14,6 +14,7 @@ public struct Profile: Equatable {
     public var manifestSecret: String?
     public var dohUrls: [String]
     public var transport: String?
+    public var wsPath: String?
     public var bypassChina: Bool
     public var excludeRoutes: [String]
 
@@ -29,6 +30,7 @@ public struct Profile: Equatable {
         manifestSecret: String? = nil,
         dohUrls: [String] = [],
         transport: String? = nil,
+        wsPath: String? = nil,
         bypassChina: Bool = false,
         excludeRoutes: [String] = []
     ) {
@@ -43,6 +45,7 @@ public struct Profile: Equatable {
         self.manifestSecret = manifestSecret
         self.dohUrls = dohUrls
         self.transport = transport
+        self.wsPath = wsPath
         self.bypassChina = bypassChina
         self.excludeRoutes = excludeRoutes
     }
@@ -58,7 +61,7 @@ public struct Profile: Equatable {
         else { throw invalid("surrounding whitespace or control characters") }
         let prefix = "porta://profile?"
         guard setupLink.hasPrefix(prefix) else { throw invalid("not a Porta profile") }
-        let singleFields: Set<String> = ["v", "server", "token", "name", "manifest_secret", "transport", "bypass_china"]
+        let singleFields: Set<String> = ["v", "server", "token", "name", "manifest_secret", "transport", "ws_path", "bypass_china"]
         let repeatableFields: Set<String> = ["backup", "manifest", "manifest_key", "doh", "relay", "exclude"]
         var fields: [String: String] = [:]
         var backups: [String] = []
@@ -163,6 +166,9 @@ public struct Profile: Equatable {
             default: throw invalid("unsupported transport \(transport)")
             }
         }
+        if let wsPath = fields["ws_path"], !Profile.isWsPath(wsPath) {
+            throw invalid("invalid ws_path \(wsPath)")
+        }
         let bypassChina: Bool
         if let rawBypass = fields["bypass_china"] {
             switch rawBypass {
@@ -201,9 +207,32 @@ public struct Profile: Equatable {
             manifestSecret: fields["manifest_secret"],
             dohUrls: dohs,
             transport: normalizedTransport,
+            wsPath: fields["ws_path"],
             bypassChina: bypassChina,
             excludeRoutes: normalizedExcludes
         )
+    }
+
+    public static func isWsPath(_ value: String) -> Bool {
+        guard (2 ... 128).contains(value.utf8.count),
+              value == value.trimmingCharacters(in: .whitespacesAndNewlines),
+              value.hasPrefix("/")
+        else { return false }
+        for segment in value.dropFirst().split(separator: "/", omittingEmptySubsequences: false) {
+            if segment.isEmpty || segment == "." || segment == ".." {
+                return false
+            }
+            let validChars = segment.unicodeScalars.allSatisfy { scalar in
+                ("0" ... "9").contains(scalar)
+                    || ("a" ... "z").contains(scalar)
+                    || ("A" ... "Z").contains(scalar)
+                    || scalar == "-" || scalar == "_" || scalar == "." || scalar == "~"
+            }
+            if !validChars {
+                return false
+            }
+        }
+        return true
     }
 
     public static func isExcludedPrefix(_ value: String) -> Bool {

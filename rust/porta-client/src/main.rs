@@ -108,6 +108,12 @@ mod linux {
         )]
         tls_sni: Option<String>,
         #[arg(
+            long = "ws-path",
+            value_name = "PATH",
+            help = "Custom HTTP/1.1 WebSocket tunnel upgrade path (defaults to /v1/ws)"
+        )]
+        ws_path: Option<String>,
+        #[arg(
             long,
             action = ArgAction::SetTrue,
             help = "Skip TLS certificate verification (development only)"
@@ -277,6 +283,10 @@ mod linux {
         let mut token = super::token(arguments.token_file.as_deref())?;
         let mut bypass_china = arguments.bypass_china;
         let mut profile_excludes: Vec<String> = Vec::new();
+        let mut ws_path = arguments
+            .ws_path
+            .map(|p| p.trim().to_owned())
+            .filter(|p| !p.is_empty());
 
         if let Some(p) = profile {
             if token.is_empty() {
@@ -314,6 +324,9 @@ mod linux {
             {
                 transport = p.transport.into();
             }
+            if ws_path.is_none() && !p.ws_path.is_empty() {
+                ws_path = Some(p.ws_path);
+            }
             bypass_china |= p.bypass_china;
             profile_excludes = p.exclude_routes;
         }
@@ -341,6 +354,7 @@ mod linux {
                 .tls_sni
                 .map(|s| s.trim().to_ascii_lowercase())
                 .filter(|s| !s.is_empty()),
+            ws_path,
             insecure: arguments.insecure,
             reconnect: arguments.reconnect,
             reconnect_max_delay: arguments.reconnect_max_delay,
@@ -357,6 +371,7 @@ mod linux {
             gateway_weights: Vec::new(),
             gateway_transports: Vec::new(),
             gateway_snis: Vec::new(),
+            gateway_ws_paths: Vec::new(),
             exclude_routes,
             hardware_key: arguments.hardware_key,
         })
@@ -544,6 +559,12 @@ mod windows {
         )]
         tls_sni: Option<String>,
         #[arg(
+            long = "ws-path",
+            value_name = "PATH",
+            help = "Custom HTTP/1.1 WebSocket tunnel upgrade path (defaults to /v1/ws)"
+        )]
+        ws_path: Option<String>,
+        #[arg(
             long,
             action = ArgAction::SetTrue,
             help = "Skip TLS certificate verification (development only)"
@@ -671,6 +692,17 @@ mod windows {
         .map_err(client::RunError::Invalid)?;
         let mut bypass_china = arguments.bypass_china;
         let mut profile_excludes: Vec<String> = Vec::new();
+        let mut ws_path = arguments
+            .ws_path
+            .map(|p| p.trim().to_owned())
+            .filter(|p| !p.is_empty());
+        if let Some(ref raw_ws) = ws_path {
+            if !porta_wire::manifest::valid_ws_path(raw_ws) {
+                return Err(client::RunError::Invalid(format!(
+                    "--ws-path {raw_ws:?} must start with '/' and contain only URL-safe path segments"
+                )));
+            }
+        }
         if let Some(p) = profile {
             if token.is_empty() {
                 token = p.token;
@@ -704,6 +736,9 @@ mod windows {
                 && p.transport != porta_wire::manifest::ManifestTransport::Auto
             {
                 transport = p.transport.into();
+            }
+            if ws_path.is_none() && !p.ws_path.is_empty() {
+                ws_path = Some(p.ws_path);
             }
             bypass_china |= p.bypass_china;
             profile_excludes = p.exclude_routes;
@@ -755,6 +790,7 @@ mod windows {
                     .tls_sni
                     .map(|s| s.trim().to_ascii_lowercase())
                     .filter(|s| !s.is_empty()),
+                ws_path,
                 transport,
                 browser: arguments.browser,
                 interface_name: arguments.interface,
@@ -776,6 +812,7 @@ mod windows {
                 gateway_weights: Vec::new(),
                 gateway_transports: Vec::new(),
                 gateway_snis: Vec::new(),
+                gateway_ws_paths: Vec::new(),
                 exclude_routes,
             },
             cancellation,

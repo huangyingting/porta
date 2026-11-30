@@ -28,6 +28,7 @@ pub struct Config {
     pub token: String,
     pub tls: Arc<RustlsClientConfig>,
     pub tls_sni: Option<String>,
+    pub ws_path: Option<String>,
     pub transport: Transport,
     /// The browser whose handshakes the connections copy.
     pub browser: crate::fingerprint::Browser,
@@ -64,6 +65,8 @@ pub struct Config {
     pub gateway_transports: Vec<Option<Transport>>,
     /// Optional per-gateway TLS `ClientHello` SNI overrides (index-aligned with `servers`).
     pub gateway_snis: Vec<Option<String>>,
+    /// Optional per-gateway WebSocket upgrade path overrides (index-aligned with `servers`).
+    pub gateway_ws_paths: Vec<Option<String>>,
     /// Full-tunnel prefixes bypassed locally (`--exclude-route`, `--bypass-china`).
     pub exclude_routes: Vec<ipnet::IpNet>,
 }
@@ -200,11 +203,18 @@ pub async fn run(
         Some(manager)
     };
     let mut network_active = network.as_ref().is_some_and(NetworkManager::needs_cleanup);
+    failover::set_lkg_cache_dir(
+        config
+            .network_state_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty()),
+    );
 
     let mut servers = config.servers.clone();
     let mut gateway_weights = config.gateway_weights.clone();
     let mut gateway_transports = config.gateway_transports.clone();
     let mut gateway_snis = config.gateway_snis.clone();
+    let mut gateway_ws_paths = config.gateway_ws_paths.clone();
     let mut gateway_tls: Vec<Option<Arc<RustlsClientConfig>>> = vec![None; servers.len()];
     let mut relay_mappings = config.relays.clone();
     let mut doh_urls = crate::doh::parse_doh_urls(&config.doh_urls).map_err(RunError::Invalid)?;
@@ -253,6 +263,7 @@ pub async fn run(
                 let mut m_weights = Vec::new();
                 let mut m_transports = Vec::new();
                 let mut m_snis = Vec::new();
+                let mut m_ws_paths = Vec::new();
                 let mut m_tls = Vec::new();
                 for gw in &manifest.gateways {
                     let parsed = Url::parse(&gw.url).map_err(|error| {
@@ -284,6 +295,7 @@ pub async fn run(
                         other => Some(Transport::from(other)),
                     };
                     let sni = gw.sni.trim();
+                    let ws = gw.ws_path.trim();
                     m_servers.push(parsed);
                     m_weights.push(gw.weight);
                     m_transports.push(gw_transport);
@@ -291,6 +303,11 @@ pub async fn run(
                         None
                     } else {
                         Some(sni.to_ascii_lowercase())
+                    });
+                    m_ws_paths.push(if ws.is_empty() {
+                        None
+                    } else {
+                        Some(ws.to_owned())
                     });
                     m_tls.push(gw_tls);
                 }
@@ -300,6 +317,7 @@ pub async fn run(
                         m_weights.push(gateway_weights.get(idx).copied().unwrap_or(100));
                         m_transports.push(gateway_transports.get(idx).copied().flatten());
                         m_snis.push(gateway_snis.get(idx).and_then(|s| s.clone()));
+                        m_ws_paths.push(gateway_ws_paths.get(idx).and_then(|p| p.clone()));
                         m_tls.push(None);
                     }
                 }
@@ -307,6 +325,7 @@ pub async fn run(
                 gateway_weights = m_weights;
                 gateway_transports = m_transports;
                 gateway_snis = m_snis;
+                gateway_ws_paths = m_ws_paths;
                 gateway_tls = m_tls;
             }
             Err(error) if !servers.is_empty() => {
@@ -396,6 +415,7 @@ pub async fn run(
             servers = refreshed.servers;
             gateway_transports = refreshed.transports;
             gateway_snis = refreshed.snis;
+            gateway_ws_paths = refreshed.ws_paths;
             gateway_tls = refreshed.tls;
             doh_urls = refreshed.doh_urls;
             endpoints = refreshed.endpoints;
@@ -444,6 +464,10 @@ pub async fn run(
             .get(candidate.gateway)
             .and_then(|sni| sni.clone())
             .or_else(|| config.tls_sni.clone());
+        let effective_ws_path = gateway_ws_paths
+            .get(candidate.gateway)
+            .and_then(|ws| ws.clone())
+            .or_else(|| config.ws_path.clone());
 
         let tunnel_config = tunnel::ClientConfig {
             url: gateway.to_string(),
@@ -451,6 +475,7 @@ pub async fn run(
             transport: effective_transport,
             tls: effective_tls,
             tls_sni: effective_sni,
+            ws_path: effective_ws_path,
             timeout: config.connect_timeout,
             dial_address: Some(remote_address),
             proof: proof.clone(),
@@ -768,6 +793,7 @@ struct RefreshedWindowsPool {
     servers: Vec<Url>,
     transports: Vec<Option<Transport>>,
     snis: Vec<Option<String>>,
+    ws_paths: Vec<Option<String>>,
     tls: Vec<Option<Arc<RustlsClientConfig>>>,
     doh_urls: Vec<Url>,
     endpoints: Vec<Candidate>,
@@ -838,6 +864,7 @@ async fn refresh_windows_manifest_in_tunnel(
         let mut next_weights = Vec::new();
         let mut next_transports = Vec::new();
         let mut next_snis = Vec::new();
+        let mut next_ws_paths = Vec::new();
         let mut next_tls = Vec::new();
         let mut next_relays = config.relays.clone();
 
@@ -864,6 +891,7 @@ async fn refresh_windows_manifest_in_tunnel(
                 other => Some(Transport::from(other)),
             };
             let sni = gw.sni.trim();
+            let ws = gw.ws_path.trim();
             next_servers.push(parsed);
             next_weights.push(gw.weight);
             next_transports.push(gw_transport);
@@ -871,6 +899,11 @@ async fn refresh_windows_manifest_in_tunnel(
                 None
             } else {
                 Some(sni.to_ascii_lowercase())
+            });
+            next_ws_paths.push(if ws.is_empty() {
+                None
+            } else {
+                Some(ws.to_owned())
             });
             next_tls.push(gw_tls);
         }
@@ -899,6 +932,7 @@ async fn refresh_windows_manifest_in_tunnel(
                 servers: next_servers,
                 transports: next_transports,
                 snis: next_snis,
+                ws_paths: next_ws_paths,
                 tls: next_tls,
                 doh_urls: current_doh.clone(),
                 endpoints: next_endpoints,

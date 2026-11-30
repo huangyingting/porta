@@ -439,6 +439,7 @@ async fn run() -> Result<Stop> {
         Http2Config {
             mtu: config.mtu,
             dns,
+            ws_path: config.ws_path.clone(),
             ..Http2Config::default()
         },
     )?);
@@ -659,6 +660,9 @@ async fn run() -> Result<Stop> {
             .iter()
             .map(ToString::to_string)
             .collect(),
+        ws_path: config.profile_ws_path.clone().or_else(|| {
+            (config.ws_path != porta_wire::ws::WS_TUNNEL_PATH).then(|| config.ws_path.clone())
+        }),
     });
     if let Some(key_path) = &config.manifest_signing_key {
         let raw_key = std::fs::read_to_string(key_path)
@@ -696,6 +700,8 @@ async fn run() -> Result<Stop> {
         )
         .and_then(|pub_init| pub_init.with_extra_signing_keys(extra_signing_keys))
         .map_err(anyhow::Error::msg)?
+        .with_manifest_path(config.manifest_path.clone())
+        .with_default_ws_path(config.ws_path.clone())
         .with_local_load(
             self_origin,
             Arc::new(move || LocalNodeLoad {
@@ -774,6 +780,7 @@ async fn run() -> Result<Stop> {
             trust_proxy_headers,
             drain.cancellation(),
         )
+        .with_ws_path(config.ws_path.clone())
         .with_trusted_proxies(trusted_proxies.clone())
         .with_attestation(attestation),
     );
@@ -1150,12 +1157,15 @@ mod upstream {
         let default_thumbprint =
             (!config.upstream_thumbprint.is_empty()).then(|| config.upstream_thumbprint.clone());
         let default_tls_sni = config.upstream_tls_sni.clone();
+        let default_ws_path = config.upstream_ws_path.clone();
         let doh_urls = config.parsed_upstream_doh.clone();
+        #[allow(clippy::too_many_arguments)]
         let build = |url: String,
                      token: String,
                      transport: Transport,
                      dial_address: Option<std::net::SocketAddr>,
                      tls_sni: Option<String>,
+                     ws_path: Option<String>,
                      thumbprint: Option<String>,
                      backups: Vec<UpstreamTarget>,
                      interface: String,
@@ -1165,6 +1175,7 @@ mod upstream {
             transport,
             dial_address,
             tls_sni,
+            ws_path,
             interface,
             local_address,
             identity_path: identity_path
@@ -1185,6 +1196,7 @@ mod upstream {
                     transport: spec.transport.map_or(default_transport, map_transport),
                     dial_address: spec.dial_address,
                     tls_sni: spec.tls_sni.clone().or_else(|| default_tls_sni.clone()),
+                    ws_path: spec.ws_path.clone().or_else(|| default_ws_path.clone()),
                     thumbprint: spec
                         .thumbprint
                         .clone()
@@ -1198,6 +1210,7 @@ mod upstream {
                     default_transport,
                     config.upstream_dial_address,
                     default_tls_sni.clone(),
+                    default_ws_path.clone(),
                     default_thumbprint.clone(),
                     backups,
                     config.upstream_interface.clone(),
@@ -1223,6 +1236,7 @@ mod upstream {
                     exit_transport,
                     exit.dial_address,
                     exit.tls_sni.clone(),
+                    exit.ws_path.clone(),
                     exit_thumbprint,
                     Vec::new(),
                     exit.interface.clone(),

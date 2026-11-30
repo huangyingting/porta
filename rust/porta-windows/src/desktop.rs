@@ -377,6 +377,7 @@ impl Controller {
             profile.manifest_secret = parsed.manifest_secret;
             profile.bypass_china = parsed.bypass_china;
             profile.exclude_routes = parsed.exclude_routes;
+            profile.ws_path = parsed.ws_path;
             profile
         } else {
             let has_saved_manifest = existing
@@ -680,6 +681,7 @@ impl Controller {
                     token,
                     tls,
                     tls_sni: None,
+                    ws_path: (!profile.ws_path.is_empty()).then(|| profile.ws_path.clone()),
                     transport: profile.transport,
                     browser: profile.browser(),
                     interface_name: "Porta".to_owned(),
@@ -703,6 +705,7 @@ impl Controller {
                     gateway_weights: Vec::new(),
                     gateway_transports: Vec::new(),
                     gateway_snis: Vec::new(),
+                    gateway_ws_paths: Vec::new(),
                     exclude_routes,
                 },
                 cancellation,

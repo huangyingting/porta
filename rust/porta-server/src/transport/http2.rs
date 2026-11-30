@@ -44,6 +44,7 @@ pub struct Http2Config {
     pub dns: Option<std::net::Ipv4Addr>,
     pub keepalive_interval: Duration,
     pub response_queue_chunks: usize,
+    pub ws_path: String,
 }
 
 impl Default for Http2Config {
@@ -53,6 +54,7 @@ impl Default for Http2Config {
             dns: None,
             keepalive_interval: Duration::from_secs(20),
             response_queue_chunks: 32,
+            ws_path: porta_wire::ws::WS_TUNNEL_PATH.to_owned(),
         }
     }
 }
@@ -73,6 +75,9 @@ impl Http2Handler {
         if config.response_queue_chunks == 0 {
             anyhow::bail!("HTTP/2 response queue must be non-empty");
         }
+        if !porta_wire::manifest::valid_ws_path(&config.ws_path) {
+            anyhow::bail!("invalid WebSocket tunnel path {:?}", config.ws_path);
+        }
         Ok(Self { services, config })
     }
 
@@ -84,7 +89,7 @@ impl Http2Handler {
         if is_masque_path(request.uri().path()) {
             return self.handle_masque(request, peer).await;
         }
-        if request.uri().path() == porta_wire::ws::WS_TUNNEL_PATH {
+        if request.uri().path() == self.config.ws_path {
             return self.handle_websocket(request, peer).await;
         }
         if request.uri().path() != TUNNEL_PATH {
@@ -369,7 +374,7 @@ impl Http2Handler {
             bearer_token: token,
             proof: DeviceProof::from_headers(request.headers()),
             method: request.method().clone(),
-            path: porta_wire::ws::WS_TUNNEL_PATH.to_owned(),
+            path: request.uri().path().to_owned(),
             peer: request
                 .extensions()
                 .get::<EffectiveClientAddress>()
@@ -1560,6 +1565,7 @@ mod tests {
                     dns: None,
                     keepalive_interval: Duration::from_secs(30),
                     response_queue_chunks: 4,
+                    ..Default::default()
                 },
             )
             .unwrap(),
@@ -1708,6 +1714,7 @@ mod tests {
                     dns: None,
                     keepalive_interval: Duration::from_secs(30),
                     response_queue_chunks: 4,
+                    ..Default::default()
                 },
             )
             .unwrap(),
@@ -2087,6 +2094,7 @@ mod tests {
                     dns: None,
                     keepalive_interval: Duration::from_secs(30),
                     response_queue_chunks: 4,
+                    ..Default::default()
                 },
             )
             .unwrap(),

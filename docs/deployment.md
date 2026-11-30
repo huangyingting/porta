@@ -454,7 +454,10 @@ copy, so they keep working while the primary is down:
   abuse-guard budget until the first account sync succeeds.
 - Disabling an account, rotating its token, denying or forgetting a device, or
   exhausting an account's global monthly quota across all federated gateways
-  ends the matching sessions on every replica at the next sync.
+  ends the matching sessions on every replica (replicas also combine synced
+  global quota baselines with unsynced local traffic every 5 seconds without
+  double-counting, so monthly account caps stay enforced even between 15-second
+  polls or while the primary is unreachable).
 - Leases are allocated per gateway; monthly data quotas are enforced globally
   across the primary and all replicas.
 
@@ -464,9 +467,11 @@ forgets the token.
 ### Dynamic single-profile manifests and global load balancing
 
 Instead of hard-coding gateway lists into client profiles, operators can sign
-and optionally encrypt a dynamic gateway manifest (`GET /v1/manifest`) and
-embed its bootstrap parameters into the single `porta://profile` URI on
-`/portal/downloads`:
+and optionally encrypt a dynamic gateway manifest (`GET /v1/manifest`, or a
+custom stealth path via `--manifest-path`) and embed its bootstrap parameters
+into the single `porta://profile` URI on `/portal/downloads` (`deploy.sh
+--generate-manifest-key --encrypt-manifest` can generate both the P-256 signing
+key and the AES-256-GCM manifest secret automatically on first deployment):
 
 ```sh
 porta-keygen --manifest-signing-key ./manifest.key --manifest-public-key ./manifest.pub
@@ -541,9 +546,13 @@ sudo --preserve-env=PORTA_MANIFEST_SECRET ./scripts/deploy.sh \
   - `--camouflage-upstream URL` (`PORTA_CAMOUFLAGE_UPSTREAM`) reverse-proxies
     unauthenticated web/active-probing requests on HTTP/1.1, HTTP/2, and HTTP/3
     to a live benign website (suppressing bundled Porta SVG/font assets while
-    preserving authenticated tunnel upgrades), and `--manifest-gateways` /
-    `--upstream-tls-sni` / `+sni=HOST` cloak TLS `ClientHello` SNI hostnames
-    across censored borders while verifying the gateway's true X.509 certificate.
+    preserving authenticated tunnel upgrades), `--ws-path PATH`
+    (`--profile-ws-path`, `--upstream-ws-path`, or `+ws_path=PATH` per gateway)
+    and `--manifest-path PATH` relocate `/v1/ws` and `/v1/manifest` behind
+    arbitrary CDN-friendly URI paths so default endpoints fall through to the
+    decoy site, and `--manifest-gateways` / `--upstream-tls-sni` / `+sni=HOST`
+    cloak TLS `ClientHello` SNI hostnames across censored borders while
+    verifying the gateway's true X.509 certificate.
 - When the federated control-plane primary should not carry client tunnel
   traffic itself, pass `--profile-manifest-only` (`deploy.sh
   --profile-manifest-only`) so portal `porta://profile` links and QR codes omit
@@ -553,11 +562,13 @@ sudo --preserve-env=PORTA_MANIFEST_SECRET ./scripts/deploy.sh \
   clean-IP dial overrides and split-bypass rules directly into generated setup
   links.
 - Clear saved manifest or profile settings on later upgrades with
-  `--manifest-signing-key=`, `--max-tunnels=`, `--max-monthly-bytes=`,
-  `--max-egress-mbps=`, `--public-origin=`, `--camouflage-upstream=`,
-  `--dns-china-upstreams=`, `--profile-backup-servers=`, `--profile-transport=`,
-  `--profile-doh=`, `--profile-manifest-only=false`, `--profile-relays=`,
-  `--profile-bypass-china=false`, and `--profile-exclude-routes=`. See
+  `--manifest-signing-key=`, `--manifest-path=`, `--max-tunnels=`,
+  `--max-monthly-bytes=`, `--max-egress-mbps=`, `--public-origin=`,
+  `--camouflage-upstream=`, `--ws-path=`, `--dns-china-upstreams=`,
+  `--profile-backup-servers=`, `--profile-transport=`, `--profile-doh=`,
+  `--profile-manifest-only=false`, `--profile-relays=`,
+  `--profile-bypass-china=false`, `--profile-exclude-routes=`, and
+  `--profile-ws-path=`. See
   [Multi-gateway and decentralized profiles](clients.md#multi-gateway-and-decentralized-profiles).
 
 ## Exit selection

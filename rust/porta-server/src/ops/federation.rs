@@ -321,10 +321,25 @@ impl FederationClient {
         Err(last_error)
     }
 
+    fn local_account_totals(&self) -> Option<HashMap<String, u64>> {
+        self.inner.usage.as_ref().map(|usage| {
+            usage
+                .snapshot()
+                .clients
+                .iter()
+                .map(|(id, client)| (id.clone(), client.bytes_uploaded + client.bytes_downloaded))
+                .collect::<HashMap<_, _>>()
+        })
+    }
+
     pub async fn sync(&self) -> Result<usize, String> {
-        if let Err(error) = self.push_usage().await {
-            tracing::debug!(%error, "could not push replica usage to primary gateway");
-        }
+        let pushed_accounts = match self.push_usage_snapshot(false).await {
+            Ok(pushed) => pushed,
+            Err(error) => {
+                tracing::debug!(%error, "could not push replica usage to primary gateway");
+                None
+            }
+        };
         let response = self.get_with_failover(REGISTRY_PATH).await?;
         if !response.status().is_success() {
             return Err(format!("primary returned {}", response.status()));
@@ -338,10 +353,11 @@ impl FederationClient {
         }
         let file: RegistryFile =
             serde_json::from_slice(&body).map_err(|error| format!("invalid registry: {error}"))?;
+        let current_local = self.local_account_totals();
         let sync = self
             .inner
             .registry
-            .replace_from_primary(file)
+            .replace_from_primary_with_usage(file, pushed_accounts.as_ref(), current_local.as_ref())
             .await
             .map_err(|error| error.to_string())?;
         if sync.ended_accounts > 0 || sync.ended_devices > 0 {
@@ -359,6 +375,13 @@ impl FederationClient {
     }
 
     pub async fn push_usage_with_shutdown(&self, shutting_down: bool) -> Result<(), String> {
+        self.push_usage_snapshot(shutting_down).await.map(|_| ())
+    }
+
+    async fn push_usage_snapshot(
+        &self,
+        shutting_down: bool,
+    ) -> Result<Option<HashMap<String, u64>>, String> {
         let mut node = self
             .inner
             .telemetry
@@ -371,17 +394,10 @@ impl FederationClient {
             }
         }
         if self.inner.usage.is_none() && node.is_none() {
-            return Ok(());
+            return Ok(None);
         }
-        let accounts = match &self.inner.usage {
-            Some(usage) => usage
-                .snapshot()
-                .clients
-                .iter()
-                .map(|(id, client)| (id.clone(), client.bytes_uploaded + client.bytes_downloaded))
-                .collect::<HashMap<_, _>>(),
-            None => HashMap::new(),
-        };
+        let accounts = self.local_account_totals().unwrap_or_default();
+        let pushed_snapshot = self.inner.usage.is_some().then(|| accounts.clone());
         let report = ReplicaUsageReport {
             replica_id: self.inner.replica_id.clone(),
             accounts,
@@ -393,8 +409,10 @@ impl FederationClient {
             .post_json_with_failover(USAGE_PATH, &body)
             .await
             .map_err(|error| format!("usage report failed: {error}"))?;
-        if response.status().is_success() || response.status().as_u16() == 404 {
-            Ok(())
+        if response.status().is_success() {
+            Ok(pushed_snapshot)
+        } else if response.status().as_u16() == 404 {
+            Ok(None)
         } else {
             Err(format!(
                 "primary usage endpoint returned {}",
@@ -444,7 +462,11 @@ impl FederationClient {
         let parsed: FederationEnrollResponse =
             serde_json::from_slice(&bytes).map_err(|_| RegistryError::EnrollOnPrimary)?;
         if let Some(file) = parsed.registry {
-            self.inner.registry.replace_from_primary(file).await?;
+            let current_local = self.local_account_totals();
+            self.inner
+                .registry
+                .replace_from_primary_with_usage(file, None, current_local.as_ref())
+                .await?;
         }
         match parsed.outcome.as_str() {
             "enrolled" => Ok(()),
@@ -508,7 +530,12 @@ impl FederationClient {
             );
         };
         if let Some(file) = parsed.registry {
-            let _ = self.inner.registry.replace_from_primary(file).await;
+            let current_local = self.local_account_totals();
+            let _ = self
+                .inner
+                .registry
+                .replace_from_primary_with_usage(file, None, current_local.as_ref())
+                .await;
         }
         let decoded_body = STANDARD.decode(&parsed.body_base64).unwrap_or_default();
         let mut out = Response::new(parsed.status);
@@ -1156,6 +1183,7 @@ mod tests {
                     dns: None,
                     keepalive_interval: Duration::from_secs(30),
                     response_queue_chunks: 4,
+                    ..Default::default()
                 },
             )
             .unwrap(),
@@ -1484,5 +1512,155 @@ mod tests {
         assert_eq!(jp_pool.max_tunnels, Some(200));
 
         registry.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn replica_enforces_combined_global_and_unsynced_local_quota_without_double_counting() {
+        let dir = tempfile::tempdir().unwrap();
+        let primary_registry = Arc::new(
+            ClientRegistry::open(
+                dir.path().join("primary/clients.json"),
+                "0123456789abcdef0123456789abcdef",
+            )
+            .await
+            .unwrap(),
+        );
+        let primary_usage = Arc::new(usage::Store::in_memory());
+        let primary_enforcer = Arc::new(AccountPolicyEnforcer::new(
+            primary_registry.clone(),
+            primary_usage.clone(),
+            Arc::new(crate::data::ratelimit::RateLimiters::default()),
+        ));
+
+        let replica_registry = Arc::new(
+            ClientRegistry::open_replica(dir.path().join("replica/clients.json"))
+                .await
+                .unwrap(),
+        );
+        let replica_usage = Arc::new(usage::Store::in_memory());
+        let replica_enforcer = Arc::new(AccountPolicyEnforcer::new(
+            replica_registry.clone(),
+            replica_usage.clone(),
+            Arc::new(crate::data::ratelimit::RateLimiters::default()),
+        ));
+
+        let (summary, client_token) = primary_registry.create("traveler", 4).await.unwrap();
+        let account_id = summary.id.clone();
+        primary_registry
+            .set_limits(
+                &account_id,
+                crate::state::registry::AccountLimits {
+                    expires_at: None,
+                    monthly_quota_bytes: Some(1_000),
+                    rate_limit_kbps: None,
+                },
+            )
+            .await
+            .unwrap();
+
+        let now = OffsetDateTime::now_utc();
+        // Start the monthly quota period from 0, then record 750B on Primary.
+        primary_enforcer.enforce(now).await;
+        primary_usage
+            .begin("p1", &account_id, "dev-1", "h2", "10.66.0.2", "")
+            .add_uploaded(750, 1);
+        primary_enforcer.enforce(now).await;
+
+        let local_map = HashMap::new();
+        replica_registry
+            .replace_from_primary_with_usage(
+                primary_registry.export(),
+                Some(&local_map),
+                Some(&local_map),
+            )
+            .await
+            .unwrap();
+
+        // Initial connect status reflects the primary's 750B global total.
+        assert_eq!(
+            crate::integration::account_status(
+                &replica_registry,
+                Some(&replica_usage),
+                &account_id
+            )
+            .quota_used_bytes,
+            Some(750)
+        );
+        assert!(replica_registry
+            .authenticate_proxy_session(&client_token)
+            .await
+            .is_ok());
+
+        // Before the next 15s federation sync (or while Primary is unreachable),
+        // client transfers 300B on the replica: 750 + 300 = 1,050 >= 1,000!
+        replica_usage
+            .begin("r1", &account_id, "dev-1", "h2", "10.66.0.3", "")
+            .add_downloaded(300, 1);
+
+        // X-Porta-Quota-Used-Bytes and admin summary reflect combined 1,050B.
+        assert_eq!(
+            crate::integration::account_status(
+                &replica_registry,
+                Some(&replica_usage),
+                &account_id
+            )
+            .quota_used_bytes,
+            Some(1_050)
+        );
+        assert_eq!(
+            replica_registry
+                .list_with_usage(&replica_usage.snapshot())
+                .into_iter()
+                .find(|c| c.id == account_id)
+                .unwrap()
+                .quota_used_bytes,
+            Some(1_050)
+        );
+
+        // Replica's local 5s enforcer immediately blocks the account without
+        // waiting for Primary!
+        replica_enforcer.enforce(now).await;
+        assert!(matches!(
+            replica_registry
+                .authenticate_proxy_session(&client_token)
+                .await,
+            Err(RegistryError::QuotaExceeded)
+        ));
+
+        // When replica usage (300B) later syncs to Primary, total remains 1,050B
+        // (zero double-counting!).
+        let mut pushed = HashMap::new();
+        pushed.insert(account_id.clone(), 300_u64);
+        primary_registry.record_replica_usage("replica-test", pushed.clone());
+        primary_enforcer.enforce(now).await;
+        replica_registry
+            .replace_from_primary_with_usage(
+                primary_registry.export(),
+                Some(&pushed),
+                Some(&pushed),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            crate::integration::account_status(
+                &replica_registry,
+                Some(&replica_usage),
+                &account_id
+            )
+            .quota_used_bytes,
+            Some(1_050)
+        );
+
+        // If the UTC month rolls over before Primary has synced the new month,
+        // the replica unblocks the account for the new period immediately.
+        let next_month = now + time::Duration::days(32);
+        replica_enforcer.enforce(next_month).await;
+        assert!(replica_registry
+            .authenticate_proxy_session(&client_token)
+            .await
+            .is_ok());
+
+        replica_registry.close().await.unwrap();
+        primary_registry.close().await.unwrap();
     }
 }

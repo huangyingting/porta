@@ -106,6 +106,7 @@ pub struct PortalProfileOptions {
     pub manifest_only: bool,
     pub bypass_china: bool,
     pub exclude_routes: Vec<String>,
+    pub ws_path: Option<String>,
 }
 
 /// Live capacity, monthly transfer budget, and cascade-relay health snapshot
@@ -202,7 +203,7 @@ fn if_none_match_matches(header_value: &str, etag: &str) -> bool {
 }
 
 /// Signs (and optionally AES-256-GCM encrypts) dynamic gateway manifests at
-/// `GET /v1/manifest`.
+/// `GET /v1/manifest` (or a configured stealth `--manifest-path`).
 pub struct ManifestPublisher {
     signing_key: p256::ecdsa::SigningKey,
     extra_signing_keys: Vec<p256::ecdsa::SigningKey>,
@@ -214,6 +215,8 @@ pub struct ManifestPublisher {
     ttl_seconds: u64,
     last_sequence: std::sync::atomic::AtomicU64,
     self_origin: Option<String>,
+    manifest_path: String,
+    default_ws_path: String,
     local_load: Option<LocalNodeLoadProvider>,
     peer_loads: Option<PeerNodeLoadProvider>,
     snapshot_cache: parking_lot::Mutex<Option<CachedManifestSnapshot>>,
@@ -242,10 +245,35 @@ impl ManifestPublisher {
             ttl_seconds: ttl.as_secs().max(60),
             last_sequence: std::sync::atomic::AtomicU64::new(0),
             self_origin: None,
+            manifest_path: porta_wire::manifest::MANIFEST_PATH.to_owned(),
+            default_ws_path: String::new(),
             local_load: None,
             peer_loads: None,
             snapshot_cache: parking_lot::Mutex::new(None),
         })
+    }
+
+    pub fn with_manifest_path(mut self, manifest_path: impl Into<String>) -> Self {
+        let manifest_path = manifest_path.into();
+        let trimmed = manifest_path.trim();
+        if !trimmed.is_empty() && porta_wire::manifest::valid_ws_path(trimmed) {
+            self.manifest_path = trimmed.to_owned();
+        }
+        self
+    }
+
+    pub fn manifest_path(&self) -> &str {
+        &self.manifest_path
+    }
+
+    pub fn with_default_ws_path(mut self, ws_path: impl Into<String>) -> Self {
+        let ws_path = ws_path.into();
+        if ws_path != porta_wire::ws::WS_TUNNEL_PATH {
+            self.default_ws_path = ws_path;
+        } else {
+            self.default_ws_path.clear();
+        }
+        self
     }
 
     /// Attaches secondary P-256 signing keys for zero-downtime key rotation and
@@ -319,6 +347,7 @@ impl ManifestPublisher {
                 dial: Vec::new(),
                 thumbprint: String::new(),
                 sni: String::new(),
+                ws_path: self.default_ws_path.clone(),
             }]
         } else {
             return Err("no manifest gateways configured".into());
@@ -717,7 +746,13 @@ impl Portal {
             }
             "/access" if request.is_get_or_head() => Some(self.access_page(request, "", 200)),
             "/access" if request.method == "POST" => Some(self.sign_in(request, now)),
-            porta_wire::manifest::MANIFEST_PATH => self.serve_manifest(request, now),
+            path if self
+                .manifest
+                .as_ref()
+                .is_some_and(|m| m.manifest_path() == path) =>
+            {
+                self.serve_manifest(request, now)
+            }
             path if path.starts_with(crate::ops::federation::FEDERATION_PREFIX) => {
                 Some(self.serve_federation(request).await)
             }
@@ -1361,7 +1396,15 @@ impl Portal {
             let display_server = if self.profile_options.manifest_only && self.manifest.is_some() {
                 self.manifest
                     .as_ref()
-                    .and_then(|m| m.bootstrap_urls.first().cloned())
+                    .and_then(|m| {
+                        m.bootstrap_urls.first().cloned().or_else(|| {
+                            Some(format!(
+                                "{}{}",
+                                origin.trim_end_matches('/'),
+                                m.manifest_path()
+                            ))
+                        })
+                    })
                     .unwrap_or_else(|| {
                         format!(
                             "{}{}",
@@ -1468,6 +1511,7 @@ impl Portal {
             || self.profile_options.manifest_only
             || self.profile_options.bypass_china
             || !self.profile_options.exclude_routes.is_empty()
+            || self.profile_options.ws_path.is_some()
             || self.manifest.is_some();
         if !has_extra {
             return profile_qr_payload(&ProfileQrInput {
@@ -1493,7 +1537,7 @@ impl Portal {
                 manifest_urls.push(format!(
                     "{}{}",
                     origin.trim_end_matches('/'),
-                    porta_wire::manifest::MANIFEST_PATH
+                    publisher.manifest_path()
                 ));
             }
             manifest_key = publisher.public_key_base64().to_owned();
@@ -1524,6 +1568,7 @@ impl Portal {
             doh_urls: self.profile_options.doh_urls.clone(),
             bypass_china: self.profile_options.bypass_china,
             exclude_routes: self.profile_options.exclude_routes.clone(),
+            ws_path: self.profile_options.ws_path.clone().unwrap_or_default(),
         };
         uri.to_uri().map_err(|_| "Invalid profile URI")
     }
@@ -3529,6 +3574,7 @@ mod tests {
             manifest_only: false,
             bypass_china: false,
             exclude_routes: Vec::new(),
+            ws_path: None,
         });
 
         // 1. GET /v1/manifest serves encrypted + signed manifest verifiable with public_b64 & secret,
@@ -3687,6 +3733,7 @@ mod tests {
             manifest_only: true,
             bypass_china: true,
             exclude_routes: vec!["36.0.0.0/10".into()],
+            ws_path: Some("/api/v2/realtime".into()),
         });
 
         let sign_in = RequestContext::new("POST", "/access")
@@ -3899,6 +3946,101 @@ mod tests {
                 }
             ),
             0
+        );
+    }
+
+    #[tokio::test]
+    async fn stealth_manifest_path_hides_default_endpoint_and_embeds_custom_manifest_url() {
+        let client_token = "client-token-0123456789abcdef0123456789abcdef";
+        let registry: Arc<dyn ClientRegistry> = Arc::new(Registry::new(client_token));
+        let mut portal = Portal::new(registry, "admin-token-0123456789", "", false).unwrap();
+
+        let signing_key = p256::ecdsa::SigningKey::from_bytes((&[0x44_u8; 32]).into()).unwrap();
+        let public_b64 =
+            porta_wire::manifest::encode_verifying_key(signing_key.verifying_key()).unwrap();
+        let gateway = crate::config::parse_manifest_gateway_spec(
+            "https://hk1.porta.example:443;region=hk;weight=200;transport=prefer-h2;ws_path=/api/v2/realtime",
+        )
+        .unwrap();
+        let publisher = ManifestPublisher::new(
+            signing_key,
+            None,
+            vec![gateway],
+            Vec::new(),
+            Vec::new(),
+            Duration::from_secs(3600),
+        )
+        .unwrap()
+        .with_manifest_path("/feeds/v1/catalog.json");
+        assert_eq!(publisher.manifest_path(), "/feeds/v1/catalog.json");
+        portal.set_manifest(Some(Arc::new(publisher)));
+
+        // 1. Default `/v1/manifest` returns `None` so active probes fall through to camouflage.
+        let default_req = RequestContext::new("GET", "/v1/manifest").with_host("hk1.porta.example");
+        assert!(portal.handle(&default_req).await.is_none());
+
+        // 2. Configured stealth path serves the signed manifest and supports ETag 304.
+        let custom_req =
+            RequestContext::new("GET", "/feeds/v1/catalog.json").with_host("hk1.porta.example");
+        let custom_resp = portal.handle(&custom_req).await.unwrap();
+        assert_eq!(custom_resp.status, 200);
+        let etag = custom_resp.header("ETag").unwrap().to_owned();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let decoded = porta_client::manifest::decode_manifest_document(
+            &custom_resp.body,
+            &public_b64,
+            None,
+            now as i64,
+            None,
+        )
+        .unwrap();
+        assert_eq!(decoded.gateways.len(), 1);
+        assert_eq!(decoded.gateways[0].ws_path, "/api/v2/realtime");
+
+        let cond_req = RequestContext::new("GET", "/feeds/v1/catalog.json")
+            .with_host("hk1.porta.example")
+            .with_header("If-None-Match", &etag);
+        assert_eq!(portal.handle(&cond_req).await.unwrap().status, 304);
+
+        // 3. Portal profile setup URI automatically points `manifest=` at the stealth path.
+        let sign_in = RequestContext::new("POST", "/access")
+            .with_host("hk1.porta.example")
+            .with_header("Origin", "https://hk1.porta.example")
+            .with_body(format!("token={client_token}").into_bytes());
+        let cookie = portal
+            .handle(&sign_in)
+            .await
+            .unwrap()
+            .header("Set-Cookie")
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_owned();
+        let dl_resp = portal
+            .handle(
+                &RequestContext::new("GET", "/portal/downloads")
+                    .with_host("hk1.porta.example")
+                    .with_header("Cookie", &cookie),
+            )
+            .await
+            .unwrap();
+        let html = String::from_utf8(dl_resp.body).unwrap();
+        let uri_attr = html
+            .split("id=\"setup-uri\" type=\"hidden\" value=\"")
+            .nth(1)
+            .unwrap()
+            .split('"')
+            .next()
+            .unwrap()
+            .replace("&amp;", "&");
+        let parsed = porta_wire::profile::ProfileUri::parse(&uri_attr).unwrap();
+        assert_eq!(
+            parsed.manifest_urls,
+            vec!["https://hk1.porta.example/feeds/v1/catalog.json"]
         );
     }
 }

@@ -398,11 +398,13 @@ async fn run_lane(group: Arc<Group>, lane: Arc<Lane>) {
         let connection = match connection {
             Ok(connection) => connection,
             Err(error) => {
-                // A refusal before the group is up means another gateway
-                // should be tried now rather than after the setup timeout.
-                let refused_setup = matches!(error, ClientError::Refused(_))
-                    && !group.established.load(Ordering::Acquire);
-                if error.is_permanent() || refused_setup {
+                // A refusal or deterministic HTTP/2 proxy rejection before the
+                // group is up means WebSocket fallback or another gateway
+                // should be tried immediately rather than after setup timeout.
+                let fast_setup_abort = !group.established.load(Ordering::Acquire)
+                    && (matches!(error, ClientError::Refused(_))
+                        || is_deterministic_h2_unsupported(&error));
+                if error.is_permanent() || fast_setup_abort {
                     group.fail(error);
                     return;
                 }
@@ -813,11 +815,16 @@ pub(crate) fn tcp_socket_descriptor(socket: &TcpSocket) -> i64 {
 }
 
 pub(super) fn classify_tls_error(error: std::io::Error) -> ClientError {
-    if error
+    if let Some(tls_err) = error
         .get_ref()
         .and_then(|cause| cause.downcast_ref::<rustls::Error>())
-        .is_some()
     {
+        if matches!(
+            tls_err,
+            rustls::Error::AlertReceived(rustls::AlertDescription::NoApplicationProtocol)
+        ) {
+            return ClientError::unavailable(error);
+        }
         ClientError::Intercepted(error.to_string())
     } else {
         ClientError::unavailable(error)
@@ -827,11 +834,36 @@ pub(super) fn classify_tls_error(error: std::io::Error) -> ClientError {
 fn classify_h2_startup(error: ::h2::Error) -> ClientError {
     if matches!(error.reason(), Some(::h2::Reason::NO_ERROR)) {
         ClientError::retryable(error)
-    } else if error.is_io() || matches!(error.reason(), Some(::h2::Reason::REFUSED_STREAM)) {
+    } else if error.is_io()
+        || matches!(
+            error.reason(),
+            Some(
+                ::h2::Reason::REFUSED_STREAM
+                    | ::h2::Reason::HTTP_1_1_REQUIRED
+                    | ::h2::Reason::PROTOCOL_ERROR
+                    | ::h2::Reason::INTERNAL_ERROR
+                    | ::h2::Reason::CANCEL
+                    | ::h2::Reason::ENHANCE_YOUR_CALM
+                    | ::h2::Reason::CONNECT_ERROR
+            )
+        )
+    {
         ClientError::unavailable(error)
     } else {
         ClientError::permanent(error)
     }
+}
+
+fn is_deterministic_h2_unsupported(error: &ClientError) -> bool {
+    let ClientError::TransportUnavailable(detail) = error else {
+        return false;
+    };
+    detail.contains("did not negotiate HTTP/2")
+        || detail.contains("NoApplicationProtocol")
+        || detail.contains("gateway returned HTTP ")
+        || detail.contains("HTTP_1_1_REQUIRED")
+        || detail.contains("PROTOCOL_ERROR")
+        || detail.contains("REFUSED_STREAM")
 }
 
 fn validate_response(
@@ -857,6 +889,8 @@ fn validate_response(
         return match status {
             StatusCode::NOT_FOUND
             | StatusCode::METHOD_NOT_ALLOWED
+            | StatusCode::LENGTH_REQUIRED
+            | StatusCode::UNSUPPORTED_MEDIA_TYPE
             | StatusCode::MISDIRECTED_REQUEST
             | StatusCode::NOT_IMPLEMENTED
             | StatusCode::HTTP_VERSION_NOT_SUPPORTED => Err(ClientError::unavailable(detail)),
@@ -1475,6 +1509,7 @@ mod tests {
                     transport: Transport::Http2,
                     tls: Arc::new(tls),
                     tls_sni: None,
+                    ws_path: None,
                     timeout: Duration::from_secs(1),
                     dial_address: None,
                     proof: Arc::new(|_: &str, _: &str| {
@@ -1571,6 +1606,10 @@ mod tests {
         ));
         assert!(matches!(
             classify_h2_startup(::h2::Error::from(::h2::Reason::PROTOCOL_ERROR)),
+            ClientError::TransportUnavailable(_)
+        ));
+        assert!(matches!(
+            classify_h2_startup(::h2::Error::from(::h2::Reason::FRAME_SIZE_ERROR)),
             ClientError::Permanent(_)
         ));
     }

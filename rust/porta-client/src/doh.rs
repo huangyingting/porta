@@ -43,10 +43,15 @@ pub const DEFAULT_DOH_URLS: &[&str] = &[
 
 const DOH_CONTENT_TYPE: &str = "application/dns-message";
 const DOH_TIMEOUT: Duration = Duration::from_secs(5);
+const DOH_COOLDOWN_DURATION: Duration = Duration::from_secs(90);
 const MAX_DNS_MESSAGE: usize = 64 * 1024;
 const MIN_CACHE_TTL: Duration = Duration::from_secs(15);
 const DEFAULT_CACHE_TTL: Duration = Duration::from_secs(60);
 const MAX_CACHE_TTL: Duration = Duration::from_secs(300);
+/// RFC 8767 `stale-if-error` retention window: expired DoH/DNS records remain
+/// available for up to 24 hours strictly as a last-resort rescue when all live
+/// DoH resolvers and system DNS are simultaneously blocked or returning bogons.
+const STALE_DNS_MAX_AGE: Duration = Duration::from_secs(24 * 60 * 60);
 const MAX_CACHE_ENTRIES: usize = 256;
 const QTYPE_A: u16 = 1;
 const QTYPE_CNAME: u16 = 5;
@@ -58,13 +63,76 @@ const QCLASS_IN: u16 = 1;
 struct CachedDnsIps {
     ips: Vec<IpAddr>,
     expires_at: Instant,
+    stale_until: Instant,
 }
 
 type DnsCacheMap = HashMap<(String, String), CachedDnsIps>;
+type DohCooldownMap = HashMap<String, Instant>;
 
 fn dns_ip_cache() -> &'static Mutex<DnsCacheMap> {
     static CACHE: OnceLock<Mutex<DnsCacheMap>> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn doh_cooldowns() -> &'static Mutex<DohCooldownMap> {
+    static COOLDOWNS: OnceLock<Mutex<DohCooldownMap>> = OnceLock::new();
+    COOLDOWNS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn note_doh_failure(resolver: &Url) {
+    let Some(until) = Instant::now().checked_add(DOH_COOLDOWN_DURATION) else {
+        return;
+    };
+    if let Ok(mut guard) = doh_cooldowns().lock() {
+        let now = Instant::now();
+        guard.retain(|_, exp| *exp > now);
+        if guard.len() < MAX_CACHE_ENTRIES {
+            guard.insert(resolver.as_str().to_owned(), until);
+        }
+    }
+}
+
+fn note_doh_success(resolver: &Url) {
+    if let Ok(mut guard) = doh_cooldowns().lock() {
+        guard.remove(resolver.as_str());
+    }
+}
+
+/// Orders `doh_urls` with healthy resolvers ahead of resolvers currently in a
+/// 90-second failure/poisoning cooldown so subsequent hostname lookups do not
+/// repeatedly stall on blackholed DoH endpoints, while still keeping cooled-down
+/// resolvers at the tail if every healthy resolver also fails.
+fn order_resolvers_by_cooldown(doh_urls: &[Url]) -> Vec<&Url> {
+    let now = Instant::now();
+    let Ok(mut guard) = doh_cooldowns().lock() else {
+        return doh_urls.iter().collect();
+    };
+    guard.retain(|_, until| *until > now);
+    if guard.is_empty() {
+        return doh_urls.iter().collect();
+    }
+    let mut healthy = Vec::with_capacity(doh_urls.len());
+    let mut cooling = Vec::new();
+    for url in doh_urls {
+        if guard.contains_key(url.as_str()) {
+            cooling.push(url);
+        } else {
+            healthy.push(url);
+        }
+    }
+    healthy.extend(cooling);
+    healthy
+}
+
+/// Resets transient network-dependent DoH state (per-resolver cooldowns and
+/// cached NAT64 `/96` prefix discovery) when the device roams between networks.
+pub fn clear_doh_runtime_state() {
+    if let Ok(mut guard) = doh_cooldowns().lock() {
+        guard.clear();
+    }
+    if let Ok(mut guard) = nat64_prefix_cache().lock() {
+        *guard = None;
+    }
 }
 
 fn cache_resolver_key(doh_urls: &[Url]) -> String {
@@ -84,12 +152,28 @@ fn lookup_cached_ips(doh_urls: &[Url], host: &str) -> Option<Vec<IpAddr>> {
     let mut guard = dns_ip_cache().lock().ok()?;
     match guard.get(&key) {
         Some(entry) if entry.expires_at > now => Some(entry.ips.clone()),
-        Some(_) => {
+        Some(entry) if entry.stale_until <= now => {
             guard.remove(&key);
             None
         }
-        None => None,
+        _ => None,
     }
+}
+
+fn lookup_stale_cached_ips(doh_urls: &[Url], host: &str) -> Option<Vec<IpAddr>> {
+    let host_lower = host.to_ascii_lowercase();
+    let exact_key = (cache_resolver_key(doh_urls), host_lower.clone());
+    let now = Instant::now();
+    let mut guard = dns_ip_cache().lock().ok()?;
+    guard.retain(|_, entry| entry.stale_until > now);
+    if let Some(entry) = guard.get(&exact_key) {
+        return Some(entry.ips.clone());
+    }
+    guard
+        .iter()
+        .filter(|((_, h), _)| h == &host_lower)
+        .max_by_key(|(_, entry)| entry.stale_until)
+        .map(|(_, entry)| entry.ips.clone())
 }
 
 fn store_cached_ips(doh_urls: &[Url], host: &str, ips: &[IpAddr], min_ttl_secs: Option<u32>) {
@@ -103,14 +187,17 @@ fn store_cached_ips(doh_urls: &[Url], host: &str, ips: &[IpAddr], min_ttl_secs: 
     let Some(expires_at) = now.checked_add(ttl) else {
         return;
     };
+    let stale_until = now
+        .checked_add(STALE_DNS_MAX_AGE.max(ttl))
+        .unwrap_or(expires_at);
     let Ok(mut guard) = dns_ip_cache().lock() else {
         return;
     };
-    guard.retain(|_, entry| entry.expires_at > now);
+    guard.retain(|_, entry| entry.stale_until > now);
     if guard.len() >= MAX_CACHE_ENTRIES {
         if let Some(oldest_key) = guard
             .iter()
-            .min_by_key(|(_, entry)| entry.expires_at)
+            .min_by_key(|(_, entry)| entry.stale_until)
             .map(|(k, _)| k.clone())
         {
             guard.remove(&oldest_key);
@@ -121,6 +208,7 @@ fn store_cached_ips(doh_urls: &[Url], host: &str, ips: &[IpAddr], min_ttl_secs: 
         CachedDnsIps {
             ips: ips.to_vec(),
             expires_at,
+            stale_until,
         },
     );
 }
@@ -130,6 +218,7 @@ fn clear_dns_ip_cache() {
     if let Ok(mut guard) = dns_ip_cache().lock() {
         guard.clear();
     }
+    clear_doh_runtime_state();
 }
 
 /// Built-in numeric-IP [`DEFAULT_DOH_URLS`] parsed as [`Url`]s.
@@ -254,19 +343,27 @@ pub async fn resolve_ips_with_protector(
     let query_aaaa = encode_dns_query(host, QTYPE_AAAA)?;
 
     let mut last_error = None;
-    for resolver in doh_urls {
+    for resolver in order_resolvers_by_cooldown(doh_urls) {
         if cancellation.is_cancelled() {
             return Err(ClientError::Closed);
         }
-        let (res_a, res_aaaa) = tokio::join!(
-            query_doh(resolver, &query_a, tls, browser, protector, cancellation),
-            query_doh(resolver, &query_aaaa, tls, browser, protector, cancellation),
-        );
+        let (res_a, res_aaaa) = query_doh_pair(
+            resolver,
+            &query_a,
+            &query_aaaa,
+            tls,
+            browser,
+            protector,
+            cancellation,
+        )
+        .await;
         let mut raw_ips = Vec::new();
         let mut min_ttl: Option<u32> = None;
+        let mut any_valid_response = false;
         match res_a {
             Ok(bytes) => match decode_dns_ips_with_ttl(&bytes, QTYPE_A) {
                 Ok((found, ttl)) => {
+                    any_valid_response = true;
                     if let Some(t) = ttl {
                         min_ttl = Some(min_ttl.map_or(t, |cur| cur.min(t)));
                     }
@@ -280,6 +377,7 @@ pub async fn resolve_ips_with_protector(
         match res_aaaa {
             Ok(bytes) => match decode_dns_ips_with_ttl(&bytes, QTYPE_AAAA) {
                 Ok((found, ttl)) => {
+                    any_valid_response = true;
                     if let Some(t) = ttl {
                         min_ttl = Some(min_ttl.map_or(t, |cur| cur.min(t)));
                     }
@@ -289,6 +387,10 @@ pub async fn resolve_ips_with_protector(
             },
             Err(ClientError::Closed) => return Err(ClientError::Closed),
             Err(error) => last_error = Some(error),
+        }
+        if !any_valid_response {
+            note_doh_failure(resolver);
+            continue;
         }
         let had_raw = !raw_ips.is_empty();
         let mut seen = HashSet::new();
@@ -310,15 +412,25 @@ pub async fn resolve_ips_with_protector(
             _ => 1,
         });
         if !addrs.is_empty() {
+            note_doh_success(resolver);
             let ordered_ips = addrs.iter().map(SocketAddr::ip).collect::<Vec<_>>();
             store_cached_ips(doh_urls, host, &ordered_ips, min_ttl);
             return Ok(addrs);
         }
         if had_raw {
+            note_doh_failure(resolver);
             last_error = Some(ClientError::unavailable(format!(
                 "DoH resolver {resolver} returned sinkhole/bogon address for {host}"
             )));
+        } else {
+            note_doh_success(resolver);
         }
+    }
+    if let Some(stale_ips) = lookup_stale_cached_ips(doh_urls, host) {
+        return Ok(stale_ips
+            .into_iter()
+            .map(|ip| SocketAddr::new(ip, port))
+            .collect());
     }
     Err(last_error.unwrap_or_else(|| {
         ClientError::unavailable(format!("DoH resolvers returned no addresses for {host}"))
@@ -420,6 +532,8 @@ pub async fn resolve_host_resilient_with_protector(
                 _ => 1,
             });
             if !usable.is_empty() {
+                let ordered_ips = usable.iter().map(SocketAddr::ip).collect::<Vec<_>>();
+                store_cached_ips(&[], host, &ordered_ips, None);
                 return Ok(usable);
             }
             if system_had_raw {
@@ -461,6 +575,18 @@ pub async fn resolve_host_resilient_with_protector(
                 }
             }
         }
+    }
+
+    if let Some(stale_ips) = lookup_stale_cached_ips(doh_urls, host) {
+        return Ok(stale_ips
+            .into_iter()
+            .map(|ip| SocketAddr::new(ip, port))
+            .collect());
+    }
+
+    let lkg = crate::failover::lookup_lkg_addresses_for_host(host, port);
+    if !lkg.is_empty() {
+        return Ok(lkg);
     }
 
     Err(last_error.unwrap_or_else(|| {
@@ -622,41 +748,165 @@ pub(crate) async fn synthesize_nat64_socket_addr(
     )
 }
 
-/// Connects a TCP stream to the first reachable candidate in `addresses`,
-/// automatically falling back to RFC 7050 / RFC 6052 NAT64 synthesis when a
-/// public IPv4 target fails with `ENETUNREACH`/`EADDRNOTAVAIL` on IPv6-only
-/// mobile or Wi-Fi networks.
+/// RFC 8305 §5 Connection Attempt Delay between staggered dual-stack TCP
+/// connection attempts.
+const HAPPY_EYEBALLS_DELAY: Duration = Duration::from_millis(250);
+
+/// Interleaves candidate socket addresses by address family per RFC 8305 §4,
+/// preserving relative order within IPv4 and within IPv6 while starting with
+/// the family of the first candidate.
+pub(crate) fn interleave_address_families(addresses: &[SocketAddr]) -> Vec<SocketAddr> {
+    let mut v4 = std::collections::VecDeque::new();
+    let mut v6 = std::collections::VecDeque::new();
+    let mut seen = HashSet::with_capacity(addresses.len());
+    for &addr in addresses {
+        if !seen.insert(addr) {
+            continue;
+        }
+        match addr {
+            SocketAddr::V4(_) => v4.push_back(addr),
+            SocketAddr::V6(_) => v6.push_back(addr),
+        }
+    }
+    let mut prefer_v6 = addresses.first().is_some_and(SocketAddr::is_ipv6);
+    let mut out = Vec::with_capacity(v4.len() + v6.len());
+    while !v4.is_empty() || !v6.is_empty() {
+        let next = if prefer_v6 {
+            v6.pop_front().or_else(|| v4.pop_front())
+        } else {
+            v4.pop_front().or_else(|| v6.pop_front())
+        };
+        if let Some(addr) = next {
+            out.push(addr);
+        }
+        prefer_v6 = !prefer_v6;
+    }
+    out
+}
+
+async fn connect_candidate_with_nat64(
+    address: SocketAddr,
+    protector: Option<Arc<dyn SocketProtector>>,
+    cancellation: CancellationToken,
+) -> Result<Result<(tokio::net::TcpStream, SocketAddr), std::io::Error>, ClientError> {
+    match connect_one_tcp(address, protector.as_ref(), &cancellation).await? {
+        Ok(stream) => Ok(Ok((stream, address))),
+        Err(err) => {
+            if let SocketAddr::V4(v4) = address {
+                if is_usable_resolved_ip(IpAddr::V4(*v4.ip()), "")
+                    && is_ipv4_unroutable_io_error(&err)
+                {
+                    let nat64_addr = synthesize_nat64_socket_addr(v4, &cancellation).await;
+                    return match connect_one_tcp(nat64_addr, protector.as_ref(), &cancellation)
+                        .await?
+                    {
+                        Ok(stream) => Ok(Ok((stream, nat64_addr))),
+                        Err(nat64_err) => Ok(Err(nat64_err)),
+                    };
+                }
+            }
+            Ok(Err(err))
+        }
+    }
+}
+
+async fn race_happy_eyeballs<T, F, Fut>(
+    ordered: &[SocketAddr],
+    stagger_delay: Duration,
+    cancellation: &CancellationToken,
+    mut dial: F,
+) -> Result<T, ClientError>
+where
+    F: FnMut(SocketAddr, CancellationToken) -> Fut,
+    Fut: std::future::Future<Output = Result<Result<T, std::io::Error>, ClientError>>,
+{
+    use futures_util::stream::{FuturesUnordered, StreamExt as _};
+
+    if ordered.is_empty() {
+        return Err(ClientError::unavailable(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "no TCP addresses to connect",
+        )));
+    }
+    if ordered.len() == 1 {
+        return dial(ordered[0], cancellation.clone())
+            .await?
+            .map_err(ClientError::unavailable);
+    }
+
+    let race_cancel = cancellation.child_token();
+    let mut in_flight = FuturesUnordered::new();
+    let mut next_idx = 0usize;
+    let mut last_error: Option<std::io::Error> = None;
+
+    in_flight.push(dial(ordered[next_idx], race_cancel.clone()));
+    next_idx += 1;
+
+    let stagger = tokio::time::sleep(stagger_delay);
+    tokio::pin!(stagger);
+
+    while next_idx < ordered.len() || !in_flight.is_empty() {
+        tokio::select! {
+            _ = cancellation.cancelled() => {
+                race_cancel.cancel();
+                return Err(ClientError::Closed);
+            }
+            Some(outcome) = in_flight.next(), if !in_flight.is_empty() => {
+                match outcome {
+                    Ok(Ok(winner)) => {
+                        race_cancel.cancel();
+                        return Ok(winner);
+                    }
+                    Ok(Err(err)) => {
+                        last_error = Some(err);
+                        if next_idx < ordered.len() {
+                            in_flight.push(dial(ordered[next_idx], race_cancel.clone()));
+                            next_idx += 1;
+                            stagger
+                                .as_mut()
+                                .reset(tokio::time::Instant::now() + stagger_delay);
+                        }
+                    }
+                    Err(client_err) => {
+                        race_cancel.cancel();
+                        return Err(client_err);
+                    }
+                }
+            }
+            _ = &mut stagger, if next_idx < ordered.len() => {
+                in_flight.push(dial(ordered[next_idx], race_cancel.clone()));
+                next_idx += 1;
+                if next_idx < ordered.len() {
+                    stagger
+                        .as_mut()
+                        .reset(tokio::time::Instant::now() + stagger_delay);
+                }
+            }
+        }
+    }
+
+    Err(ClientError::unavailable(last_error.unwrap_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::NotFound, "no TCP addresses to connect")
+    })))
+}
+
+/// Connects a TCP stream using RFC 8305 Happy Eyeballs v2 dual-stack racing
+/// (`250ms` staggered family-interleaved attempts) and automatically falls back
+/// to RFC 7050 / RFC 6052 NAT64 synthesis when a public IPv4 target fails with
+/// `ENETUNREACH`/`EADDRNOTAVAIL` on IPv6-only mobile or Wi-Fi networks.
 pub(crate) async fn connect_tcp_with_nat64_fallback(
     addresses: &[SocketAddr],
     protector: Option<&Arc<dyn SocketProtector>>,
     cancellation: &CancellationToken,
 ) -> Result<(tokio::net::TcpStream, SocketAddr), ClientError> {
-    let mut last_error: Option<std::io::Error> = None;
-    for &address in addresses {
-        match connect_one_tcp(address, protector, cancellation).await? {
-            Ok(stream) => return Ok((stream, address)),
-            Err(err) => {
-                if let SocketAddr::V4(v4) = address {
-                    if is_usable_resolved_ip(IpAddr::V4(*v4.ip()), "")
-                        && is_ipv4_unroutable_io_error(&err)
-                    {
-                        let nat64_addr = synthesize_nat64_socket_addr(v4, cancellation).await;
-                        match connect_one_tcp(nat64_addr, protector, cancellation).await? {
-                            Ok(stream) => return Ok((stream, nat64_addr)),
-                            Err(nat64_err) => {
-                                last_error = Some(nat64_err);
-                                continue;
-                            }
-                        }
-                    }
-                }
-                last_error = Some(err);
-            }
-        }
-    }
-    Err(ClientError::unavailable(last_error.unwrap_or_else(|| {
-        std::io::Error::new(std::io::ErrorKind::NotFound, "no TCP addresses to connect")
-    })))
+    let ordered = interleave_address_families(addresses);
+    race_happy_eyeballs(
+        &ordered,
+        HAPPY_EYEBALLS_DELAY,
+        cancellation,
+        |addr, token| connect_candidate_with_nat64(addr, protector.cloned(), token),
+    )
+    .await
 }
 
 async fn connect_one_tcp(
@@ -677,9 +927,22 @@ async fn connect_one_tcp(
         result = socket.connect(address) => result,
     };
     if let Ok(ref stream) = connected {
-        let _ = stream.set_nodelay(true);
+        configure_client_tcp_stream(stream);
     }
     Ok(connected)
+}
+
+pub(crate) fn configure_client_tcp_stream(stream: &tokio::net::TcpStream) {
+    let _ = stream.set_nodelay(true);
+    let sock = socket2::SockRef::from(stream);
+    let keepalive = socket2::TcpKeepalive::new()
+        .with_time(Duration::from_secs(30))
+        .with_interval(Duration::from_secs(10));
+    let _ = sock.set_tcp_keepalive(&keepalive);
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        let _ = sock.set_tcp_user_timeout(Some(Duration::from_secs(45)));
+    }
 }
 
 /// Filters out DNS sinkhole, non-routable bogon, private RFC 1918, CGNAT,
@@ -764,22 +1027,32 @@ pub async fn resolve_txt_with_protector(
     }
     let query = encode_dns_query(domain, QTYPE_TXT)?;
     let mut last_error = None;
-    for resolver in doh_urls {
+    for resolver in order_resolvers_by_cooldown(doh_urls) {
         if cancellation.is_cancelled() {
             return Err(ClientError::Closed);
         }
         match query_doh(resolver, &query, tls, browser, protector, cancellation).await {
             Ok(bytes) => match decode_dns_txt(&bytes) {
-                Ok(records) if !records.is_empty() => return Ok(records),
+                Ok(records) if !records.is_empty() => {
+                    note_doh_success(resolver);
+                    return Ok(records);
+                }
                 Ok(_) => {
+                    note_doh_success(resolver);
                     last_error = Some(ClientError::unavailable(format!(
                         "DoH resolver {resolver} returned no TXT records for {domain}"
                     )));
                 }
-                Err(error) => last_error = Some(error),
+                Err(error) => {
+                    note_doh_failure(resolver);
+                    last_error = Some(error);
+                }
             },
             Err(ClientError::Closed) => return Err(ClientError::Closed),
-            Err(error) => last_error = Some(error),
+            Err(error) => {
+                note_doh_failure(resolver);
+                last_error = Some(error);
+            }
         }
     }
     Err(last_error.unwrap_or_else(|| {
@@ -787,6 +1060,213 @@ pub async fn resolve_txt_with_protector(
             "DoH resolvers returned no TXT records for {domain}"
         ))
     }))
+}
+
+async fn resolve_doh_endpoint_addrs(
+    host: &str,
+    port: u16,
+    browser: Browser,
+    protector: Option<&Arc<dyn SocketProtector>>,
+    cancellation: &CancellationToken,
+) -> Result<Vec<SocketAddr>, ClientError> {
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        return Ok(vec![SocketAddr::new(ip, port)]);
+    }
+    let mut bootstrapped = Vec::new();
+    if !is_local_or_reserved_domain(host) {
+        if let Ok(platform_tls) = default_doh_tls() {
+            let builtin = builtin_doh_urls();
+            if let Ok(found) = Box::pin(resolve_ips_with_protector(
+                &builtin,
+                host,
+                port,
+                &platform_tls,
+                browser,
+                protector,
+                cancellation,
+            ))
+            .await
+            {
+                bootstrapped = found;
+            }
+        }
+    }
+    let addresses = if !bootstrapped.is_empty() {
+        bootstrapped
+    } else {
+        let mut seen = HashSet::new();
+        let mut sys = tokio::net::lookup_host((host, port))
+            .await
+            .map_err(ClientError::unavailable)?
+            .filter(|addr| is_usable_resolved_ip(addr.ip(), host))
+            .filter(|addr| seen.insert(*addr))
+            .collect::<Vec<_>>();
+        sys.sort_by_key(|addr| if addr.is_ipv4() { 0 } else { 1 });
+        sys
+    };
+    if addresses.is_empty() {
+        return Err(ClientError::unavailable(
+            "DoH host resolved to no addresses",
+        ));
+    }
+    Ok(addresses)
+}
+
+async fn connect_doh_tls_stream(
+    addresses: &[SocketAddr],
+    server_name: ServerName<'static>,
+    tls: &Arc<rustls::ClientConfig>,
+    browser: Browser,
+    protector: Option<&Arc<dyn SocketProtector>>,
+    cancellation: &CancellationToken,
+) -> Result<tokio_rustls::client::TlsStream<tokio::net::TcpStream>, ClientError> {
+    let (tcp, _) = connect_tcp_with_nat64_fallback(addresses, protector, cancellation).await?;
+    let tls_cfg = browser.tls(tls, false);
+    TlsConnector::from(Arc::new(tls_cfg))
+        .connect(server_name, tcp)
+        .await
+        .map_err(ClientError::unavailable)
+}
+
+async fn send_doh_h2_stream(
+    requests: h2::client::SendRequest<Bytes>,
+    resolver: &Url,
+    dns_query: &[u8],
+    browser: Browser,
+) -> Result<Bytes, ClientError> {
+    let mut requests = requests.ready().await.map_err(ClientError::unavailable)?;
+    let mut request = Request::builder()
+        .method(Method::POST)
+        .uri(resolver.as_str())
+        .header(http::header::CONTENT_TYPE, DOH_CONTENT_TYPE)
+        .header(http::header::ACCEPT, DOH_CONTENT_TYPE)
+        .header(http::header::CONTENT_LENGTH, dns_query.len())
+        .header(http::header::USER_AGENT, browser.user_agent())
+        .body(())
+        .map_err(ClientError::permanent)?;
+    browser.h2_headers(&mut request);
+    let (response, mut sender) = requests
+        .send_request(request, false)
+        .map_err(ClientError::unavailable)?;
+    sender
+        .send_data(Bytes::copy_from_slice(dns_query), true)
+        .map_err(ClientError::unavailable)?;
+    let response = response.await.map_err(ClientError::unavailable)?;
+    if response.status() != StatusCode::OK {
+        return Err(ClientError::unavailable(format!(
+            "DoH resolver {resolver} returned HTTP {}",
+            response.status()
+        )));
+    }
+    let mut body = response.into_body();
+    let mut received = BytesMut::new();
+    while let Some(chunk) = body.data().await {
+        let chunk = chunk.map_err(ClientError::unavailable)?;
+        let _ = body.flow_control().release_capacity(chunk.len());
+        if received.len() + chunk.len() > MAX_DNS_MESSAGE {
+            return Err(ClientError::unavailable("DoH answer exceeds size limit"));
+        }
+        received.extend_from_slice(&chunk);
+    }
+    Ok(received.freeze())
+}
+
+/// Multiplexes `A` and `AAAA` RFC 8484 queries onto a single shared TCP+TLS+HTTP/2
+/// connection (falling back cleanly to parallel HTTP/1.1 only when the resolver
+/// does not negotiate `h2`).
+async fn query_doh_pair(
+    resolver: &Url,
+    query_a: &[u8],
+    query_aaaa: &[u8],
+    tls: &Arc<rustls::ClientConfig>,
+    browser: Browser,
+    protector: Option<&Arc<dyn SocketProtector>>,
+    cancellation: &CancellationToken,
+) -> (Result<Bytes, ClientError>, Result<Bytes, ClientError>) {
+    let Some(raw_host) = resolver.host_str() else {
+        return (
+            Err(ClientError::permanent("DoH URL has no host")),
+            Err(ClientError::permanent("DoH URL has no host")),
+        );
+    };
+    let host = raw_host.trim_matches(['[', ']']).to_owned();
+    let port = resolver.port_or_known_default().unwrap_or(443);
+    let Ok(server_name) = ServerName::try_from(host.clone()) else {
+        return (
+            Err(ClientError::permanent("DoH host is invalid for TLS")),
+            Err(ClientError::permanent("DoH host is invalid for TLS")),
+        );
+    };
+
+    let exchange = async {
+        let addresses =
+            match resolve_doh_endpoint_addrs(&host, port, browser, protector, cancellation).await {
+                Ok(addrs) => addrs,
+                Err(err) => {
+                    let msg = err.to_string();
+                    return (Err(err), Err(ClientError::unavailable(msg)));
+                }
+            };
+        let stream = match connect_doh_tls_stream(
+            &addresses,
+            server_name.clone(),
+            tls,
+            browser,
+            protector,
+            cancellation,
+        )
+        .await
+        {
+            Ok(s) => s,
+            Err(err) => {
+                let msg = err.to_string();
+                return (Err(err), Err(ClientError::unavailable(msg)));
+            }
+        };
+
+        if stream.get_ref().1.alpn_protocol() == Some(b"h2") {
+            let (requests, connection) = match browser.h2_client().handshake(stream).await {
+                Ok(pair) => pair,
+                Err(err) => {
+                    let msg = err.to_string();
+                    return (
+                        Err(ClientError::unavailable(err)),
+                        Err(ClientError::unavailable(msg)),
+                    );
+                }
+            };
+            let _driver = AbortOnDropHandle::new(tokio::spawn(connection));
+            tokio::join!(
+                send_doh_h2_stream(requests.clone(), resolver, query_a, browser),
+                send_doh_h2_stream(requests, resolver, query_aaaa, browser),
+            )
+        } else {
+            let second_aaaa = async {
+                let stream2 = connect_doh_tls_stream(
+                    &addresses,
+                    server_name,
+                    tls,
+                    browser,
+                    protector,
+                    cancellation,
+                )
+                .await?;
+                query_doh_http1(stream2, resolver, &host, query_aaaa, browser).await
+            };
+            tokio::join!(
+                query_doh_http1(stream, resolver, &host, query_a, browser),
+                second_aaaa,
+            )
+        }
+    };
+
+    tokio::select! {
+        _ = cancellation.cancelled() => (Err(ClientError::Closed), Err(ClientError::Closed)),
+        result = timeout(DOH_TIMEOUT, exchange) => result.unwrap_or_else(|_| (
+            Err(ClientError::unavailable(format!("DoH resolver {resolver} timed out"))),
+            Err(ClientError::unavailable(format!("DoH resolver {resolver} timed out"))),
+        )),
+    }
 }
 
 async fn query_doh(
@@ -807,53 +1287,17 @@ async fn query_doh(
         .map_err(|_| ClientError::permanent("DoH host is invalid for TLS"))?;
 
     let exchange = async {
-        let addresses = if let Ok(ip) = host.parse::<IpAddr>() {
-            vec![SocketAddr::new(ip, port)]
-        } else {
-            let mut bootstrapped = Vec::new();
-            if !is_local_or_reserved_domain(&host) {
-                if let Ok(platform_tls) = default_doh_tls() {
-                    let builtin = builtin_doh_urls();
-                    if let Ok(found) = Box::pin(resolve_ips_with_protector(
-                        &builtin,
-                        &host,
-                        port,
-                        &platform_tls,
-                        browser,
-                        protector,
-                        cancellation,
-                    ))
-                    .await
-                    {
-                        bootstrapped = found;
-                    }
-                }
-            }
-            if !bootstrapped.is_empty() {
-                bootstrapped
-            } else {
-                let mut seen = HashSet::new();
-                let mut sys = tokio::net::lookup_host((host.as_str(), port))
-                    .await
-                    .map_err(ClientError::unavailable)?
-                    .filter(|addr| is_usable_resolved_ip(addr.ip(), &host))
-                    .filter(|addr| seen.insert(*addr))
-                    .collect::<Vec<_>>();
-                sys.sort_by_key(|addr| if addr.is_ipv4() { 0 } else { 1 });
-                sys
-            }
-        };
-        if addresses.is_empty() {
-            return Err(ClientError::unavailable(
-                "DoH host resolved to no addresses",
-            ));
-        }
-        let (tcp, _) = connect_tcp_with_nat64_fallback(&addresses, protector, cancellation).await?;
-        let tls_cfg = browser.tls(tls, false);
-        let stream = TlsConnector::from(Arc::new(tls_cfg))
-            .connect(server_name, tcp)
-            .await
-            .map_err(ClientError::unavailable)?;
+        let addresses =
+            resolve_doh_endpoint_addrs(&host, port, browser, protector, cancellation).await?;
+        let stream = connect_doh_tls_stream(
+            &addresses,
+            server_name,
+            tls,
+            browser,
+            protector,
+            cancellation,
+        )
+        .await?;
 
         if stream.get_ref().1.alpn_protocol() == Some(b"h2") {
             let (requests, connection) = browser
@@ -862,41 +1306,7 @@ async fn query_doh(
                 .await
                 .map_err(ClientError::unavailable)?;
             let _driver = AbortOnDropHandle::new(tokio::spawn(connection));
-            let mut requests = requests.ready().await.map_err(ClientError::unavailable)?;
-            let mut request = Request::builder()
-                .method(Method::POST)
-                .uri(resolver.as_str())
-                .header(http::header::CONTENT_TYPE, DOH_CONTENT_TYPE)
-                .header(http::header::ACCEPT, DOH_CONTENT_TYPE)
-                .header(http::header::CONTENT_LENGTH, dns_query.len())
-                .header(http::header::USER_AGENT, browser.user_agent())
-                .body(())
-                .map_err(ClientError::permanent)?;
-            browser.h2_headers(&mut request);
-            let (response, mut sender) = requests
-                .send_request(request, false)
-                .map_err(ClientError::unavailable)?;
-            sender
-                .send_data(Bytes::copy_from_slice(dns_query), true)
-                .map_err(ClientError::unavailable)?;
-            let response = response.await.map_err(ClientError::unavailable)?;
-            if response.status() != StatusCode::OK {
-                return Err(ClientError::unavailable(format!(
-                    "DoH resolver {resolver} returned HTTP {}",
-                    response.status()
-                )));
-            }
-            let mut body = response.into_body();
-            let mut received = BytesMut::new();
-            while let Some(chunk) = body.data().await {
-                let chunk = chunk.map_err(ClientError::unavailable)?;
-                let _ = body.flow_control().release_capacity(chunk.len());
-                if received.len() + chunk.len() > MAX_DNS_MESSAGE {
-                    return Err(ClientError::unavailable("DoH answer exceeds size limit"));
-                }
-                received.extend_from_slice(&chunk);
-            }
-            Ok(received.freeze())
+            send_doh_h2_stream(requests, resolver, dns_query, browser).await
         } else {
             query_doh_http1(stream, resolver, &host, dns_query, browser).await
         }
@@ -1389,6 +1799,7 @@ mod tests {
         assert_eq!(ips.len(), 2);
 
         let urls = builtin_doh_urls();
+        let _guard = crate::test_global_state_lock().blocking_lock();
         store_cached_ips(&urls, "Edge.Porta-Prod.io", &ips, min_ttl);
         let hit = lookup_cached_ips(&urls, "edge.porta-prod.io").unwrap();
         assert_eq!(hit, ips);
@@ -1409,5 +1820,298 @@ mod tests {
         assert!(addrs
             .iter()
             .all(|a| a.port() == 8443 && a.ip().is_loopback()));
+    }
+
+    #[tokio::test]
+    async fn multiplexes_a_and_aaaa_over_single_h2_connection_and_cools_down_dead_resolver() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::net::TcpListener;
+        use tokio_rustls::TlsAcceptor;
+
+        let _guard = crate::test_global_state_lock().lock().await;
+        clear_dns_ip_cache();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+
+        // Generate a self-signed cert with IP SAN 127.0.0.1.
+        let mut params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+        params
+            .subject_alt_names
+            .push(rcgen::SanType::IpAddress(IpAddr::V4(Ipv4Addr::LOCALHOST)));
+        let key_pair = rcgen::KeyPair::generate().unwrap();
+        let cert = params.self_signed(&key_pair).unwrap();
+        let cert_der = rustls::pki_types::CertificateDer::from(cert.der().to_vec());
+        let key_der = rustls::pki_types::PrivateKeyDer::Pkcs8(
+            rustls::pki_types::PrivatePkcs8KeyDer::from(key_pair.serialize_der()),
+        );
+        let mut server_tls = rustls::ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert_der.clone()], key_der)
+            .unwrap();
+        server_tls.alpn_protocols = vec![b"h2".to_vec()];
+        let acceptor = TlsAcceptor::from(Arc::new(server_tls));
+
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(cert_der).unwrap();
+        let client_tls = Arc::new(
+            rustls::ClientConfig::builder()
+                .with_root_certificates(roots)
+                .with_no_client_auth(),
+        );
+
+        // Dead resolver: immediately drops accepted TCP connections (simulating GFW RST).
+        let dead_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dead_addr = dead_listener.local_addr().unwrap();
+        let dead_accepts = Arc::new(AtomicUsize::new(0));
+        let dead_counter = dead_accepts.clone();
+        let _dead_task = AbortOnDropHandle::new(tokio::spawn(async move {
+            while let Ok((stream, _)) = dead_listener.accept().await {
+                dead_counter.fetch_add(1, Ordering::SeqCst);
+                drop(stream);
+            }
+        }));
+
+        // Healthy H2 DoH resolver: counts TCP accepts & H2 streams, answers A + AAAA.
+        let good_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let good_addr = good_listener.local_addr().unwrap();
+        let good_accepts = Arc::new(AtomicUsize::new(0));
+        let good_streams = Arc::new(AtomicUsize::new(0));
+        let good_accept_counter = good_accepts.clone();
+        let good_stream_counter = good_streams.clone();
+        let _good_task = AbortOnDropHandle::new(tokio::spawn(async move {
+            while let Ok((tcp, _)) = good_listener.accept().await {
+                good_accept_counter.fetch_add(1, Ordering::SeqCst);
+                let acceptor = acceptor.clone();
+                let stream_counter = good_stream_counter.clone();
+                tokio::spawn(async move {
+                    let Ok(tls) = acceptor.accept(tcp).await else {
+                        return;
+                    };
+                    let Ok(mut h2_conn) = h2::server::handshake(tls).await else {
+                        return;
+                    };
+                    while let Some(Ok((req, mut respond))) = h2_conn.accept().await {
+                        stream_counter.fetch_add(1, Ordering::SeqCst);
+                        tokio::spawn(async move {
+                            let mut body = req.into_body();
+                            let mut query = Vec::new();
+                            while let Some(Ok(chunk)) = body.data().await {
+                                query.extend_from_slice(&chunk);
+                            }
+                            let qtype = if query.len() >= 4 {
+                                u16::from_be_bytes([query[query.len() - 4], query[query.len() - 3]])
+                            } else {
+                                QTYPE_A
+                            };
+                            let mut reply = query;
+                            if reply.len() >= 12 {
+                                reply[2] = 0x81;
+                                reply[3] = 0x80;
+                                reply[6] = 0;
+                                reply[7] = 1;
+                                if qtype == QTYPE_AAAA {
+                                    reply.extend_from_slice(&[
+                                        0xc0, 0x0c, 0x00, 0x1c, 0x00, 0x01, 0, 0, 0, 60, 0, 16,
+                                    ]);
+                                    reply.extend_from_slice(
+                                        &"2001:db8::77".parse::<Ipv6Addr>().unwrap().octets(),
+                                    );
+                                } else {
+                                    reply.extend_from_slice(&[
+                                        0xc0, 0x0c, 0x00, 0x01, 0x00, 0x01, 0, 0, 0, 60, 0, 4, 198,
+                                        51, 100, 77,
+                                    ]);
+                                }
+                            }
+                            let resp = http::Response::builder()
+                                .status(StatusCode::OK)
+                                .header(http::header::CONTENT_TYPE, DOH_CONTENT_TYPE)
+                                .body(())
+                                .unwrap();
+                            if let Ok(mut sender) = respond.send_response(resp, false) {
+                                let _ = sender.send_data(Bytes::from(reply), true);
+                            }
+                        });
+                    }
+                });
+            }
+        }));
+
+        let doh_urls = vec![
+            Url::parse(&format!("https://{dead_addr}/dns-query")).unwrap(),
+            Url::parse(&format!("https://{good_addr}/dns-query")).unwrap(),
+        ];
+        let cancel = CancellationToken::new();
+
+        // First lookup hits dead_addr once (marking it on 90s cooldown), then multiplexes
+        // both A and AAAA onto ONE TCP+TLS+H2 connection to good_addr!
+        let resolved1 = resolve_ips(
+            &doh_urls,
+            "gw1.porta-edge.io",
+            443,
+            &client_tls,
+            Browser::Chrome,
+            &cancel,
+        )
+        .await
+        .unwrap();
+        assert_eq!(resolved1.len(), 2);
+        assert_eq!(dead_accepts.load(Ordering::SeqCst), 1);
+        assert_eq!(good_accepts.load(Ordering::SeqCst), 1);
+        assert_eq!(good_streams.load(Ordering::SeqCst), 2);
+
+        // Second lookup for a DIFFERENT hostname skips dead_addr completely due to cooldown!
+        let resolved2 = resolve_ips(
+            &doh_urls,
+            "gw2.porta-edge.io",
+            443,
+            &client_tls,
+            Browser::Chrome,
+            &cancel,
+        )
+        .await
+        .unwrap();
+        assert_eq!(resolved2.len(), 2);
+        assert_eq!(dead_accepts.load(Ordering::SeqCst), 1);
+        assert_eq!(good_accepts.load(Ordering::SeqCst), 2);
+        assert_eq!(good_streams.load(Ordering::SeqCst), 4);
+        clear_dns_ip_cache();
+    }
+
+    #[tokio::test]
+    async fn configures_tcp_keepalive_and_nodelay_on_client_sockets() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accept_task = tokio::spawn(async move { listener.accept().await.unwrap() });
+        let cancel = CancellationToken::new();
+        let (stream, connected_addr) = connect_tcp_with_nat64_fallback(&[addr], None, &cancel)
+            .await
+            .unwrap();
+        assert_eq!(connected_addr, addr);
+        assert!(stream.nodelay().unwrap());
+        assert!(socket2::SockRef::from(&stream).keepalive().unwrap());
+        let _ = accept_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn stale_if_error_rescues_expired_dns_when_all_resolvers_fail() {
+        let _guard = crate::test_global_state_lock().lock().await;
+        clear_dns_ip_cache();
+        let dead_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dead_addr = dead_listener.local_addr().unwrap();
+        drop(dead_listener);
+
+        let doh_urls = vec![Url::parse(&format!("https://{dead_addr}/dns-query")).unwrap()];
+        let host = "stale-rescue-gw.porta-edge.io";
+        let expected_ip: IpAddr = "203.0.113.88".parse().unwrap();
+
+        // Seed an already-expired TTL entry that is still within the 24h stale-if-error window.
+        let now = Instant::now();
+        dns_ip_cache().lock().unwrap().insert(
+            (cache_resolver_key(&doh_urls), host.to_owned()),
+            CachedDnsIps {
+                ips: vec![expected_ip],
+                expires_at: now.checked_sub(Duration::from_secs(10)).unwrap_or(now),
+                stale_until: now + Duration::from_secs(3600),
+            },
+        );
+        // Normal fresh-cache lookup returns None so live refresh is attempted first.
+        assert!(lookup_cached_ips(&doh_urls, host).is_none());
+
+        let tls = default_doh_tls().unwrap();
+        let cancel = CancellationToken::new();
+        // Live DoH fails (connection refused), so RFC 8767 stale-if-error rescues expected_ip!
+        let rescued = resolve_ips(&doh_urls, host, 8443, &tls, Browser::Chrome, &cancel)
+            .await
+            .unwrap();
+        assert_eq!(rescued, vec![SocketAddr::new(expected_ip, 8443)]);
+        clear_dns_ip_cache();
+    }
+
+    #[tokio::test]
+    async fn happy_eyeballs_interleaves_families_and_defeats_blackholed_primary_candidate() {
+        let v4_a: SocketAddr = "203.0.113.10:443".parse().unwrap();
+        let v4_b: SocketAddr = "203.0.113.11:443".parse().unwrap();
+        let v6_a: SocketAddr = "[2001:db8::10]:443".parse().unwrap();
+        let v6_b: SocketAddr = "[2001:db8::11]:443".parse().unwrap();
+
+        assert_eq!(
+            interleave_address_families(&[v4_a, v4_b, v6_a, v6_b, v4_a]),
+            vec![v4_a, v6_a, v4_b, v6_b]
+        );
+        assert_eq!(
+            interleave_address_families(&[v6_a, v6_b, v4_a]),
+            vec![v6_a, v4_a, v6_b]
+        );
+
+        // Simulate GFW SYN blackhole on v4_a (10s hang) while v6_a succeeds in 10ms:
+        // Happy Eyeballs launches v6_a after 50ms stagger and cancels + drops v4_a immediately!
+        struct CancelDropCheck {
+            token: CancellationToken,
+            dropped_and_cancelled: Arc<std::sync::atomic::AtomicBool>,
+        }
+        impl Drop for CancelDropCheck {
+            fn drop(&mut self) {
+                if self.token.is_cancelled() {
+                    self.dropped_and_cancelled
+                        .store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+            }
+        }
+
+        let blackhole_aborted = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let blackhole_flag = Arc::clone(&blackhole_aborted);
+        let cancel = CancellationToken::new();
+        let started = Instant::now();
+        let ordered = interleave_address_families(&[v4_a, v4_b, v6_a]);
+        let winner = race_happy_eyeballs(
+            &ordered,
+            Duration::from_millis(50),
+            &cancel,
+            move |addr, token| {
+                let flag = Arc::clone(&blackhole_flag);
+                async move {
+                    if addr == v4_a {
+                        let _guard = CancelDropCheck {
+                            token: token.clone(),
+                            dropped_and_cancelled: flag,
+                        };
+                        tokio::select! {
+                            _ = token.cancelled() => Err(ClientError::Closed),
+                            _ = tokio::time::sleep(Duration::from_secs(10)) => {
+                                Ok(Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "syn blackhole")))
+                            }
+                        }
+                    } else {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                        Ok(Ok(addr))
+                    }
+                }
+            },
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(winner, v6_a);
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert!(blackhole_aborted.load(std::sync::atomic::Ordering::SeqCst));
+
+        // Real TCP socket check: immediate ECONNREFUSED on candidate 0 advances
+        // straight to candidate 1 without waiting for the 250ms stagger!
+        let closed_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed_addr = closed_listener.local_addr().unwrap();
+        drop(closed_listener);
+
+        let live_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let live_addr = live_listener.local_addr().unwrap();
+        let accept_task = tokio::spawn(async move { live_listener.accept().await.unwrap() });
+
+        let fast_start = Instant::now();
+        let (_stream, connected_addr) =
+            connect_tcp_with_nat64_fallback(&[closed_addr, live_addr], None, &cancel)
+                .await
+                .unwrap();
+        assert_eq!(connected_addr, live_addr);
+        assert!(fast_start.elapsed() < HAPPY_EYEBALLS_DELAY);
+        let _ = accept_task.await.unwrap();
     }
 }

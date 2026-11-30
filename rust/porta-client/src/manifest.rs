@@ -923,6 +923,7 @@ mod tests {
                     transport: ManifestTransport::PreferH2,
                     thumbprint: String::new(),
                     sni: String::new(),
+                    ws_path: String::new(),
                 },
                 ManifestGateway {
                     url: "https://sg1.vpn.example.com".to_owned(),
@@ -932,6 +933,7 @@ mod tests {
                     transport: ManifestTransport::Ws,
                     thumbprint: String::new(),
                     sni: String::new(),
+                    ws_path: "/api/v2/realtime".to_owned(),
                 },
             ],
             bootstrap_urls: Vec::new(),

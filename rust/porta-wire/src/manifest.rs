@@ -99,7 +99,6 @@ impl FromStr for ManifestTransport {
 
 /// One gateway entry in a [`Manifest`].
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
 pub struct ManifestGateway {
     /// Canonical HTTPS origin, e.g. `https://hk1.example.com`.
     pub url: String,
@@ -125,11 +124,14 @@ pub struct ManifestGateway {
     /// is still verified against `url`.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub sni: String,
+    /// Optional custom WebSocket upgrade path (e.g. `/api/v2/realtime`) replacing
+    /// the default `/v1/ws` path to blend into site/CDN URL namespaces.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub ws_path: String,
 }
 
 /// Verified dynamic endpoint manifest payload.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
 pub struct Manifest {
     #[serde(default = "default_version")]
     pub version: u8,
@@ -154,7 +156,6 @@ pub struct Manifest {
 /// Additional signature entry attached during zero-downtime manifest key
 /// rotation so profiles pinning either the retiring or incoming key verify.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
 pub struct ManifestSignature {
     /// Base64url-encoded (no padding) SPKI DER P-256 public key.
     pub public_key: String,
@@ -164,7 +165,6 @@ pub struct ManifestSignature {
 
 /// Detached-style P-256 signed manifest envelope.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
 pub struct SignedManifest {
     /// Base64url-encoded (no padding) JSON [`Manifest`] bytes.
     pub payload: String,
@@ -225,6 +225,8 @@ pub enum ManifestError {
     InvalidThumbprint,
     #[error("manifest gateway TLS SNI hostname is invalid")]
     InvalidGatewaySni,
+    #[error("manifest gateway WebSocket path is invalid")]
+    InvalidGatewayWsPath,
     #[error("manifest transport is invalid")]
     InvalidTransport,
     #[error("manifest bootstrap or DoH URL list is invalid")]
@@ -279,6 +281,9 @@ impl Manifest {
             }
             if !gateway.sni.is_empty() && !valid_tls_sni_host(&gateway.sni) {
                 return Err(ManifestError::InvalidGatewaySni);
+            }
+            if !gateway.ws_path.is_empty() && !valid_ws_path(&gateway.ws_path) {
+                return Err(ManifestError::InvalidGatewayWsPath);
             }
         }
         if self.bootstrap_urls.len() > MAX_BOOTSTRAP_URLS
@@ -575,6 +580,23 @@ pub fn valid_tls_sni_host(value: &str) -> bool {
     })
 }
 
+/// Validates a custom WebSocket upgrade URI path (`/...`, `2..=128` ASCII
+/// bytes, non-empty normalized segments with URL-unreserved characters only,
+/// no query/fragment/dot-segments/CRLF).
+pub fn valid_ws_path(value: &str) -> bool {
+    if value.len() < 2 || value.len() > 128 || value.trim() != value || !value.starts_with('/') {
+        return false;
+    }
+    value[1..].split('/').all(|seg| {
+        !seg.is_empty()
+            && seg != "."
+            && seg != ".."
+            && seg
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~'))
+    })
+}
+
 pub fn valid_https_url(value: &str) -> bool {
     if value.len() > 1024
         || value.trim() != value
@@ -848,6 +870,7 @@ xZ8H6Y5t7N2mK0qP4vR8sC1jF9ehRANCAATk9u7L4mP2xQ8vW1nK5rT9yH3jC6fD
                     dial: vec!["203.0.113.10:443".parse().unwrap()],
                     thumbprint: String::new(),
                     sni: "cdn.benign.example.com".into(),
+                    ws_path: String::new(),
                 },
                 ManifestGateway {
                     url: "https://cdn.example.com".into(),
@@ -857,6 +880,7 @@ xZ8H6Y5t7N2mK0qP4vR8sC1jF9ehRANCAATk9u7L4mP2xQ8vW1nK5rT9yH3jC6fD
                     dial: Vec::new(),
                     thumbprint: String::new(),
                     sni: String::new(),
+                    ws_path: "/api/v2/realtime".into(),
                 },
             ],
             bootstrap_urls: vec![
@@ -917,6 +941,7 @@ xZ8H6Y5t7N2mK0qP4vR8sC1jF9ehRANCAATk9u7L4mP2xQ8vW1nK5rT9yH3jC6fD
                     dial: Vec::new(),
                     thumbprint: String::new(),
                     sni: String::new(),
+                    ws_path: String::new(),
                 },
                 ManifestGateway {
                     url: "https://jp1.example.com".into(),
@@ -926,6 +951,7 @@ xZ8H6Y5t7N2mK0qP4vR8sC1jF9ehRANCAATk9u7L4mP2xQ8vW1nK5rT9yH3jC6fD
                     dial: Vec::new(),
                     thumbprint: String::new(),
                     sni: String::new(),
+                    ws_path: String::new(),
                 },
             ],
             bootstrap_urls: Vec::new(),
@@ -1015,5 +1041,58 @@ xZ8H6Y5t7N2mK0qP4vR8sC1jF9ehRANCAATk9u7L4mP2xQ8vW1nK5rT9yH3jC6fD
             records.len()
         ));
         assert!(extract_dns_txt_manifests(&conflicted).is_empty());
+    }
+
+    #[test]
+    fn manifest_ignores_unknown_future_fields_and_validates_ws_path() {
+        let key = sample_signing_key();
+        let pub_b64 = encode_verifying_key(key.verifying_key()).unwrap();
+        let future_payload = br#"{
+            "version": 1,
+            "sequence": 77,
+            "issued_at": 1700000000,
+            "expires_at": 1700086400,
+            "future_top_level_flag": true,
+            "gateways": [{
+                "url": "https://cdn.example.com",
+                "region": "hk",
+                "weight": 100,
+                "transport": "ws",
+                "ws_path": "/cdn-cgi/realtime_v2",
+                "future_gateway_hint": {"ech": "base64"}
+            }]
+        }"#;
+        let signed = sign_payload(&key, future_payload).unwrap();
+        let mut signed_json: serde_json::Value =
+            serde_json::to_value(&signed).expect("serialize signed");
+        signed_json["future_envelope_meta"] = serde_json::json!("v2-ext");
+        let reparsed: SignedManifest =
+            serde_json::from_value(signed_json).expect("unknown envelope fields ignored");
+        let verified = verify_signed_payload(&reparsed, &pub_b64).unwrap();
+        let manifest: Manifest =
+            serde_json::from_slice(&verified).expect("unknown manifest/gateway fields ignored");
+        manifest.validate(1_700_000_500, None).unwrap();
+        assert_eq!(manifest.gateways[0].ws_path, "/cdn-cgi/realtime_v2");
+
+        for valid in ["/v1/ws", "/ws", "/api/v2/sync-stream", "/~edge/ch.1"] {
+            assert!(valid_ws_path(valid), "expected valid ws_path: {valid}");
+        }
+        for invalid in [
+            "",
+            "/",
+            "v1/ws",
+            "/v1/ws/",
+            "/v1//ws",
+            "/v1/../admin",
+            "/v1/./ws",
+            "/v1/ws?token=1",
+            "/v1/ws#frag",
+            "/v1/ws\r\nHost:evil",
+        ] {
+            assert!(
+                !valid_ws_path(invalid),
+                "expected invalid ws_path: {invalid}"
+            );
+        }
     }
 }

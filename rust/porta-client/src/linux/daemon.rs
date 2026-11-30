@@ -84,6 +84,8 @@ struct StoredProfile {
     bypass_china: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     exclude_routes: Vec<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    ws_path: String,
     /// The browser whose handshakes connections copy; empty for the default.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     browser: String,
@@ -517,6 +519,7 @@ impl Daemon {
             manifest_secret,
             bypass_china,
             exclude_routes,
+            ws_path,
             uri_transport,
             uri_token,
         ) = if raw_server_url.starts_with("porta://") {
@@ -546,6 +549,7 @@ impl Daemon {
                 parsed.manifest_secret,
                 parsed.bypass_china,
                 parsed.exclude_routes,
+                parsed.ws_path,
                 Some(parsed.transport.as_str().to_owned()),
                 Some(parsed.token),
             )
@@ -598,6 +602,9 @@ impl Daemon {
                 existing_profile
                     .as_ref()
                     .map_or_else(Vec::new, |p| p.exclude_routes.clone()),
+                existing_profile
+                    .as_ref()
+                    .map_or_else(String::new, |p| p.ws_path.clone()),
                 None,
                 None,
             )
@@ -672,6 +679,7 @@ impl Daemon {
             manifest_secret,
             bypass_china,
             exclude_routes,
+            ws_path,
             browser,
         };
         let previous_profiles = store.profiles.clone();
@@ -827,6 +835,7 @@ impl Daemon {
                 ca_path: self.config.ca_path.clone(),
                 thumbprint: self.config.thumbprint.clone(),
                 tls_sni: None,
+                ws_path: (!profile.ws_path.is_empty()).then(|| profile.ws_path.clone()),
                 insecure: false,
                 reconnect: true,
                 reconnect_max_delay: Duration::from_secs(30),
@@ -845,6 +854,7 @@ impl Daemon {
                 gateway_weights: Vec::new(),
                 gateway_transports: Vec::new(),
                 gateway_snis: Vec::new(),
+                gateway_ws_paths: Vec::new(),
                 exclude_routes,
                 hardware_key: self.config.hardware_key,
             },

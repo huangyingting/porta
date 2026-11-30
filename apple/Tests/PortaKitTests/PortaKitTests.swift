@@ -24,8 +24,9 @@ final class ProfileTests: XCTestCase {
         XCTAssertEqual(manifestOnly.transport, "ws")
 
         let key2 = "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE" + String(repeating: "B", count: 86)
-        let rotated = try Profile(setupLink: "porta://profile?v=1&manifest=dns%3A_porta.china.example.com&manifest_key=\(key)%2C\(key2)&bypass_china=1&exclude=198.51.100.0%2F24&exclude=2001%3Adb8%3A%3A%2F32&token=t0ken")
+        let rotated = try Profile(setupLink: "porta://profile?v=1&manifest=dns%3A_porta.china.example.com&manifest_key=\(key)%2C\(key2)&ws_path=%2Fapi%2Fv2%2Frealtime&bypass_china=1&exclude=198.51.100.0%2F24&exclude=2001%3Adb8%3A%3A%2F32&token=t0ken")
         XCTAssertEqual(rotated.manifestPublicKey, "\(key),\(key2)")
+        XCTAssertEqual(rotated.wsPath, "/api/v2/realtime")
         XCTAssertTrue(rotated.bypassChina)
         XCTAssertEqual(rotated.excludeRoutes, ["198.51.100.0/24", "2001:db8::/32"])
     }
@@ -40,6 +41,8 @@ final class ProfileTests: XCTestCase {
             "porta://profile?v=1&server=https%3A%2F%2Fa.example&token=has+space",
             "porta://profile?v=1&server=https%3A%2F%2Fa.example&token=%ZZ",
             "porta://profile?v=1&server=https%3A%2F%2Fa.example&token=t&bypass_china=maybe",
+            "porta://profile?v=1&server=https%3A%2F%2Fa.example&token=t&ws_path=relative",
+            "porta://profile?v=1&server=https%3A%2F%2Fa.example&token=t&ws_path=%2Fv1%2F..%2Fws",
             "porta://profile?v=1&server=https%3A%2F%2Fa.example&token=t&exclude=0.0.0.0%2F0",
             " porta://profile?v=1&server=https%3A%2F%2Fa.example&token=t",
             "https://profile?v=1&server=https%3A%2F%2Fa.example&token=t",
