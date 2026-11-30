@@ -1058,6 +1058,7 @@ fn retained_if_needed(
 
 /// Every endpoint of every gateway, fastest first; protection is not yet
 /// active, so each can be measured.
+#[allow(clippy::too_many_arguments)]
 async fn ordered_candidates(
     gateways: &[Url],
     gateway_tls: &[Option<Arc<RustlsClientConfig>>],

@@ -740,7 +740,7 @@ mod tests {
         assert_eq!(first.opcode, Opcode::Binary);
         assert_eq!(first.payload, pkt);
         assert_eq!(second.opcode, Opcode::Pong);
-        assert!((12..=91).contains(&second.payload.len()));
+        assert!((16..=120).contains(&second.payload.len()));
 
         cancellation.cancel();
         writer_task.await.unwrap();
