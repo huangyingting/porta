@@ -101,8 +101,15 @@ pub(super) async fn connect(config: ClientConfig) -> Result<Connection, ClientEr
         .await?;
         tcp.set_nodelay(true).map_err(ClientError::unavailable)?;
 
-        let tls_cfg = config.browser.tls_http1(&config.tls);
-        let server_name = ServerName::try_from(host.clone())
+        let (tls_cfg, wire_sni) = super::prepare_tls_and_sni(
+            &config.tls,
+            config.browser,
+            false,
+            true,
+            &host,
+            config.tls_sni.as_deref(),
+        )?;
+        let server_name = ServerName::try_from(wire_sni)
             .map_err(|_| ClientError::permanent("gateway hostname is invalid for TLS"))?;
         let mut stream = TlsConnector::from(Arc::new(tls_cfg))
             .connect(server_name, tcp)

@@ -580,6 +580,11 @@ pub(super) mod danger {
         pub fn set_certificate_verifier(&mut self, verifier: Arc<dyn ServerCertVerifier>) {
             self.cfg.verifier = verifier;
         }
+
+        /// Returns the currently configured `ServerCertVerifier`.
+        pub fn verifier(&self) -> &Arc<dyn ServerCertVerifier> {
+            &self.cfg.verifier
+        }
     }
 }
 

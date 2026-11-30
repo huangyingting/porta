@@ -21,6 +21,8 @@ pub enum TlsConfigError {
         "thumbprint must be a 64-digit SHA-256 value (separators and a sha256: prefix are optional)"
     )]
     InvalidThumbprint,
+    #[error("TLS verification hostname {0:?} is invalid")]
+    InvalidVerifyHostname(String),
     #[error("read CA file: {0}")]
     ReadCa(#[source] std::io::Error),
     #[error("CA file contains no certificates")]
@@ -134,6 +136,76 @@ pub fn parse_thumbprint(value: &str) -> Result<Option<[u8; 32]>, TlsConfigError>
         return Err(TlsConfigError::InvalidThumbprint);
     }
     Ok(Some(thumbprint))
+}
+
+/// Overrides the hostname verified against the server's X.509 certificate chain
+/// while allowing the wire TLS `ClientHello` SNI (`ServerName`) to carry an
+/// independent decoy/fronting hostname (`tls_sni`).
+///
+/// In TLS 1.3 (over both TCP and QUIC), the server's `Certificate` message is
+/// AEAD-encrypted while `ClientHello` SNI is plaintext, so verifying against
+/// `expected_host` preserves full WebPKI/pinning authenticity without exposing
+/// the origin hostname to passive SNI inspection or trusting a third-party decoy.
+pub fn override_verify_hostname(
+    config: &mut ClientConfig,
+    expected_host: &str,
+) -> Result<(), TlsConfigError> {
+    let trimmed = expected_host.trim().trim_matches(['[', ']']);
+    let expected = ServerName::try_from(trimmed.to_owned())
+        .map_err(|_| TlsConfigError::InvalidVerifyHostname(expected_host.to_owned()))?;
+    let mut danger = config.dangerous();
+    let inner = Arc::clone(danger.verifier());
+    danger.set_certificate_verifier(Arc::new(ExpectedHostVerifier { inner, expected }));
+    Ok(())
+}
+
+#[derive(Debug)]
+struct ExpectedHostVerifier {
+    inner: Arc<dyn ServerCertVerifier>,
+    expected: ServerName<'static>,
+}
+
+impl ServerCertVerifier for ExpectedHostVerifier {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        ocsp_response: &[u8],
+        now: UnixTime,
+    ) -> Result<ServerCertVerified, RustlsError> {
+        self.inner.verify_server_cert(
+            end_entity,
+            intermediates,
+            &self.expected,
+            ocsp_response,
+            now,
+        )
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        certificate: &CertificateDer<'_>,
+        signature: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, RustlsError> {
+        self.inner
+            .verify_tls12_signature(message, certificate, signature)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        certificate: &CertificateDer<'_>,
+        signature: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, RustlsError> {
+        self.inner
+            .verify_tls13_signature(message, certificate, signature)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.inner.supported_verify_schemes()
+    }
 }
 
 struct CertificateVerifier {

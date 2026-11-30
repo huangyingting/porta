@@ -135,6 +135,12 @@ class TunnelService : VpnService() {
         currentManifestSecret = manifestSecret
         currentDohUrls = dohUrls
         currentTransport = normalizeProfileTransport(intent.getStringExtra(EXTRA_TRANSPORT))
+        currentBypassChina = intent.getBooleanExtra(EXTRA_BYPASS_CHINA, false)
+        currentExcludeRoutes = intent.getStringArrayExtra(EXTRA_EXCLUDE_ROUTES)
+            ?.map { it.trim() }
+            ?.filter(::isExcludedPrefix)
+            ?.take(64)
+            .orEmpty()
         currentSessionId = runGeneration
         if (Build.VERSION.SDK_INT >= 34) {
             startForeground(NOTIFICATION_ID, notification("Connecting"), ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
@@ -313,8 +319,10 @@ class TunnelService : VpnService() {
         identity: AndroidDeviceIdentity,
         proofProvider: ProofProvider,
         protector: Protector,
+        tlsSni: String = "",
+        thumbprint: String = "",
     ): String? = try {
-        dialer.attest(server, token, remoteAddress, identity.attestation, proofProvider, protector)
+        dialer.attest(server, token, remoteAddress, identity.attestation, proofProvider, protector, tlsSni, thumbprint)
         getSharedPreferences(ATTESTATION_PREFERENCES, MODE_PRIVATE).edit()
             .putBoolean("${gatewayHost(server)}|${identity.id}", true)
             .apply()
@@ -496,6 +504,7 @@ class TunnelService : VpnService() {
                 val remoteAddress = candidate.remoteAddress
                 val candidateTransport = candidate.transport.ifEmpty { currentTransport }
                 val candidateThumbprint = candidate.thumbprint
+                val candidateSni = candidate.sni
                 try {
                     if (!isRunActive(runGeneration)) throw InterruptedException("Tunnel stopped")
                     if (!attemptActive.get()) {
@@ -510,13 +519,25 @@ class TunnelService : VpnService() {
                             protector,
                             candidateTransport,
                             candidateThumbprint,
+                            candidateSni,
+                            currentBypassChina,
+                            currentExcludeRoutes,
                         )
                     } catch (error: Exception) {
                         if (accountDenialIn(error.message.orEmpty()) != AccountDenial.HARDWARE_REQUIRED) throw error
                         // Prove the key, then connect again.
                         if (deviceIdentity.attestation.isEmpty()) throw HardwareKeyUpgradeRequired()
-                        attestDevice(dialer, server, token, remoteAddress, deviceIdentity, proofProvider, protector)
-                            ?.let { failure -> throw PermanentTunnelException(failure) }
+                        attestDevice(
+                            dialer,
+                            server,
+                            token,
+                            remoteAddress,
+                            deviceIdentity,
+                            proofProvider,
+                            protector,
+                            candidateSni,
+                            candidateThumbprint,
+                        )?.let { failure -> throw PermanentTunnelException(failure) }
                         dialer.dial(
                             server,
                             token,
@@ -525,11 +546,24 @@ class TunnelService : VpnService() {
                             protector,
                             candidateTransport,
                             candidateThumbprint,
+                            candidateSni,
+                            currentBypassChina,
+                            currentExcludeRoutes,
                         )
                     }
                     connected = true
                     if (deviceIdentity.attestation.isNotEmpty() && !attested(server, deviceIdentity.id)) {
-                        attestDevice(dialer, server, token, remoteAddress, deviceIdentity, proofProvider, protector)
+                        attestDevice(
+                            dialer,
+                            server,
+                            token,
+                            remoteAddress,
+                            deviceIdentity,
+                            proofProvider,
+                            protector,
+                            candidateSni,
+                            candidateThumbprint,
+                        )
                             ?.let { failure -> logEvent("Device key not verified: $failure") }
                     }
                     break
@@ -1365,6 +1399,8 @@ class TunnelService : VpnService() {
         const val EXTRA_MANIFEST_SECRET = "manifestSecret"
         const val EXTRA_DOH_URLS = "dohUrls"
         const val EXTRA_TRANSPORT = "transport"
+        const val EXTRA_BYPASS_CHINA = "bypassChina"
+        const val EXTRA_EXCLUDE_ROUTES = "excludeRoutes"
         private const val ATTESTATION_PREFERENCES = "porta-attestation"
         private const val MANIFEST_REFRESH_INTERVAL_MILLIS = 30L * 60L * 1000L
 
@@ -1395,6 +1431,8 @@ class TunnelService : VpnService() {
                 .putExtra(EXTRA_MANIFEST_SECRET, profile.manifestSecret)
                 .putExtra(EXTRA_DOH_URLS, profile.dohUrls.toTypedArray())
                 .putExtra(EXTRA_TRANSPORT, profile.transport)
+                .putExtra(EXTRA_BYPASS_CHINA, profile.bypassChina)
+                .putExtra(EXTRA_EXCLUDE_ROUTES, profile.excludeRoutes.toTypedArray())
         const val EXTRA_TOKEN = "token"
         const val EXTRA_PROFILE_ID = "profile_id"
         const val EXTRA_PROFILE_NAME = "profile_name"
@@ -1417,6 +1455,8 @@ class TunnelService : VpnService() {
         @Volatile private var currentManifestSecret = ""
         @Volatile private var currentDohUrls = emptyList<String>()
         @Volatile private var currentTransport = "auto"
+        @Volatile private var currentBypassChina = false
+        @Volatile private var currentExcludeRoutes = emptyList<String>()
         @Volatile private var currentSessionId = NO_SESSION
         @Volatile private var currentSnapshot = TrafficSnapshot()
         private val nextSessionId = AtomicLong()

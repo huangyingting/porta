@@ -3,7 +3,8 @@
 //! `--bypass-china`).
 
 use ipnet::{IpNet, Ipv4Net, Ipv6Net};
-use std::net::{Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::sync::OnceLock;
 
 /// HTTP response header advertising prefixes excluded from a full tunnel.
 pub const HEADER_EXCLUDE_ROUTES: &str = "x-porta-exclude-routes";
@@ -231,6 +232,166 @@ const CHINA_DOMESTIC_CIDR_STRS: &[&str] = &[
     "2409:8000::/20",
     "240e::/18",
 ];
+
+/// Curated Mainland China domestic TLD and high-traffic ICP / CDN / video /
+/// cloud / payment / social / gaming suffixes whose authoritative DNS returns
+/// Mainland China carrier CDN nodes inside [`china_domestic_cidrs`] when
+/// queried with a Mainland China EDNS Client Subnet (`--bypass-china`).
+const CHINA_DOMESTIC_DOMAIN_SUFFIXES: &[&str] = &[
+    "cn",
+    "xn--fiqs8s",
+    "xn--fiqz9s",
+    "126.com",
+    "126.net",
+    "127.net",
+    "163.com",
+    "1688.com",
+    "360.com",
+    "360buyimg.com",
+    "alicdn.com",
+    "alipay.com",
+    "alipayobjects.com",
+    "aliyun.com",
+    "aliyuncs.com",
+    "amap.com",
+    "autonavi.com",
+    "baidu.com",
+    "baidupcs.com",
+    "bdimg.com",
+    "bdstatic.com",
+    "bcebos.com",
+    "biliapi.com",
+    "biliapi.net",
+    "bilibili.com",
+    "bilivideo.com",
+    "bytedance.com",
+    "byteimg.com",
+    "bytetos.com",
+    "c-ctrip.com",
+    "csdn.net",
+    "ctrip.com",
+    "dbankcdn.com",
+    "dianping.com",
+    "didiglobal.com",
+    "dingtalk.com",
+    "douyin.com",
+    "douyincdn.com",
+    "dpfile.com",
+    "ele.me",
+    "feishu.cn",
+    "gitee.com",
+    "gtimg.com",
+    "hdslb.com",
+    "hicloud.com",
+    "huawei.com",
+    "iqiyi.com",
+    "ixigua.com",
+    "jd.com",
+    "jdcloud.com",
+    "kuaishou.com",
+    "kwimgs.com",
+    "meituan.com",
+    "meituan.net",
+    "mi.com",
+    "miui.com",
+    "myqcloud.com",
+    "netease.com",
+    "pddpic.com",
+    "pinduoduo.com",
+    "pstatp.com",
+    "qcloud.com",
+    "qiyi.com",
+    "qq.com",
+    "sina.com",
+    "snssdk.com",
+    "sohu.com",
+    "sogou.com",
+    "taobao.com",
+    "tencent.com",
+    "tencent-cloud.net",
+    "tmall.com",
+    "toutiao.com",
+    "vmall.com",
+    "wechat.com",
+    "weibo.com",
+    "weiyun.com",
+    "xiaohongshu.com",
+    "xiaomi.com",
+    "xhscdn.com",
+    "ximalaya.com",
+    "yangkeduo.com",
+    "youku.com",
+    "yximgs.com",
+    "zhihu.com",
+    "zhimg.com",
+];
+
+/// Curated Mainland China domestic domain suffixes for split-horizon DNS.
+pub fn china_domestic_domains() -> &'static [&'static str] {
+    CHINA_DOMESTIC_DOMAIN_SUFFIXES
+}
+
+/// Returns `true` when `domain` matches [`china_domestic_domains`] (exact or
+/// subdomain match, case-insensitive, ignoring trailing dot).
+pub fn is_china_domestic_domain(domain: &str) -> bool {
+    static SUFFIX_SET: OnceLock<std::collections::HashSet<&'static str>> = OnceLock::new();
+    let set = SUFFIX_SET.get_or_init(|| CHINA_DOMESTIC_DOMAIN_SUFFIXES.iter().copied().collect());
+    let normalized = domain.trim().trim_end_matches('.').to_ascii_lowercase();
+    if normalized.is_empty() {
+        return false;
+    }
+    let mut cursor = normalized.as_str();
+    loop {
+        if set.contains(cursor) {
+            return true;
+        }
+        match cursor.split_once('.') {
+            Some((_, parent)) => cursor = parent,
+            None => return false,
+        }
+    }
+}
+
+/// Returns `true` when `address` belongs to [`china_domestic_cidrs`].
+pub fn is_china_domestic_ip(address: IpAddr) -> bool {
+    struct IndexedCidrs {
+        v4: Vec<(u32, u32)>,
+        v6: Vec<(u128, u128)>,
+    }
+    static INDEX: OnceLock<IndexedCidrs> = OnceLock::new();
+    let index = INDEX.get_or_init(|| {
+        let mut v4 = Vec::new();
+        let mut v6 = Vec::new();
+        for net in china_domestic_cidrs() {
+            match net {
+                IpNet::V4(n) => v4.push((u32::from(n.network()), u32::from(n.broadcast()))),
+                IpNet::V6(n) => v6.push((u128::from(n.network()), u128::from(n.broadcast()))),
+            }
+        }
+        v4.sort_unstable_by_key(|&(start, _)| start);
+        v6.sort_unstable_by_key(|&(start, _)| start);
+        IndexedCidrs { v4, v6 }
+    });
+    let normalized = match address {
+        IpAddr::V6(v6) => v6
+            .to_ipv4_mapped()
+            .map(IpAddr::V4)
+            .unwrap_or(IpAddr::V6(v6)),
+        other => other,
+    };
+    match normalized {
+        IpAddr::V4(v4) => {
+            let key = u32::from(v4);
+            let pos = index.v4.partition_point(|&(start, _)| start <= key);
+            pos > 0 && key <= index.v4[pos - 1].1
+        }
+        IpAddr::V6(v6) => {
+            let key = u128::from(v6);
+            let pos = index.v6.partition_point(|&(start, _)| start <= key);
+            pos > 0 && key <= index.v6[pos - 1].1
+        }
+    }
+}
 
 /// Returns normalized, non-overlapping Mainland China domestic IPv4 and IPv6
 /// prefixes suitable for full-tunnel bypass (`--bypass-china`).

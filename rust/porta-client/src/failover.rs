@@ -19,6 +19,14 @@ use crate::tunnel::{SocketProtector, Transport};
 /// How long a latency probe waits for one endpoint.
 pub const PROBE_TIMEOUT: Duration = Duration::from_millis(1500);
 
+/// Maximum concurrent DoH hostname lookups or TLS `ClientHello` probes in flight
+/// so multi-country manifests (10–30 endpoints) neither serialize behind slow/
+/// poisoned resolvers nor emit simultaneous handshake bursts on constrained NATs.
+pub(crate) const MAX_CONCURRENT_RESOLVES: usize = 6;
+const MAX_CONCURRENT_PROBES: usize = 6;
+const MAX_PROBE_JITTER_MS: u64 = 12;
+const MAX_LOAD_CUSHION_MS: u64 = 36;
+
 /// Cooldown window during which failed/overloaded/flapping endpoints receive
 /// an artificial latency penalty so broken low-RTT CDN edges (`502`/`503`) or
 /// GFW-throttled relays do not outrank healthy gateways on reconnect.
@@ -300,22 +308,85 @@ pub async fn probe_with_options(
     timeout: Duration,
     cancellation: &CancellationToken,
 ) -> Vec<Option<Duration>> {
-    let probes = candidates.iter().map(|candidate| async move {
-        let url = gateways.get(candidate.gateway)?;
-        let tls = gateway_tls
-            .get(candidate.gateway)
-            .and_then(Option::as_ref)
-            .unwrap_or(default_tls);
-        crate::tunnel::measure(
-            url,
-            candidate.address,
-            tls,
-            browser,
-            protector,
-            timeout,
-            cancellation,
-        )
-        .await
+    probe_with_options_and_sni(
+        gateways,
+        candidates,
+        default_tls,
+        gateway_tls,
+        None,
+        &[],
+        browser,
+        protector,
+        timeout,
+        cancellation,
+    )
+    .await
+}
+
+/// Concurrent TCP + browser-impersonated TLS latency probe supporting both
+/// per-gateway TLS thumbprints and TLS `ClientHello` SNI overrides.
+///
+/// Bounds in-flight handshakes to [`MAX_CONCURRENT_PROBES`] and applies up to
+/// [`MAX_PROBE_JITTER_MS`] of pre-dial pacing jitter (outside the RTT stopwatch)
+/// to desynchronize `ClientHello` bursts across multi-country manifests.
+#[allow(clippy::too_many_arguments)]
+pub async fn probe_with_options_and_sni(
+    gateways: &[Url],
+    candidates: &[Candidate],
+    default_tls: &Arc<RustlsClientConfig>,
+    gateway_tls: &[Option<Arc<RustlsClientConfig>>],
+    default_sni: Option<&str>,
+    gateway_snis: &[Option<String>],
+    browser: Browser,
+    protector: Option<&Arc<dyn SocketProtector>>,
+    timeout: Duration,
+    cancellation: &CancellationToken,
+) -> Vec<Option<Duration>> {
+    let semaphore = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_PROBES));
+    let jitters_ms: Vec<u64> = (0..candidates.len())
+        .map(|idx| {
+            if idx == 0 {
+                0
+            } else {
+                rand::rng().random_range(0..=MAX_PROBE_JITTER_MS)
+            }
+        })
+        .collect();
+    let probes = candidates.iter().enumerate().map(|(idx, candidate)| {
+        let semaphore = Arc::clone(&semaphore);
+        let jitter_ms = jitters_ms[idx];
+        async move {
+            let _permit = tokio::select! {
+                _ = cancellation.cancelled() => return None,
+                permit = semaphore.acquire_owned() => permit.ok()?,
+            };
+            if jitter_ms > 0 {
+                tokio::select! {
+                    _ = cancellation.cancelled() => return None,
+                    _ = tokio::time::sleep(Duration::from_millis(jitter_ms)) => {}
+                }
+            }
+            let url = gateways.get(candidate.gateway)?;
+            let tls = gateway_tls
+                .get(candidate.gateway)
+                .and_then(Option::as_ref)
+                .unwrap_or(default_tls);
+            let sni = gateway_snis
+                .get(candidate.gateway)
+                .and_then(|s| s.as_deref())
+                .or(default_sni);
+            crate::tunnel::measure_with_sni(
+                url,
+                candidate.address,
+                tls,
+                sni,
+                browser,
+                protector,
+                timeout,
+                cancellation,
+            )
+            .await
+        }
     });
     futures_util::future::join_all(probes).await
 }
@@ -330,6 +401,8 @@ pub struct ResolvedCandidate {
     pub remote_address: String,
     pub transport: String,
     pub thumbprint: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub sni: String,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -342,6 +415,7 @@ pub struct ResolveCandidatesInput {
     pub doh_urls: Vec<String>,
     pub ca_path: Option<std::path::PathBuf>,
     pub thumbprint: Option<String>,
+    pub tls_sni: Option<String>,
     pub transport: Transport,
     pub browser: Browser,
     pub cache_dir: Option<std::path::PathBuf>,
@@ -379,6 +453,12 @@ pub async fn resolve_profile_candidates(
     let mut weights: Vec<u16> = Vec::new();
     let mut transports: Vec<Option<Transport>> = Vec::new();
     let mut thumbprints: Vec<Option<String>> = Vec::new();
+    let mut gateway_snis: Vec<Option<String>> = Vec::new();
+    let default_sni = input
+        .tls_sni
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
     let mut relays: Vec<String> = input
         .relays
         .iter()
@@ -422,6 +502,7 @@ pub async fn resolve_profile_candidates(
                 weights.clear();
                 transports.clear();
                 thumbprints.clear();
+                gateway_snis.clear();
                 if manifest.gateways.len() > 1 {
                     relays.retain(|entry| entry.contains('='));
                 }
@@ -437,6 +518,12 @@ pub async fn resolve_profile_candidates(
                         None
                     } else {
                         Some(tp.to_owned())
+                    });
+                    let sni = gw.sni.trim();
+                    gateway_snis.push(if sni.is_empty() {
+                        None
+                    } else {
+                        Some(sni.to_ascii_lowercase())
                     });
                     for dial in &gw.dial {
                         relays.push(format!("{}={dial}", gw.url));
@@ -478,44 +565,55 @@ pub async fn resolve_profile_candidates(
         }
     }
 
+    let resolve_semaphore = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_RESOLVES));
+    let resolved_per_gateway =
+        futures_util::future::join_all(gateways.iter().enumerate().map(|(idx, gw)| {
+            let semaphore = Arc::clone(&resolve_semaphore);
+            let pinned = mapped_relays.get(idx).cloned().unwrap_or_default();
+            let doh_urls = &doh_urls;
+            let bootstrap_tls = &bootstrap_tls;
+            let browser = input.browser;
+            async move {
+                if !pinned.is_empty() {
+                    return Ok::<Vec<SocketAddr>, String>(pinned);
+                }
+                let host = gw.host_str().unwrap_or_default().trim_matches(['[', ']']);
+                let port = gw.port_or_known_default().unwrap_or(443);
+                if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+                    return Ok(vec![SocketAddr::new(ip, port)]);
+                }
+                let _permit = tokio::select! {
+                    _ = cancellation.cancelled() => return Err("cancelled".to_owned()),
+                    permit = semaphore.acquire_owned() => permit.map_err(|e| e.to_string())?,
+                };
+                crate::doh::resolve_host_resilient_with_protector(
+                    doh_urls,
+                    host,
+                    port,
+                    Some(bootstrap_tls),
+                    browser,
+                    protector,
+                    cancellation,
+                )
+                .await
+                .map_err(|err| err.to_string())
+            }
+        }))
+        .await;
+
     let mut candidates = Vec::new();
     let mut last_resolve_err = None;
-    for (idx, gw) in gateways.iter().enumerate() {
-        if let Some(pinned) = mapped_relays.get(idx).filter(|list| !list.is_empty()) {
-            for &addr in pinned {
-                candidates.push(Candidate {
-                    gateway: idx,
-                    address: addr,
-                });
+    for (idx, res) in resolved_per_gateway.into_iter().enumerate() {
+        match res {
+            Ok(addrs) => {
+                for addr in addrs {
+                    candidates.push(Candidate {
+                        gateway: idx,
+                        address: addr,
+                    });
+                }
             }
-            continue;
-        }
-        let host = gw.host_str().unwrap_or_default().trim_matches(['[', ']']);
-        let port = gw.port_or_known_default().unwrap_or(443);
-        let mut addrs = Vec::new();
-        if let Ok(ip) = host.parse::<std::net::IpAddr>() {
-            addrs.push(SocketAddr::new(ip, port));
-        } else {
-            match crate::doh::resolve_host_resilient_with_protector(
-                &doh_urls,
-                host,
-                port,
-                Some(&bootstrap_tls),
-                input.browser,
-                protector,
-                cancellation,
-            )
-            .await
-            {
-                Ok(found) => addrs.extend(found),
-                Err(err) => last_resolve_err = Some(err.to_string()),
-            }
-        }
-        for addr in addrs {
-            candidates.push(Candidate {
-                gateway: idx,
-                address: addr,
-            });
+            Err(err) => last_resolve_err = Some(err),
         }
     }
 
@@ -524,11 +622,13 @@ pub async fn resolve_profile_candidates(
     }
 
     let ordered = if candidates.len() > 1 {
-        let latencies = probe_with_options(
+        let latencies = probe_with_options_and_sni(
             &gateways,
             &candidates,
             &default_tls,
             &gateway_tls,
+            default_sni,
+            &gateway_snis,
             input.browser,
             protector,
             PROBE_TIMEOUT,
@@ -558,11 +658,17 @@ pub async fn resolve_profile_candidates(
                 .and_then(|tp| tp.clone())
                 .or_else(|| default_thumbprint.map(str::to_owned))
                 .unwrap_or_default();
+            let effective_sni = gateway_snis
+                .get(cand.gateway)
+                .and_then(|sni| sni.clone())
+                .or_else(|| default_sni.map(str::to_owned))
+                .unwrap_or_default();
             ResolvedCandidate {
                 server: effective_urls[cand.gateway].clone(),
                 remote_address: cand.address.to_string(),
                 transport: effective_transport.as_str().to_owned(),
                 thumbprint: effective_thumbprint,
+                sni: effective_sni,
             }
         })
         .collect())
@@ -643,20 +749,31 @@ pub fn order_weighted_with_rng<R: rand::Rng + ?Sized>(
     weights: &[u16],
     rng: &mut R,
 ) -> Vec<Candidate> {
-    let mut active: Vec<(usize, Candidate, Duration, u64)> = Vec::new();
+    let mut active: Vec<(usize, Candidate, Duration, Duration, u64)> = Vec::new();
     let mut drain: Vec<(usize, Candidate, Duration)> = Vec::new();
     let mut unreachable: Vec<(usize, Candidate)> = Vec::new();
 
     for (idx, &cand) in candidates.iter().enumerate() {
         let weight = weights.get(cand.gateway).copied().unwrap_or(100);
         match latencies.get(idx).copied().flatten() {
-            Some(rtt) if weight > 0 => active.push((idx, cand, rtt, u64::from(weight))),
+            Some(rtt) if weight > 0 => {
+                let weight_u64 = u64::from(weight);
+                // Smooth congestion cushion: gateways whose manifest weight has
+                // been scaled below 100 due to tunnel/monthly-budget saturation
+                // receive up to 36ms of virtual band score so nearby unloaded
+                // countries (+20..50ms away) smoothly absorb new sessions before
+                // the closest gateway hits `503 server-overloaded`.
+                let load_cushion_ms =
+                    ((100_u64.saturating_sub(weight_u64)) * MAX_LOAD_CUSHION_MS) / 100;
+                let effective_rtt = rtt.saturating_add(Duration::from_millis(load_cushion_ms));
+                active.push((idx, cand, effective_rtt, rtt, weight_u64));
+            }
             Some(rtt) => drain.push((idx, cand, rtt)),
             None => unreachable.push((idx, cand)),
         }
     }
 
-    active.sort_by_key(|(idx, _, rtt, _)| (*rtt, *idx));
+    active.sort_by_key(|(idx, _, effective_rtt, rtt, _)| (*effective_rtt, *rtt, *idx));
     drain.sort_by_key(|(idx, _, rtt)| (*rtt, *idx));
 
     let mut result = Vec::with_capacity(candidates.len());
@@ -674,12 +791,12 @@ pub fn order_weighted_with_rng<R: rand::Rng + ?Sized>(
                 result.push(band.remove(0).1);
                 break;
             }
-            let total_weight: u64 = band.iter().map(|item| item.3).sum();
+            let total_weight: u64 = band.iter().map(|item| item.4).sum();
             let ticket = rng.random_range(0..total_weight.max(1));
             let mut acc = 0_u64;
             let mut chosen = band.len() - 1;
             for (pos, item) in band.iter().enumerate() {
-                acc += item.3;
+                acc += item.4;
                 if ticket < acc {
                     chosen = pos;
                     break;
@@ -945,5 +1062,41 @@ mod tests {
         clear_quic_blackhole(origin, Some(addr));
         assert!(!is_quic_demoted(origin, Some(addr)));
         assert!(!is_quic_demoted(origin, None));
+    }
+
+    #[test]
+    fn load_cushion_sheds_heavily_loaded_gateway_to_nearby_country_without_picking_distant_continent(
+    ) {
+        use rand::SeedableRng as _;
+
+        let candidates = [
+            candidate(0, 2001), // Tokyo: 38ms physical RTT, 90% full -> weight 10
+            candidate(1, 2002), // Singapore: 68ms physical RTT (+30ms), unloaded -> weight 100
+            candidate(2, 2003), // Frankfurt: 185ms physical RTT, unloaded -> weight 100
+        ];
+        let latencies = [
+            Some(Duration::from_millis(38)),
+            Some(Duration::from_millis(68)),
+            Some(Duration::from_millis(185)),
+        ];
+        let weights = [10_u16, 100, 100];
+        let mut rng = rand::rngs::StdRng::seed_from_u64(0x1234_5678);
+        let mut sg_first = 0_usize;
+        for _ in 0..300 {
+            let ordered = order_weighted_with_rng(&candidates, &latencies, &weights, &mut rng);
+            assert_eq!(
+                ordered[2], candidates[2],
+                "cross-continent Frankfurt must stay behind regional gateways"
+            );
+            if ordered[0] == candidates[1] {
+                sg_first += 1;
+            }
+        }
+        // Without load cushion, 68ms > 38ms + 20ms would send 0% to Singapore!
+        // With load cushion (38ms + 32ms = 70ms vs 68ms), Singapore absorbs ~91% (100/110).
+        assert!(
+            sg_first >= 240,
+            "expected unloaded nearby Singapore gateway to absorb majority of sessions, got {sg_first}/300"
+        );
     }
 }

@@ -295,6 +295,7 @@ async fn run() -> Result<Stop> {
     };
     let leases = PoolAdapter::with_ipv6(pool.clone(), ipv6);
     let rate_limits = RateLimiters::with_metrics(metrics.clone());
+    rate_limits.set_node_egress_mbps(config.max_egress_mbps);
     let packet_router = RouterAdapter::with_switching(
         router.clone(),
         leases.clone(),
@@ -331,6 +332,8 @@ async fn run() -> Result<Stop> {
             ResolverConfig {
                 listen: pool.gateway(),
                 upstreams: config.resolver_upstreams()?,
+                china_upstreams: config.resolver_china_upstreams()?,
+                china_ecs: config.bypass_china || !config.dns_china_upstreams.is_empty(),
                 forwards: config.resolver_forwards()?,
                 blocklist: config.dns_blocklist.clone(),
             },
@@ -344,6 +347,7 @@ async fn run() -> Result<Stop> {
         let configured_max_tunnels = config.max_tunnels.unwrap_or(0);
         let configured_max_monthly_bytes = config.max_monthly_bytes.unwrap_or(0);
         let usage_for_metrics = usage.clone();
+        let rate_limits_for_metrics = rate_limits.clone();
         metrics.register(Box::new(move |output| {
             porta_server_rust::ops::metrics::metric(
                 output,
@@ -365,6 +369,20 @@ async fn run() -> Result<Stop> {
                 "gauge",
                 "Configured --max-monthly-bytes ceiling (0 when unlimited).",
                 configured_max_monthly_bytes,
+            );
+            porta_server_rust::ops::metrics::metric(
+                output,
+                "porta_node_egress_limit_bps",
+                "gauge",
+                "Configured --max-egress-mbps node-wide egress ceiling in bits per second (0 when unlimited).",
+                rate_limits_for_metrics.node_egress_limit_bps(),
+            );
+            porta_server_rust::ops::metrics::metric(
+                output,
+                "porta_node_egress_shaped_packets_total",
+                "counter",
+                "Packets dropped by the node-wide --max-egress-mbps bandwidth shaper.",
+                rate_limits_for_metrics.node_shaped_packets(),
             );
         }));
     }
@@ -558,12 +576,89 @@ async fn run() -> Result<Stop> {
     portal.set_gateway_status(gateway_status.clone());
     portal.set_identity(Some(admins.clone()), Some(audit.clone()), oidc);
     portal.set_download_base_url(config.download_base_url.clone());
+    let self_origin = config.public_origin.clone().or_else(|| {
+        let inferred_domain = config
+            .acme_domain
+            .clone()
+            .or_else(|| {
+                config
+                    .tls_sni
+                    .iter()
+                    .find(|sni| !sni.starts_with("*."))
+                    .cloned()
+            })
+            .or_else(|| {
+                config
+                    .tls_cert
+                    .as_deref()
+                    .and_then(porta_server_rust::ops::tls::first_certificate_host)
+            });
+        inferred_domain.map(|domain| {
+            if config.behind_proxy || public_address.port() == 443 {
+                format!("https://{domain}")
+            } else {
+                format!("https://{domain}:{}", public_address.port())
+            }
+        })
+    });
+    let requires_upstream = config.upstream.is_some() && !config.local_exit;
+    if let (Some(fed_client), Some(origin)) = (&federation_client, self_origin.clone()) {
+        let capacity_for_replica = services.capacity.clone();
+        let metrics_for_replica = metrics.clone();
+        let registry_for_replica = registry.clone();
+        fed_client.set_telemetry(Arc::new(move || {
+            Some(porta_server_rust::ops::federation::ReplicaNodeTelemetry {
+                origin: origin.clone(),
+                active_tunnels: capacity_for_replica.active_tunnels(),
+                max_tunnels: capacity_for_replica.max_tunnels(),
+                monthly_bytes: capacity_for_replica.monthly_transfer_bytes(),
+                max_monthly_bytes: capacity_for_replica.max_monthly_bytes(),
+                healthy: (!requires_upstream || metrics_for_replica.is_upstream_connected())
+                    && registry_for_replica.is_ready(),
+            })
+        }));
+    }
+    let federation_hub = if config.federation_primary.is_none() && !federation_token.is_empty() {
+        let hub = Arc::new(
+            FederationHub::new(federation_token.clone(), registry.clone())
+                .with_enforcer(enforcer.clone())
+                .with_attestation(attestation.clone()),
+        );
+        let hub_for_metrics = hub.clone();
+        metrics.register(Box::new(move |output| {
+            porta_server_rust::ops::metrics::metric(
+                output,
+                "porta_federation_replicas_total",
+                "gauge",
+                "Number of federated replica gateways that have reported live telemetry.",
+                hub_for_metrics.tracked_replica_count(),
+            );
+            porta_server_rust::ops::metrics::metric(
+                output,
+                "porta_federation_replicas_stale",
+                "gauge",
+                "Number of federated replica gateways that are unhealthy or missed >90s of telemetry pushes.",
+                hub_for_metrics.stale_replica_count(),
+            );
+        }));
+        portal.set_federation_hub(Some(hub.clone()));
+        Some(hub)
+    } else {
+        None
+    };
+
     portal.set_profile_options(PortalProfileOptions {
         backup_servers: config.profile_backup_servers.clone(),
         transport: config.profile_transport.clone(),
         doh_urls: config.profile_doh.clone(),
         relays: config.profile_relays.clone(),
         manifest_only: config.profile_manifest_only,
+        bypass_china: config.profile_bypass_china || config.bypass_china,
+        exclude_routes: config
+            .profile_exclude_routes
+            .iter()
+            .map(ToString::to_string)
+            .collect(),
     });
     if let Some(key_path) = &config.manifest_signing_key {
         let raw_key = std::fs::read_to_string(key_path)
@@ -591,22 +686,7 @@ async fn run() -> Result<Stop> {
         let capacity_for_manifest = services.capacity.clone();
         let metrics_for_manifest = metrics.clone();
         let registry_for_manifest = registry.clone();
-        let requires_upstream = config.upstream.is_some() && !config.local_exit;
-        let self_domain = config.acme_domain.as_deref().or_else(|| {
-            config
-                .tls_sni
-                .iter()
-                .map(String::as_str)
-                .find(|sni| !sni.starts_with("*."))
-        });
-        let self_origin = self_domain.map(|domain| {
-            if config.behind_proxy || public_address.port() == 443 {
-                format!("https://{domain}")
-            } else {
-                format!("https://{domain}:{}", public_address.port())
-            }
-        });
-        let publisher = ManifestPublisher::new(
+        let mut publisher = ManifestPublisher::new(
             signing_key,
             secret,
             gateways,
@@ -627,6 +707,10 @@ async fn run() -> Result<Stop> {
                     && registry_for_manifest.is_ready(),
             }),
         );
+        if let Some(hub) = &federation_hub {
+            let hub_for_manifest = hub.clone();
+            publisher = publisher.with_peer_loads(Arc::new(move || hub_for_manifest.peer_loads()));
+        }
         portal.set_manifest(Some(Arc::new(publisher)));
     }
     if let Some(path) = config.sso_users.clone() {
@@ -640,21 +724,23 @@ async fn run() -> Result<Stop> {
             }))
             .map_err(anyhow::Error::msg)?;
     }
-    if config.federation_primary.is_none() && !federation_token.is_empty() {
-        portal.set_federation_hub(Some(Arc::new(
-            FederationHub::new(federation_token.clone(), registry.clone())
-                .with_enforcer(enforcer.clone())
-                .with_attestation(attestation.clone()),
-        )));
-    }
     let portal = Arc::new(portal);
-    let landing = Arc::new(match &config.landing_template_dir {
-        Some(directory) => LandingSite::with_templates(
-            config.landing_page,
-            load_landing_template_set(directory).map_err(anyhow::Error::msg)?,
-        ),
-        None => LandingSite::new(config.landing_page),
-    });
+    let camouflage = config
+        .camouflage_upstream
+        .as_deref()
+        .map(porta_server_rust::web::landing::CamouflageProxy::new)
+        .transpose()
+        .map_err(anyhow::Error::msg)?;
+    let landing = Arc::new(
+        match &config.landing_template_dir {
+            Some(directory) => LandingSite::with_templates(
+                config.landing_page,
+                load_landing_template_set(directory).map_err(anyhow::Error::msg)?,
+            ),
+            None => LandingSite::new(config.landing_page),
+        }
+        .with_camouflage(camouflage),
+    );
     let proxy = if config.disable_forward_proxy {
         None
     } else {
@@ -1063,11 +1149,13 @@ mod upstream {
         let identity_path = config.upstream_identity.clone();
         let default_thumbprint =
             (!config.upstream_thumbprint.is_empty()).then(|| config.upstream_thumbprint.clone());
+        let default_tls_sni = config.upstream_tls_sni.clone();
         let doh_urls = config.parsed_upstream_doh.clone();
         let build = |url: String,
                      token: String,
                      transport: Transport,
                      dial_address: Option<std::net::SocketAddr>,
+                     tls_sni: Option<String>,
                      thumbprint: Option<String>,
                      backups: Vec<UpstreamTarget>,
                      interface: String,
@@ -1076,6 +1164,7 @@ mod upstream {
             token: Zeroizing::new(token),
             transport,
             dial_address,
+            tls_sni,
             interface,
             local_address,
             identity_path: identity_path
@@ -1095,6 +1184,7 @@ mod upstream {
                     url: spec.url.clone(),
                     transport: spec.transport.map_or(default_transport, map_transport),
                     dial_address: spec.dial_address,
+                    tls_sni: spec.tls_sni.clone().or_else(|| default_tls_sni.clone()),
                     thumbprint: spec
                         .thumbprint
                         .clone()
@@ -1107,6 +1197,7 @@ mod upstream {
                     std::mem::take(&mut config.upstream_token),
                     default_transport,
                     config.upstream_dial_address,
+                    default_tls_sni.clone(),
                     default_thumbprint.clone(),
                     backups,
                     config.upstream_interface.clone(),
@@ -1131,6 +1222,7 @@ mod upstream {
                     std::mem::take(&mut exit.token),
                     exit_transport,
                     exit.dial_address,
+                    exit.tls_sni.clone(),
                     exit_thumbprint,
                     Vec::new(),
                     exit.interface.clone(),

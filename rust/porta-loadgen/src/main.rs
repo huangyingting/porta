@@ -402,6 +402,7 @@ async fn connect_all(
                 token: BENCHMARK_TOKEN.to_owned(),
                 transport,
                 tls,
+                tls_sni: None,
                 timeout: Duration::from_secs(10),
                 dial_address: None,
                 proof,

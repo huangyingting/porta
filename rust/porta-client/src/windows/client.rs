@@ -27,6 +27,7 @@ pub struct Config {
     pub servers: Vec<Url>,
     pub token: String,
     pub tls: Arc<RustlsClientConfig>,
+    pub tls_sni: Option<String>,
     pub transport: Transport,
     /// The browser whose handshakes the connections copy.
     pub browser: crate::fingerprint::Browser,
@@ -61,6 +62,8 @@ pub struct Config {
     pub gateway_weights: Vec<u16>,
     /// Optional per-gateway preferred transports (index-aligned with `servers`).
     pub gateway_transports: Vec<Option<Transport>>,
+    /// Optional per-gateway TLS `ClientHello` SNI overrides (index-aligned with `servers`).
+    pub gateway_snis: Vec<Option<String>>,
     /// Full-tunnel prefixes bypassed locally (`--exclude-route`, `--bypass-china`).
     pub exclude_routes: Vec<ipnet::IpNet>,
 }
@@ -201,6 +204,7 @@ pub async fn run(
     let mut servers = config.servers.clone();
     let mut gateway_weights = config.gateway_weights.clone();
     let mut gateway_transports = config.gateway_transports.clone();
+    let mut gateway_snis = config.gateway_snis.clone();
     let mut gateway_tls: Vec<Option<Arc<RustlsClientConfig>>> = vec![None; servers.len()];
     let mut relay_mappings = config.relays.clone();
     let mut doh_urls = crate::doh::parse_doh_urls(&config.doh_urls).map_err(RunError::Invalid)?;
@@ -248,6 +252,7 @@ pub async fn run(
                 let mut m_servers = Vec::new();
                 let mut m_weights = Vec::new();
                 let mut m_transports = Vec::new();
+                let mut m_snis = Vec::new();
                 let mut m_tls = Vec::new();
                 for gw in &manifest.gateways {
                     let parsed = Url::parse(&gw.url).map_err(|error| {
@@ -278,9 +283,15 @@ pub async fn run(
                         porta_wire::manifest::ManifestTransport::Auto => None,
                         other => Some(Transport::from(other)),
                     };
+                    let sni = gw.sni.trim();
                     m_servers.push(parsed);
                     m_weights.push(gw.weight);
                     m_transports.push(gw_transport);
+                    m_snis.push(if sni.is_empty() {
+                        None
+                    } else {
+                        Some(sni.to_ascii_lowercase())
+                    });
                     m_tls.push(gw_tls);
                 }
                 for (idx, fallback) in servers.into_iter().enumerate() {
@@ -288,12 +299,14 @@ pub async fn run(
                         m_servers.push(fallback);
                         m_weights.push(gateway_weights.get(idx).copied().unwrap_or(100));
                         m_transports.push(gateway_transports.get(idx).copied().flatten());
+                        m_snis.push(gateway_snis.get(idx).and_then(|s| s.clone()));
                         m_tls.push(None);
                     }
                 }
                 servers = m_servers;
                 gateway_weights = m_weights;
                 gateway_transports = m_transports;
+                gateway_snis = m_snis;
                 gateway_tls = m_tls;
             }
             Err(error) if !servers.is_empty() => {
@@ -330,6 +343,7 @@ pub async fn run(
             ordered_candidates(
                 &servers,
                 &gateway_tls,
+                &gateway_snis,
                 &gateway_weights,
                 &relay_mappings,
                 &doh_urls,
@@ -345,6 +359,7 @@ pub async fn run(
         ordered_candidates(
             &servers,
             &gateway_tls,
+            &gateway_snis,
             &gateway_weights,
             &relay_mappings,
             &doh_urls,
@@ -380,6 +395,7 @@ pub async fn run(
         if let Some(refreshed) = hot_pool.lock().ok().and_then(|mut g| g.take()) {
             servers = refreshed.servers;
             gateway_transports = refreshed.transports;
+            gateway_snis = refreshed.snis;
             gateway_tls = refreshed.tls;
             doh_urls = refreshed.doh_urls;
             endpoints = refreshed.endpoints;
@@ -424,12 +440,17 @@ pub async fn run(
             .get(candidate.gateway)
             .and_then(|tls| tls.clone())
             .unwrap_or_else(|| Arc::clone(&config.tls));
+        let effective_sni = gateway_snis
+            .get(candidate.gateway)
+            .and_then(|sni| sni.clone())
+            .or_else(|| config.tls_sni.clone());
 
         let tunnel_config = tunnel::ClientConfig {
             url: gateway.to_string(),
             token: config.token.clone(),
             transport: effective_transport,
             tls: effective_tls,
+            tls_sni: effective_sni,
             timeout: config.connect_timeout,
             dial_address: Some(remote_address),
             proof: proof.clone(),
@@ -746,6 +767,7 @@ const MANIFEST_FALLBACK_REFRESH_DELAY: Duration = Duration::from_secs(10);
 struct RefreshedWindowsPool {
     servers: Vec<Url>,
     transports: Vec<Option<Transport>>,
+    snis: Vec<Option<String>>,
     tls: Vec<Option<Arc<RustlsClientConfig>>>,
     doh_urls: Vec<Url>,
     endpoints: Vec<Candidate>,
@@ -815,6 +837,7 @@ async fn refresh_windows_manifest_in_tunnel(
         let mut next_servers = Vec::new();
         let mut next_weights = Vec::new();
         let mut next_transports = Vec::new();
+        let mut next_snis = Vec::new();
         let mut next_tls = Vec::new();
         let mut next_relays = config.relays.clone();
 
@@ -840,9 +863,15 @@ async fn refresh_windows_manifest_in_tunnel(
                 porta_wire::manifest::ManifestTransport::Auto => None,
                 other => Some(Transport::from(other)),
             };
+            let sni = gw.sni.trim();
             next_servers.push(parsed);
             next_weights.push(gw.weight);
             next_transports.push(gw_transport);
+            next_snis.push(if sni.is_empty() {
+                None
+            } else {
+                Some(sni.to_ascii_lowercase())
+            });
             next_tls.push(gw_tls);
         }
         if next_servers.is_empty() {
@@ -851,6 +880,7 @@ async fn refresh_windows_manifest_in_tunnel(
         let Ok(next_endpoints) = ordered_candidates(
             &next_servers,
             &next_tls,
+            &next_snis,
             &next_weights,
             &next_relays,
             &current_doh,
@@ -868,6 +898,7 @@ async fn refresh_windows_manifest_in_tunnel(
             *guard = Some(RefreshedWindowsPool {
                 servers: next_servers,
                 transports: next_transports,
+                snis: next_snis,
                 tls: next_tls,
                 doh_urls: current_doh.clone(),
                 endpoints: next_endpoints,
@@ -1030,6 +1061,7 @@ fn retained_if_needed(
 async fn ordered_candidates(
     gateways: &[Url],
     gateway_tls: &[Option<Arc<RustlsClientConfig>>],
+    gateway_snis: &[Option<String>],
     gateway_weights: &[u16],
     relay_mappings: &[String],
     doh_urls: &[Url],
@@ -1048,25 +1080,34 @@ async fn ordered_candidates(
                 .map_err(|error| RunError::Invalid(error.to_string()))?,
         )
     };
+    let semaphore = Arc::new(tokio::sync::Semaphore::new(
+        failover::MAX_CONCURRENT_RESOLVES,
+    ));
+    let bootstrap_ref = bootstrap_tls.as_ref();
+    let results =
+        futures_util::future::join_all(gateways.iter().enumerate().map(|(index, gateway)| {
+            let semaphore = Arc::clone(&semaphore);
+            let pinned = mapped_relays.get(index).cloned().unwrap_or_default();
+            let browser = config.browser;
+            async move {
+                if !pinned.is_empty() {
+                    return Ok::<Vec<SocketAddr>, ClientError>(pinned);
+                }
+                let _permit = tokio::select! {
+                    _ = cancellation.cancelled() => return Err(ClientError::Closed),
+                    permit = semaphore.acquire_owned() => {
+                        permit.map_err(|_| ClientError::Closed)?
+                    }
+                };
+                resolve_endpoints(gateway, doh_urls, bootstrap_ref, browser, cancellation).await
+            }
+        }))
+        .await;
+
     let mut candidates = Vec::new();
     let mut last_error = None;
-    for (index, gateway) in gateways.iter().enumerate() {
-        if let Some(relays) = mapped_relays.get(index).filter(|list| !list.is_empty()) {
-            candidates.extend(relays.iter().copied().map(|address| Candidate {
-                gateway: index,
-                address,
-            }));
-            continue;
-        }
-        match resolve_endpoints(
-            gateway,
-            doh_urls,
-            bootstrap_tls.as_ref(),
-            config.browser,
-            cancellation,
-        )
-        .await
-        {
+    for (index, result) in results.into_iter().enumerate() {
+        match result {
             Ok(addresses) => candidates.extend(addresses.into_iter().map(|address| Candidate {
                 gateway: index,
                 address,
@@ -1083,11 +1124,13 @@ async fn ordered_candidates(
     if candidates.len() == 1 {
         return Ok(candidates);
     }
-    let latencies = failover::probe_with_options(
+    let latencies = failover::probe_with_options_and_sni(
         gateways,
         &candidates,
         &config.tls,
         gateway_tls,
+        config.tls_sni.as_deref(),
+        gateway_snis,
         config.browser,
         None,
         failover::PROBE_TIMEOUT,

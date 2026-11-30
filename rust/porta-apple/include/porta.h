@@ -54,6 +54,12 @@ typedef struct PortaConfig {
   const char *ca_path;
   /* SHA-256 thumbprint the gateway certificate must match. */
   const char *thumbprint;
+  /* Optional TLS ClientHello SNI hostname override (DNS name). */
+  const char *tls_sni;
+  /* Optional comma-separated IPv4/IPv6 CIDRs bypassed outside a full tunnel. */
+  const char *exclude_routes;
+  /* Non-zero to bypass Mainland China domestic IPv4/IPv6 supernets. */
+  uint32_t bypass_china;
   /* One of the PORTA_TRANSPORT_ values. */
   uint32_t transport;
   /* Connection deadline; 0 means 15 seconds. */

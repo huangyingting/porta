@@ -516,30 +516,48 @@ sudo --preserve-env=PORTA_MANIFEST_SECRET ./scripts/deploy.sh \
     --manifest-output ./manifest.signed.json \
     --manifest-dns-txt _porta.example.com
   ```
-- For GFW/censorship resilience and cross-border throughput, `deploy.sh`
-  automatically enables Linux kernel TCP BBR congestion control and `fq` pacing
-  (`/etc/sysctl.d/99-porta-bbr.conf`) whenever the host kernel provides `bbr`.
-  Combine nearby CN2 GIA/CMIN2 entry relays or replicas (`transport=prefer-h2`
-  + optional `dial=IP:PORT` clean IPs), a Cloudflare-proxied WebSocket rescue
-  node (`transport=ws` on `GET /v1/ws`), numeric-IP DoH (`--profile-doh auto`,
-  which queries uncensored numeric-IP DoH resolvers first and discards
-  RFC 1918, CGNAT, `198.18.0.0/15` fake-IP, ULA, and other non-global sinkhole
-  `A`/`AAAA` answers before falling back to domestic resolvers), and static
-  mirrors of `/v1/manifest` on Cloudflare R2/Pages or DNS TXT records
-  (`dns:...`). Unauthenticated active-probing requests to `/v1/ws` receive the
-  neutral decoy landing page (`200 OK`), and `--trust-proxy-headers` honors
-  `CF-Connecting-IP` ahead of `X-Forwarded-For` for accurate per-client rate
-  limiting behind Cloudflare.
+- For GFW/censorship resilience, cost control, and cross-border throughput:
+  - `deploy.sh` raises QUIC UDP socket buffer ceilings to 16 MiB
+    (`/etc/sysctl.d/99-porta-quic.conf`), enables Linux TCP BBR + `fq` pacing
+    (`/etc/sysctl.d/99-porta-bbr.conf`), enables RFC 4821 blackhole PMTU probing
+    and disables TCP slow-start-after-idle (`/etc/sysctl.d/99-porta-tcp.conf`),
+    and clamps forwarded IPv4/IPv6 TCP SYN MSS in both `nftables` (`server-up.sh`)
+    and user-space H3/H2/WS packet paths so sub-1500 tunnel MTUs never stall TLS
+    downloads behind ICMP-blocking middleboxes.
+  - Federated replicas report their live tunnel capacity, monthly transfer
+    ratios, and health (`--public-origin` or inferred from TLS certificates) to
+    the primary so `GET /v1/manifest` dynamically scales down overloaded,
+    bandwidth-draining, or unhealthy gateways across the entire global fleet
+    (served with `ETag` + `stale-while-revalidate=300` for zero-cost CDN edge
+    offload).
+  - `--max-egress-mbps MBPS` (`PORTA_MAX_EGRESS_MBPS`) polices aggregate
+    node-wide egress bandwidth on budget cloud VPSes before provider port-cap
+    suspensions or 95th-percentile overage charges trigger.
+  - `--dns-china-upstreams auto` (`--dns-china-upstream`) pairs with
+    `--dns-resolver` and `--bypass-china` to route domestic Mainland China
+    domains (`.cn` and major Mainland services) to domestic resolvers with
+    privacy-truncated RFC 7871 `/24` & `/56` EDNS0 Client Subnet (ECS) options
+    so Mainland CDNs return nearby domestic edge IPs instead of overseas nodes.
+  - `--camouflage-upstream URL` (`PORTA_CAMOUFLAGE_UPSTREAM`) reverse-proxies
+    unauthenticated web/active-probing requests on HTTP/1.1, HTTP/2, and HTTP/3
+    to a live benign website (suppressing bundled Porta SVG/font assets while
+    preserving authenticated tunnel upgrades), and `--manifest-gateways` /
+    `--upstream-tls-sni` / `+sni=HOST` cloak TLS `ClientHello` SNI hostnames
+    across censored borders while verifying the gateway's true X.509 certificate.
 - When the federated control-plane primary should not carry client tunnel
   traffic itself, pass `--profile-manifest-only` (`deploy.sh
   --profile-manifest-only`) so portal `porta://profile` links and QR codes omit
   `server=` and bootstrap exclusively from signed manifests; `--profile-relays
-  [ORIGIN=]IP:PORT[,...]` (`--profile-relay`) embeds clean-IP dial overrides in
-  generated setup links.
+  [ORIGIN=]IP:PORT[,...]` (`--profile-relay`), `--profile-bypass-china`, and
+  `--profile-exclude-routes CIDR[,...]` (`--profile-exclude-route`) embed
+  clean-IP dial overrides and split-bypass rules directly into generated setup
+  links.
 - Clear saved manifest or profile settings on later upgrades with
-  `--manifest-signing-key=`, `--max-tunnels=`, `--profile-backup-servers=`,
-  `--profile-transport=`, `--profile-doh=`, `--profile-manifest-only=false`,
-  and `--profile-relays=`. See
+  `--manifest-signing-key=`, `--max-tunnels=`, `--max-monthly-bytes=`,
+  `--max-egress-mbps=`, `--public-origin=`, `--camouflage-upstream=`,
+  `--dns-china-upstreams=`, `--profile-backup-servers=`, `--profile-transport=`,
+  `--profile-doh=`, `--profile-manifest-only=false`, `--profile-relays=`,
+  `--profile-bypass-china=false`, and `--profile-exclude-routes=`. See
   [Multi-gateway and decentralized profiles](clients.md#multi-gateway-and-decentralized-profiles).
 
 ## Exit selection
@@ -554,10 +572,14 @@ sudo PORTA_UPSTREAM_TOKEN=... PORTA_EXIT_TOKEN_US=... ./scripts/deploy.sh \
   --upstream https://eu.example.com --exits us=https://us.example.com --local-exit
 ```
 
-The daemon options are `--exit NAME=URL[+transport=MODE+dial=IP:PORT+thumbprint=HEX]`
+The daemon options are `--exit NAME=URL[+transport=MODE+dial=IP:PORT+sni=HOST+thumbprint=HEX]`
 (repeatable, at most 8; `;` or `|` delimiters are also accepted on the daemon
 CLI) with the client token in `PORTA_EXIT_TOKEN_<NAME>` (upper case, `-` as
-`_`), and `--local-exit`. Unless overridden per exit, all next hops inherit
+`_`), and `--local-exit`. Cascade relays with `--upstream` and
+`--upstream-backups` concurrently probe ready next hops by TLS handshake RTT
+(with a small preference for the primary next hop), cloak cross-border TLS SNI
+with `--upstream-tls-sni` or per-target `sni=HOST`, and automatically probe and
+fail back from backup exits once the primary next hop recovers. Unless overridden per exit, all next hops inherit
 `--upstream-ca`, `--upstream-transport`, `--upstream-thumbprint`, and the
 gateway's upstream device key, which each next hop enrolls like any other
 device. Exit *i* uses the TUN `porta-up<i>` and routing table `10066+i`;

@@ -118,8 +118,14 @@ probe candidates with a browser-impersonated TLS preconnect, and score healthy
 gateways by RTT and manifest weight (`effective_rtt_ms = rtt_ms * 100 / weight`,
 plus jitter within near-ties) to spread load across regions while preferring
 nearby nodes (`weight=0` keeps a gateway in standby/drain behind positive-weight
-nodes, and `manifest_key` accepts comma-separated SPKI keys during key
-rotation). In `auto` mode, QUIC handshakes cap at 2.5 seconds before falling
+nodes, `manifest_key` accepts comma-separated SPKI keys during key rotation,
+bounded concurrent DoH lookups + jittered TLS latency probes avoid burst
+fingerprints across large fleets, and congestion-cushioned RTT scoring smoothly
+steers new sessions away from heavily loaded nodes before `503` shedding).
+Manifest entries and `porta://profile` imports also support per-gateway
+`tls_sni` (`sni=HOST` on `--manifest-gateways`), `bypass_china`, and
+`exclude_routes` across Linux, Windows, macOS, iOS, and Android. In `auto`
+mode, QUIC handshakes cap at 2.5 seconds before falling
 back to HTTP/2 and WebSocket so UDP/443 blackholes fail over quickly; if a QUIC
 session establishes and is then throttled or dropped mid-session (<45s) by an
 ISP QoS policer, the client automatically demotes that endpoint to TCP HTTP/2

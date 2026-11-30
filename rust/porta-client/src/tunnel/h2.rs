@@ -470,8 +470,15 @@ async fn establish_lane(group: &Group, index: usize) -> Result<LaneConnection, C
     .await?;
     tcp.set_nodelay(true).map_err(ClientError::unavailable)?;
 
-    let tls = group.config.browser.tls(&group.config.tls, false);
-    let server_name = ServerName::try_from(host.to_owned())
+    let (tls, wire_sni) = super::prepare_tls_and_sni(
+        &group.config.tls,
+        group.config.browser,
+        false,
+        false,
+        host,
+        group.config.tls_sni.as_deref(),
+    )?;
+    let server_name = ServerName::try_from(wire_sni)
         .map_err(|_| ClientError::permanent("gateway hostname is invalid for TLS"))?;
     let stream = TlsConnector::from(Arc::new(tls))
         .connect(server_name, tcp)
@@ -606,8 +613,15 @@ pub(super) async fn post_signed(
             &config.cancellation,
         )
         .await?;
-        let tls = config.browser.tls(&config.tls, false);
-        let server_name = ServerName::try_from(host)
+        let (tls, wire_sni) = super::prepare_tls_and_sni(
+            &config.tls,
+            config.browser,
+            false,
+            false,
+            &host,
+            config.tls_sni.as_deref(),
+        )?;
+        let server_name = ServerName::try_from(wire_sni)
             .map_err(|_| ClientError::permanent("gateway hostname is invalid for TLS"))?;
         let stream = TlsConnector::from(Arc::new(tls))
             .connect(server_name, tcp)
@@ -747,10 +761,12 @@ pub(super) async fn probe(
 /// before closing, so the measurement looks like a browser's preconnect.
 /// Returns `None` if the connection was not accepted within `limit`, which
 /// also bounds the handshake.
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn measure(
     url: &Url,
     address: SocketAddr,
     tls: &Arc<rustls::ClientConfig>,
+    tls_sni: Option<&str>,
     browser: Browser,
     protector: Option<&Arc<dyn super::SocketProtector>>,
     limit: Duration,
@@ -758,7 +774,9 @@ pub(super) async fn measure(
 ) -> Option<Duration> {
     let deadline = Instant::now() + limit;
     let host = url.host_str()?.trim_matches(['[', ']']).to_owned();
-    let server_name = ServerName::try_from(host).ok()?;
+    let (tls_cfg, wire_sni) =
+        super::prepare_tls_and_sni(tls, browser, false, false, &host, tls_sni).ok()?;
+    let server_name = ServerName::try_from(wire_sni).ok()?;
     let socket = match address {
         SocketAddr::V4(_) => TcpSocket::new_v4(),
         SocketAddr::V6(_) => TcpSocket::new_v6(),
@@ -776,7 +794,7 @@ pub(super) async fn measure(
     let _ = tcp.set_nodelay(true);
     // The handshake only shapes the connection; its outcome does not change
     // the measurement.
-    let handshake = TlsConnector::from(Arc::new(browser.tls(tls, false))).connect(server_name, tcp);
+    let handshake = TlsConnector::from(Arc::new(tls_cfg)).connect(server_name, tcp);
     tokio::select! {
         _ = cancellation.cancelled() => {}
         _ = tokio::time::timeout_at(deadline, handshake) => {}
@@ -1456,6 +1474,7 @@ mod tests {
                     token: "test".to_owned(),
                     transport: Transport::Http2,
                     tls: Arc::new(tls),
+                    tls_sni: None,
                     timeout: Duration::from_secs(1),
                     dial_address: None,
                     proof: Arc::new(|_: &str, _: &str| {

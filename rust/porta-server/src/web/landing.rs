@@ -2,10 +2,12 @@ use super::session::{RequestContext, Response};
 use std::fs;
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Duration;
 
 pub const ROBOTS_TEXT: &str = "User-agent: *\nDisallow: /\n";
 pub const ROBOTS_DIRECTIVES: &str = "noindex, nofollow, noarchive, nosnippet, noimageindex";
 pub const MAX_LANDING_TEMPLATE_SIZE: u64 = 1 << 20;
+pub const MAX_CAMOUFLAGE_RESPONSE_BYTES: usize = 4 << 20;
 pub const WEB_FONT_PATH: &str = "/assets/mona-sans.woff2";
 pub const PORTA_MARK_PATH: &str = "/assets/porta-mark.svg";
 pub const FAVICON_PATH: &str = "/favicon.ico";
@@ -25,21 +27,31 @@ type IndexSelector = Arc<dyn Fn(usize) -> usize + Send + Sync>;
 pub struct LandingTemplateSet {
     pages: Arc<Vec<String>>,
     selector: Option<IndexSelector>,
+    uses_bundled_font: bool,
+    uses_bundled_mark: bool,
 }
 
 impl LandingTemplateSet {
     pub fn new(pages: Vec<String>) -> Self {
+        let uses_bundled_font = pages.iter().any(|p| p.contains(WEB_FONT_PATH));
+        let uses_bundled_mark = pages.iter().any(|p| p.contains(PORTA_MARK_PATH));
         Self {
             pages: Arc::new(pages),
             selector: None,
+            uses_bundled_font,
+            uses_bundled_mark,
         }
     }
 
     #[cfg(test)]
     fn with_selector(pages: Vec<String>, selector: IndexSelector) -> Self {
+        let uses_bundled_font = pages.iter().any(|p| p.contains(WEB_FONT_PATH));
+        let uses_bundled_mark = pages.iter().any(|p| p.contains(PORTA_MARK_PATH));
         Self {
             pages: Arc::new(pages),
             selector: Some(selector),
+            uses_bundled_font,
+            uses_bundled_mark,
         }
     }
 
@@ -57,6 +69,129 @@ impl LandingTemplateSet {
             |select| select(self.pages.len()) % self.pages.len(),
         );
         &self.pages[index]
+    }
+}
+
+/// Live HTTP(S) reverse-proxy decoy (`--camouflage-upstream`) that makes
+/// unauthenticated HTTP/1.1, HTTP/2, and HTTP/3 active probes (GFW, Censys,
+/// Shodan) receive authentic content, status codes, and assets from a real
+/// website instead of static bundled templates.
+#[derive(Clone)]
+pub struct CamouflageProxy {
+    base_origin: String,
+    client: reqwest::Client,
+}
+
+impl CamouflageProxy {
+    pub fn new(origin: impl Into<String>) -> Result<Self, String> {
+        let trimmed = origin.into().trim().trim_end_matches('/').to_owned();
+        let parsed = reqwest::Url::parse(&trimmed)
+            .map_err(|err| format!("invalid camouflage upstream URL: {err}"))?;
+        if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
+            return Err("camouflage upstream must be an HTTP(S) origin".to_owned());
+        }
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(Duration::from_secs(3))
+            .timeout(Duration::from_secs(6))
+            .pool_max_idle_per_host(8)
+            .build()
+            .map_err(|err| format!("build camouflage HTTP client: {err}"))?;
+        Ok(Self {
+            base_origin: trimmed,
+            client,
+        })
+    }
+
+    async fn forward(&self, request: &RequestContext) -> Option<Response> {
+        let method = match request.method.as_str() {
+            "GET" => reqwest::Method::GET,
+            "HEAD" => reqwest::Method::HEAD,
+            "OPTIONS" => reqwest::Method::OPTIONS,
+            _ => return None,
+        };
+        let clean_path = if request.path.starts_with('/') && !request.path.starts_with("//") {
+            request.path.as_str()
+        } else {
+            "/"
+        };
+        let mut target = format!("{}{}", self.base_origin, clean_path);
+        if !request.query.is_empty() {
+            target.push('?');
+            target.push_str(&request.query);
+        }
+        let mut builder = self.client.request(method, &target);
+        builder = builder.header(reqwest::header::ACCEPT_ENCODING, "identity");
+        for forwarded_header in [
+            "accept",
+            "accept-language",
+            "user-agent",
+            "if-none-match",
+            "if-modified-since",
+            "range",
+        ] {
+            if let Some(value) = request.header(forwarded_header) {
+                builder = builder.header(forwarded_header, value);
+            }
+        }
+        let mut upstream = match builder.send().await {
+            Ok(res) => res,
+            Err(error) => {
+                tracing::debug!(%error, %target, "camouflage upstream unreachable; falling back to local template");
+                return None;
+            }
+        };
+        let status = upstream.status().as_u16();
+        let mut body = Vec::new();
+        if request.method != "HEAD" {
+            while let Ok(Some(chunk)) = upstream.chunk().await {
+                if body.len().saturating_add(chunk.len()) > MAX_CAMOUFLAGE_RESPONSE_BYTES {
+                    tracing::debug!(%target, "camouflage upstream response exceeded 4 MiB cap");
+                    return None;
+                }
+                body.extend_from_slice(&chunk);
+            }
+        }
+        let mut response = Response::new(status);
+        for (name, value) in upstream.headers() {
+            let Ok(val_str) = value.to_str() else {
+                continue;
+            };
+            match name.as_str() {
+                "content-type" | "cache-control" | "etag" | "last-modified" | "expires"
+                | "vary" | "content-language" | "accept-ranges" | "content-range" | "allow" => {
+                    response.set_header(name.as_str(), val_str);
+                }
+                "location" => {
+                    let rewritten = if let Some(rel) = val_str.strip_prefix(&self.base_origin) {
+                        if rel.is_empty() {
+                            "/".to_owned()
+                        } else if rel.starts_with('/') {
+                            rel.to_owned()
+                        } else {
+                            val_str.to_owned()
+                        }
+                    } else {
+                        val_str.to_owned()
+                    };
+                    response.set_header("Location", rewritten);
+                }
+                _ => {}
+            }
+        }
+        if request.method == "HEAD" {
+            if let Some(len) = upstream
+                .headers()
+                .get(reqwest::header::CONTENT_LENGTH)
+                .and_then(|v| v.to_str().ok())
+            {
+                response.set_header("Content-Length", len);
+            }
+        } else {
+            response.set_header("Content-Length", body.len().to_string());
+            response.body = body;
+        }
+        Some(response)
     }
 }
 
@@ -129,6 +264,7 @@ pub fn load_landing_template_set(
 pub struct LandingSite {
     pub enabled: bool,
     pub templates: LandingTemplateSet,
+    pub camouflage: Option<CamouflageProxy>,
 }
 
 impl LandingSite {
@@ -136,11 +272,58 @@ impl LandingSite {
         Self {
             enabled,
             templates: bundled_landing_templates(),
+            camouflage: None,
         }
     }
 
     pub fn with_templates(enabled: bool, templates: LandingTemplateSet) -> Self {
-        Self { enabled, templates }
+        Self {
+            enabled,
+            templates,
+            camouflage: None,
+        }
+    }
+
+    pub fn with_camouflage(mut self, camouflage: Option<CamouflageProxy>) -> Self {
+        self.camouflage = camouflage;
+        self
+    }
+
+    fn allows_bundled_asset(&self, request: &RequestContext) -> bool {
+        if has_portal_context(request) {
+            return true;
+        }
+        if self.camouflage.is_some() {
+            return false;
+        }
+        match request.path.as_str() {
+            WEB_FONT_PATH => self.templates.uses_bundled_font,
+            PORTA_MARK_PATH | FAVICON_PATH => self.templates.uses_bundled_mark,
+            _ => false,
+        }
+    }
+
+    pub async fn handle_async(&self, request: &RequestContext) -> Option<Response> {
+        if self.allows_bundled_asset(request) {
+            if let Some(response) = serve_asset(request) {
+                return Some(response);
+            }
+        }
+        if is_operational_path(&request.path) && !self.enabled {
+            return Some(Response::not_found());
+        }
+        if self.enabled {
+            if let Some(proxy) = &self.camouflage {
+                let tunnel_post = request.path == crate::transport::session::TUNNEL_PATH
+                    && !request.is_get_or_head();
+                if !tunnel_post {
+                    if let Some(response) = proxy.forward(request).await {
+                        return Some(response);
+                    }
+                }
+            }
+        }
+        self.handle(request)
     }
 
     pub fn handle(&self, request: &RequestContext) -> Option<Response> {
@@ -154,8 +337,10 @@ impl LandingSite {
             response.set_header("Cache-Control", "public, max-age=300");
             return Some(response.without_body_for_head(request));
         }
-        if let Some(response) = serve_asset(request) {
-            return Some(response);
+        if self.allows_bundled_asset(request) {
+            if let Some(response) = serve_asset(request) {
+                return Some(response);
+            }
         }
         if is_operational_path(&request.path) {
             if self.enabled && request.is_get_or_head() {
@@ -168,6 +353,19 @@ impl LandingSite {
         }
         Some(landing_response(request, self.templates.select_page()))
     }
+}
+
+fn has_portal_context(request: &RequestContext) -> bool {
+    if request.header("cookie").is_some_and(|cookie| {
+        cookie.contains("porta_session=") || cookie.contains("porta_admin_session=")
+    }) {
+        return true;
+    }
+    request.header("referer").is_some_and(|referer| {
+        ["/portal", "/access", "/join", "/admin"]
+            .iter()
+            .any(|path| referer.contains(path))
+    })
 }
 
 pub fn is_operational_path(path: &str) -> bool {
@@ -318,5 +516,129 @@ mod tests {
             font.header("Content-Length"),
             Some(expected_length.as_str())
         );
+    }
+
+    #[test]
+    fn custom_templates_suppress_unauthenticated_porta_asset_fingerprints() {
+        let directory = tempfile::tempdir().unwrap();
+        fs::write(
+            directory.path().join("index.html"),
+            "<!doctype html><title>Studio</title><h1>Notes</h1>",
+        )
+        .unwrap();
+        let templates = load_landing_template_set(directory.path()).unwrap();
+        let site = LandingSite::with_templates(true, templates);
+
+        for asset_path in [PORTA_MARK_PATH, FAVICON_PATH, WEB_FONT_PATH] {
+            let probe = site
+                .handle(&RequestContext::new("GET", asset_path))
+                .unwrap();
+            assert_eq!(probe.status, 200);
+            assert!(
+                probe
+                    .header("Content-Type")
+                    .unwrap_or_default()
+                    .starts_with("text/html"),
+                "unauthenticated probe of {asset_path} must not leak Porta SVG/font"
+            );
+            assert_ne!(probe.body, PORTA_MARK);
+            assert_ne!(probe.body, MONA_SANS);
+        }
+
+        let mut authed = RequestContext::new("GET", PORTA_MARK_PATH);
+        authed
+            .headers
+            .insert("cookie".to_owned(), "porta_session=tok123".to_owned());
+        let icon = site.handle(&authed).unwrap();
+        assert_eq!(icon.status, 200);
+        assert_eq!(icon.body, PORTA_MARK);
+    }
+
+    #[tokio::test]
+    async fn camouflage_proxy_forwards_probes_rewrites_redirects_and_preserves_tunnel_post() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let decoy_addr = listener.local_addr().unwrap();
+        let decoy_origin = format!("http://{decoy_addr}");
+        let origin_for_server = decoy_origin.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let origin = origin_for_server.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0_u8; 2048];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first_line = req.lines().next().unwrap_or_default();
+                    let response = if first_line.starts_with("GET /old ") {
+                        format!(
+                            "HTTP/1.1 302 Found\r\nLocation: {origin}/welcome\r\nSet-Cookie: leak=1\r\nAlt-Svc: h3=\":443\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        )
+                    } else {
+                        let body = format!("decoy:{first_line}");
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nETag: \"decoy-v1\"\r\nSet-Cookie: tracking=1\r\nAlt-Svc: h3=\":9999\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        )
+                    };
+                    let _ = stream.write_all(response.as_bytes()).await;
+                });
+            }
+        });
+
+        let proxy = CamouflageProxy::new(&decoy_origin).unwrap();
+        let site = LandingSite::new(true).with_camouflage(Some(proxy));
+
+        // Unauthenticated probes to /, /assets/porta-mark.svg, and /healthz all see the live decoy.
+        for path in ["/", PORTA_MARK_PATH, "/healthz", "/blog/post"] {
+            let res = site
+                .handle_async(&RequestContext::new("GET", path))
+                .await
+                .unwrap();
+            assert_eq!(res.status, 200);
+            assert!(
+                String::from_utf8_lossy(&res.body).starts_with(&format!("decoy:GET {path} ")),
+                "unexpected body for {path}: {:?}",
+                String::from_utf8_lossy(&res.body)
+            );
+            assert_eq!(res.header("etag"), Some("\"decoy-v1\""));
+            assert!(res.header("set-cookie").is_none());
+            assert!(res.header("alt-svc").is_none());
+        }
+
+        // Redirects to the decoy origin are rewritten to relative paths on the gateway domain.
+        let redirect = site
+            .handle_async(&RequestContext::new("GET", "/old"))
+            .await
+            .unwrap();
+        assert_eq!(redirect.status, 302);
+        assert_eq!(redirect.header("location"), Some("/welcome"));
+
+        // Native HTTP/2 POST /v1/tunnel is never hijacked by the camouflage proxy.
+        assert!(site
+            .handle_async(&RequestContext::new(
+                "POST",
+                crate::transport::session::TUNNEL_PATH
+            ))
+            .await
+            .is_none());
+
+        // Closed decoy falls back gracefully to local landing templates.
+        let dead_port = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap().port()
+        };
+        let fallback_site = LandingSite::new(true).with_camouflage(Some(
+            CamouflageProxy::new(format!("http://127.0.0.1:{dead_port}")).unwrap(),
+        ));
+        let fallback = fallback_site
+            .handle_async(&RequestContext::new("GET", "/"))
+            .await
+            .unwrap();
+        assert_eq!(fallback.status, 200);
+        assert!(String::from_utf8_lossy(&fallback.body).contains("<title>Porta"));
     }
 }

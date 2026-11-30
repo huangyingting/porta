@@ -63,6 +63,39 @@ pub fn certificate_not_after(certificate: &CertificateDer<'_>) -> Option<i64> {
     Some(parsed.validity().not_after.timestamp())
 }
 
+/// Extracts the first non-wildcard DNS name (or IP literal) from the leaf
+/// certificate at `certificate_path` so static-TLS gateways can determine
+/// their canonical public origin without requiring `--public-origin`.
+pub fn first_certificate_host(certificate_path: &std::path::Path) -> Option<String> {
+    use rustls::pki_types::pem::PemObject as _;
+    use x509_parser::extensions::GeneralName;
+
+    let leaf = CertificateDer::pem_file_iter(certificate_path)
+        .ok()?
+        .find_map(Result::ok)?;
+    let (_, parsed) = x509_parser::parse_x509_certificate(leaf.as_ref()).ok()?;
+    let san = parsed.subject_alternative_name().ok().flatten()?;
+    for name in &san.value.general_names {
+        if let GeneralName::DNSName(dns) = name {
+            let trimmed = dns.trim().trim_end_matches('.').to_ascii_lowercase();
+            if !trimmed.is_empty() && !trimmed.starts_with("*.") {
+                return Some(trimmed);
+            }
+        }
+    }
+    for name in &san.value.general_names {
+        if let GeneralName::IPAddress(raw) = name {
+            if let Ok(octets) = <[u8; 4]>::try_from(*raw) {
+                return Some(std::net::Ipv4Addr::from(octets).to_string());
+            }
+            if let Ok(octets) = <[u8; 16]>::try_from(*raw) {
+                return Some(format!("[{}]", std::net::Ipv6Addr::from(octets)));
+            }
+        }
+    }
+    None
+}
+
 /// Records the expiry of every certificate another resolver serves.
 #[derive(Debug)]
 pub struct ExpiryRecordingResolver {

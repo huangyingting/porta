@@ -70,6 +70,12 @@ pub struct PortaConfig {
     pub ca_path: *const c_char,
     /// SHA-256 thumbprint the gateway certificate must match.
     pub thumbprint: *const c_char,
+    /// Optional TLS `ClientHello` SNI hostname override.
+    pub tls_sni: *const c_char,
+    /// Optional comma-separated IPv4/IPv6 CIDRs bypassed outside a full tunnel.
+    pub exclude_routes: *const c_char,
+    /// Non-zero to bypass Mainland China domestic IPv4/IPv6 supernets.
+    pub bypass_china: u32,
     /// One of the `PORTA_TRANSPORT_` values.
     pub transport: u32,
     /// Connection deadline; zero means 15 seconds.
@@ -377,6 +383,23 @@ unsafe fn connect(
     let token = required_string(config.token, "token").map_err(permanent)?;
     let ca_path = optional_string(config.ca_path, "CA path").map_err(permanent)?;
     let thumbprint = optional_string(config.thumbprint, "thumbprint").map_err(permanent)?;
+    let tls_sni = optional_string(config.tls_sni, "TLS SNI").map_err(permanent)?;
+    let raw_exclude_csv =
+        optional_string(config.exclude_routes, "excluded routes").map_err(permanent)?;
+    let bypass_china = config.bypass_china != 0;
+    let raw_excludes: Vec<String> = raw_exclude_csv
+        .as_deref()
+        .map(|csv| {
+            csv.split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+    let client_excludes =
+        porta_client::tunnel::expand_client_exclude_routes(&raw_excludes, bypass_china)
+            .map_err(permanent)?;
     let transport = match config.transport {
         PORTA_TRANSPORT_AUTO => Transport::Auto,
         PORTA_TRANSPORT_HTTP2 => Transport::Http2,
@@ -412,6 +435,7 @@ unsafe fn connect(
         token: token.clone(),
         transport,
         tls,
+        tls_sni,
         timeout: Duration::from_millis(if config.timeout_ms == 0 {
             15_000
         } else {
@@ -427,9 +451,12 @@ unsafe fn connect(
         browser: porta_client::fingerprint::Browser::platform_default(),
     };
     let runtime = runtime().map_err(permanent)?;
-    let connection = runtime
+    let mut connection = runtime
         .block_on(porta_client::tunnel::connect(client))
         .map_err(|error| classify(&error))?;
+    if !client_excludes.is_empty() {
+        connection.routing = connection.routing.with_exclusions(&client_excludes);
+    }
     Ok(PortaSession {
         connection: Arc::new(connection),
         cancellation,
@@ -624,6 +651,7 @@ struct ResolveConfigJson {
     doh_urls: Vec<String>,
     ca_path: String,
     thumbprint: String,
+    tls_sni: String,
     transport: String,
     cache_dir: String,
 }
@@ -660,6 +688,7 @@ impl ResolveConfigJson {
             doh_urls: list_field("dohUrls"),
             ca_path: string_field("caPath"),
             thumbprint: string_field("thumbprint"),
+            tls_sni: string_field("tlsSni"),
             transport: string_field("transport"),
             cache_dir: string_field("cacheDir"),
         })
@@ -709,6 +738,7 @@ pub unsafe extern "C" fn porta_resolve_candidates(
             ca_path: (!parsed.ca_path.trim().is_empty())
                 .then(|| std::path::PathBuf::from(parsed.ca_path.trim())),
             thumbprint: (!parsed.thumbprint.trim().is_empty()).then_some(parsed.thumbprint),
+            tls_sni: (!parsed.tls_sni.trim().is_empty()).then_some(parsed.tls_sni),
             transport,
             browser: porta_client::fingerprint::Browser::platform_default(),
             cache_dir: (!parsed.cache_dir.trim().is_empty())

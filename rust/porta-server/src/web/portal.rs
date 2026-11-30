@@ -104,6 +104,8 @@ pub struct PortalProfileOptions {
     pub doh_urls: Vec<String>,
     pub relays: Vec<String>,
     pub manifest_only: bool,
+    pub bypass_china: bool,
+    pub exclude_routes: Vec<String>,
 }
 
 /// Live capacity, monthly transfer budget, and cascade-relay health snapshot
@@ -134,6 +136,8 @@ impl Default for LocalNodeLoad {
 }
 
 pub type LocalNodeLoadProvider = Arc<dyn Fn() -> LocalNodeLoad + Send + Sync>;
+pub type PeerNodeLoadProvider =
+    Arc<dyn Fn() -> std::collections::HashMap<String, LocalNodeLoad> + Send + Sync>;
 
 pub fn scale_gateway_weight(base_weight: u16, load: LocalNodeLoad) -> u16 {
     if !load.healthy {
@@ -166,6 +170,37 @@ pub fn scale_gateway_weight(base_weight: u16, load: LocalNodeLoad) -> u16 {
     tunnel_weight.min(bandwidth_weight)
 }
 
+const MANIFEST_SNAPSHOT_TTL_SECS: u64 = 30;
+
+struct CachedManifestSnapshot {
+    fallback_origin: Option<String>,
+    gateways: Vec<porta_wire::manifest::ManifestGateway>,
+    rendered_at_unix: u64,
+    document: String,
+    etag: String,
+}
+
+fn manifest_etag(document: &str) -> String {
+    use sha2::Digest as _;
+    let digest = sha2::Sha256::digest(document.as_bytes());
+    format!("\"{}\"", hex::encode(&digest[..16]))
+}
+
+fn if_none_match_matches(header_value: &str, etag: &str) -> bool {
+    let target = etag.trim().strip_prefix("W/").unwrap_or(etag.trim());
+    for candidate in header_value.split(',') {
+        let trimmed = candidate.trim();
+        if trimmed == "*" {
+            return true;
+        }
+        let normalized = trimmed.strip_prefix("W/").unwrap_or(trimmed).trim();
+        if !normalized.is_empty() && normalized == target {
+            return true;
+        }
+    }
+    false
+}
+
 /// Signs (and optionally AES-256-GCM encrypts) dynamic gateway manifests at
 /// `GET /v1/manifest`.
 pub struct ManifestPublisher {
@@ -180,6 +215,8 @@ pub struct ManifestPublisher {
     last_sequence: std::sync::atomic::AtomicU64,
     self_origin: Option<String>,
     local_load: Option<LocalNodeLoadProvider>,
+    peer_loads: Option<PeerNodeLoadProvider>,
+    snapshot_cache: parking_lot::Mutex<Option<CachedManifestSnapshot>>,
 }
 
 impl ManifestPublisher {
@@ -206,6 +243,8 @@ impl ManifestPublisher {
             last_sequence: std::sync::atomic::AtomicU64::new(0),
             self_origin: None,
             local_load: None,
+            peer_loads: None,
+            snapshot_cache: parking_lot::Mutex::new(None),
         })
     }
 
@@ -247,11 +286,28 @@ impl ManifestPublisher {
         self
     }
 
+    /// Dynamically scales or drains (`weight = 0`) remote country replica
+    /// gateways in `GET /v1/manifest` using live telemetry pushed via
+    /// `/federation/v1/usage`.
+    pub fn with_peer_loads(mut self, provider: PeerNodeLoadProvider) -> Self {
+        self.peer_loads = Some(provider);
+        self
+    }
+
     pub fn public_key_base64(&self) -> &str {
         &self.public_key_b64
     }
 
     pub fn render(&self, fallback_origin: Option<&str>, now_unix: u64) -> Result<String, String> {
+        self.render_with_etag(fallback_origin, now_unix)
+            .map(|(doc, _)| doc)
+    }
+
+    pub fn render_with_etag(
+        &self,
+        fallback_origin: Option<&str>,
+        now_unix: u64,
+    ) -> Result<(String, String), String> {
         let mut gateways = if !self.gateways.is_empty() {
             self.gateways.clone()
         } else if let Some(origin) = fallback_origin {
@@ -262,19 +318,40 @@ impl ManifestPublisher {
                 transport: porta_wire::manifest::ManifestTransport::Auto,
                 dial: Vec::new(),
                 thumbprint: String::new(),
+                sni: String::new(),
             }]
         } else {
             return Err("no manifest gateways configured".into());
         };
-        if let Some(load_fn) = &self.local_load {
-            let load = load_fn();
-            let fallback_norm = fallback_origin.and_then(|o| client_access_origin(o).ok());
+        let peer_loads = self.peer_loads.as_ref().map(|provider| provider());
+        let local_load = self.local_load.as_ref().map(|provider| provider());
+        let fallback_norm = fallback_origin.and_then(|o| client_access_origin(o).ok());
+        if local_load.is_some() || peer_loads.is_some() {
             for gw in &mut gateways {
                 let gw_origin = client_access_origin(&gw.url).ok();
                 let matches_self = gw_origin.is_some()
                     && (gw_origin == self.self_origin || gw_origin == fallback_norm);
                 if matches_self {
-                    gw.weight = scale_gateway_weight(gw.weight, load);
+                    if let Some(load) = local_load {
+                        gw.weight = scale_gateway_weight(gw.weight, load);
+                    }
+                } else if let (Some(peers), Some(origin)) = (&peer_loads, gw_origin.as_deref()) {
+                    if let Some(&peer_load) = peers.get(origin) {
+                        gw.weight = scale_gateway_weight(gw.weight, peer_load);
+                    }
+                }
+            }
+        }
+        let max_snapshot_age = MANIFEST_SNAPSHOT_TTL_SECS.min(self.ttl_seconds / 2).max(1);
+        {
+            let guard = self.snapshot_cache.lock();
+            if let Some(snap) = guard.as_ref() {
+                if snap.fallback_origin == fallback_norm
+                    && snap.gateways == gateways
+                    && now_unix >= snap.rendered_at_unix
+                    && now_unix.saturating_sub(snap.rendered_at_unix) < max_snapshot_age
+                {
+                    return Ok((snap.document.clone(), snap.etag.clone()));
                 }
             }
         }
@@ -294,20 +371,29 @@ impl ManifestPublisher {
             sequence,
             issued_at,
             expires_at,
-            gateways,
+            gateways: gateways.clone(),
             bootstrap_urls: self.bootstrap_urls.clone(),
             doh_urls: self.doh_urls.clone(),
         };
         manifest
             .validate(issued_at, None)
             .map_err(|err| err.to_string())?;
-        porta_client::manifest::encode_manifest_document_with_extra_keys(
+        let document = porta_client::manifest::encode_manifest_document_with_extra_keys(
             &manifest,
             &self.signing_key,
             &self.extra_signing_keys,
             self.secret.as_ref().map(|s| s.as_bytes()),
         )
-        .map_err(|err| err.to_string())
+        .map_err(|err| err.to_string())?;
+        let etag = manifest_etag(&document);
+        *self.snapshot_cache.lock() = Some(CachedManifestSnapshot {
+            fallback_origin: fallback_norm,
+            gateways,
+            rendered_at_unix: now_unix,
+            document: document.clone(),
+            etag: etag.clone(),
+        });
+        Ok((document, etag))
     }
 }
 
@@ -516,13 +602,24 @@ impl Portal {
             portal_request_host_with_proxies(request, &self.trusted_proxies)
         ))
         .ok();
-        match publisher.render(fallback_origin.as_deref(), now) {
-            Ok(document) => {
+        match publisher.render_with_etag(fallback_origin.as_deref(), now) {
+            Ok((document, etag)) => {
                 if let Some(metrics) = &self.metrics {
                     metrics.manifest_served(true);
                 }
-                let mut response = Response::json(200, document.into_bytes());
-                response.set_header("Cache-Control", "public, max-age=60");
+                let not_modified = request
+                    .header("if-none-match")
+                    .is_some_and(|inm| if_none_match_matches(inm, &etag));
+                let mut response = if not_modified {
+                    Response::new(304)
+                } else {
+                    Response::json(200, document.into_bytes())
+                };
+                response.set_header(
+                    "Cache-Control",
+                    "public, max-age=60, stale-while-revalidate=300",
+                );
+                response.set_header("ETag", etag);
                 response.set_header("Access-Control-Allow-Origin", "*");
                 response.set_header("X-Content-Type-Options", "nosniff");
                 Some(response.without_body_for_head(request))
@@ -1369,6 +1466,8 @@ impl Portal {
             || !self.profile_options.doh_urls.is_empty()
             || !self.profile_options.relays.is_empty()
             || self.profile_options.manifest_only
+            || self.profile_options.bypass_china
+            || !self.profile_options.exclude_routes.is_empty()
             || self.manifest.is_some();
         if !has_extra {
             return profile_qr_payload(&ProfileQrInput {
@@ -1423,6 +1522,8 @@ impl Portal {
             manifest_key,
             manifest_secret,
             doh_urls: self.profile_options.doh_urls.clone(),
+            bypass_china: self.profile_options.bypass_china,
+            exclude_routes: self.profile_options.exclude_routes.clone(),
         };
         uri.to_uri().map_err(|_| "Invalid profile URI")
     }
@@ -3426,13 +3527,31 @@ mod tests {
             doh_urls: vec!["https://223.5.5.5/dns-query".into()],
             relays: Vec::new(),
             manifest_only: false,
+            bypass_china: false,
+            exclude_routes: Vec::new(),
         });
 
-        // 1. GET /v1/manifest serves encrypted + signed manifest verifiable with public_b64 & secret.
+        // 1. GET /v1/manifest serves encrypted + signed manifest verifiable with public_b64 & secret,
+        // plus ETag + stale-while-revalidate and 304 Not Modified conditional revalidation.
         let manifest_req =
             RequestContext::new("GET", "/v1/manifest").with_host("hk1.porta.example");
         let manifest_resp = portal.handle(&manifest_req).await.unwrap();
         assert_eq!(manifest_resp.status, 200);
+        assert_eq!(
+            manifest_resp.header("Cache-Control"),
+            Some("public, max-age=60, stale-while-revalidate=300")
+        );
+        let etag = manifest_resp
+            .header("ETag")
+            .expect("ETag header")
+            .to_owned();
+        let cond_req = RequestContext::new("GET", "/v1/manifest")
+            .with_host("hk1.porta.example")
+            .with_header("If-None-Match", &etag);
+        let cond_resp = portal.handle(&cond_req).await.unwrap();
+        assert_eq!(cond_resp.status, 304);
+        assert!(cond_resp.body.is_empty());
+        assert_eq!(cond_resp.header("ETag"), Some(etag.as_str()));
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
@@ -3566,6 +3685,8 @@ mod tests {
                 "https://jp1.porta.example=198.51.100.20:443".into(),
             ],
             manifest_only: true,
+            bypass_china: true,
+            exclude_routes: vec!["36.0.0.0/10".into()],
         });
 
         let sign_in = RequestContext::new("POST", "/access")

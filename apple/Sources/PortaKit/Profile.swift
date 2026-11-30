@@ -14,6 +14,8 @@ public struct Profile: Equatable {
     public var manifestSecret: String?
     public var dohUrls: [String]
     public var transport: String?
+    public var bypassChina: Bool
+    public var excludeRoutes: [String]
 
     public init(
         server: String,
@@ -26,7 +28,9 @@ public struct Profile: Equatable {
         manifestPublicKey: String? = nil,
         manifestSecret: String? = nil,
         dohUrls: [String] = [],
-        transport: String? = nil
+        transport: String? = nil,
+        bypassChina: Bool = false,
+        excludeRoutes: [String] = []
     ) {
         self.server = server
         self.token = token
@@ -39,6 +43,8 @@ public struct Profile: Equatable {
         self.manifestSecret = manifestSecret
         self.dohUrls = dohUrls
         self.transport = transport
+        self.bypassChina = bypassChina
+        self.excludeRoutes = excludeRoutes
     }
 
     /// Parses a setup link, rejecting anything the Android app rejects.
@@ -52,14 +58,15 @@ public struct Profile: Equatable {
         else { throw invalid("surrounding whitespace or control characters") }
         let prefix = "porta://profile?"
         guard setupLink.hasPrefix(prefix) else { throw invalid("not a Porta profile") }
-        let singleFields: Set<String> = ["v", "server", "token", "name", "manifest_secret", "transport"]
-        let repeatableFields: Set<String> = ["backup", "manifest", "manifest_key", "doh", "relay"]
+        let singleFields: Set<String> = ["v", "server", "token", "name", "manifest_secret", "transport", "bypass_china"]
+        let repeatableFields: Set<String> = ["backup", "manifest", "manifest_key", "doh", "relay", "exclude"]
         var fields: [String: String] = [:]
         var backups: [String] = []
         var manifests: [String] = []
         var manifestKeys: [String] = []
         var dohs: [String] = []
         var rawRelays: [String] = []
+        var rawExcludes: [String] = []
         for pair in setupLink.dropFirst(prefix.count).split(separator: "&", omittingEmptySubsequences: false) {
             let parts = pair.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false)
             guard parts.count == 2,
@@ -83,6 +90,7 @@ public struct Profile: Equatable {
                     }
                 case "doh": dohs.append(value)
                 case "relay": rawRelays.append(value)
+                case "exclude": rawExcludes.append(value)
                 default: break
                 }
             } else {
@@ -155,6 +163,26 @@ public struct Profile: Equatable {
             default: throw invalid("unsupported transport \(transport)")
             }
         }
+        let bypassChina: Bool
+        if let rawBypass = fields["bypass_china"] {
+            switch rawBypass {
+            case "1", "true": bypassChina = true
+            case "0", "false": bypassChina = false
+            default: throw invalid("unsupported bypass_china \(rawBypass)")
+            }
+        } else {
+            bypassChina = false
+        }
+        guard rawExcludes.count <= 64 else { throw invalid("too many exclude entries") }
+        var normalizedExcludes: [String] = []
+        for exclude in rawExcludes {
+            guard Profile.isExcludedPrefix(exclude) else {
+                throw invalid("invalid exclude prefix \(exclude)")
+            }
+            if !normalizedExcludes.contains(exclude) {
+                normalizedExcludes.append(exclude)
+            }
+        }
         guard !token.isEmpty, token.utf8.count <= 512,
               token.unicodeScalars.allSatisfy({ $0.value > 0x20 && $0.value < 0x7F })
         else { throw invalid("the token must be printable ASCII") }
@@ -172,8 +200,32 @@ public struct Profile: Equatable {
             manifestPublicKey: joinedManifestKey,
             manifestSecret: fields["manifest_secret"],
             dohUrls: dohs,
-            transport: normalizedTransport
+            transport: normalizedTransport,
+            bypassChina: bypassChina,
+            excludeRoutes: normalizedExcludes
         )
+    }
+
+    public static func isExcludedPrefix(_ value: String) -> Bool {
+        guard !value.isEmpty, value.utf8.count <= 64, value == value.trimmingCharacters(in: .whitespacesAndNewlines),
+              let (host, prefixLength) = TunnelSettings.split(value)
+        else { return false }
+        var v4 = in_addr()
+        if host.withCString({ inet_pton(AF_INET, $0, &v4) }) == 1 {
+            let addr = UInt32(bigEndian: v4.s_addr)
+            let top = addr >> 24
+            return (1 ... 32).contains(prefixLength) && addr != 0 && top != 127 && (top & 0xF0) != 224 && addr != UInt32.max
+        }
+        var v6 = in6_addr()
+        if host.withCString({ inet_pton(AF_INET6, $0, &v6) }) == 1 {
+            let bytes = withUnsafeBytes(of: v6) { Array($0) }
+            let isZero = bytes.allSatisfy { $0 == 0 }
+            let isLoopback = bytes.dropLast().allSatisfy { $0 == 0 } && bytes.last == 1
+            let isMulticast = bytes[0] == 0xFF
+            let isLinkLocal = bytes[0] == 0xFE && (bytes[1] & 0xC0) == 0x80
+            return (1 ... 128).contains(prefixLength) && !isZero && !isLoopback && !isMulticast && !isLinkLocal
+        }
+        return false
     }
 
     public static func isOriginRelayMapping(_ value: String) -> Bool {

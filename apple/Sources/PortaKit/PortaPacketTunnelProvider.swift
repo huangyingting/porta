@@ -188,6 +188,8 @@ open class PortaPacketTunnelProvider: NEPacketTunnelProvider {
         let rawTransport = (options["transport"] as? String) ?? "auto"
         let transport = TunnelTransport.from(code: rawTransport)
         let singleRelay = (options["relayAddress"] as? String) ?? ""
+        let bypassChina = (options["bypassChina"] as? Bool) ?? false
+        let excludeRoutes = (options["excludeRoutes"] as? [String] ?? []).filter(Profile.isExcludedPrefix)
 
         if singleRelay.isEmpty || !manifestUrls.isEmpty || !dohUrls.isEmpty || !originRelays.isEmpty {
             let initialServers: [String] = (server.isEmpty ? [] : [server]) + backups
@@ -249,6 +251,7 @@ open class PortaPacketTunnelProvider: NEPacketTunnelProvider {
                     ? transport
                     : TunnelTransport.from(code: candidate.transport)
                 let candidateThumbprint = candidate.thumbprint.isEmpty ? nil : candidate.thumbprint
+                let candidateSni = candidate.sni.isEmpty ? nil : candidate.sni
                 record("Connecting to \(candidate.server) (\(candidate.remoteAddress))")
                 do {
                     let session = try TunnelSession.connect(
@@ -257,6 +260,9 @@ open class PortaPacketTunnelProvider: NEPacketTunnelProvider {
                         identity: identity,
                         remoteAddress: candidate.remoteAddress,
                         thumbprint: candidateThumbprint,
+                        tlsSni: candidateSni,
+                        excludeRoutes: excludeRoutes,
+                        bypassChina: bypassChina,
                         transport: candidateTransport
                     )
                     recordConnected(session)
@@ -284,6 +290,8 @@ open class PortaPacketTunnelProvider: NEPacketTunnelProvider {
                 token: token,
                 identity: identity,
                 remoteAddress: singleRelay,
+                excludeRoutes: excludeRoutes,
+                bypassChina: bypassChina,
                 transport: transport
             )
             recordConnected(session)
@@ -305,6 +313,8 @@ open class PortaPacketTunnelProvider: NEPacketTunnelProvider {
                     token: token,
                     identity: identity,
                     remoteAddress: address,
+                    excludeRoutes: excludeRoutes,
+                    bypassChina: bypassChina,
                     transport: transport
                 )
                 recordConnected(session)

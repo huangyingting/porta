@@ -80,6 +80,10 @@ struct StoredProfile {
     manifest_key: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     manifest_secret: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    bypass_china: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    exclude_routes: Vec<String>,
     /// The browser whose handshakes connections copy; empty for the default.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     browser: String,
@@ -511,6 +515,8 @@ impl Daemon {
             manifest_sources,
             manifest_key,
             manifest_secret,
+            bypass_china,
+            exclude_routes,
             uri_transport,
             uri_token,
         ) = if raw_server_url.starts_with("porta://") {
@@ -538,6 +544,8 @@ impl Daemon {
                 parsed.manifest_urls,
                 parsed.manifest_key,
                 parsed.manifest_secret,
+                parsed.bypass_china,
+                parsed.exclude_routes,
                 Some(parsed.transport.as_str().to_owned()),
                 Some(parsed.token),
             )
@@ -586,6 +594,10 @@ impl Daemon {
                 existing_profile
                     .as_ref()
                     .map_or_else(String::new, |p| p.manifest_secret.clone()),
+                existing_profile.as_ref().is_some_and(|p| p.bypass_china),
+                existing_profile
+                    .as_ref()
+                    .map_or_else(Vec::new, |p| p.exclude_routes.clone()),
                 None,
                 None,
             )
@@ -658,6 +670,8 @@ impl Daemon {
             manifest_sources,
             manifest_key,
             manifest_secret,
+            bypass_china,
+            exclude_routes,
             browser,
         };
         let previous_profiles = store.profiles.clone();
@@ -783,6 +797,25 @@ impl Daemon {
             .chain(profile.backup_servers.iter().cloned())
             .filter(|url| !url.trim().is_empty())
             .collect();
+        let exclude_routes = match crate::tunnel::expand_client_exclude_routes(
+            &profile.exclude_routes,
+            profile.bypass_china,
+        ) {
+            Ok(routes) => routes,
+            Err(err) => {
+                let mut status = self.lock_status();
+                status.running = false;
+                status.connected = false;
+                status.disconnecting = false;
+                status.cancellation = None;
+                status.active_id.clear();
+                status.status = "Connection error".to_owned();
+                status.detail = err.clone();
+                status.tone = "error".to_owned();
+                add_activity(&mut status.activity, &format!("Connection failed: {err}"));
+                return;
+            }
+        };
         let result = client::run(
             client::Config {
                 server_urls,
@@ -793,6 +826,7 @@ impl Daemon {
                 identity_path: self.config.identity_path.clone(),
                 ca_path: self.config.ca_path.clone(),
                 thumbprint: self.config.thumbprint.clone(),
+                tls_sni: None,
                 insecure: false,
                 reconnect: true,
                 reconnect_max_delay: Duration::from_secs(30),
@@ -810,7 +844,8 @@ impl Daemon {
                     .then(|| profile.manifest_secret.clone()),
                 gateway_weights: Vec::new(),
                 gateway_transports: Vec::new(),
-                exclude_routes: Vec::new(),
+                gateway_snis: Vec::new(),
+                exclude_routes,
                 hardware_key: self.config.hardware_key,
             },
             &cancellation,

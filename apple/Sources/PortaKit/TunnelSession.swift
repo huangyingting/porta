@@ -107,6 +107,28 @@ public struct ResolvedCandidate: Codable, Equatable {
     public var remoteAddress: String
     public var transport: String
     public var thumbprint: String
+    public var sni: String
+
+    private enum CodingKeys: String, CodingKey {
+        case server, remoteAddress, transport, thumbprint, sni
+    }
+
+    public init(server: String, remoteAddress: String, transport: String, thumbprint: String, sni: String = "") {
+        self.server = server
+        self.remoteAddress = remoteAddress
+        self.transport = transport
+        self.thumbprint = thumbprint
+        self.sni = sni
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        server = try container.decode(String.self, forKey: .server)
+        remoteAddress = try container.decode(String.self, forKey: .remoteAddress)
+        transport = try container.decode(String.self, forKey: .transport)
+        thumbprint = try container.decode(String.self, forKey: .thumbprint)
+        sni = try container.decodeIfPresent(String.self, forKey: .sni) ?? ""
+    }
 }
 
 private struct ResolveCandidatesRequest: Encodable {
@@ -182,10 +204,14 @@ public final class TunnelSession {
         remoteAddress: String? = nil,
         caPath: String? = nil,
         thumbprint: String? = nil,
+        tlsSni: String? = nil,
+        excludeRoutes: [String] = [],
+        bypassChina: Bool = false,
         transport: TunnelTransport = .automatic,
         timeout: TimeInterval = 15
     ) throws -> TunnelSession {
-        let strings = [server, token, remoteAddress, caPath, thumbprint].map { value in
+        let joinedExcludes: String? = excludeRoutes.isEmpty ? nil : excludeRoutes.joined(separator: ",")
+        let strings = [server, token, remoteAddress, caPath, thumbprint, tlsSni, joinedExcludes].map { value in
             value.map { strdup($0) } ?? nil
         }
         defer { strings.forEach { free($0) } }
@@ -195,6 +221,9 @@ public final class TunnelSession {
             remote_address: strings[2],
             ca_path: strings[3],
             thumbprint: strings[4],
+            tls_sni: strings[5],
+            exclude_routes: strings[6],
+            bypass_china: bypassChina ? 1 : 0,
             transport: transport.rawValue,
             timeout_ms: UInt32(max(1, timeout * 1000))
         )

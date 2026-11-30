@@ -22,7 +22,7 @@ use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use time::OffsetDateTime;
 use tokio_util::sync::CancellationToken;
 use zeroize::Zeroizing;
@@ -42,7 +42,35 @@ const SYNC_INTERVAL: Duration = Duration::from_secs(15);
 const RETRY_INTERVAL: Duration = Duration::from_secs(5);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_REGISTRY_BYTES: usize = 64 << 20;
+const MAX_TRACKED_REPLICAS: usize = 256;
+/// Replicas push telemetry every 15s; missing 6 consecutive reports (>90s)
+/// marks a previously seen replica unhealthy (`weight = 0`) in `/v1/manifest`.
+pub const REPLICA_TELEMETRY_STALE_AFTER: Duration = Duration::from_secs(90);
 pub const MIN_TOKEN_LENGTH: usize = 32;
+
+/// Live node capacity, monthly transfer budget, and upstream health reported by
+/// a federated replica gateway so the primary can dynamically scale or drain
+/// that replica's gateway weight in `GET /v1/manifest`.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Deserialize, Serialize)]
+pub struct ReplicaNodeTelemetry {
+    pub origin: String,
+    #[serde(default)]
+    pub active_tunnels: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_tunnels: Option<usize>,
+    #[serde(default)]
+    pub monthly_bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_monthly_bytes: Option<u64>,
+    #[serde(default = "default_true")]
+    pub healthy: bool,
+}
+
+const fn default_true() -> bool {
+    true
+}
+
+pub type ReplicaTelemetryProvider = Arc<dyn Fn() -> Option<ReplicaNodeTelemetry> + Send + Sync>;
 
 /// The latest sync with the primary, for operators.
 #[derive(Clone, Debug, Default, Eq, PartialEq, serde::Serialize)]
@@ -63,6 +91,8 @@ pub struct FederationStatus {
 pub struct ReplicaUsageReport {
     pub replica_id: String,
     pub accounts: HashMap<String, u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node: Option<ReplicaNodeTelemetry>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -124,6 +154,7 @@ struct FederationClientInner {
     http: reqwest::Client,
     registry: Arc<ClientRegistry>,
     usage: Option<Arc<usage::Store>>,
+    telemetry: Mutex<Option<ReplicaTelemetryProvider>>,
 }
 
 impl FederationClient {
@@ -188,8 +219,15 @@ impl FederationClient {
                 http: builder.build()?,
                 registry,
                 usage,
+                telemetry: Mutex::new(None),
             }),
         })
+    }
+
+    /// Attaches a live node capacity/health callback included on every 15s
+    /// `/federation/v1/usage` push to the primary gateway.
+    pub fn set_telemetry(&self, provider: ReplicaTelemetryProvider) {
+        *self.inner.telemetry.lock() = Some(provider);
     }
 
     pub fn replica_id(&self) -> &str {
@@ -317,18 +355,37 @@ impl FederationClient {
     }
 
     pub async fn push_usage(&self) -> Result<(), String> {
-        let Some(usage) = &self.inner.usage else {
+        self.push_usage_with_shutdown(false).await
+    }
+
+    pub async fn push_usage_with_shutdown(&self, shutting_down: bool) -> Result<(), String> {
+        let mut node = self
+            .inner
+            .telemetry
+            .lock()
+            .as_ref()
+            .and_then(|provider| provider());
+        if shutting_down {
+            if let Some(telemetry) = &mut node {
+                telemetry.healthy = false;
+            }
+        }
+        if self.inner.usage.is_none() && node.is_none() {
             return Ok(());
+        }
+        let accounts = match &self.inner.usage {
+            Some(usage) => usage
+                .snapshot()
+                .clients
+                .iter()
+                .map(|(id, client)| (id.clone(), client.bytes_uploaded + client.bytes_downloaded))
+                .collect::<HashMap<_, _>>(),
+            None => HashMap::new(),
         };
-        let snapshot = usage.snapshot();
-        let accounts = snapshot
-            .clients
-            .iter()
-            .map(|(id, client)| (id.clone(), client.bytes_uploaded + client.bytes_downloaded))
-            .collect::<HashMap<_, _>>();
         let report = ReplicaUsageReport {
             replica_id: self.inner.replica_id.clone(),
             accounts,
+            node,
         };
         let body =
             serde_json::to_vec(&report).map_err(|error| format!("encode usage report: {error}"))?;
@@ -463,6 +520,13 @@ impl FederationClient {
     }
 }
 
+#[derive(Clone, Debug)]
+struct RecordedReplicaNode {
+    origin: String,
+    load: crate::web::portal::LocalNodeLoad,
+    updated_at: Instant,
+}
+
 /// Primary-side federation endpoint handler for `/federation/v1/*`.
 pub struct FederationHub {
     token: Zeroizing<String>,
@@ -470,6 +534,7 @@ pub struct FederationHub {
     enforcer: Option<Arc<AccountPolicyEnforcer>>,
     attestation: Option<Arc<AttestationService>>,
     usage_path: Option<PathBuf>,
+    replicas: Mutex<HashMap<String, RecordedReplicaNode>>,
 }
 
 impl FederationHub {
@@ -493,6 +558,7 @@ impl FederationHub {
             enforcer: None,
             attestation: None,
             usage_path,
+            replicas: Mutex::new(HashMap::new()),
         }
     }
 
@@ -508,6 +574,151 @@ impl FederationHub {
 
     pub fn token(&self) -> &str {
         self.token.as_str()
+    }
+
+    /// Number of federated replicas that have reported live node telemetry.
+    pub fn tracked_replica_count(&self) -> usize {
+        self.replicas.lock().len()
+    }
+
+    /// Number of tracked federated replicas that are currently unhealthy or
+    /// have missed more than `REPLICA_TELEMETRY_STALE_AFTER` (90s) of pushes.
+    pub fn stale_replica_count(&self) -> usize {
+        self.stale_replica_count_at(Instant::now())
+    }
+
+    pub fn stale_replica_count_at(&self, now: Instant) -> usize {
+        let guard = self.replicas.lock();
+        guard
+            .values()
+            .filter(|entry| {
+                !entry.load.healthy
+                    || now.saturating_duration_since(entry.updated_at)
+                        > REPLICA_TELEMETRY_STALE_AFTER
+            })
+            .count()
+    }
+
+    /// Aggregated live load per normalized gateway HTTPS origin across all
+    /// replicas that have checked in since primary start. Origins that have
+    /// never reported are omitted so cold-boot primaries preserve configured
+    /// static weights until replicas report on their 15s tick.
+    pub fn peer_loads(&self) -> HashMap<String, crate::web::portal::LocalNodeLoad> {
+        self.peer_loads_at(Instant::now())
+    }
+
+    pub fn peer_loads_at(
+        &self,
+        now: Instant,
+    ) -> HashMap<String, crate::web::portal::LocalNodeLoad> {
+        #[derive(Default)]
+        struct OriginAgg {
+            any_fresh_healthy: bool,
+            active_tunnels: usize,
+            max_tunnels_sum: usize,
+            all_have_max_tunnels: bool,
+            monthly_bytes: u64,
+            max_monthly_bytes_sum: u64,
+            all_have_max_monthly_bytes: bool,
+            fresh_healthy_count: usize,
+        }
+
+        let guard = self.replicas.lock();
+        let mut by_origin: HashMap<String, OriginAgg> = HashMap::new();
+        for entry in guard.values() {
+            let fresh =
+                now.saturating_duration_since(entry.updated_at) <= REPLICA_TELEMETRY_STALE_AFTER;
+            let live_healthy = fresh && entry.load.healthy;
+            let agg = by_origin
+                .entry(entry.origin.clone())
+                .or_insert_with(|| OriginAgg {
+                    all_have_max_tunnels: true,
+                    all_have_max_monthly_bytes: true,
+                    ..OriginAgg::default()
+                });
+            if live_healthy {
+                agg.any_fresh_healthy = true;
+                agg.fresh_healthy_count += 1;
+                agg.active_tunnels = agg.active_tunnels.saturating_add(entry.load.active_tunnels);
+                match entry.load.max_tunnels {
+                    Some(max) => agg.max_tunnels_sum = agg.max_tunnels_sum.saturating_add(max),
+                    None => agg.all_have_max_tunnels = false,
+                }
+                agg.monthly_bytes = agg.monthly_bytes.saturating_add(entry.load.monthly_bytes);
+                match entry.load.max_monthly_bytes {
+                    Some(max) => {
+                        agg.max_monthly_bytes_sum = agg.max_monthly_bytes_sum.saturating_add(max)
+                    }
+                    None => agg.all_have_max_monthly_bytes = false,
+                }
+            }
+        }
+
+        by_origin
+            .into_iter()
+            .map(|(origin, agg)| {
+                if !agg.any_fresh_healthy {
+                    (
+                        origin,
+                        crate::web::portal::LocalNodeLoad {
+                            active_tunnels: 0,
+                            max_tunnels: None,
+                            monthly_bytes: 0,
+                            max_monthly_bytes: None,
+                            healthy: false,
+                        },
+                    )
+                } else {
+                    (
+                        origin,
+                        crate::web::portal::LocalNodeLoad {
+                            active_tunnels: agg.active_tunnels,
+                            max_tunnels: (agg.all_have_max_tunnels && agg.fresh_healthy_count > 0)
+                                .then_some(agg.max_tunnels_sum),
+                            monthly_bytes: agg.monthly_bytes,
+                            max_monthly_bytes: (agg.all_have_max_monthly_bytes
+                                && agg.fresh_healthy_count > 0)
+                                .then_some(agg.max_monthly_bytes_sum),
+                            healthy: true,
+                        },
+                    )
+                }
+            })
+            .collect()
+    }
+
+    fn record_replica_node(&self, replica_id: &str, telemetry: ReplicaNodeTelemetry, now: Instant) {
+        if replica_id.trim().is_empty() || replica_id.len() > 128 {
+            return;
+        }
+        let Ok(origin) = crate::web::portal::client_access_origin(&telemetry.origin) else {
+            return;
+        };
+        let load = crate::web::portal::LocalNodeLoad {
+            active_tunnels: telemetry.active_tunnels,
+            max_tunnels: telemetry.max_tunnels,
+            monthly_bytes: telemetry.monthly_bytes,
+            max_monthly_bytes: telemetry.max_monthly_bytes,
+            healthy: telemetry.healthy,
+        };
+        let mut guard = self.replicas.lock();
+        if !guard.contains_key(replica_id) && guard.len() >= MAX_TRACKED_REPLICAS {
+            if let Some(oldest_id) = guard
+                .iter()
+                .min_by_key(|(_, entry)| entry.updated_at)
+                .map(|(id, _)| id.clone())
+            {
+                guard.remove(&oldest_id);
+            }
+        }
+        guard.insert(
+            replica_id.to_owned(),
+            RecordedReplicaNode {
+                origin,
+                load,
+                updated_at: now,
+            },
+        );
     }
 
     pub async fn handle_authenticated(&self, request: &RequestContext) -> Response {
@@ -530,6 +741,9 @@ impl FederationHub {
                 };
                 self.registry
                     .record_replica_usage(&report.replica_id, report.accounts);
+                if let Some(node) = report.node {
+                    self.record_replica_node(&report.replica_id, node, Instant::now());
+                }
                 if let Some(path) = &self.usage_path {
                     let snapshot = self.registry.replica_usage_snapshot();
                     if let Ok(encoded) = serde_json::to_vec(&snapshot) {
@@ -727,7 +941,7 @@ impl FederationSync {
                     if !crate::ops::shutdown::restarting() {
                         let _ = tokio::time::timeout(
                             Duration::from_secs(2),
-                            self.client.push_usage(),
+                            self.client.push_usage_with_shutdown(true),
                         )
                         .await;
                     }
@@ -1119,5 +1333,156 @@ mod tests {
         let _ = tokio::time::timeout(Duration::from_secs(2), primary_task).await;
         replica_registry.close().await.unwrap();
         primary_registry.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn federation_hub_scales_and_drains_remote_replica_manifest_weights() {
+        let dir = tempfile::tempdir_in(".").unwrap();
+        let registry = Arc::new(
+            ClientRegistry::open(
+                &dir.path().join("clients.json"),
+                "bootstrap-token-unused-123456",
+            )
+            .await
+            .unwrap(),
+        );
+        let hub = Arc::new(FederationHub::new(
+            Zeroizing::new("fed-secret-token-0123456789abcdef0123456789".to_owned()),
+            registry.clone(),
+        ));
+
+        let key = p256::ecdsa::SigningKey::from_bytes((&[0x41_u8; 32]).into()).unwrap();
+        let pub_b64 = porta_wire::manifest::encode_verifying_key(key.verifying_key()).unwrap();
+        let hk = crate::config::parse_manifest_gateway_spec(
+            "https://hk1.porta.example:443;region=hk;weight=200;transport=prefer-h2",
+        )
+        .unwrap();
+        let jp = crate::config::parse_manifest_gateway_spec(
+            "https://jp1.porta.example:443;region=jp;weight=200;transport=auto",
+        )
+        .unwrap();
+        let sg = crate::config::parse_manifest_gateway_spec(
+            "https://sg1.porta.example:443;region=sg;weight=200;transport=auto",
+        )
+        .unwrap();
+
+        let hub_for_manifest = hub.clone();
+        let publisher = crate::web::portal::ManifestPublisher::new(
+            key,
+            None,
+            vec![hk, jp, sg],
+            Vec::new(),
+            Vec::new(),
+            Duration::from_secs(3600),
+        )
+        .unwrap()
+        .with_local_load(
+            Some("https://hk1.porta.example".into()),
+            Arc::new(crate::web::portal::LocalNodeLoad::default),
+        )
+        .with_peer_loads(Arc::new(move || hub_for_manifest.peer_loads()));
+
+        let now_unix = 1_700_010_000_u64;
+        // 1. Cold-boot primary before replicas check in preserves static weights (200/200/200).
+        let cold = porta_client::manifest::decode_manifest_document(
+            publisher.render(None, now_unix).unwrap().as_bytes(),
+            &pub_b64,
+            None,
+            now_unix as i64,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            cold.gateways.iter().map(|g| g.weight).collect::<Vec<_>>(),
+            vec![200, 200, 200]
+        );
+
+        // 2. JP reports 85/100 active tunnels (~100 weight); SG reports 100% monthly cap (0 weight).
+        let t0 = Instant::now();
+        hub.record_replica_node(
+            "replica-jp-00000001",
+            ReplicaNodeTelemetry {
+                origin: "https://jp1.porta.example:443".into(),
+                active_tunnels: 85,
+                max_tunnels: Some(100),
+                monthly_bytes: 0,
+                max_monthly_bytes: None,
+                healthy: true,
+            },
+            t0,
+        );
+        hub.record_replica_node(
+            "replica-sg-00000002",
+            ReplicaNodeTelemetry {
+                origin: "https://sg1.porta.example".into(),
+                active_tunnels: 10,
+                max_tunnels: Some(100),
+                monthly_bytes: 1_000_000_000,
+                max_monthly_bytes: Some(1_000_000_000),
+                healthy: true,
+            },
+            t0,
+        );
+        assert_eq!(hub.tracked_replica_count(), 2);
+        assert_eq!(hub.stale_replica_count_at(t0), 0);
+
+        let live = porta_client::manifest::decode_manifest_document(
+            publisher.render(None, now_unix + 1).unwrap().as_bytes(),
+            &pub_b64,
+            None,
+            (now_unix + 1) as i64,
+            None,
+        )
+        .unwrap();
+        assert_eq!(live.gateways[0].weight, 200);
+        assert_eq!(live.gateways[1].weight, 100);
+        assert_eq!(live.gateways[2].weight, 0);
+
+        // 3. After >90s without heartbeat from JP, peer_loads_at marks JP unhealthy (weight = 0).
+        let stale_loads =
+            hub.peer_loads_at(t0 + REPLICA_TELEMETRY_STALE_AFTER + Duration::from_secs(1));
+        assert!(
+            !stale_loads
+                .get("https://jp1.porta.example")
+                .unwrap()
+                .healthy
+        );
+        assert_eq!(
+            hub.stale_replica_count_at(t0 + REPLICA_TELEMETRY_STALE_AFTER + Duration::from_secs(1)),
+            2
+        );
+
+        // 4. Multi-replica Anycast pool sharing one origin aggregates healthy capacity.
+        hub.record_replica_node(
+            "replica-jp-00000001",
+            ReplicaNodeTelemetry {
+                origin: "https://jp1.porta.example".into(),
+                active_tunnels: 90,
+                max_tunnels: Some(100),
+                monthly_bytes: 0,
+                max_monthly_bytes: None,
+                healthy: true,
+            },
+            t0 + Duration::from_secs(10),
+        );
+        hub.record_replica_node(
+            "replica-jp-00000003",
+            ReplicaNodeTelemetry {
+                origin: "https://jp1.porta.example".into(),
+                active_tunnels: 10,
+                max_tunnels: Some(100),
+                monthly_bytes: 0,
+                max_monthly_bytes: None,
+                healthy: true,
+            },
+            t0 + Duration::from_secs(10),
+        );
+        let anycast_loads = hub.peer_loads_at(t0 + Duration::from_secs(15));
+        let jp_pool = anycast_loads.get("https://jp1.porta.example").unwrap();
+        assert!(jp_pool.healthy);
+        assert_eq!(jp_pool.active_tunnels, 100);
+        assert_eq!(jp_pool.max_tunnels, Some(200));
+
+        registry.close().await.unwrap();
     }
 }

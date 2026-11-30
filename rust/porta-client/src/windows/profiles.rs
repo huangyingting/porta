@@ -64,6 +64,12 @@ pub struct Profile {
     /// Optional manifest decryption secret (base64url).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub manifest_secret: String,
+    /// Bypass Mainland China domestic IPv4/IPv6 supernets in a full tunnel.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub bypass_china: bool,
+    /// Full-tunnel excluded CIDRs imported from a single-profile URI.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exclude_routes: Vec<String>,
     /// The browser whose handshakes connections copy; empty for the default.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub browser: String,
@@ -112,6 +118,8 @@ impl Profile {
             manifest_sources: Vec::new(),
             manifest_key: String::new(),
             manifest_secret: String::new(),
+            bypass_china: false,
+            exclude_routes: Vec::new(),
             browser: String::new(),
             created_at: String::new(),
             updated_at: String::new(),

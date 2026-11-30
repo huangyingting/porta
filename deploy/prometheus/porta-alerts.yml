@@ -121,4 +121,20 @@ groups:
         annotations:
           summary: "{{ $labels.instance }} reached --max-monthly-bytes and is shedding new tunnel sessions with HTTP 503"
 
+      - alert: PortaFederationReplicaStale
+        expr: porta_federation_replicas_stale > 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Primary {{ $labels.instance }} has {{ $value }} stale federated replica(s) missing live load telemetry"
+
+      - alert: PortaNodeEgressShapingActive
+        expr: porta_node_egress_limit_bps > 0 and rate(porta_node_egress_shaped_packets_total[5m]) > 25
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $labels.instance }} is shaping {{ $value | humanize }} packets/s at its --max-egress-mbps ceiling"
+
 

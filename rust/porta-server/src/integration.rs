@@ -1385,6 +1385,8 @@ struct RouteContext {
     network: NetworkPolicy,
     /// The session's IPv6 address, when it has one.
     ipv6: Option<std::net::Ipv6Addr>,
+    /// Verified public peer IP of the tunnel client, when known.
+    client_ip: Option<IpAddr>,
 }
 
 /// Whether two sessions' devices may exchange traffic.
@@ -1778,11 +1780,13 @@ impl RouterAdapter {
         if !self.limiters.any_limited() {
             return true;
         }
-        let allowed = self
-            .uplink
-            .read()
-            .get(&lease)
-            .is_none_or(|limiter| limiter.allow(RateDirection::Uplink, bytes));
+        let account_allowed = !self.limiters.any_account_limited()
+            || self
+                .uplink
+                .read()
+                .get(&lease)
+                .is_none_or(|limiter| limiter.allow(RateDirection::Uplink, bytes));
+        let allowed = account_allowed && self.limiters.allow_node(bytes);
         if !allowed {
             self.limiters.record_drop();
         }
@@ -1805,7 +1809,12 @@ struct RouteHandle {
 
 impl RouteHandle {
     fn admit(&self, packet: &Bytes) -> bool {
-        if self.limiter.allow(RateDirection::Downlink, packet.len()) {
+        if !self.limiters.any_limited() {
+            return true;
+        }
+        if self.limiter.allow(RateDirection::Downlink, packet.len())
+            && self.limiters.allow_node(packet.len())
+        {
             return true;
         }
         self.limiters.record_drop();
@@ -1935,6 +1944,7 @@ impl PacketRouter for RouterAdapter {
                 device_id: request.device_id,
                 network: request.network,
                 ipv6: request.lease.ipv6.map(|ipv6| ipv6.address),
+                client_ip: request.client_ip,
             });
             contexts.write().insert(address, context.clone());
             router.set_subnets(address, &context.network.subnets);
@@ -2035,6 +2045,13 @@ impl PacketRouter for RouterAdapter {
 impl crate::dns::Directory for RouterAdapter {
     fn is_client(&self, address: Ipv4Addr) -> bool {
         self.contexts.read().contains_key(&address)
+    }
+
+    fn client_ip(&self, querier: Ipv4Addr) -> Option<IpAddr> {
+        self.contexts
+            .read()
+            .get(&querier)
+            .and_then(|ctx| ctx.client_ip)
     }
 
     fn resolve(&self, querier: Ipv4Addr, name: &str) -> Option<crate::dns::DeviceAddresses> {
@@ -2372,6 +2389,7 @@ mod tests {
                 account_id: "account".into(),
                 device_id: "device".into(),
                 network: Default::default(),
+                client_ip: None,
             })
             .await;
         assert!(matches!(stale, Err(RouteError::Conflict)));
@@ -2384,6 +2402,7 @@ mod tests {
                 account_id: "account".into(),
                 device_id: "device".into(),
                 network: Default::default(),
+                client_ip: None,
             })
             .await
             .unwrap();
@@ -2416,6 +2435,7 @@ mod tests {
             device_id: format!("{account_id}-device"),
             network,
             ipv6: None,
+            client_ip: None,
         })
     }
 
@@ -2922,6 +2942,7 @@ mod tests {
                         account_id: account.into(),
                         device_id: name.into(),
                         network: NetworkPolicy::default(),
+                        client_ip: None,
                     })
                     .await
                     .unwrap(),
@@ -2970,6 +2991,7 @@ mod tests {
                     ..NetworkPolicy::default()
                 },
                 ipv6: Some(a6),
+                client_ip: None,
             }),
         );
         assert_eq!(
@@ -3013,6 +3035,7 @@ mod tests {
                         account_id: "account".into(),
                         device_id: "device".into(),
                         network: NetworkPolicy::default(),
+                        client_ip: None,
                     })
                     .await
                     .unwrap(),
@@ -3278,6 +3301,7 @@ mod tests {
                 account_id: "account".into(),
                 device_id: "device".into(),
                 network: Default::default(),
+                client_ip: None,
             })
             .await
             .unwrap();

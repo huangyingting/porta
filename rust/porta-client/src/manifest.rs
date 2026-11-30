@@ -250,6 +250,10 @@ fn decode_b64(value: &str) -> Option<Vec<u8>> {
 struct CachedManifestState {
     highest_sequence: u64,
     raw_document: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    etag: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    etag_source: Option<String>,
 }
 
 pub struct ManifestCache {
@@ -324,13 +328,65 @@ impl ManifestCache {
         .unwrap_or_default()
     }
 
+    /// Returns the cached HTTP `ETag` for `source_url` when the locally cached
+    /// manifest is still cryptographically valid and has more than 60 seconds
+    /// of remaining lifetime, allowing zero-payload `304 Not Modified`
+    /// revalidation without risking expiry behind a static CDN mirror.
+    pub fn conditional_etag_for(
+        &self,
+        source_url: &str,
+        trusted_public_key_b64: &str,
+        secret: Option<&[u8]>,
+        now_unix: i64,
+    ) -> Option<String> {
+        let bytes = fs::read(&self.path).ok()?;
+        let parsed: CachedManifestState = serde_json::from_slice(&bytes).ok()?;
+        if parsed.etag_source.as_deref() != Some(source_url.trim()) {
+            return None;
+        }
+        let etag = parsed
+            .etag
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())?;
+        let manifest = decode_manifest_document(
+            parsed.raw_document.as_bytes(),
+            trusted_public_key_b64,
+            secret,
+            now_unix,
+            Some(parsed.highest_sequence),
+        )
+        .ok()?;
+        if manifest.expires_at.saturating_sub(now_unix) <= 60 {
+            return None;
+        }
+        Some(etag.to_owned())
+    }
+
     pub fn save(&self, sequence: u64, raw_document: &str) -> Result<(), ManifestClientError> {
+        self.save_with_etag(sequence, raw_document, None)
+    }
+
+    pub fn save_with_etag(
+        &self,
+        sequence: u64,
+        raw_document: &str,
+        etag_and_source: Option<(&str, &str)>,
+    ) -> Result<(), ManifestClientError> {
         let highest_sequence = self
             .highest_sequence()
             .map_or(sequence, |prev| prev.max(sequence));
+        let (etag, etag_source) = match etag_and_source {
+            Some((tag, src)) if !tag.trim().is_empty() && !src.trim().is_empty() => {
+                (Some(tag.trim().to_owned()), Some(src.trim().to_owned()))
+            }
+            _ => (None, None),
+        };
         let state = CachedManifestState {
             highest_sequence,
             raw_document: raw_document.to_owned(),
+            etag,
+            etag_source,
         };
         let mut serialized = serde_json::to_vec_pretty(&state)
             .map_err(|err| ManifestClientError::Json(err.to_string()))?;
@@ -425,15 +481,22 @@ pub async fn resolve_manifest_with_protector(
             }
         }
     }
-    let mut best: Option<(Manifest, String)> = None;
+    struct BestManifestCandidate {
+        manifest: Manifest,
+        raw: String,
+        etag_meta: Option<(String, String)>,
+    }
+
+    let mut best: Option<BestManifestCandidate> = None;
     let mut last_error: Option<ManifestClientError> = None;
 
     for source in &effective_sources {
         if cancellation.is_cancelled() {
             return Err(ManifestClientError::Fetch("cancelled".to_owned()));
         }
-        let fetched_docs = if let Some(domain) = source.trim().strip_prefix("dns:") {
-            fetch_dns_manifests(
+        let trimmed_source = source.trim();
+        if let Some(domain) = trimmed_source.strip_prefix("dns:") {
+            match fetch_dns_manifests(
                 domain.trim(),
                 doh_urls,
                 tls,
@@ -442,53 +505,101 @@ pub async fn resolve_manifest_with_protector(
                 cancellation,
             )
             .await
-        } else {
-            fetch_https_manifest(
-                source.trim(),
-                doh_urls,
-                tls,
-                browser,
-                protector,
-                cancellation,
-            )
-            .await
-            .map(|doc| vec![doc])
-        };
-        match fetched_docs {
-            Ok(docs) => {
-                let mut matched_source = false;
-                for raw in docs {
-                    let floor = best.as_ref().map(|(m, _)| m.sequence).or(min_sequence);
-                    match decode_manifest_document(
-                        raw.as_bytes(),
-                        trusted_public_key_b64,
-                        secret,
-                        now_unix,
-                        floor,
-                    ) {
-                        Ok(manifest) => {
-                            if best
-                                .as_ref()
-                                .is_none_or(|(current, _)| manifest.sequence > current.sequence)
-                            {
-                                best = Some((manifest, raw));
+            {
+                Ok(docs) => {
+                    let mut matched_source = false;
+                    for raw in docs {
+                        let floor = best.as_ref().map(|c| c.manifest.sequence).or(min_sequence);
+                        match decode_manifest_document(
+                            raw.as_bytes(),
+                            trusted_public_key_b64,
+                            secret,
+                            now_unix,
+                            floor,
+                        ) {
+                            Ok(manifest) => {
+                                if best.as_ref().is_none_or(|current| {
+                                    manifest.sequence > current.manifest.sequence
+                                }) {
+                                    best = Some(BestManifestCandidate {
+                                        manifest,
+                                        raw,
+                                        etag_meta: None,
+                                    });
+                                }
+                                matched_source = true;
                             }
-                            matched_source = true;
+                            Err(err) => last_error = Some(err),
                         }
-                        Err(err) => last_error = Some(err),
+                    }
+                    if matched_source {
+                        break;
                     }
                 }
-                if matched_source {
-                    break;
+                Err(err) => last_error = Some(err),
+            }
+            continue;
+        }
+
+        let if_none_match = cache.and_then(|c| {
+            c.conditional_etag_for(trimmed_source, trusted_public_key_b64, secret, now_unix)
+        });
+        match fetch_https_manifest(
+            trimmed_source,
+            if_none_match.as_deref(),
+            doh_urls,
+            tls,
+            browser,
+            protector,
+            cancellation,
+        )
+        .await
+        {
+            Ok(HttpsManifestOutcome::NotModified) => {
+                if let Some(cache) = cache {
+                    if let Ok(cached) =
+                        cache.load_verified(trusted_public_key_b64, secret, now_unix)
+                    {
+                        return Ok(cached);
+                    }
+                }
+            }
+            Ok(HttpsManifestOutcome::Modified { raw, etag }) => {
+                let floor = best.as_ref().map(|c| c.manifest.sequence).or(min_sequence);
+                match decode_manifest_document(
+                    raw.as_bytes(),
+                    trusted_public_key_b64,
+                    secret,
+                    now_unix,
+                    floor,
+                ) {
+                    Ok(manifest) => {
+                        let etag_meta = etag.map(|tag| (tag, trimmed_source.to_owned()));
+                        best = Some(BestManifestCandidate {
+                            manifest,
+                            raw,
+                            etag_meta,
+                        });
+                        break;
+                    }
+                    Err(err) => last_error = Some(err),
                 }
             }
             Err(err) => last_error = Some(err),
         }
     }
 
-    if let Some((manifest, raw)) = best {
+    if let Some(BestManifestCandidate {
+        manifest,
+        raw,
+        etag_meta,
+    }) = best
+    {
         if let Some(cache) = cache {
-            let _ = cache.save(manifest.sequence, &raw);
+            let meta_ref = etag_meta
+                .as_ref()
+                .map(|(tag, src)| (tag.as_str(), src.as_str()));
+            let _ = cache.save_with_etag(manifest.sequence, &raw, meta_ref);
         }
         return Ok(manifest);
     }
@@ -535,14 +646,20 @@ async fn fetch_dns_manifests(
     )))
 }
 
+enum HttpsManifestOutcome {
+    NotModified,
+    Modified { raw: String, etag: Option<String> },
+}
+
 async fn fetch_https_manifest(
     source_url: &str,
+    if_none_match: Option<&str>,
     doh_urls: &[Url],
     tls: &Arc<rustls::ClientConfig>,
     browser: Browser,
     protector: Option<&Arc<dyn SocketProtector>>,
     cancellation: &CancellationToken,
-) -> Result<String, ManifestClientError> {
+) -> Result<HttpsManifestOutcome, ManifestClientError> {
     let url = Url::parse(source_url)
         .map_err(|err| ManifestClientError::Fetch(format!("invalid manifest URL: {err}")))?;
     if url.scheme() != "https" {
@@ -615,7 +732,7 @@ async fn fetch_https_manifest(
             .await
             .map_err(|err| ManifestClientError::Fetch(err.to_string()))?;
 
-        let raw_bytes = if tls_stream.get_ref().1.alpn_protocol() == Some(b"h2") {
+        let (raw_bytes, etag) = if tls_stream.get_ref().1.alpn_protocol() == Some(b"h2") {
             let (requests, connection) = browser
                 .h2_client()
                 .handshake::<_, Bytes>(tls_stream)
@@ -626,12 +743,17 @@ async fn fetch_https_manifest(
                 .ready()
                 .await
                 .map_err(|err| ManifestClientError::Fetch(err.to_string()))?;
-            let mut req = Request::builder()
+            let mut builder = Request::builder()
                 .method(Method::GET)
                 .uri(url.as_str())
                 .header(http::header::ACCEPT, "application/json, text/plain, */*")
-                .header(http::header::CACHE_CONTROL, "no-cache")
-                .header(http::header::USER_AGENT, browser.user_agent())
+                .header(http::header::USER_AGENT, browser.user_agent());
+            if let Some(inm) = if_none_match {
+                builder = builder.header(http::header::IF_NONE_MATCH, inm);
+            } else {
+                builder = builder.header(http::header::CACHE_CONTROL, "no-cache");
+            }
+            let mut req = builder
                 .body(())
                 .map_err(|err| ManifestClientError::Fetch(err.to_string()))?;
             browser.h2_headers(&mut req);
@@ -641,12 +763,22 @@ async fn fetch_https_manifest(
             let resp = resp_fut
                 .await
                 .map_err(|err| ManifestClientError::Fetch(err.to_string()))?;
+            if resp.status() == StatusCode::NOT_MODIFIED && if_none_match.is_some() {
+                return Ok(HttpsManifestOutcome::NotModified);
+            }
             if resp.status() != StatusCode::OK {
                 return Err(ManifestClientError::Fetch(format!(
                     "manifest server {url} returned HTTP {}",
                     resp.status()
                 )));
             }
+            let etag = resp
+                .headers()
+                .get(http::header::ETAG)
+                .and_then(|v| v.to_str().ok())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned);
             let mut body = resp.into_body();
             let mut buf = BytesMut::new();
             while let Some(chunk) = body.data().await {
@@ -657,22 +789,27 @@ async fn fetch_https_manifest(
                 }
                 buf.extend_from_slice(&chunk);
             }
-            buf.freeze()
+            (buf.freeze(), etag)
         } else {
-            fetch_https_http1(tls_stream, &url, &host, browser).await?
+            match fetch_https_http1(tls_stream, &url, &host, if_none_match, browser).await? {
+                None => return Ok(HttpsManifestOutcome::NotModified),
+                Some(pair) => pair,
+            }
         };
         // Also tolerate base64url-armored JSON files hosted on static CDNs.
         let text = String::from_utf8(raw_bytes.to_vec())
             .map_err(|_| ManifestClientError::Fetch("manifest response is not UTF-8".to_owned()))?;
         let trimmed = text.trim();
-        if trimmed.starts_with('{') {
-            Ok(trimmed.to_owned())
+        let raw = if trimmed.starts_with('{') {
+            trimmed.to_owned()
         } else if let Some(decoded) = decode_b64(trimmed) {
-            String::from_utf8(decoded)
-                .map_err(|_| ManifestClientError::Fetch("decoded manifest is not UTF-8".to_owned()))
+            String::from_utf8(decoded).map_err(|_| {
+                ManifestClientError::Fetch("decoded manifest is not UTF-8".to_owned())
+            })?
         } else {
-            Ok(trimmed.to_owned())
-        }
+            trimmed.to_owned()
+        };
+        Ok(HttpsManifestOutcome::Modified { raw, etag })
     };
 
     tokio::select! {
@@ -686,8 +823,9 @@ async fn fetch_https_http1<S>(
     mut stream: S,
     url: &Url,
     host: &str,
+    if_none_match: Option<&str>,
     browser: Browser,
-) -> Result<Bytes, ManifestClientError>
+) -> Result<Option<(Bytes, Option<String>)>, ManifestClientError>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
@@ -701,8 +839,12 @@ where
         target.push('?');
         target.push_str(query);
     }
+    let cache_hdr = match if_none_match {
+        Some(inm) if !inm.contains(['\r', '\n']) => format!("If-None-Match: {inm}\r\n"),
+        _ => "Cache-Control: no-cache\r\n".to_owned(),
+    };
     let req = format!(
-        "GET {target} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: {}\r\nAccept: application/json\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n",
+        "GET {target} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: {}\r\nAccept: application/json\r\n{cache_hdr}Connection: close\r\n\r\n",
         browser.user_agent()
     );
     stream
@@ -735,16 +877,28 @@ where
     };
     let head = std::str::from_utf8(&raw[..split])
         .map_err(|_| ManifestClientError::Fetch("invalid HTTP/1.1 header".to_owned()))?;
-    let ok = head
-        .lines()
-        .next()
-        .is_some_and(|line| line.starts_with("HTTP/1.1 200 ") || line.starts_with("HTTP/1.0 200 "));
+    let status_line = head.lines().next().unwrap_or_default();
+    if if_none_match.is_some()
+        && (status_line.starts_with("HTTP/1.1 304") || status_line.starts_with("HTTP/1.0 304"))
+    {
+        return Ok(None);
+    }
+    let ok = status_line.starts_with("HTTP/1.1 200 ") || status_line.starts_with("HTTP/1.0 200 ");
     if !ok {
         return Err(ManifestClientError::Fetch(
             "HTTP/1.1 manifest source returned non-200".to_owned(),
         ));
     }
-    Ok(Bytes::copy_from_slice(&raw[split + 4..]))
+    let etag = head.lines().skip(1).find_map(|line| {
+        let (name, val) = line.split_once(':')?;
+        if name.trim().eq_ignore_ascii_case("etag") {
+            let v = val.trim();
+            (!v.is_empty()).then(|| v.to_owned())
+        } else {
+            None
+        }
+    });
+    Ok(Some((Bytes::copy_from_slice(&raw[split + 4..]), etag)))
 }
 
 #[cfg(test)]
@@ -768,6 +922,7 @@ mod tests {
                     dial: vec!["198.51.100.10:443".parse().unwrap()],
                     transport: ManifestTransport::PreferH2,
                     thumbprint: String::new(),
+                    sni: String::new(),
                 },
                 ManifestGateway {
                     url: "https://sg1.vpn.example.com".to_owned(),
@@ -776,6 +931,7 @@ mod tests {
                     dial: Vec::new(),
                     transport: ManifestTransport::Ws,
                     thumbprint: String::new(),
+                    sni: String::new(),
                 },
             ],
             bootstrap_urls: Vec::new(),
@@ -953,5 +1109,116 @@ mod tests {
         .expect("should self-heal via learned bootstrap URL from expired cached manifest");
         assert_eq!(resolved.sequence, 2);
         assert_eq!(cache.highest_sequence(), Some(2));
+    }
+
+    #[tokio::test]
+    async fn revalidates_manifest_with_etag_and_304_not_modified() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let dir = tempfile::tempdir().unwrap();
+        let signing = SigningKey::from_bytes((&[11_u8; 32]).into()).unwrap();
+        let pub_b64 = encode_verifying_key(signing.verifying_key()).unwrap();
+        let cache = ManifestCache::beside(&dir.path().join("network-state.json"), &pub_b64);
+
+        let certified =
+            rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).expect("cert");
+        let cert_der = rustls::pki_types::CertificateDer::from(certified.cert.der().to_vec());
+        let key_der =
+            rustls::pki_types::PrivateKeyDer::try_from(certified.signing_key.serialize_der())
+                .expect("key");
+        let server_tls = rustls::ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert_der.clone()], key_der)
+            .unwrap();
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server_tls));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let source_url = format!("https://localhost:{port}/v1/manifest");
+
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        let mut m1 = sample_manifest(10);
+        m1.issued_at = now - 30;
+        m1.expires_at = now + 3600;
+        let doc1 = encode_manifest_document(&m1, &signing, None).unwrap();
+        let saw_304 = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let saw_304_srv = saw_304.clone();
+        tokio::spawn(async move {
+            for _ in 0..2 {
+                let Ok((tcp, _)) = listener.accept().await else {
+                    break;
+                };
+                let Ok(mut tls_stream) = acceptor.accept(tcp).await else {
+                    break;
+                };
+                let mut req_buf = [0_u8; 2048];
+                let n = tls_stream.read(&mut req_buf).await.unwrap_or(0);
+                let req_str = String::from_utf8_lossy(&req_buf[..n]);
+                let resp = if req_str
+                    .to_ascii_lowercase()
+                    .contains("if-none-match: \"v10\"")
+                {
+                    saw_304_srv.store(true, std::sync::atomic::Ordering::SeqCst);
+                    "HTTP/1.1 304 Not Modified\r\nETag: \"v10\"\r\nConnection: close\r\n\r\n"
+                        .to_owned()
+                } else {
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nETag: \"v10\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        doc1.len(),
+                        doc1
+                    )
+                };
+                let _ = tls_stream.write_all(resp.as_bytes()).await;
+                let _ = tls_stream.shutdown().await;
+            }
+        });
+
+        let mut root_store = rustls::RootCertStore::empty();
+        root_store.add(cert_der).unwrap();
+        let client_tls = Arc::new(
+            rustls::ClientConfig::builder()
+                .with_root_certificates(root_store)
+                .with_no_client_auth(),
+        );
+        let cancel = CancellationToken::new();
+        let first = resolve_manifest(
+            std::slice::from_ref(&source_url),
+            &pub_b64,
+            None,
+            Some(&cache),
+            &[],
+            &client_tls,
+            Browser::platform_default(),
+            &cancel,
+        )
+        .await
+        .unwrap();
+        assert_eq!(first.sequence, 10);
+        assert_eq!(
+            cache.conditional_etag_for(&source_url, &pub_b64, None, now),
+            Some("\"v10\"".into())
+        );
+        // Near expiry (within 60s), conditional_etag_for returns None so a static CDN 304 never strands an expiring cache.
+        assert_eq!(
+            cache.conditional_etag_for(&source_url, &pub_b64, None, m1.expires_at - 30),
+            None
+        );
+
+        let second = resolve_manifest(
+            std::slice::from_ref(&source_url),
+            &pub_b64,
+            None,
+            Some(&cache),
+            &[],
+            &client_tls,
+            Browser::platform_default(),
+            &cancel,
+        )
+        .await
+        .unwrap();
+        assert_eq!(second.sequence, 10);
+        assert!(saw_304.load(std::sync::atomic::Ordering::SeqCst));
     }
 }

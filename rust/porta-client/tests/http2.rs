@@ -115,6 +115,7 @@ impl TestServer {
             token: "0123456789abcdef0123456789abcdef".to_owned(),
             transport,
             tls: Arc::new(tls),
+            tls_sni: None,
             timeout,
             dial_address: Some(self.address),
             proof,

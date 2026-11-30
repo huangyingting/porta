@@ -375,6 +375,8 @@ impl Controller {
             profile.manifest_sources = parsed.manifest_urls;
             profile.manifest_key = parsed.manifest_key;
             profile.manifest_secret = parsed.manifest_secret;
+            profile.bypass_china = parsed.bypass_china;
+            profile.exclude_routes = parsed.exclude_routes;
             profile
         } else {
             let has_saved_manifest = existing
@@ -665,6 +667,11 @@ impl Controller {
                 (!profile.thumbprint.is_empty()).then_some(profile.thumbprint.as_str());
             let tls = tls::config(ca_path.as_deref(), thumbprint, false)
                 .map_err(|error| (error.to_string(), None))?;
+            let exclude_routes = porta_client::tunnel::expand_client_exclude_routes(
+                &profile.exclude_routes,
+                profile.bypass_china,
+            )
+            .map_err(|error| (error, None))?;
             let observer_controller = Arc::clone(&self);
             let observer_app = app.clone();
             match client::run(
@@ -672,6 +679,7 @@ impl Controller {
                     servers,
                     token,
                     tls,
+                    tls_sni: None,
                     transport: profile.transport,
                     browser: profile.browser(),
                     interface_name: "Porta".to_owned(),
@@ -694,7 +702,8 @@ impl Controller {
                         .then(|| profile.manifest_secret.clone()),
                     gateway_weights: Vec::new(),
                     gateway_transports: Vec::new(),
-                    exclude_routes: Vec::new(),
+                    gateway_snis: Vec::new(),
+                    exclude_routes,
                 },
                 cancellation,
                 Arc::new(move |event| {

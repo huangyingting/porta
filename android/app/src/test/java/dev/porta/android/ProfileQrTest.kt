@@ -209,9 +209,17 @@ class ProfileQrTest {
         val rotated = ProfileQr.parse(
             "porta://profile?v=1&token=example-token" +
                 "&manifest=${encode("dns:_porta.china.example.com")}" +
-                "&manifest_key=${encode("$key,$key2")}",
+                "&manifest_key=${encode("$key,$key2")}" +
+                "&bypass_china=1" +
+                "&exclude=${encode("198.51.100.0/24")}" +
+                "&exclude=${encode("2001:db8::/32")}",
         )!!.newProfile()
         assertEquals("$key,$key2", rotated.manifestKey)
+        assertTrue(rotated.bypassChina)
+        assertEquals(listOf("198.51.100.0/24", "2001:db8::/32"), rotated.excludeRoutes)
+        assertNull(ProfileQr.parse(uri() + "&bypass_china=maybe"))
+        assertNull(ProfileQr.parse(uri() + "&exclude=${encode("0.0.0.0/0")}"))
+        assertNull(ProfileQr.parse(uri() + "&exclude=${encode("127.0.0.0/8")}"))
     }
 
     @Test

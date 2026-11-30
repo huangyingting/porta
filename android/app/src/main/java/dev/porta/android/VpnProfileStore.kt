@@ -47,6 +47,10 @@ internal data class VpnProfile(
     val manifestSecret: String = "",
     /** Encrypted DoH resolver URLs or `auto`. */
     val dohUrls: List<String> = emptyList(),
+    /** Bypass Mainland China domestic IPv4/IPv6 supernets outside a full tunnel. */
+    val bypassChina: Boolean = false,
+    /** Explicit IPv4/IPv6 CIDRs bypassed outside a full tunnel. */
+    val excludeRoutes: List<String> = emptyList(),
 )
 
 internal fun VpnProfile.hasEndpointOrManifest(): Boolean =
@@ -187,6 +191,8 @@ internal class VpnProfileStore(private val context: Context) {
             .put(KEY_MANIFEST_URLS, org.json.JSONArray(profile.manifestUrls))
             .put(KEY_MANIFEST_KEY, profile.manifestKey)
             .put(KEY_DOH_URLS, org.json.JSONArray(profile.dohUrls))
+            .put(KEY_BYPASS_CHINA, profile.bypassChina)
+            .put(KEY_EXCLUDE_ROUTES, org.json.JSONArray(profile.excludeRoutes))
             .put(KEY_IV, Base64.encodeToString(cipher.iv, Base64.NO_WRAP))
             .put(KEY_TOKEN, Base64.encodeToString(encrypted, Base64.NO_WRAP))
         if (profile.manifestSecret.isNotEmpty()) {
@@ -235,6 +241,11 @@ internal class VpnProfileStore(private val context: Context) {
                     (0 until array.length()).map { array.getString(it).trim() }
                         .filter { it == "auto" || it.startsWith("https://") }
                 }.orEmpty().take(8),
+                bypassChina = entry.optBoolean(KEY_BYPASS_CHINA, false),
+                excludeRoutes = entry.optJSONArray(KEY_EXCLUDE_ROUTES)?.let { array ->
+                    (0 until array.length()).map { array.getString(it).trim() }
+                        .filter(::isExcludedPrefix)
+                }.orEmpty().take(64),
             )
             val secretKey = encryptionKey(keyAlias, create = false)
             val cipher = Cipher.getInstance(TRANSFORMATION)
@@ -323,6 +334,8 @@ internal class VpnProfileStore(private val context: Context) {
         private const val KEY_MANIFEST_SECRET = "manifestSecret"
         private const val KEY_MANIFEST_SECRET_IV = "manifestSecretIv"
         private const val KEY_DOH_URLS = "dohUrls"
+        private const val KEY_BYPASS_CHINA = "bypassChina"
+        private const val KEY_EXCLUDE_ROUTES = "excludeRoutes"
         private const val KEY_TRANSPORT = "transport"
         private const val KEY_VERSION = "version"
         private const val KEY_AUTO_CONNECT = "auto_connect"
@@ -357,3 +370,28 @@ internal fun isHttpsOrigin(server: String): Boolean = try {
 
 internal fun isValidToken(token: String): Boolean =
     token.isNotBlank() && token.all { it in ' '..'~' }
+
+internal fun isExcludedPrefix(value: String): Boolean {
+    if (value.isEmpty() || value.length > 64 || value != value.trim()) return false
+    val parts = value.split('/')
+    if (parts.size != 2) return false
+    val v4 = parseIPv4Address(parts[0])
+    if (v4 != null) {
+        val len = parts[1].toIntOrNull() ?: return false
+        if (len !in 1..32) return false
+        val b0 = v4[0].toInt() and 0xff
+        val isZero = v4.all { it == 0.toByte() }
+        val isBroadcast = v4.all { (it.toInt() and 0xff) == 0xff }
+        return !isZero && b0 != 127 && (b0 and 0xf0) != 224 && !isBroadcast
+    }
+    val v6 = parseIPv6Address(parts[0]) ?: return false
+    val len = parts[1].toIntOrNull() ?: return false
+    if (len !in 1..128) return false
+    val isZero = v6.all { it == 0.toByte() }
+    val isLoopback = v6.dropLast(1).all { it == 0.toByte() } && v6.last() == 1.toByte()
+    val b0 = v6[0].toInt() and 0xff
+    val b1 = v6[1].toInt() and 0xff
+    val isMulticast = b0 == 0xff
+    val isLinkLocal = b0 == 0xfe && (b1 and 0xc0) == 0x80
+    return !isZero && !isLoopback && !isMulticast && !isLinkLocal
+}

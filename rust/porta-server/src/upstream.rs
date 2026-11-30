@@ -28,6 +28,16 @@ use zeroize::Zeroizing;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const STABLE_CONNECTION: Duration = Duration::from_secs(30);
 const MAX_RECONNECT_DELAY: Duration = Duration::from_secs(30);
+/// Per-target TLS handshake probe timeout used when ranking multiple ready
+/// next-hop gateways or verifying primary recovery before failback.
+const PROBE_TIMEOUT: Duration = Duration::from_millis(1500);
+/// Small RTT stickiness bonus awarded to primary index `0` so backups win
+/// only when meaningfully faster than the primary next hop.
+const PRIMARY_PREFERENCE_MS: u64 = 15;
+/// Interval between non-disruptive health probes of primary index `0` while
+/// running on a backup exit so temporary primary outages automatically
+/// fail back without operator intervention.
+const PRIMARY_FAILBACK_INTERVAL: Duration = Duration::from_secs(600);
 /// Interface MTU used until the first upstream lease is known.
 const INITIAL_MTU: usize = 1280;
 
@@ -36,6 +46,7 @@ pub struct UpstreamTarget {
     pub url: String,
     pub transport: Transport,
     pub dial_address: Option<SocketAddr>,
+    pub tls_sni: Option<String>,
     pub thumbprint: Option<String>,
 }
 
@@ -45,6 +56,7 @@ pub struct UpstreamConfig {
     pub token: Zeroizing<String>,
     pub transport: Transport,
     pub dial_address: Option<SocketAddr>,
+    pub tls_sni: Option<String>,
     pub interface: String,
     /// Fixed address of the upstream interface; client traffic is
     /// masqueraded to it before translation to the upstream lease.
@@ -140,7 +152,14 @@ struct PreparedTarget {
     url: String,
     transport: Transport,
     dial_address: Option<SocketAddr>,
+    tls_sni: Option<String>,
     tls: Arc<rustls::ClientConfig>,
+}
+
+#[derive(Debug, Eq, PartialEq)]
+enum RelayExit {
+    Interrupted(String),
+    FailbackToPrimary,
 }
 
 struct TargetSelector {
@@ -168,6 +187,39 @@ impl TargetSelector {
             .min_by_key(|(_, cooldown)| cooldown.unwrap_or(now))
             .map(|(idx, _)| idx)
             .unwrap_or(0)
+    }
+
+    fn ready_indices(&self, now: Instant) -> Vec<usize> {
+        self.cooldowns
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, cooldown)| cooldown.is_none_or(|until| until <= now).then_some(idx))
+            .collect()
+    }
+
+    fn pick_lowest_rtt(&self, now: Instant, rtts: &[(usize, Option<Duration>)]) -> usize {
+        let mut best: Option<(u64, usize)> = None;
+        for &(idx, maybe_rtt) in rtts {
+            if idx >= self.cooldowns.len() || self.cooldowns[idx].is_some_and(|until| until > now) {
+                continue;
+            }
+            let Some(rtt) = maybe_rtt else {
+                continue;
+            };
+            let rtt_ms = u64::try_from(rtt.as_millis()).unwrap_or(u64::MAX / 2);
+            let score = rtt_ms.saturating_add(if idx == 0 { 0 } else { PRIMARY_PREFERENCE_MS });
+            if best.is_none_or(|(best_score, best_idx)| (score, idx) < (best_score, best_idx)) {
+                best = Some((score, idx));
+            }
+        }
+        best.map(|(_, idx)| idx).unwrap_or_else(|| self.select(now))
+    }
+
+    fn primary_cooldown_remaining(&self, now: Instant) -> Duration {
+        self.cooldowns
+            .first()
+            .and_then(|c| *c)
+            .map_or(Duration::ZERO, |until| until.saturating_duration_since(now))
     }
 
     fn has_ready_alternative(&self, current: usize, now: Instant) -> bool {
@@ -231,6 +283,7 @@ impl Upstream {
             url: config.url.clone(),
             transport: config.transport,
             dial_address: config.dial_address,
+            tls_sni: config.tls_sni.clone(),
             tls: primary_tls,
         });
         for backup in &config.backups {
@@ -238,6 +291,7 @@ impl Upstream {
                 existing.url == backup.url
                     && existing.dial_address == backup.dial_address
                     && existing.transport == backup.transport
+                    && existing.tls_sni == backup.tls_sni
             }) {
                 continue;
             }
@@ -256,6 +310,7 @@ impl Upstream {
                 url: backup.url.clone(),
                 transport: backup.transport,
                 dial_address: backup.dial_address,
+                tls_sni: backup.tls_sni.clone(),
                 tls: backup_tls,
             });
         }
@@ -307,8 +362,18 @@ impl Upstream {
         let mut failures = 0_u32;
         let mut configured_mtu = None;
         let mut selector = TargetSelector::new(self.targets.len());
+        let mut force_primary = false;
         loop {
-            let target_idx = selector.select(Instant::now());
+            let target_idx = if force_primary {
+                force_primary = false;
+                0
+            } else {
+                tokio::select! {
+                    biased;
+                    _ = cancellation.cancelled() => return Ok(()),
+                    idx = self.select_best_ready_target(&selector, &cancellation) => idx,
+                }
+            };
             let target = &self.targets[target_idx];
             let result = tokio::select! {
                 biased;
@@ -371,11 +436,26 @@ impl Upstream {
                 .connected_to(target.url.clone(), connection.lease, connection.transport);
             self.metrics.upstream_state(true);
             let started = Instant::now();
-            let reason = self.relay(connection, &cancellation).await;
+            let primary_wait = selector
+                .primary_cooldown_remaining(started)
+                .max(PRIMARY_FAILBACK_INTERVAL);
+            let exit = self
+                .relay(target_idx, primary_wait, connection, &cancellation)
+                .await;
             self.metrics.upstream_state(false);
             if cancellation.is_cancelled() {
                 return Ok(());
             }
+            let reason = match exit {
+                RelayExit::FailbackToPrimary => {
+                    failures = 0;
+                    selector.record_stable(target_idx);
+                    selector.record_stable(0);
+                    force_primary = true;
+                    continue;
+                }
+                RelayExit::Interrupted(reason) => reason,
+            };
             self.status.failed(reason.clone());
             if started.elapsed() >= STABLE_CONNECTION {
                 failures = 0;
@@ -454,6 +534,78 @@ impl Upstream {
             .unwrap_or_else(|| ClientError::unavailable(format!("no reachable IP for {host}"))))
     }
 
+    async fn select_best_ready_target(
+        &self,
+        selector: &TargetSelector,
+        cancellation: &CancellationToken,
+    ) -> usize {
+        let now = Instant::now();
+        let ready = selector.ready_indices(now);
+        if ready.len() <= 1 {
+            return ready
+                .first()
+                .copied()
+                .unwrap_or_else(|| selector.select(now));
+        }
+        let probes = ready.iter().copied().map(|idx| async move {
+            let rtt = self
+                .probe_target_rtt(&self.targets[idx], cancellation)
+                .await;
+            (idx, rtt)
+        });
+        let results = futures_util::future::join_all(probes).await;
+        selector.pick_lowest_rtt(Instant::now(), &results)
+    }
+
+    async fn probe_target_rtt(
+        &self,
+        target: &PreparedTarget,
+        cancellation: &CancellationToken,
+    ) -> Option<Duration> {
+        let parsed = reqwest::Url::parse(&target.url).ok()?;
+        let dial = if let Some(dial) = target.dial_address {
+            Some(dial)
+        } else {
+            let raw_host = parsed.host_str()?;
+            let host = raw_host
+                .strip_prefix('[')
+                .and_then(|s| s.strip_suffix(']'))
+                .unwrap_or(raw_host);
+            let port = parsed.port_or_known_default().unwrap_or(443);
+            if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+                Some(SocketAddr::new(ip, port))
+            } else {
+                tokio::time::timeout(
+                    PROBE_TIMEOUT,
+                    porta_client::doh::resolve_host_resilient(
+                        &self.config.doh_urls,
+                        host,
+                        port,
+                        self.doh_tls.as_ref(),
+                        porta_client::fingerprint::Browser::Chrome,
+                        cancellation,
+                    ),
+                )
+                .await
+                .ok()
+                .and_then(|res| res.ok())
+                .and_then(|addrs| addrs.into_iter().next())
+            }
+        };
+        let addr = dial?;
+        tunnel::measure_with_sni(
+            &parsed,
+            addr,
+            &target.tls,
+            target.tls_sni.as_deref(),
+            porta_client::fingerprint::Browser::platform_default(),
+            None,
+            PROBE_TIMEOUT,
+            cancellation,
+        )
+        .await
+    }
+
     fn client_config_for(
         &self,
         target: &PreparedTarget,
@@ -467,6 +619,7 @@ impl Upstream {
             token: self.config.token.to_string(),
             transport: target.transport,
             tls: target.tls.clone(),
+            tls_sni: target.tls_sni.clone(),
             timeout: CONNECT_TIMEOUT,
             dial_address,
             proof: Arc::new(move |method: &str, path: &str| {
@@ -487,7 +640,13 @@ impl Upstream {
         Ok(())
     }
 
-    async fn relay(&self, connection: Connection, cancellation: &CancellationToken) -> String {
+    async fn relay(
+        &self,
+        target_idx: usize,
+        initial_failback_wait: Duration,
+        connection: Connection,
+        cancellation: &CancellationToken,
+    ) -> RelayExit {
         let connection = Arc::new(connection);
         let lease = connection.lease;
         let local = self.config.local_address;
@@ -595,16 +754,46 @@ impl Upstream {
 
         let upload_abort = upload.abort_handle();
         let download_abort = download.abort_handle();
-        let reason = tokio::select! {
-            _ = cancellation.cancelled() => None,
-            result = upload => result.unwrap_or_else(|error| Some(error.to_string())),
-            result = download => result.unwrap_or_else(|error| Some(error.to_string())),
+        let failback_check = async {
+            if target_idx == 0 || self.targets.len() <= 1 {
+                return std::future::pending::<()>().await;
+            }
+            let mut delay = initial_failback_wait;
+            loop {
+                if !sleep_or_cancel(delay, &pumps).await {
+                    return std::future::pending::<()>().await;
+                }
+                delay = PRIMARY_FAILBACK_INTERVAL;
+                if let Some(rtt) = self.probe_target_rtt(&self.targets[0], &pumps).await {
+                    tracing::info!(
+                        primary = %self.targets[0].url,
+                        backup = %self.targets[target_idx].url,
+                        rtt_ms = rtt.as_millis() as u64,
+                        "primary next-hop gateway recovered; failing back from backup exit"
+                    );
+                    return;
+                }
+            }
+        };
+        let outcome = tokio::select! {
+            _ = cancellation.cancelled() => RelayExit::Interrupted("gateway shutting down".to_owned()),
+            _ = failback_check => RelayExit::FailbackToPrimary,
+            result = upload => RelayExit::Interrupted(
+                result
+                    .unwrap_or_else(|error| Some(error.to_string()))
+                    .unwrap_or_else(|| "gateway shutting down".to_owned()),
+            ),
+            result = download => RelayExit::Interrupted(
+                result
+                    .unwrap_or_else(|error| Some(error.to_string()))
+                    .unwrap_or_else(|| "gateway shutting down".to_owned()),
+            ),
         };
         pumps.cancel();
         connection.close().await;
         upload_abort.abort();
         download_abort.abort();
-        reason.unwrap_or_else(|| "gateway shutting down".to_owned())
+        outcome
     }
 }
 
@@ -747,5 +936,39 @@ mod tests {
             status.snapshot().url.as_deref(),
             Some("https://sg-backup.example.com")
         );
+    }
+
+    #[test]
+    fn target_selector_rtt_ranking_prefers_faster_backup_with_primary_stickiness() {
+        let mut selector = TargetSelector::new(3);
+        let t0 = Instant::now();
+        // Backup 1 is only 10ms faster than primary (< 15ms stickiness) -> primary stays selected.
+        assert_eq!(
+            selector.pick_lowest_rtt(
+                t0,
+                &[
+                    (0, Some(Duration::from_millis(45))),
+                    (1, Some(Duration::from_millis(35))),
+                    (2, None),
+                ],
+            ),
+            0
+        );
+        // Primary is congested at 220ms while backup 1 is 38ms -> selects backup 1.
+        assert_eq!(
+            selector.pick_lowest_rtt(
+                t0,
+                &[
+                    (0, Some(Duration::from_millis(220))),
+                    (1, Some(Duration::from_millis(38))),
+                    (2, Some(Duration::from_millis(90))),
+                ],
+            ),
+            1
+        );
+        // When all TCP RTT probes time out (e.g. UDP-only QUIC port), falls back to ready order.
+        selector.record_failure(0, t0, true);
+        assert_eq!(selector.pick_lowest_rtt(t0, &[(1, None), (2, None)]), 1);
+        assert!(selector.primary_cooldown_remaining(t0) > Duration::ZERO);
     }
 }

@@ -19,6 +19,8 @@ internal class ProfileQr private constructor(
     val manifestSecret: String? = null,
     val dohUrls: List<String> = emptyList(),
     val transport: String = "auto",
+    val bypassChina: Boolean = false,
+    val excludeRoutes: List<String> = emptyList(),
 ) {
     fun newProfile(): VpnProfile = VpnProfile(
         id = UUID.randomUUID().toString(),
@@ -34,15 +36,17 @@ internal class ProfileQr private constructor(
         manifestKey = manifestKey.orEmpty(),
         manifestSecret = manifestSecret.orEmpty(),
         dohUrls = dohUrls,
+        bypassChina = bypassChina,
+        excludeRoutes = excludeRoutes,
     )
 
     companion object {
         const val MAX_RAW_LENGTH = 4096
 
         private val SINGLE_KEYS = setOf(
-            "v", "server", "token", "name", "manifest_secret", "transport",
+            "v", "server", "token", "name", "manifest_secret", "transport", "bypass_china",
         )
-        private val REPEATABLE_KEYS = setOf("backup", "manifest", "manifest_key", "doh", "relay")
+        private val REPEATABLE_KEYS = setOf("backup", "manifest", "manifest_key", "doh", "relay", "exclude")
 
         fun parse(payload: String?): ProfileQr? {
             if (payload == null || payload.length !in 1..MAX_RAW_LENGTH || payload.any { it.code > 127 }) return null
@@ -61,6 +65,7 @@ internal class ProfileQr private constructor(
             val manifestKeys = mutableListOf<String>()
             val dohs = mutableListOf<String>()
             val rawRelays = mutableListOf<String>()
+            val rawExcludes = mutableListOf<String>()
             for (part in query.split('&')) {
                 val separator = part.indexOf('=')
                 if (separator <= 0) return null
@@ -82,6 +87,7 @@ internal class ProfileQr private constructor(
                     }
                     "doh" -> dohs += value
                     "relay" -> rawRelays += value
+                    "exclude" -> rawExcludes += value
                     else -> return null
                 }
             }
@@ -154,6 +160,13 @@ internal class ProfileQr private constructor(
                 "h3", "h2", "ws" -> raw
                 else -> return null
             }
+            val bypassChina = when (parameters["bypass_china"]) {
+                null, "0", "false" -> false
+                "1", "true" -> true
+                else -> return null
+            }
+            if (rawExcludes.size > 64 || rawExcludes.any { !isExcludedPrefix(it) }) return null
+            val excludeRoutes = rawExcludes.distinct()
             if (token.length !in 1..512 || !isValidToken(token) || token != token.trim()) return null
             if (name.toByteArray(Charsets.UTF_8).size > 80 || name != name.trim() ||
                 name.any { Character.isISOControl(it) }
@@ -173,6 +186,8 @@ internal class ProfileQr private constructor(
                 manifestSecret = manifestSecret,
                 dohUrls = dohs,
                 transport = transport,
+                bypassChina = bypassChina,
+                excludeRoutes = excludeRoutes,
             )
         }
 

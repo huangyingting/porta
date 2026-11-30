@@ -132,7 +132,14 @@ async fn connect_address(
         Arc::new(quinn::TokioRuntime),
     )
     .map_err(ClientError::unavailable)?;
-    let tls = config.browser.tls(&config.tls, true);
+    let (tls, wire_sni) = super::prepare_tls_and_sni(
+        &config.tls,
+        config.browser,
+        true,
+        false,
+        host,
+        config.tls_sni.as_deref(),
+    )?;
     let crypto = QuicClientConfig::try_from(tls)
         .map_err(|error| ClientError::permanent(format!("configure QUIC TLS: {error}")))?;
     let mut quinn_config = QuinnClientConfig::new(Arc::new(crypto));
@@ -150,7 +157,7 @@ async fn connect_address(
     endpoint.set_default_client_config(quinn_config);
 
     let connecting = endpoint
-        .connect(remote_address, host)
+        .connect(remote_address, &wire_sni)
         .map_err(ClientError::unavailable)?;
     let quic = tokio::select! {
         _ = cancellation.cancelled() => return Err(ClientError::Closed),

@@ -42,6 +42,12 @@ pub struct Config {
     pub landing_page: bool,
     #[arg(long, num_args = 0..=1, default_missing_value = "", value_parser = parse_path)]
     pub landing_template_dir: Option<PathBuf>,
+    /// Live HTTP(S) decoy origin (e.g. `https://www.example.org` or
+    /// `http://127.0.0.1:8080`, or `PORTA_CAMOUFLAGE_UPSTREAM`) to reverse-proxy
+    /// unauthenticated HTTP/1.1, HTTP/2, and HTTP/3 probe requests to, falling
+    /// back to static landing templates if unreachable.
+    #[arg(long, value_name = "HTTP_OR_HTTPS_URL")]
+    pub camouflage_upstream: Option<String>,
     #[arg(long, action = ArgAction::SetTrue)]
     pub disable_forward_proxy: bool,
     #[arg(long, num_args = 0..=1, default_missing_value = "", value_parser = parse_path)]
@@ -51,6 +57,11 @@ pub struct Config {
     /// VPS egress charges for large client installers.
     #[arg(long)]
     pub download_base_url: Option<String>,
+    /// Canonical public HTTPS origin (e.g. `https://jp1.example.com`) advertised
+    /// by this gateway when matching `--manifest-gateway` entries and reporting
+    /// replica load telemetry to `--federation-primary`.
+    #[arg(long, value_name = "HTTPS_ORIGIN")]
+    pub public_origin: Option<String>,
     /// Maximum concurrent logical native tunnels on this gateway; additional
     /// distinct devices receive `503 Service Unavailable` (`server-overloaded`)
     /// so multi-gateway clients fail over cleanly.
@@ -62,6 +73,12 @@ pub struct Config {
     /// 100% to prevent cloud bandwidth overage charges.
     #[arg(long, value_name = "BYTES", value_parser = parse_byte_limit)]
     pub max_monthly_bytes: Option<u64>,
+    /// Node-wide peak egress bandwidth cap in megabits per second (`>= 1`,
+    /// env `PORTA_MAX_EGRESS_MBPS`) shared across all tunneled traffic to
+    /// prevent cloud provider port-saturation throttling or 95th-percentile
+    /// peak-bandwidth overages.
+    #[arg(long, value_name = "MBPS")]
+    pub max_egress_mbps: Option<u32>,
     /// ECDSA P-256 PKCS#8 private key file used to sign dynamic gateway
     /// manifests at `GET /v1/manifest` and embed `manifest_key` in portal
     /// setup profiles.
@@ -113,6 +130,15 @@ pub struct Config {
     /// `porta://profile` setup URIs (repeatable).
     #[arg(long = "profile-relay", value_name = "[ORIGIN=]IP:PORT")]
     pub profile_relays: Vec<String>,
+    /// Embed `bypass_china=1` in portal `porta://profile` setup URIs so full-
+    /// tunnel clients keep Mainland China domestic traffic local across all
+    /// manifest gateways (automatically enabled when `--bypass-china` is set).
+    #[arg(long, default_value_t = false, num_args = 0..=1, default_missing_value = "true", action = ArgAction::Set)]
+    pub profile_bypass_china: bool,
+    /// Embed non-default unicast `exclude=<CIDR>` routes in portal
+    /// `porta://profile` setup URIs (repeatable).
+    #[arg(long = "profile-exclude-route", value_name = "CIDR")]
+    pub profile_exclude_routes: Vec<ipnet::IpNet>,
     #[arg(long, default_value = "127.0.0.1:9090")]
     pub admin_listen: Option<String>,
     #[arg(long, default_value = "clients.json")]
@@ -233,6 +259,14 @@ pub struct Config {
     /// or in hosts-file format; subdomains are refused too.
     #[arg(long, value_parser = parse_path)]
     pub dns_blocklist: Option<PathBuf>,
+    /// Mainland China DNS upstream (`auto` for `223.5.5.5,119.29.29.29` or
+    /// `IP[:PORT]`, repeatable) used by `--dns-resolver` only for curated
+    /// domestic Chinese domains (`porta_wire::routes::china_domestic_domains`)
+    /// with privacy-preserving `/24` or `/56` RFC 7871 EDNS Client Subnet so
+    /// `--bypass-china` clients resolve domestic CDNs directly without local
+    /// port-53 leaks or GFW poisoning of international domains.
+    #[arg(long = "dns-china-upstream", value_name = "AUTO_OR_ADDRESS")]
+    pub dns_china_upstreams: Vec<String>,
     /// Let every client reach every other client's devices and subnets.
     /// Without it, only devices of one account or of accounts that share an
     /// access group reach each other.
@@ -293,8 +327,14 @@ pub struct Config {
     pub upstream_ca: Option<PathBuf>,
     #[arg(long, default_value = "")]
     pub upstream_thumbprint: String,
+    /// Benign TLS ClientHello SNI hostname sent when dialing `--upstream`
+    /// across censored cross-border links while still verifying the X.509
+    /// certificate against the true `--upstream` origin host
+    /// (`PORTA_UPSTREAM_TLS_SNI`).
+    #[arg(long, value_name = "HOSTNAME")]
+    pub upstream_tls_sni: Option<String>,
     /// Ordered backup next-hop Porta gateways for automatic cascade failover,
-    /// formatted as `HTTPS_ORIGIN[;transport=MODE;dial=IP:PORT;thumbprint=HEX]`
+    /// formatted as `HTTPS_ORIGIN[;transport=MODE;dial=IP:PORT;sni=HOST;thumbprint=HEX]`
     /// (repeatable; shares `PORTA_UPSTREAM_TOKEN` and `--upstream-identity`).
     #[arg(long = "upstream-backup", value_name = "URL[;ATTR=VAL...]")]
     pub upstream_backups: Vec<String>,
@@ -308,7 +348,7 @@ pub struct Config {
     #[arg(skip)]
     pub parsed_upstream_doh: Vec<reqwest::Url>,
     /// Named next-hop gateway that access policies can select as an
-    /// account's exit, as `NAME=URL[;transport=MODE;dial=IP:PORT;thumbprint=HEX]`
+    /// account's exit, as `NAME=URL[;transport=MODE;dial=IP:PORT;sni=HOST;thumbprint=HEX]`
     /// (repeatable). Its client token is read from `PORTA_EXIT_TOKEN_<NAME>`.
     #[arg(long = "exit", value_name = "NAME=URL[;ATTR=VAL...]")]
     pub exit_specs: Vec<String>,
@@ -444,6 +484,7 @@ pub struct UpstreamTargetSpec {
     pub url: String,
     pub transport: Option<UpstreamTransport>,
     pub dial_address: Option<SocketAddr>,
+    pub tls_sni: Option<String>,
     pub thumbprint: Option<String>,
 }
 
@@ -460,6 +501,7 @@ pub struct NamedExit {
     pub table: u32,
     pub transport: Option<UpstreamTransport>,
     pub dial_address: Option<SocketAddr>,
+    pub tls_sni: Option<String>,
     pub thumbprint: Option<String>,
 }
 
@@ -475,6 +517,7 @@ impl std::fmt::Debug for NamedExit {
             .field("table", &self.table)
             .field("transport", &self.transport)
             .field("dial_address", &self.dial_address)
+            .field("tls_sni", &self.tls_sni)
             .field("thumbprint", &self.thumbprint)
             .finish()
     }
@@ -517,11 +560,14 @@ impl fmt::Debug for Config {
             .field("trusted_proxies", &self.trusted_proxies)
             .field("landing_page", &self.landing_page)
             .field("landing_template_dir", &self.landing_template_dir)
+            .field("camouflage_upstream", &self.camouflage_upstream)
             .field("disable_forward_proxy", &self.disable_forward_proxy)
             .field("client_downloads", &self.client_downloads)
             .field("download_base_url", &self.download_base_url)
+            .field("public_origin", &self.public_origin)
             .field("max_tunnels", &self.max_tunnels)
             .field("max_monthly_bytes", &self.max_monthly_bytes)
+            .field("max_egress_mbps", &self.max_egress_mbps)
             .field("manifest_signing_key", &self.manifest_signing_key)
             .field(
                 "manifest_extra_signing_keys",
@@ -538,6 +584,8 @@ impl fmt::Debug for Config {
             .field("profile_doh", &self.profile_doh)
             .field("profile_manifest_only", &self.profile_manifest_only)
             .field("profile_relays", &self.profile_relays)
+            .field("profile_bypass_china", &self.profile_bypass_china)
+            .field("profile_exclude_routes", &self.profile_exclude_routes)
             .field("admin_listen", &self.admin_listen)
             .field("client_registry", &self.client_registry)
             .field("usage_state", &self.usage_state)
@@ -569,6 +617,7 @@ impl fmt::Debug for Config {
             .field("upstream_identity", &self.upstream_identity)
             .field("upstream_ca", &self.upstream_ca)
             .field("upstream_thumbprint", &self.upstream_thumbprint)
+            .field("upstream_tls_sni", &self.upstream_tls_sni)
             .field("upstream_backups", &self.upstream_backups)
             .field("upstream_doh", &self.upstream_doh)
             .field("exits", &self.exits)
@@ -645,6 +694,41 @@ impl Config {
         self.oidc_client_secret = std::env::var("PORTA_OIDC_CLIENT_SECRET").unwrap_or_default();
         self.federation_token = std::env::var("PORTA_FEDERATION_TOKEN").unwrap_or_default();
         self.manifest_secret = std::env::var("PORTA_MANIFEST_SECRET").unwrap_or_default();
+        if self
+            .camouflage_upstream
+            .as_deref()
+            .is_none_or(|v| v.trim().is_empty())
+        {
+            if let Ok(value) = std::env::var("PORTA_CAMOUFLAGE_UPSTREAM") {
+                if !value.trim().is_empty() {
+                    self.camouflage_upstream = Some(value);
+                }
+            }
+        }
+        if self
+            .upstream_tls_sni
+            .as_deref()
+            .is_none_or(|v| v.trim().is_empty())
+        {
+            if let Ok(value) = std::env::var("PORTA_UPSTREAM_TLS_SNI") {
+                if !value.trim().is_empty() {
+                    self.upstream_tls_sni = Some(value);
+                }
+            }
+        }
+        if self.max_egress_mbps.is_none() {
+            if let Ok(value) = std::env::var("PORTA_MAX_EGRESS_MBPS") {
+                let trimmed = value.trim();
+                if !trimmed.is_empty() {
+                    if let Ok(parsed) = trimmed.parse::<u32>() {
+                        self.max_egress_mbps = Some(parsed);
+                    } else {
+                        // Set to 0 so `validate()` returns a descriptive error.
+                        self.max_egress_mbps = Some(0);
+                    }
+                }
+            }
+        }
         self.exit_tokens = std::env::vars()
             .filter_map(|(name, value)| {
                 name.strip_prefix("PORTA_EXIT_TOKEN_")
@@ -713,6 +797,9 @@ impl Config {
         }
         if self.mtu < 576 || self.mtu > 9000 {
             bail!("MTU {} is outside 576..9000", self.mtu);
+        }
+        if self.max_egress_mbps == Some(0) {
+            bail!("--max-egress-mbps must be at least 1");
         }
         self.validate_ipv6()?;
         if self.readiness_timeout.is_zero() {
@@ -954,6 +1041,64 @@ impl Config {
         if self.max_monthly_bytes == Some(0) {
             bail!("--max-monthly-bytes must be greater than zero");
         }
+        if let Some(raw_camo) = self.camouflage_upstream.clone() {
+            let trimmed = raw_camo.trim().trim_end_matches('/').to_owned();
+            if trimmed.is_empty() {
+                self.camouflage_upstream = None;
+            } else {
+                let parsed = reqwest::Url::parse(&trimmed)
+                    .context("--camouflage-upstream must be a valid HTTP or HTTPS origin")?;
+                let valid_scheme = matches!(parsed.scheme(), "http" | "https");
+                if !valid_scheme
+                    || parsed.host_str().is_none()
+                    || !parsed.username().is_empty()
+                    || parsed.password().is_some()
+                    || !matches!(parsed.path(), "" | "/")
+                    || parsed.query().is_some()
+                    || parsed.fragment().is_some()
+                {
+                    bail!("--camouflage-upstream must be an HTTP(S) origin URL without path, query, fragment, or credentials");
+                }
+                let raw_host = parsed
+                    .host_str()
+                    .unwrap_or_default()
+                    .trim_matches(['[', ']']);
+                if let Ok(ip) = raw_host.parse::<IpAddr>() {
+                    let is_link_local = match ip {
+                        IpAddr::V4(v4) => {
+                            v4.is_link_local()
+                                || v4.is_unspecified()
+                                || v4.is_broadcast()
+                                || v4.is_multicast()
+                        }
+                        IpAddr::V6(v6) => {
+                            v6.is_unicast_link_local() || v6.is_unspecified() || v6.is_multicast()
+                        }
+                    };
+                    if is_link_local {
+                        bail!("--camouflage-upstream cannot target link-local, metadata, unspecified, or multicast addresses");
+                    }
+                    let target_port = parsed.port_or_known_default().unwrap_or(80);
+                    if let Ok(Some(admin_addr)) = self.admin_address() {
+                        if ip.is_loopback() && target_port == admin_addr.port() {
+                            bail!("--camouflage-upstream cannot point to --admin-listen ({admin_addr})");
+                        }
+                    }
+                }
+                self.camouflage_upstream = Some(trimmed);
+            }
+        }
+        if let Some(raw_origin) = self.public_origin.clone() {
+            let trimmed = raw_origin.trim();
+            if trimmed.is_empty() {
+                self.public_origin = None;
+            } else {
+                let normalized = normalize_https_origin(trimmed).context(
+                    "--public-origin must be an HTTPS origin such as https://jp1.example.com",
+                )?;
+                self.public_origin = Some(normalized);
+            }
+        }
         if let Some(raw_url) = self.download_base_url.clone() {
             let trimmed = raw_url.trim().trim_end_matches('/').to_owned();
             if trimmed.is_empty() {
@@ -1089,6 +1234,25 @@ impl Config {
             }
         }
         self.profile_relays = normalized_relays;
+        if self.profile_exclude_routes.len() > 32 {
+            bail!("at most 32 --profile-exclude-route prefixes are allowed");
+        }
+        let mut normalized_profile_excludes = Vec::with_capacity(self.profile_exclude_routes.len());
+        for route in &self.profile_exclude_routes {
+            let normalized = route.trunc();
+            if normalized.prefix_len() == 0
+                || normalized.addr().is_unspecified()
+                || normalized.addr().is_loopback()
+                || normalized.addr().is_multicast()
+                || matches!(normalized, ipnet::IpNet::V6(v6) if v6.addr().is_unicast_link_local())
+            {
+                bail!("--profile-exclude-route {normalized} must be a non-default routable unicast CIDR");
+            }
+            if !normalized_profile_excludes.contains(&normalized) {
+                normalized_profile_excludes.push(normalized);
+            }
+        }
+        self.profile_exclude_routes = normalized_profile_excludes;
         Ok(())
     }
 
@@ -1186,6 +1350,39 @@ impl Config {
         Ok(upstreams)
     }
 
+    /// Domestic China DNS upstreams configured via `--dns-china-upstream`.
+    pub fn resolver_china_upstreams(&self) -> Result<Vec<SocketAddr>> {
+        let gateway = IpAddr::V4(self.gateway_address());
+        let mut upstreams = Vec::new();
+        for raw in &self.dns_china_upstreams {
+            for part in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                if part.eq_ignore_ascii_case("auto") {
+                    for preset in [
+                        SocketAddr::from(([223, 5, 5, 5], 53)),
+                        SocketAddr::from(([119, 29, 29, 29], 53)),
+                    ] {
+                        if !upstreams.contains(&preset) {
+                            upstreams.push(preset);
+                        }
+                    }
+                    continue;
+                }
+                let address = part
+                    .parse::<SocketAddr>()
+                    .or_else(|_| part.parse::<IpAddr>().map(|ip| SocketAddr::new(ip, 53)))
+                    .with_context(|| {
+                        format!(
+                            "--dns-china-upstream {part:?} must be 'auto', an IP address, or IP:PORT"
+                        )
+                    })?;
+                if address.ip() != gateway && !upstreams.contains(&address) {
+                    upstreams.push(address);
+                }
+            }
+        }
+        Ok(upstreams)
+    }
+
     /// Conditional forwarding of the built-in resolver, by domain.
     pub fn resolver_forwards(&self) -> Result<Vec<(String, SocketAddr)>> {
         self.dns_forwards
@@ -1223,12 +1420,14 @@ impl Config {
             if !self.dns_upstreams.is_empty()
                 || self.dns_blocklist.is_some()
                 || !self.dns_forwards.is_empty()
+                || !self.dns_china_upstreams.is_empty()
             {
-                bail!("--dns-upstream, --dns-forward and --dns-blocklist require --dns-resolver");
+                bail!("--dns-upstream, --dns-china-upstream, --dns-forward and --dns-blocklist require --dns-resolver");
             }
             return Ok(());
         }
         self.resolver_upstreams()?;
+        self.resolver_china_upstreams()?;
         self.resolver_forwards()?;
         if let Some(path) = &self.dns_blocklist {
             if !path.is_absolute() {
@@ -1414,6 +1613,7 @@ impl Config {
                 table: FIRST_EXIT_TABLE + offset - 1,
                 transport: target.transport,
                 dial_address: target.dial_address,
+                tls_sni: target.tls_sni,
                 thumbprint: target.thumbprint,
             });
         }
@@ -1431,12 +1631,26 @@ impl Config {
         } else {
             self.upstream_thumbprint.clear();
         }
+        if let Some(raw_sni) = self.upstream_tls_sni.take() {
+            let normalized = raw_sni.trim().trim_end_matches('.').to_ascii_lowercase();
+            if !normalized.is_empty() {
+                if !porta_wire::manifest::valid_tls_sni_host(&normalized) {
+                    bail!(
+                        "--upstream-tls-sni {raw_sni:?} must be a valid DNS hostname (not an IP literal)"
+                    );
+                }
+                self.upstream_tls_sni = Some(normalized);
+            }
+        }
         self.parsed_upstream_doh = porta_client::doh::parse_doh_urls(&self.upstream_doh)
             .map_err(|err| anyhow::anyhow!("invalid --upstream-doh: {err}"))?;
 
         let Some(upstream) = self.upstream.as_deref() else {
             if self.upstream_dial.is_some() {
                 bail!("--upstream-dial requires --upstream");
+            }
+            if self.upstream_tls_sni.is_some() {
+                bail!("--upstream-tls-sni requires --upstream");
             }
             if !self.upstream_backups.is_empty() {
                 bail!("--upstream-backup requires --upstream");
@@ -1670,6 +1884,7 @@ pub fn parse_manifest_gateway_spec(
     let mut transport = porta_wire::manifest::ManifestTransport::Auto;
     let mut dial = Vec::new();
     let mut thumbprint = String::new();
+    let mut sni = String::new();
     for item in parts {
         let item = item.trim();
         if item.is_empty() {
@@ -1720,6 +1935,15 @@ pub fn parse_manifest_gateway_spec(
                 }
                 thumbprint = normalized;
             }
+            "sni" => {
+                let normalized = val.to_ascii_lowercase();
+                if !porta_wire::manifest::valid_tls_sni_host(&normalized) {
+                    return Err(format!(
+                        "sni {val:?} must be a valid DNS hostname (RFC 6066)"
+                    ));
+                }
+                sni = normalized;
+            }
             other => return Err(format!("unknown gateway attribute {other:?}")),
         }
     }
@@ -1730,6 +1954,7 @@ pub fn parse_manifest_gateway_spec(
         transport,
         dial,
         thumbprint,
+        sni,
     })
 }
 
@@ -1748,6 +1973,7 @@ fn parse_upstream_target_spec(spec: &str, flag_label: &str) -> Result<UpstreamTa
         .unwrap_or(443);
     let mut transport = None;
     let mut dial_address = None;
+    let mut tls_sni = None;
     let mut thumbprint = None;
     for attr in parts {
         let attr = attr.trim();
@@ -1776,6 +2002,15 @@ fn parse_upstream_target_spec(spec: &str, flag_label: &str) -> Result<UpstreamTa
                     .map_err(|err| anyhow::anyhow!("{flag_label} dial {val:?}: {err}"))?;
                 dial_address = Some(parsed);
             }
+            "sni" | "tls_sni" | "tls-sni" => {
+                let normalized = val.trim().trim_end_matches('.').to_ascii_lowercase();
+                if !porta_wire::manifest::valid_tls_sni_host(&normalized) {
+                    bail!(
+                        "{flag_label} sni {val:?}: must be a valid DNS hostname (not an IP literal)"
+                    );
+                }
+                tls_sni = Some(normalized);
+            }
             "thumbprint" => {
                 porta_client::tls::config(None, Some(val), false)
                     .map_err(|err| anyhow::anyhow!("{flag_label} thumbprint {val:?}: {err}"))?;
@@ -1788,6 +2023,7 @@ fn parse_upstream_target_spec(spec: &str, flag_label: &str) -> Result<UpstreamTa
         url,
         transport,
         dial_address,
+        tls_sni,
         thumbprint,
     })
 }
@@ -2160,7 +2396,16 @@ mod tests {
         assert_eq!(config.upstream_identity, None);
 
         let config = relay_config(
-            &["--upstream", "https://Exit.Example.com:8443/"],
+            &[
+                "--upstream",
+                "https://Exit.Example.com:8443/",
+                "--upstream-tls-sni",
+                "CDN-Front.Example.com.",
+                "--upstream-backup",
+                "https://sg.example.com;transport=ws;sni=Front-SG.Example.net.",
+                "--max-egress-mbps",
+                "200",
+            ],
             "upstream-account-token",
         )
         .unwrap();
@@ -2168,6 +2413,27 @@ mod tests {
             config.upstream.as_deref(),
             Some("https://exit.example.com:8443")
         );
+        assert_eq!(
+            config.upstream_tls_sni.as_deref(),
+            Some("cdn-front.example.com")
+        );
+        assert_eq!(
+            config.parsed_upstream_backups[0].tls_sni.as_deref(),
+            Some("front-sg.example.net")
+        );
+        assert_eq!(config.max_egress_mbps, Some(200));
+        assert!(relay_config(&["--max-egress-mbps", "0"], "").is_err());
+        assert!(relay_config(&["--upstream-tls-sni", "cdn.example.com"], "").is_err());
+        assert!(relay_config(
+            &[
+                "--upstream",
+                "https://exit.example.com",
+                "--upstream-tls-sni",
+                "1.1.1.1"
+            ],
+            "upstream-account-token",
+        )
+        .is_err());
         assert_eq!(config.upstream_interface, "porta-up0");
         assert_eq!(config.upstream_transport, UpstreamTransport::Auto);
         assert_eq!(

@@ -9,32 +9,93 @@ import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 
 /** One endpoint of one gateway in a profile. */
-internal data class GatewayCandidate(val server: String, val address: String)
+internal data class GatewayCandidate(
+    val server: String,
+    val address: String,
+    val weight: Int = 100,
+)
 
 /** How long a latency probe waits for one endpoint. */
 internal const val GATEWAY_PROBE_TIMEOUT_MILLIS = 1500
+private const val LATENCY_BAND_MS = 35L
+private const val MAX_LOAD_CUSHION_MS = 36.0
 
 /**
- * Orders candidates fastest first. Endpoints that did not answer follow in
- * their listed order, so failover still reaches them.
+ * Orders candidates fastest first with smooth congestion-cushioned RTT band
+ * scoring (`weight = 0` standby/drain last among positive-weight nodes).
+ * Endpoints that did not answer follow in their listed order so failover
+ * still reaches them.
  */
 internal fun orderCandidates(
     candidates: List<GatewayCandidate>,
     latencies: List<Long?>,
-): List<GatewayCandidate> = candidates.indices
-    .sortedWith(compareBy({ latencies.getOrNull(it) == null }, { latencies.getOrNull(it) ?: 0L }, { it }))
-    .map { candidates[it] }
+    randomDouble: () -> Double = { java.util.concurrent.ThreadLocalRandom.current().nextDouble() },
+): List<GatewayCandidate> {
+    if (candidates.size < 2) return candidates
+    val positiveWeights = candidates.map { it.weight.coerceAtLeast(0) }
+    val hasPositive = positiveWeights.any { it > 0 }
+    if (!hasPositive) {
+        return candidates.indices
+            .sortedWith(compareBy({ latencies.getOrNull(it) == null }, { latencies.getOrNull(it) ?: 0L }, { it }))
+            .map { candidates[it] }
+    }
+    val maxReachableWeight = candidates.indices
+        .filter { latencies.getOrNull(it) != null && positiveWeights[it] > 0 }
+        .maxOfOrNull { positiveWeights[it] }
+        ?.coerceAtLeast(1)
+        ?: positiveWeights.max().coerceAtLeast(1)
+    val minRtt = latencies.filterNotNull().minOrNull()
 
-/** Measures every candidate's TCP connect time concurrently. */
+    data class Ranked(
+        val index: Int,
+        val tier: Int,
+        val score: Double,
+    )
+
+    val ranked = candidates.indices.map { idx ->
+        val w = positiveWeights[idx]
+        val rtt = latencies.getOrNull(idx)
+        val u = randomDouble().coerceIn(1e-9, 0.999999999)
+        when {
+            w > 0 && rtt != null -> {
+                val baseRtt = minRtt ?: rtt
+                val band = ((rtt - baseRtt).coerceAtLeast(0L) / LATENCY_BAND_MS)
+                val normalizedWeight = (w.toDouble() / maxReachableWeight.toDouble()).coerceIn(0.01, 1.0)
+                val loadPenaltyMs = (1.0 - normalizedWeight) * MAX_LOAD_CUSHION_MS
+                val jitterScore = (-kotlin.math.ln(u) / w.coerceAtLeast(1).toDouble()).coerceAtMost(0.45)
+                Ranked(idx, 0, rtt.toDouble() + band * 12.0 + loadPenaltyMs + jitterScore)
+            }
+            w > 0 -> Ranked(idx, 1, idx.toDouble())
+            rtt != null -> Ranked(idx, 2, rtt.toDouble())
+            else -> Ranked(idx, 3, idx.toDouble())
+        }
+    }
+    return ranked
+        .sortedWith(compareBy<Ranked> { it.tier }.thenBy { it.score }.thenBy { it.index })
+        .map { candidates[it.index] }
+}
+
+/** Measures every candidate's TCP connect time concurrently with bounded parallelism and pre-dial pacing jitter. */
 internal fun probeCandidates(
     candidates: List<GatewayCandidate>,
     connect: (GatewayCandidate) -> Long?,
 ): List<Long?> {
     if (candidates.size < 2) return candidates.map { null }
-    val executor = Executors.newFixedThreadPool(minOf(candidates.size, 8))
+    val executor = Executors.newFixedThreadPool(minOf(candidates.size, 6)) { runnable ->
+        Thread(runnable, "porta-gw-probe").apply { isDaemon = true }
+    }
     return try {
         executor.invokeAll(
-            candidates.map { candidate -> Callable { runCatching { connect(candidate) }.getOrNull() } },
+            candidates.mapIndexed { idx, candidate ->
+                Callable {
+                    runCatching {
+                        if (idx > 0) {
+                            Thread.sleep(java.util.concurrent.ThreadLocalRandom.current().nextLong(0L, 13L))
+                        }
+                        connect(candidate)
+                    }.getOrNull()
+                }
+            },
             GATEWAY_PROBE_TIMEOUT_MILLIS + 500L,
             TimeUnit.MILLISECONDS,
         ).map { future -> runCatching { future.get() }.getOrNull() }

@@ -120,6 +120,11 @@ pub struct ManifestGateway {
     /// Optional SHA-256 hex certificate thumbprint for privately signed nodes.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub thumbprint: String,
+    /// Optional TLS `ClientHello` SNI override (DNS hostname) for SNI cloaking
+    /// against stateful middleboxes; the server's TLS 1.3 encrypted certificate
+    /// is still verified against `url`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub sni: String,
 }
 
 /// Verified dynamic endpoint manifest payload.
@@ -218,6 +223,8 @@ pub enum ManifestError {
     InvalidDialAddress,
     #[error("manifest gateway thumbprint must be 64 hex characters")]
     InvalidThumbprint,
+    #[error("manifest gateway TLS SNI hostname is invalid")]
+    InvalidGatewaySni,
     #[error("manifest transport is invalid")]
     InvalidTransport,
     #[error("manifest bootstrap or DoH URL list is invalid")]
@@ -269,6 +276,9 @@ impl Manifest {
             }
             if !gateway.thumbprint.is_empty() && !valid_sha256_hex(&gateway.thumbprint) {
                 return Err(ManifestError::InvalidThumbprint);
+            }
+            if !gateway.sni.is_empty() && !valid_tls_sni_host(&gateway.sni) {
+                return Err(ManifestError::InvalidGatewaySni);
             }
         }
         if self.bootstrap_urls.len() > MAX_BOOTSTRAP_URLS
@@ -533,6 +543,28 @@ pub fn valid_https_origin(value: &str) -> bool {
         return true;
     }
     host.trim_end_matches('.').split('.').all(|label| {
+        !label.is_empty()
+            && label.len() <= 63
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    })
+}
+
+/// Validates an RFC 6066 TLS SNI DNS hostname (non-empty, `<= 253` ASCII
+/// bytes, no trailing dot or IP literal, valid LDH labels).
+pub fn valid_tls_sni_host(value: &str) -> bool {
+    if value.is_empty()
+        || value.len() > 253
+        || value.trim() != value
+        || value.ends_with('.')
+        || value.parse::<IpAddr>().is_ok()
+    {
+        return false;
+    }
+    value.split('.').all(|label| {
         !label.is_empty()
             && label.len() <= 63
             && !label.starts_with('-')
@@ -815,6 +847,7 @@ xZ8H6Y5t7N2mK0qP4vR8sC1jF9ehRANCAATk9u7L4mP2xQ8vW1nK5rT9yH3jC6fD
                     transport: ManifestTransport::PreferH2,
                     dial: vec!["203.0.113.10:443".parse().unwrap()],
                     thumbprint: String::new(),
+                    sni: "cdn.benign.example.com".into(),
                 },
                 ManifestGateway {
                     url: "https://cdn.example.com".into(),
@@ -823,6 +856,7 @@ xZ8H6Y5t7N2mK0qP4vR8sC1jF9ehRANCAATk9u7L4mP2xQ8vW1nK5rT9yH3jC6fD
                     transport: ManifestTransport::Ws,
                     dial: Vec::new(),
                     thumbprint: String::new(),
+                    sni: String::new(),
                 },
             ],
             bootstrap_urls: vec![
@@ -882,6 +916,7 @@ xZ8H6Y5t7N2mK0qP4vR8sC1jF9ehRANCAATk9u7L4mP2xQ8vW1nK5rT9yH3jC6fD
                     transport: ManifestTransport::PreferH2,
                     dial: Vec::new(),
                     thumbprint: String::new(),
+                    sni: String::new(),
                 },
                 ManifestGateway {
                     url: "https://jp1.example.com".into(),
@@ -890,6 +925,7 @@ xZ8H6Y5t7N2mK0qP4vR8sC1jF9ehRANCAATk9u7L4mP2xQ8vW1nK5rT9yH3jC6fD
                     transport: ManifestTransport::Auto,
                     dial: Vec::new(),
                     thumbprint: String::new(),
+                    sni: String::new(),
                 },
             ],
             bootstrap_urls: Vec::new(),

@@ -32,7 +32,11 @@ const BLOCKLIST_CHECK_INTERVAL: Duration = Duration::from_secs(60);
 const TYPE_A: u16 = 1;
 const TYPE_PTR: u16 = 12;
 const TYPE_AAAA: u16 = 28;
+const TYPE_OPT: u16 = 41;
 const TYPE_ANY: u16 = 255;
+const EDNS_OPT_ECS: u16 = 8;
+const EDNS_SAFE_UDP_PAYLOAD: u16 = 1232;
+const DEFAULT_CHINA_ECS_IPV4: Ipv4Addr = Ipv4Addr::new(114, 114, 114, 0);
 const RCODE_FORMERR: u8 = 1;
 const RCODE_SERVFAIL: u8 = 2;
 const RCODE_NXDOMAIN: u8 = 3;
@@ -42,6 +46,11 @@ const RCODE_NOTIMP: u8 = 4;
 pub trait Directory: Send + Sync {
     /// Whether `address` is a live client that may use the resolver.
     fn is_client(&self, address: Ipv4Addr) -> bool;
+    /// Verified public peer IP of `querier`, used only when masking `/24` or
+    /// `/56` Mainland China EDNS Client Subnet prefixes.
+    fn client_ip(&self, _querier: Ipv4Addr) -> Option<IpAddr> {
+        None
+    }
     /// The addresses of the device `name` (relative to [`ZONE`]) when
     /// `querier` may reach it.
     fn resolve(&self, querier: Ipv4Addr, name: &str) -> Option<DeviceAddresses>;
@@ -61,6 +70,13 @@ pub struct ResolverConfig {
     /// The gateway's tunnel address, which clients use as their DNS server.
     pub listen: Ipv4Addr,
     pub upstreams: Vec<SocketAddr>,
+    /// Optional Mainland China DNS resolvers queried first only for domains
+    /// matching [`porta_wire::routes::is_china_domestic_domain`].
+    pub china_upstreams: Vec<SocketAddr>,
+    /// Attach privacy-preserving `/24` (IPv4) or `/56` (IPv6) RFC 7871 EDNS
+    /// Client Subnet on domestic Chinese domain lookups so authoritative CDNs
+    /// return Mainland China edge nodes matching `--bypass-china`.
+    pub china_ecs: bool,
     /// Resolvers for particular domains and their subdomains.
     pub forwards: Vec<(String, SocketAddr)>,
     pub blocklist: Option<PathBuf>,
@@ -283,7 +299,7 @@ impl Resolver {
                 "blocked",
             ));
         }
-        Some(match self.forward(query, &question.name, tcp).await {
+        Some(match self.forward(querier, query, &question, tcp).await {
             Some(response) => (response, "forwarded"),
             None => (
                 reply(query, &question, RCODE_SERVFAIL, false, &[]),
@@ -309,9 +325,32 @@ impl Resolver {
         }
     }
 
+    fn select_china_ecs_ip(&self, querier: Ipv4Addr) -> IpAddr {
+        if let Some(peer_ip) = self.directory.client_ip(querier) {
+            let normalized = match peer_ip {
+                IpAddr::V6(v6) => v6
+                    .to_ipv4_mapped()
+                    .map(IpAddr::V4)
+                    .unwrap_or(IpAddr::V6(v6)),
+                other => other,
+            };
+            if porta_wire::routes::is_china_domestic_ip(normalized) {
+                return normalized;
+            }
+        }
+        IpAddr::V4(DEFAULT_CHINA_ECS_IPV4)
+    }
+
     /// Forwards over UDP, and for a TCP client over TCP too when the UDP
     /// answer is truncated.
-    async fn forward(&self, query: &[u8], name: &str, tcp: bool) -> Option<Vec<u8>> {
+    async fn forward(
+        &self,
+        querier: Ipv4Addr,
+        query: &[u8],
+        question: &Question,
+        tcp: bool,
+    ) -> Option<Vec<u8>> {
+        let name = question.name.as_str();
         let id = [query[0], query[1]];
         let valid = |response: &Vec<u8>| response.len() >= 12 && response[..2] == id;
         // The most specific conditional forward wins over the upstreams.
@@ -327,10 +366,58 @@ impl Resolver {
             })
             .max_by_key(|(domain, _)| domain.len())
             .map(|(_, upstream)| vec![*upstream]);
-        for upstream in conditional.as_ref().unwrap_or(&self.config.upstreams) {
-            let response =
-                match tokio::time::timeout(UPSTREAM_TIMEOUT, forward_udp(*upstream, query)).await {
-                    Ok(Ok(response)) if valid(&response) => response,
+
+        let china_split = conditional.is_none()
+            && (self.config.china_ecs || !self.config.china_upstreams.is_empty())
+            && porta_wire::routes::is_china_domestic_domain(name);
+
+        let ecs_augmented = if china_split && self.config.china_ecs {
+            inject_edns_ecs(query, question.end, self.select_china_ecs_ip(querier))
+        } else {
+            None
+        };
+
+        let mut china_chain = Vec::new();
+        let upstreams: &[SocketAddr] = if let Some(explicit) = conditional.as_ref() {
+            explicit.as_slice()
+        } else if china_split && !self.config.china_upstreams.is_empty() {
+            china_chain.extend_from_slice(&self.config.china_upstreams);
+            for fallback in &self.config.upstreams {
+                if !china_chain.contains(fallback) {
+                    china_chain.push(*fallback);
+                }
+            }
+            china_chain.as_slice()
+        } else {
+            self.config.upstreams.as_slice()
+        };
+
+        for &upstream in upstreams {
+            let (wire_query, added_fresh_opt) = match &ecs_augmented {
+                Some((augmented, fresh_opt)) => (augmented.as_slice(), *fresh_opt),
+                None => (query, false),
+            };
+            let mut used_fresh_opt = added_fresh_opt;
+            let mut response =
+                match tokio::time::timeout(UPSTREAM_TIMEOUT, forward_udp(upstream, wire_query))
+                    .await
+                {
+                    Ok(Ok(resp)) if valid(&resp) => {
+                        if ecs_augmented.is_some() && (resp[3] & 0x0f) == RCODE_FORMERR {
+                            used_fresh_opt = false;
+                            match tokio::time::timeout(
+                                UPSTREAM_TIMEOUT,
+                                forward_udp(upstream, query),
+                            )
+                            .await
+                            {
+                                Ok(Ok(plain)) if valid(&plain) => plain,
+                                _ => continue,
+                            }
+                        } else {
+                            resp
+                        }
+                    }
                     Ok(Err(error)) => {
                         tracing::debug!(%error, %upstream, "DNS upstream failed");
                         continue;
@@ -339,13 +426,21 @@ impl Resolver {
                 };
             let truncated = response[2] & 0x02 != 0;
             if tcp && truncated {
+                let tcp_wire = if used_fresh_opt || ecs_augmented.is_some() {
+                    wire_query
+                } else {
+                    query
+                };
                 if let Ok(Ok(full)) =
-                    tokio::time::timeout(UPSTREAM_TIMEOUT, forward_tcp(*upstream, query)).await
+                    tokio::time::timeout(UPSTREAM_TIMEOUT, forward_tcp(upstream, tcp_wire)).await
                 {
                     if valid(&full) {
-                        return Some(full);
+                        response = full;
                     }
                 }
+            }
+            if used_fresh_opt {
+                strip_trailing_opt(&mut response, question.end);
             }
             return Some(response);
         }
@@ -526,6 +621,173 @@ fn encode_name(name: &str) -> Vec<u8> {
     encoded
 }
 
+/// Builds an RFC 7871 EDNS0 Client Subnet option (`OPTION-CODE = 8`) masked to
+/// `/24` for IPv4 (3 address octets) or `/56` for IPv6 (7 address octets),
+/// preserving individual client host privacy while steering authoritative CDNs.
+fn encode_edns_ecs_option(client_ip: IpAddr) -> Vec<u8> {
+    let mut opt = Vec::with_capacity(15);
+    opt.extend_from_slice(&EDNS_OPT_ECS.to_be_bytes());
+    match client_ip {
+        IpAddr::V4(v4) => {
+            let octets = v4.octets();
+            // Option length: 2 (family) + 1 (source=24) + 1 (scope=0) + 3 (prefix octets) = 7
+            opt.extend_from_slice(&7_u16.to_be_bytes());
+            opt.extend_from_slice(&1_u16.to_be_bytes());
+            opt.push(24);
+            opt.push(0);
+            opt.extend_from_slice(&octets[..3]);
+        }
+        IpAddr::V6(v6) => {
+            let octets = v6.octets();
+            // Option length: 2 (family) + 1 (source=56) + 1 (scope=0) + 7 (prefix octets) = 11
+            opt.extend_from_slice(&11_u16.to_be_bytes());
+            opt.extend_from_slice(&2_u16.to_be_bytes());
+            opt.push(56);
+            opt.push(0);
+            opt.extend_from_slice(&octets[..7]);
+        }
+    }
+    opt
+}
+
+fn edns_rdata_contains_option(mut rdata: &[u8], wanted_code: u16) -> bool {
+    while rdata.len() >= 4 {
+        let code = u16::from_be_bytes([rdata[0], rdata[1]]);
+        let len = usize::from(u16::from_be_bytes([rdata[2], rdata[3]]));
+        if rdata.len() < 4 + len {
+            return true;
+        }
+        if code == wanted_code {
+            return true;
+        }
+        rdata = &rdata[4 + len..];
+    }
+    !rdata.is_empty()
+}
+
+/// Injects an RFC 7871 ECS option into `query`, returning `(modified_query, added_fresh_opt)`.
+/// Leaves queries that already carry an ECS option or complex additional records untouched.
+fn inject_edns_ecs(
+    query: &[u8],
+    question_end: usize,
+    client_ip: IpAddr,
+) -> Option<(Vec<u8>, bool)> {
+    if query.len() < question_end || question_end < 12 {
+        return None;
+    }
+    let an_count = u16::from_be_bytes([query[6], query[7]]);
+    let ns_count = u16::from_be_bytes([query[8], query[9]]);
+    let ar_count = u16::from_be_bytes([query[10], query[11]]);
+    if an_count != 0 || ns_count != 0 {
+        return None;
+    }
+    let ecs_opt = encode_edns_ecs_option(client_ip);
+    if ar_count == 0 && query.len() == question_end {
+        let mut out = Vec::with_capacity(query.len() + 11 + ecs_opt.len());
+        out.extend_from_slice(query);
+        out[10..12].copy_from_slice(&1_u16.to_be_bytes());
+        // Root domain (0x00), TYPE = OPT (41), UDP payload size = 1232, TTL/flags = 0
+        out.push(0);
+        out.extend_from_slice(&TYPE_OPT.to_be_bytes());
+        out.extend_from_slice(&EDNS_SAFE_UDP_PAYLOAD.to_be_bytes());
+        out.extend_from_slice(&0_u32.to_be_bytes());
+        out.extend_from_slice(&(ecs_opt.len() as u16).to_be_bytes());
+        out.extend_from_slice(&ecs_opt);
+        return Some((out, true));
+    }
+    if ar_count == 1 && query.len() >= question_end + 11 {
+        let opt = &query[question_end..];
+        if opt[0] == 0 && u16::from_be_bytes([opt[1], opt[2]]) == TYPE_OPT {
+            let rdlen = usize::from(u16::from_be_bytes([opt[9], opt[10]]));
+            if opt.len() == 11 + rdlen {
+                let rdata = &opt[11..];
+                if edns_rdata_contains_option(rdata, EDNS_OPT_ECS) {
+                    return None;
+                }
+                let Ok(new_rdlen) = u16::try_from(rdlen + ecs_opt.len()) else {
+                    return None;
+                };
+                let mut out = Vec::with_capacity(query.len() + ecs_opt.len());
+                out.extend_from_slice(&query[..question_end + 9]);
+                out.extend_from_slice(&new_rdlen.to_be_bytes());
+                out.extend_from_slice(rdata);
+                out.extend_from_slice(&ecs_opt);
+                return Some((out, false));
+            }
+        }
+    }
+    None
+}
+
+fn skip_dns_name(packet: &[u8], mut offset: usize) -> Option<usize> {
+    let mut jumps = 0_usize;
+    loop {
+        let b = *packet.get(offset)?;
+        if b == 0 {
+            return Some(offset + 1);
+        }
+        if (b & 0xc0) == 0xc0 {
+            packet.get(offset + 1)?;
+            return Some(offset + 2);
+        }
+        if (b & 0xc0) != 0 {
+            return None;
+        }
+        offset = offset.checked_add(1 + usize::from(b))?;
+        jumps += 1;
+        if jumps > 128 || offset > packet.len() {
+            return None;
+        }
+    }
+}
+
+fn skip_dns_rr(packet: &[u8], offset: usize) -> Option<usize> {
+    let after_name = skip_dns_name(packet, offset)?;
+    let rdlen = usize::from(u16::from_be_bytes([
+        *packet.get(after_name + 8)?,
+        *packet.get(after_name + 9)?,
+    ]));
+    let end = after_name.checked_add(10)?.checked_add(rdlen)?;
+    (end <= packet.len()).then_some(end)
+}
+
+/// Strips a single trailing root OPT RR when we synthesized EDNS0 on behalf of
+/// a non-EDNS stub client (`ARCOUNT == 0` in original query).
+fn strip_trailing_opt(response: &mut Vec<u8>, min_question_end: usize) {
+    if response.len() < min_question_end || response.len() < 12 {
+        return;
+    }
+    let qd = u16::from_be_bytes([response[4], response[5]]);
+    let an = u16::from_be_bytes([response[6], response[7]]);
+    let ns = u16::from_be_bytes([response[8], response[9]]);
+    let ar = u16::from_be_bytes([response[10], response[11]]);
+    if qd != 1 || ar != 1 {
+        return;
+    }
+    let Some(mut cursor) = skip_dns_name(response, 12).and_then(|end| end.checked_add(4)) else {
+        return;
+    };
+    for _ in 0..(usize::from(an) + usize::from(ns)) {
+        let Some(next) = skip_dns_rr(response, cursor) else {
+            return;
+        };
+        cursor = next;
+    }
+    if response.len() >= cursor + 11
+        && response[cursor] == 0
+        && u16::from_be_bytes([response[cursor + 1], response[cursor + 2]]) == TYPE_OPT
+    {
+        let rdlen = usize::from(u16::from_be_bytes([
+            response[cursor + 9],
+            response[cursor + 10],
+        ]));
+        if cursor + 11 + rdlen == response.len() {
+            response.truncate(cursor);
+            response[10..12].copy_from_slice(&0_u16.to_be_bytes());
+        }
+    }
+}
+
 async fn forward_udp(upstream: SocketAddr, query: &[u8]) -> std::io::Result<Vec<u8>> {
     let local: SocketAddr = if upstream.is_ipv4() {
         SocketAddr::from(([0, 0, 0, 0], 0))
@@ -656,6 +918,8 @@ mod tests {
             ResolverConfig {
                 listen: Ipv4Addr::new(10, 66, 0, 1),
                 upstreams,
+                china_upstreams: Vec::new(),
+                china_ecs: false,
                 forwards: Vec::new(),
                 blocklist,
             },
@@ -786,6 +1050,8 @@ mod tests {
             ResolverConfig {
                 listen: Ipv4Addr::new(10, 66, 0, 1),
                 upstreams: vec![SocketAddr::from(([127, 0, 0, 1], 9))],
+                china_upstreams: Vec::new(),
+                china_ecs: false,
                 forwards: vec![("corp.example".to_owned(), upstream_address)],
                 blocklist: None,
             },
@@ -837,5 +1103,165 @@ mod tests {
             parse_blocklist("127.0.0.1 localhost\nbad_domain.example\n::1 v6.example # comment\n");
         assert!(domains.contains("bad_domain.example") && domains.contains("v6.example"));
         assert!(!domains.contains("localhost"));
+    }
+
+    #[tokio::test]
+    async fn china_domestic_domains_use_china_upstream_and_masked_ecs_without_leaking_foreign_queries(
+    ) {
+        use std::sync::Mutex;
+
+        struct ChinaClientDirectory;
+        impl Directory for ChinaClientDirectory {
+            fn is_client(&self, address: Ipv4Addr) -> bool {
+                matches!(
+                    address,
+                    addr if addr == Ipv4Addr::new(10, 66, 0, 2)
+                        || addr == Ipv4Addr::new(10, 66, 0, 3)
+                        || addr == Ipv4Addr::new(10, 66, 0, 4)
+                )
+            }
+            fn client_ip(&self, querier: Ipv4Addr) -> Option<IpAddr> {
+                match querier.octets() {
+                    // Mainland China Telecom IPv4 client -> masked to 36.152.44.0/24
+                    [10, 66, 0, 2] => Some("36.152.44.199".parse().unwrap()),
+                    // Mainland China Telecom IPv6 client -> masked to 240e:0390:1234:5600::/56
+                    [10, 66, 0, 3] => Some("240e:390:1234:5678::abcd".parse().unwrap()),
+                    // Client connected via non-CN Cloudflare relay -> fallback 114.114.114.0/24
+                    [10, 66, 0, 4] => Some("172.68.10.25".parse().unwrap()),
+                    _ => None,
+                }
+            }
+            fn resolve(&self, _: Ipv4Addr, _: &str) -> Option<DeviceAddresses> {
+                None
+            }
+            fn reverse(&self, _: Ipv4Addr, _: IpAddr) -> Option<String> {
+                None
+            }
+        }
+
+        let cn_captured: Arc<Mutex<Vec<Vec<u8>>>> = Arc::new(Mutex::new(Vec::new()));
+        let global_captured: Arc<Mutex<Vec<Vec<u8>>>> = Arc::new(Mutex::new(Vec::new()));
+
+        let cn_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let cn_addr = cn_sock.local_addr().unwrap();
+        let cn_cap_clone = cn_captured.clone();
+        tokio::spawn(async move {
+            let mut buf = [0_u8; 1024];
+            loop {
+                let (len, peer) = cn_sock.recv_from(&mut buf).await.unwrap();
+                cn_cap_clone.lock().unwrap().push(buf[..len].to_vec());
+                let q = parse_question(&buf[..len]).unwrap();
+                let mut resp = reply(
+                    &buf[..len],
+                    &q,
+                    0,
+                    false,
+                    &[record(TYPE_A, &[36, 152, 44, 95])],
+                );
+                // Echo back an OPT RR to verify strip_trailing_opt cleans it for non-EDNS clients.
+                resp[10..12].copy_from_slice(&1_u16.to_be_bytes());
+                resp.extend_from_slice(&[0, 0, 41, 0x04, 0xd0, 0, 0, 0, 0, 0, 0]);
+                cn_sock.send_to(&resp, peer).await.unwrap();
+            }
+        });
+
+        let global_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let global_addr = global_sock.local_addr().unwrap();
+        let global_cap_clone = global_captured.clone();
+        tokio::spawn(async move {
+            let mut buf = [0_u8; 1024];
+            loop {
+                let (len, peer) = global_sock.recv_from(&mut buf).await.unwrap();
+                global_cap_clone.lock().unwrap().push(buf[..len].to_vec());
+                let q = parse_question(&buf[..len]).unwrap();
+                let resp = reply(
+                    &buf[..len],
+                    &q,
+                    0,
+                    false,
+                    &[record(TYPE_A, &[142, 250, 190, 46])],
+                );
+                global_sock.send_to(&resp, peer).await.unwrap();
+            }
+        });
+
+        let resolver = Resolver::new(
+            ResolverConfig {
+                listen: Ipv4Addr::new(10, 66, 0, 1),
+                upstreams: vec![global_addr],
+                china_upstreams: vec![cn_addr],
+                china_ecs: true,
+                forwards: Vec::new(),
+                blocklist: None,
+            },
+            Arc::new(ChinaClientDirectory),
+            Arc::default(),
+        )
+        .unwrap();
+
+        // 1. Domestic video CDN domain (upos-sz-mirrorcos.bilivideo.com) from CN IPv4 client:
+        //    routed to cn_upstream with /24 ECS (36.152.44 — host byte .199 never sent!)
+        let bili_ans = resolver
+            .answer(
+                Ipv4Addr::new(10, 66, 0, 2),
+                &query("upos-sz-mirrorcos.bilivideo.com", TYPE_A),
+                false,
+            )
+            .await
+            .unwrap();
+        assert_eq!((rcode(&bili_ans), answers(&bili_ans)), (0, 1));
+        // Synthetic OPT stripped cleanly for non-EDNS stub client!
+        assert_eq!(u16::from_be_bytes([bili_ans[10], bili_ans[11]]), 0);
+        assert!(bili_ans.ends_with(&[36, 152, 44, 95]));
+
+        // 2. Domestic .cn domain from CN IPv6 client -> /56 ECS (7 prefix bytes, byte 7 = 0x56).
+        let _ = resolver
+            .answer(
+                Ipv4Addr::new(10, 66, 0, 3),
+                &query("www.gov.cn", TYPE_A),
+                false,
+            )
+            .await
+            .unwrap();
+
+        // 3. Domestic domain from CDN-proxied client -> fallback 114.114.114.0/24 ECS.
+        let _ = resolver
+            .answer(
+                Ipv4Addr::new(10, 66, 0, 4),
+                &query("item.taobao.com", TYPE_A),
+                false,
+            )
+            .await
+            .unwrap();
+
+        // 4. International domain (api.openai.com) NEVER touches cn_upstream and carries NO ECS!
+        let foreign_ans = resolver
+            .answer(
+                Ipv4Addr::new(10, 66, 0, 2),
+                &query("api.openai.com", TYPE_A),
+                false,
+            )
+            .await
+            .unwrap();
+        assert!(foreign_ans.ends_with(&[142, 250, 190, 46]));
+
+        let cn_packets = cn_captured.lock().unwrap();
+        assert_eq!(cn_packets.len(), 3);
+        // Packet 0 ends with RFC 7871 IPv4 /24 ECS: code=8, len=7, family=1, src=24, scope=0, [36, 152, 44]
+        assert!(cn_packets[0].ends_with(&[0, 8, 0, 7, 0, 1, 24, 0, 36, 152, 44]));
+        assert!(!cn_packets[0].windows(4).any(|w| w == [36, 152, 44, 199]));
+        // Packet 1 ends with RFC 7871 IPv6 /56 ECS: code=8, len=11, family=2, src=56, scope=0, 240e:0390:1234:56
+        assert!(cn_packets[1]
+            .ends_with(&[0, 8, 0, 11, 0, 2, 56, 0, 0x24, 0x0e, 0x03, 0x90, 0x12, 0x34, 0x56]));
+        // Packet 2 ends with fallback 114.114.114.0/24 ECS
+        assert!(cn_packets[2].ends_with(&[0, 8, 0, 7, 0, 1, 24, 0, 114, 114, 114]));
+
+        let global_packets = global_captured.lock().unwrap();
+        assert_eq!(global_packets.len(), 1);
+        // ARCOUNT on foreign query is 0 — no ECS leaked to global upstream!
+        assert_eq!(
+            u16::from_be_bytes([global_packets[0][10], global_packets[0][11]]),
+            0
+        );
     }
 }

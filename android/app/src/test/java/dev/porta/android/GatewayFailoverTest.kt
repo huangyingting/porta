@@ -25,6 +25,19 @@ class GatewayFailoverTest {
     }
 
     @Test
+    fun congestionCushionedScoreSteersAwayFromHotEdgeWithinRegionalBand() {
+        val hotEdge = GatewayCandidate("https://hk-hot.example", "192.0.2.10", weight = 15)
+        val coldEdge = GatewayCandidate("https://sg-cold.example", "192.0.2.11", weight = 100)
+        val farEdge = GatewayCandidate("https://eu-far.example", "192.0.2.12", weight = 100)
+        val ordered = orderCandidates(
+            listOf(hotEdge, coldEdge, farEdge),
+            listOf(40L, 55L, 250L),
+            randomDouble = { 0.5 },
+        )
+        assertEquals(listOf(coldEdge, hotEdge, farEdge), ordered)
+    }
+
+    @Test
     fun backupServersAreHttpsOriginsWithoutDuplicates() {
         assertEquals(
             listOf("https://b.example:8443", "https://c.example"),

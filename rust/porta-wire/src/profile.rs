@@ -34,6 +34,10 @@ pub struct ProfileUri {
     pub manifest_secret: String,
     /// Optional DoH endpoint URLs (e.g. `https://1.1.1.1/dns-query`).
     pub doh_urls: Vec<String>,
+    /// Bypass Mainland China domestic ISP/ICP routes outside a full tunnel.
+    pub bypass_china: bool,
+    /// Optional non-default unicast IPv4/IPv6 CIDRs bypassed outside a full tunnel.
+    pub exclude_routes: Vec<String>,
 }
 
 #[derive(Clone, Debug, Error, Eq, PartialEq)]
@@ -60,6 +64,8 @@ pub enum ProfileUriError {
     InvalidManifest,
     #[error("invalid DoH URL in profile URI")]
     InvalidDohUrl,
+    #[error("invalid bypass_china or exclude CIDR in profile URI")]
+    InvalidExcludeRoute,
     #[error("malformed percent-encoding in profile URI")]
     InvalidEncoding,
 }
@@ -131,6 +137,14 @@ impl ProfileUri {
         {
             return Err(ProfileUriError::InvalidDohUrl);
         }
+        if self.exclude_routes.len() > 32
+            || self
+                .exclude_routes
+                .iter()
+                .any(|cidr| !valid_exclude_cidr(cidr))
+        {
+            return Err(ProfileUriError::InvalidExcludeRoute);
+        }
         Ok(())
     }
 
@@ -167,6 +181,12 @@ impl ProfileUri {
         }
         for doh_url in &self.doh_urls {
             params.push(format!("doh={}", urlencode(doh_url)));
+        }
+        if self.bypass_china {
+            params.push("bypass_china=1".to_owned());
+        }
+        for cidr in &self.exclude_routes {
+            params.push(format!("exclude={}", urlencode(cidr.trim())));
         }
         params.push("v=1".to_owned());
         let uri = format!("{PROFILE_URI_PREFIX}{}", params.join("&"));
@@ -235,6 +255,24 @@ impl ProfileUri {
                 "doh" if !value.is_empty() && !profile.doh_urls.contains(&value) => {
                     profile.doh_urls.push(value);
                 }
+                "bypass_china" => match value.trim().to_ascii_lowercase().as_str() {
+                    "1" | "true" => profile.bypass_china = true,
+                    "0" | "false" | "" => profile.bypass_china = false,
+                    _ => return Err(ProfileUriError::InvalidExcludeRoute),
+                },
+                "exclude" => {
+                    let trimmed_cidr = value.trim();
+                    if !trimmed_cidr.is_empty() {
+                        let parsed = trimmed_cidr
+                            .parse::<ipnet::IpNet>()
+                            .map_err(|_| ProfileUriError::InvalidExcludeRoute)?
+                            .trunc()
+                            .to_string();
+                        if !profile.exclude_routes.contains(&parsed) {
+                            profile.exclude_routes.push(parsed);
+                        }
+                    }
+                }
                 _ => {}
             }
         }
@@ -264,6 +302,30 @@ fn urlencode(input: &str) -> String {
         }
     }
     output
+}
+
+fn valid_exclude_cidr(value: &str) -> bool {
+    let trimmed = value.trim();
+    if trimmed.is_empty() || trimmed != value {
+        return false;
+    }
+    let Ok(net) = trimmed.parse::<ipnet::IpNet>() else {
+        return false;
+    };
+    let normalized = net.trunc();
+    if normalized.prefix_len() == 0
+        || normalized.addr().is_unspecified()
+        || normalized.addr().is_loopback()
+        || normalized.addr().is_multicast()
+    {
+        return false;
+    }
+    if let ipnet::IpNet::V6(v6) = normalized {
+        if v6.addr().is_unicast_link_local() {
+            return false;
+        }
+    }
+    true
 }
 
 const HEX: &[u8; 16] = b"0123456789ABCDEF";
@@ -345,6 +407,8 @@ mod tests {
             manifest_key: pub_key,
             manifest_secret: "shared-manifest-secret-123".into(),
             doh_urls: vec!["https://1.1.1.1/dns-query".into()],
+            bypass_china: true,
+            exclude_routes: vec!["36.0.0.0/10".into(), "240e::/18".into()],
         };
         let uri = decentralized.to_uri().unwrap();
         assert_eq!(ProfileUri::parse(&uri).unwrap(), decentralized);

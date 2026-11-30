@@ -2568,6 +2568,11 @@ mkdir porta
             "--allow-smtp",
             "--max-tunnels", "250",
             "--max-monthly-bytes", "2TB",
+            "--max-egress-mbps", "300",
+            "--public-origin", "https://hk-edge.example.com/",
+            "--camouflage-upstream", "https://decoy.example.org/",
+            "--dns-resolver",
+            "--dns-china-upstreams", "auto,114.114.114.114:53",
             "--exclude-routes", "198.51.100.0/24",
             "--bypass-china",
             "--download-base-url", "https://cdn.example.com/releases/",
@@ -2578,7 +2583,7 @@ mkdir porta
             "--manifest-signing-key", manifest_key,
             "--manifest-extra-signing-key", extra_manifest_key,
             "--manifest-gateways",
-            "https://hk.example.com;region=hk;weight=100;transport=prefer_h2,"
+            "https://hk.example.com;region=hk;weight=100;transport=prefer_h2;sni=cdn-hk.example.net,"
             "https://sg.example.com;region=sg;weight=50;dial=1.2.3.4:443",
             "--manifest-bootstrap-urls", "https://mirror.example.com/v1/manifest,dns:cfg.example.com",
             "--manifest-doh-urls", "https://1.1.1.1/dns-query",
@@ -2587,6 +2592,8 @@ mkdir porta
             "--profile-doh", "auto,https://1.1.1.1/dns-query",
             "--profile-manifest-only",
             "--profile-relays", "https://hk.example.com=1.2.3.4:443,104.16.1.2:443",
+            "--profile-bypass-china",
+            "--profile-exclude-routes", "203.0.113.0/24",
         )
         unit_path = self.root / "system/etc/systemd/system/porta.service"
         unit = unit_path.read_text()
@@ -2605,11 +2612,15 @@ mkdir porta
         )
         self.assertIn("--max-tunnels 250", unit)
         self.assertIn("--max-monthly-bytes 2TB", unit)
+        self.assertIn("--max-egress-mbps 300", unit)
+        self.assertIn("--public-origin https://hk-edge.example.com", unit)
+        self.assertIn("--camouflage-upstream https://decoy.example.org", unit)
+        self.assertIn("--dns-resolver --dns-china-upstream auto --dns-china-upstream 114.114.114.114:53", unit)
         self.assertIn("--exclude-route 198.51.100.0/24 --bypass-china", unit)
         self.assertIn("--download-base-url https://cdn.example.com/releases", unit)
         self.assertIn(f"--manifest-signing-key {installed_key}", unit)
         self.assertIn(f"--manifest-extra-signing-key {installed_extra_key}", unit)
-        self.assertIn("--manifest-gateway https://hk.example.com+region=hk+weight=100+transport=prefer_h2", unit)
+        self.assertIn("--manifest-gateway https://hk.example.com+region=hk+weight=100+transport=prefer_h2+sni=cdn-hk.example.net", unit)
         self.assertIn("--manifest-gateway https://sg.example.com+region=sg+weight=50+dial=1.2.3.4:443", unit)
         self.assertIn("--manifest-bootstrap-url https://mirror.example.com/v1/manifest", unit)
         self.assertIn("--manifest-bootstrap-url dns:cfg.example.com", unit)
@@ -2620,6 +2631,8 @@ mkdir porta
         self.assertIn("--profile-manifest-only", unit)
         self.assertIn("--profile-relay https://hk.example.com=1.2.3.4:443", unit)
         self.assertIn("--profile-relay 104.16.1.2:443", unit)
+        self.assertIn("--profile-bypass-china", unit)
+        self.assertIn("--profile-exclude-route 203.0.113.0/24", unit)
         self.assertIn(" --allow-smtp;", unit)
         self.assertIn("Outbound SMTP:   allowed from clients", result.stdout)
         self.assertIn("Tunnel cap:      250", result.stdout)
@@ -2646,6 +2659,11 @@ mkdir porta
             "--allow-smtp=false",
             "--max-tunnels=",
             "--max-monthly-bytes=",
+            "--max-egress-mbps=",
+            "--public-origin=",
+            "--camouflage-upstream=",
+            "--dns-china-upstreams=",
+            "--dns-resolver=false",
             "--exclude-routes=",
             "--bypass-china=false",
             "--download-base-url=",
@@ -2655,19 +2673,23 @@ mkdir porta
             "--profile-transport=",
             "--profile-doh=",
             "--profile-relays=",
+            "--profile-bypass-china=false",
+            "--profile-exclude-routes=",
         )
         cleared_unit = unit_path.read_text()
         self.assertFalse(installed_key.exists())
         self.assertFalse(installed_extra_key.exists())
         self.assertNotIn("PORTA_MANIFEST_SECRET", (self.root / "system/etc/porta/porta.env").read_text())
-        for removed in ("--max-tunnels", "--max-monthly-bytes", "--exclude-route",
-                        "--bypass-china", "--download-base-url", "--federation-primary",
-                        "--federation-backup", "--federation-dial",
+        for removed in ("--max-tunnels", "--max-monthly-bytes", "--max-egress-mbps",
+                        "--public-origin", "--camouflage-upstream", "--dns-china-upstream",
+                        "--exclude-route", "--bypass-china", "--download-base-url",
+                        "--federation-primary", "--federation-backup", "--federation-dial",
                         "--federation-proxy-enrollment", "--manifest-signing-key",
                         "--manifest-extra-signing-key",
                         "--manifest-gateway", "--profile-backup-server",
                         "--profile-transport", "--profile-doh",
-                        "--profile-manifest-only", "--profile-relay", "--allow-smtp"):
+                        "--profile-manifest-only", "--profile-relay",
+                        "--profile-bypass-china", "--profile-exclude-route", "--allow-smtp"):
             self.assertNotIn(removed, cleared_unit)
 
         for invalid in (
@@ -2678,9 +2700,15 @@ mkdir porta
             ("--manifest-gateways", "https://hk.example.com"),
             ("--profile-manifest-only",),
             ("--profile-relays", "bad relay"),
+            ("--profile-exclude-routes", "0.0.0.0/0"),
             ("--max-tunnels", "0"),
             ("--max-monthly-bytes", "0"),
             ("--max-monthly-bytes", "5PB"),
+            ("--max-egress-mbps", "0"),
+            ("--public-origin", "http://insecure.example.com"),
+            ("--camouflage-upstream", "ftp://bad.example.com"),
+            ("--dns-china-upstreams", "auto"),
+            ("--upstream-tls-sni", "cdn.example.com"),
             ("--exclude-routes", "0.0.0.0/0"),
             ("--routes", "10.20.0.0/16", "--bypass-china"),
             ("--download-base-url", "http://insecure.example.com"),
@@ -2696,16 +2724,21 @@ mkdir porta
             "net.ipv4.tcp_available_congestion_control": "reno cubic bbr",
             "net.core.default_qdisc": "pfifo_fast",
             "net.ipv4.tcp_congestion_control": "cubic",
+            "net.ipv4.tcp_mtu_probing": "0",
+            "net.ipv4.tcp_slow_start_after_idle": "1",
         })
         self.update_state(sysctl=sysctl, fail_health=True)
         before = self.snapshot()
 
-        # Failed deploy restores original congestion control and removes 99-porta-bbr.conf.
+        # Failed deploy restores original congestion control & TCP sysctls and removes 99-porta-{bbr,tcp}.conf.
         self.run_deploy(deploy, "--build-local", success=False)
         self.assertEqual(self.snapshot(), before)
         self.assertEqual(self.state()["sysctl"]["net.core.default_qdisc"], "pfifo_fast")
         self.assertEqual(self.state()["sysctl"]["net.ipv4.tcp_congestion_control"], "cubic")
+        self.assertEqual(self.state()["sysctl"]["net.ipv4.tcp_mtu_probing"], "0")
+        self.assertEqual(self.state()["sysctl"]["net.ipv4.tcp_slow_start_after_idle"], "1")
         self.assertFalse((self.root / "system/etc/sysctl.d/99-porta-bbr.conf").exists())
+        self.assertFalse((self.root / "system/etc/sysctl.d/99-porta-tcp.conf").exists())
 
         self.update_state(fail_health=False)
         pin = "AB" * 32
@@ -2718,23 +2751,35 @@ mkdir porta
             "--upstream", "https://exit.example.com:8443",
             "--upstream-transport", "ws",
             "--upstream-dial", "104.16.1.2:443",
+            "--upstream-tls-sni", "CDN-Front.Example.net.",
+            "--upstream-backups", "https://backup-exit.example.com:8443;transport=prefer-h2;sni=cdn-bk.example.net",
             "--upstream-thumbprint", pin,
             "--exits", (
-                "sg=https://sg.example.com:8443;transport=ws;dial=104.16.2.3:443,"
+                "sg=https://sg.example.com:8443;transport=ws;dial=104.16.2.3:443;sni=cdn-sg.example.net,"
                 "jp=https://jp.example.com:8443+transport=prefer-h2"
             ),
         )
         self.assertTrue((self.root / "system/etc/sysctl.d/99-porta-bbr.conf").is_file())
+        self.assertTrue((self.root / "system/etc/sysctl.d/99-porta-tcp.conf").is_file())
         self.assertEqual(self.state()["sysctl"]["net.core.default_qdisc"], "fq")
         self.assertEqual(self.state()["sysctl"]["net.ipv4.tcp_congestion_control"], "bbr")
+        self.assertEqual(self.state()["sysctl"]["net.ipv4.tcp_mtu_probing"], "1")
+        self.assertEqual(self.state()["sysctl"]["net.ipv4.tcp_slow_start_after_idle"], "0")
+        self.assertEqual(self.state()["sysctl"]["net.core.rmem_max"], "16777216")
+        self.assertEqual(self.state()["sysctl"]["net.core.wmem_max"], "16777216")
 
         unit_path = self.root / "system/etc/systemd/system/porta.service"
         unit = unit_path.read_text()
         self.assertIn("--upstream https://exit.example.com:8443", unit)
         self.assertIn("--upstream-dial 104.16.1.2:443", unit)
+        self.assertIn("--upstream-tls-sni cdn-front.example.net", unit)
+        self.assertIn(
+            "--upstream-backup https://backup-exit.example.com:8443+transport=prefer-h2+sni=cdn-bk.example.net",
+            unit,
+        )
         self.assertIn("--upstream-transport ws", unit)
         self.assertIn(f"--upstream-thumbprint {pin.lower()}", unit)
-        self.assertIn("--exit sg=https://sg.example.com:8443+transport=ws+dial=104.16.2.3:443", unit)
+        self.assertIn("--exit sg=https://sg.example.com:8443+transport=ws+dial=104.16.2.3:443+sni=cdn-sg.example.net", unit)
         self.assertIn("--exit jp=https://jp.example.com:8443+transport=prefer-h2", unit)
 
         del self.env["PORTA_UPSTREAM_TOKEN"]
@@ -2745,7 +2790,8 @@ mkdir porta
 
         self.run_deploy(deploy, "--build-local", "--no-upstream", "--exits=")
         cleared = unit_path.read_text()
-        for removed in ("--upstream", "--upstream-dial", "--upstream-transport",
+        for removed in ("--upstream", "--upstream-dial", "--upstream-tls-sni",
+                        "--upstream-backup", "--upstream-transport",
                         "--upstream-thumbprint", "--exit "):
             self.assertNotIn(removed, cleared)
 

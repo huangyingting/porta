@@ -65,6 +65,7 @@ fn test_pair_with_limits(
         token: "test-account-token".to_owned(),
         transport: Transport::Http3,
         tls: Arc::new(tls),
+        tls_sni: None,
         timeout: Duration::from_secs(3),
         dial_address: Some(address),
         proof: Arc::new(move |method: &str, path: &str| {

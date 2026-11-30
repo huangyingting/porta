@@ -276,14 +276,14 @@ EOF
     printf '    oifname "%s" ip saddr %s masquerade\n' "$egress_interface" "$pool_cidr"
   done
   echo "  }"
+  echo "  chain forward_mss {"
+  echo "    type filter hook forward priority mangle; policy accept;"
+  for egress_interface in "${egress_interfaces[@]}"; do
+    printf '    iifname "%s" oifname "%s" tcp flags & (syn | rst) == syn tcp option maxseg size set rt mtu\n' "$tun_interface" "$egress_interface"
+    printf '    iifname "%s" oifname "%s" tcp flags & (syn | rst) == syn tcp option maxseg size set rt mtu\n' "$egress_interface" "$tun_interface"
+  done
+  echo "  }"
   if [[ ${#relay_interfaces[@]} -gt 0 ]]; then
-    echo "  chain relay_mss {"
-    echo "    type filter hook forward priority mangle; policy accept;"
-    for relay_interface in "${relay_interfaces[@]}"; do
-      printf '    iifname "%s" oifname "%s" tcp flags & (syn | rst) == syn tcp option maxseg size set rt mtu\n' "$tun_interface" "$relay_interface"
-      printf '    iifname "%s" oifname "%s" tcp flags & (syn | rst) == syn tcp option maxseg size set rt mtu\n' "$relay_interface" "$tun_interface"
-    done
-    echo "  }"
     echo "  chain relay_input {"
     echo "    type filter hook input priority filter; policy accept;"
     for relay_interface in "${relay_interfaces[@]}"; do
@@ -337,6 +337,11 @@ table ip6 porta {
     iifname "$external_interface" oifname "$tun_interface" ct state established,related accept
     iifname "$tun_interface" drop
     oifname "$tun_interface" drop
+  }
+  chain forward_mss {
+    type filter hook forward priority mangle; policy accept;
+    iifname "$tun_interface" oifname "$external_interface" tcp flags & (syn | rst) == syn tcp option maxseg size set rt mtu
+    iifname "$external_interface" oifname "$tun_interface" tcp flags & (syn | rst) == syn tcp option maxseg size set rt mtu
   }
 EOF
     if ! $ipv6_routed; then

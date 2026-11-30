@@ -138,7 +138,7 @@ impl PublicHttpHandler {
             if let Some(response) = self.portal.handle(&context).await {
                 return web_response(response).await;
             }
-            if let Some(response) = self.landing.handle(&context) {
+            if let Some(response) = self.landing.handle_async(&context).await {
                 return web_response(response).await;
             }
             request
@@ -159,7 +159,7 @@ impl PublicHttpHandler {
         if let Some(response) = self.portal.handle(&context).await {
             return web_response(response).await;
         }
-        if let Some(response) = self.landing.handle(&context) {
+        if let Some(response) = self.landing.handle_async(&context).await {
             return web_response(response).await;
         }
         Ok(plain_response(StatusCode::NOT_FOUND, "not found\n"))
@@ -821,6 +821,7 @@ mod tests {
             token: client_token.to_owned(),
             transport: porta_client::tunnel::Transport::WebSocket,
             tls: tls_client,
+            tls_sni: None,
             timeout: Duration::from_secs(5),
             dial_address: Some(addr),
             proof: Arc::new(move |method: &str, path: &str| {
@@ -890,5 +891,265 @@ mod tests {
             client_address("127.0.0.1".parse().unwrap(), &headers, &trusted),
             "203.0.113.42".parse::<IpAddr>().unwrap()
         );
+    }
+
+    #[tokio::test]
+    async fn tls_sni_cloaking_verifies_origin_certificate_over_h2_and_ws() {
+        use crate::attestation::{android::AndroidVerifier, service::AttestationService};
+        use crate::integration::{NativeAuthenticator, WebRegistryAdapter};
+        use crate::ops::{
+            abuse::{AbuseGuard, Policy},
+            metrics::Metrics,
+            shutdown::Drain,
+            tls::StaticCertificateResolver,
+        };
+        use crate::server::{serve_tcp, ServeOptions};
+        use crate::state::{
+            registry::{ClientRegistry, EnrollmentPolicy},
+            usage::Store,
+        };
+        use crate::transport::{
+            http2::{Http2Config, Http2Handler},
+            session::{
+                Lease, LeaseAllocator, LeaseError, LeaseRequest, NoopCleanup, NoopMetrics,
+                NoopUsage, PacketQueue, PacketRouter, QueueConfig, RouteError, RouteRequest,
+                RouteSession, Services,
+            },
+        };
+        use bytes::Bytes;
+        use futures_util::future::BoxFuture;
+        use std::time::Duration;
+        use tokio_rustls::TlsAcceptor;
+        use tokio_util::{sync::CancellationToken, task::TaskTracker};
+
+        struct SimpleLeases;
+        impl LeaseAllocator for SimpleLeases {
+            fn acquire(
+                &self,
+                _request: LeaseRequest,
+            ) -> BoxFuture<'static, Result<Lease, LeaseError>> {
+                Box::pin(async {
+                    Ok(Lease {
+                        address: "10.66.0.2".parse().unwrap(),
+                        prefix_len: 24,
+                        gateway: "10.66.0.1".parse().unwrap(),
+                        opaque_id: 1,
+                        ipv6: None,
+                    })
+                })
+            }
+            fn release(&self, _lease: &Lease) {}
+        }
+        struct NoopRouter {
+            downlink: Arc<PacketQueue>,
+        }
+        impl PacketRouter for NoopRouter {
+            fn register(
+                &self,
+                request: RouteRequest,
+            ) -> BoxFuture<'static, Result<RouteSession, RouteError>> {
+                let downlink = self.downlink.clone();
+                Box::pin(async move {
+                    Ok(RouteSession {
+                        downlink,
+                        cancellation: request.parent.child_token(),
+                        collapsed_backend: false,
+                        cleanup: Arc::new(NoopCleanup),
+                    })
+                })
+            }
+            fn inject_from_client(
+                &self,
+                _cancellation: CancellationToken,
+                _lease: std::net::Ipv4Addr,
+                _packet: Bytes,
+            ) -> BoxFuture<'static, Result<(), RouteError>> {
+                Box::pin(async { Ok(()) })
+            }
+            fn inject_validated(
+                &self,
+                _cancellation: CancellationToken,
+                _packet: Bytes,
+            ) -> BoxFuture<'static, Result<(), RouteError>> {
+                Box::pin(async { Ok(()) })
+            }
+        }
+
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let dir = tempfile::tempdir_in(".").unwrap();
+        // Certificate SAN is ONLY `localhost`, NOT `decoy.example.com`.
+        let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        let cert_path = dir.path().join("cert.pem");
+        let key_path = dir.path().join("key.pem");
+        std::fs::write(&cert_path, cert.cert.pem()).unwrap();
+        std::fs::write(&key_path, cert.signing_key.serialize_pem()).unwrap();
+        let resolver = StaticCertificateResolver::open_with_sni(
+            &cert_path,
+            &key_path,
+            vec!["decoy.example.com".into()],
+        )
+        .unwrap();
+        let tls_acceptor = TlsAcceptor::from(Arc::new(
+            resolver.server_config(vec![b"h2".to_vec(), b"http/1.1".to_vec()]),
+        ));
+
+        let client_token = "sni-test-client-token-0123456789";
+        let registry = Arc::new(
+            ClientRegistry::open(dir.path().join("clients.json"), client_token)
+                .await
+                .unwrap(),
+        );
+        let clients = registry.list();
+        registry
+            .set_enrollment(&clients[0].id, EnrollmentPolicy::Open, None)
+            .await
+            .unwrap();
+
+        let metrics = Arc::new(Metrics::default());
+        let abuse = Arc::new(AbuseGuard::new(
+            [Policy {
+                burst: 50,
+                refill_interval: Duration::from_secs(1),
+            }; 4],
+            256,
+            Duration::from_secs(60),
+            metrics.clone(),
+        ));
+        let usage = Arc::new(Store::in_memory());
+        let downlink = PacketQueue::new(QueueConfig::HTTP2, 0, Arc::new(NoopMetrics));
+        let services = Arc::new(Services {
+            shutdown: CancellationToken::new(),
+            authenticator: NativeAuthenticator::with_usage(
+                registry.clone(),
+                abuse,
+                usage.clone(),
+                None,
+            ),
+            leases: Arc::new(SimpleLeases),
+            router: Arc::new(NoopRouter { downlink }),
+            usage: Arc::new(NoopUsage),
+            metrics,
+            capacity: Default::default(),
+            routing: Default::default(),
+        });
+        let transport = Arc::new(
+            Http2Handler::new(
+                services,
+                Http2Config {
+                    mtu: 1380,
+                    dns: None,
+                    keepalive_interval: Duration::from_secs(30),
+                    response_queue_chunks: 8,
+                },
+            )
+            .unwrap(),
+        );
+        let web_reg = WebRegistryAdapter::new(registry.clone(), usage);
+        let portal =
+            Arc::new(Portal::new(web_reg, "admin-secret-token-012345", "", false).unwrap());
+        let landing = Arc::new(LandingSite::new(true));
+        let attestation = Arc::new(AttestationService::new(
+            registry.clone(),
+            Arc::new(AndroidVerifier::new()),
+        ));
+        let drain = Drain::new();
+        let public_handler: Arc<dyn Handler> = Arc::new(
+            PublicHttpHandler::new(
+                None,
+                portal,
+                landing,
+                transport,
+                false,
+                drain.cancellation(),
+            )
+            .with_attestation(attestation),
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let connections = TaskTracker::new();
+        let server_drain = drain.clone();
+        let server_task = tokio::spawn(async move {
+            serve_tcp(
+                listener,
+                Some(tls_acceptor),
+                public_handler,
+                ServeOptions {
+                    admission: None,
+                    drain: server_drain,
+                    connections,
+                    initial_timeout: Duration::from_secs(5),
+                    idle_timeout: Duration::from_secs(30),
+                },
+            )
+            .await
+        });
+
+        let tls_client = porta_client::tls::config(Some(&cert_path), None, false).unwrap();
+        let signing_key = p256::ecdsa::SigningKey::from_bytes((&[7_u8; 32]).into()).unwrap();
+        let identity = Arc::new(
+            porta_client::identity::Identity::from_signing_key(signing_key, "sni-test").unwrap(),
+        );
+        let mk_config = |transport: porta_client::tunnel::Transport, tls_sni: Option<String>| {
+            let proof_id = identity.clone();
+            let token_owned = client_token.to_owned();
+            porta_client::tunnel::ClientConfig {
+                url: format!("https://localhost:{}", addr.port()),
+                token: client_token.to_owned(),
+                transport,
+                tls: tls_client.clone(),
+                tls_sni,
+                timeout: Duration::from_secs(3),
+                dial_address: Some(addr),
+                proof: Arc::new(move |method: &str, path: &str| {
+                    proof_id
+                        .proof(&token_owned, method, path)
+                        .map_err(porta_client::tunnel::ClientError::permanent)
+                }),
+                socket_protector: None,
+                cancellation: CancellationToken::new(),
+                browser: porta_client::fingerprint::Browser::Chrome,
+            }
+        };
+
+        // 1. Default SNI (`localhost`) is rejected by server's `--tls-sni decoy.example.com` gate.
+        assert!(porta_client::tunnel::connect(mk_config(
+            porta_client::tunnel::Transport::Http2,
+            None,
+        ))
+        .await
+        .is_err());
+
+        // 2. Decoy SNI (`decoy.example.com`) passes server SNI gate AND verifies `localhost` X.509 SAN!
+        for tr in [
+            porta_client::tunnel::Transport::Http2,
+            porta_client::tunnel::Transport::WebSocket,
+        ] {
+            let conn =
+                porta_client::tunnel::connect(mk_config(tr, Some("decoy.example.com".into())))
+                    .await
+                    .unwrap();
+            assert_eq!(conn.transport, tr);
+            conn.close().await;
+        }
+
+        // 3. Latency probe with decoy SNI also succeeds against `localhost` cert.
+        let url = reqwest::Url::parse(&format!("https://localhost:{}", addr.port())).unwrap();
+        let rtt = porta_client::tunnel::measure_with_sni(
+            &url,
+            addr,
+            &tls_client,
+            Some("decoy.example.com"),
+            porta_client::fingerprint::Browser::Chrome,
+            None,
+            Duration::from_secs(2),
+            &CancellationToken::new(),
+        )
+        .await;
+        assert!(rtt.is_some());
+
+        drain.stop();
+        let _ = tokio::time::timeout(Duration::from_secs(2), server_task).await;
+        registry.close().await.unwrap();
     }
 }

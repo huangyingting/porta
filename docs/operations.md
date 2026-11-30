@@ -99,6 +99,21 @@ What to do when an alert fires:
     (`server-overloaded`) so clients fail over to sibling regions before cloud
     egress overage charges accrue. Shift traffic to unmetered/flat-rate nodes or
     raise `--max-monthly-bytes` if the allowance increased.
+- **PortaFederationReplicaStale**
+  - The primary gateway has not received live load/health telemetry from one or
+    more federated replicas within the freshness window (`porta_federation_replicas_stale > 0`),
+    so `GET /v1/manifest` marks those replicas unhealthy/drained until they sync
+    again.
+  - Check replica connectivity to the primary (`--federation-backups` and
+    `--federation-dials`) and verify `--public-origin` matches the replica's
+    published manifest URL when behind a CDN or shared certificate.
+- **PortaNodeEgressShapingActive**
+  - Aggregate gateway traffic is hitting the configured `--max-egress-mbps`
+    ceiling (`porta_node_egress_shaped_packets_total`), policing burst packets
+    so tunneled TCP slows down smoothly instead of triggering provider port
+    throttling or peak-bandwidth overages.
+  - Lower manifest weight or add another low-cost regional replica if sustained
+    shaping degrades user throughput.
 
 ## Backups
 

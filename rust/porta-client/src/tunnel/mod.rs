@@ -142,6 +142,9 @@ pub struct ClientConfig {
     pub token: String,
     pub transport: Transport,
     pub tls: Arc<RustlsClientConfig>,
+    /// Optional TLS `ClientHello` SNI override (RFC 6066 DNS hostname) for SNI
+    /// cloaking; the server's X.509 certificate is still verified against `url`.
+    pub tls_sni: Option<String>,
     pub timeout: Duration,
     pub dial_address: Option<SocketAddr>,
     pub proof: Arc<dyn ProofProvider>,
@@ -781,6 +784,70 @@ pub async fn tpm_challenge(
         .map_err(|_| ClientError::permanent("the gateway's challenge is malformed"))
 }
 
+/// Validates and normalizes client-side `--exclude-route` / `exclude=` CIDRs
+/// and expands Mainland China domestic supernets when `bypass_china` is set.
+pub fn expand_client_exclude_routes(
+    raw_cidrs: &[String],
+    bypass_china: bool,
+) -> Result<Vec<ipnet::IpNet>, String> {
+    let mut parsed = Vec::with_capacity(raw_cidrs.len());
+    for item in raw_cidrs {
+        let trimmed = item.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let net: ipnet::IpNet = trimmed
+            .parse()
+            .map_err(|_| format!("invalid excluded route CIDR {trimmed:?}"))?;
+        parsed.push(net);
+    }
+    expand_client_exclude_ipnets(&parsed, bypass_china)
+}
+
+/// Validates pre-parsed `IpNet` exclusions and optionally merges Mainland
+/// China domestic IPv4/IPv6 supernets.
+pub fn expand_client_exclude_ipnets(
+    raw: &[ipnet::IpNet],
+    bypass_china: bool,
+) -> Result<Vec<ipnet::IpNet>, String> {
+    let mut routes = Vec::with_capacity(raw.len());
+    for route in raw {
+        let normalized = route.trunc();
+        if normalized.prefix_len() == 0 {
+            return Err(format!(
+                "excluded route {normalized} excludes the entire address family"
+            ));
+        }
+        if normalized.addr().is_unspecified()
+            || normalized.addr().is_loopback()
+            || normalized.addr().is_multicast()
+        {
+            return Err(format!(
+                "excluded route {normalized} is not a routable unicast prefix"
+            ));
+        }
+        if let ipnet::IpNet::V6(v6) = normalized {
+            if v6.addr().is_unicast_link_local() {
+                return Err(format!(
+                    "excluded route {normalized} is not a routable unicast prefix"
+                ));
+            }
+        }
+        routes.push(normalized);
+    }
+    if bypass_china {
+        routes.extend(porta_wire::routes::china_domestic_cidrs());
+    }
+    let normalized = porta_wire::routes::normalize_ip_nets(&routes);
+    if normalized.len() > porta_wire::routes::MAX_EXCLUDE_ROUTES {
+        return Err(format!(
+            "at most {} excluded prefixes are supported",
+            porta_wire::routes::MAX_EXCLUDE_ROUTES
+        ));
+    }
+    Ok(normalized)
+}
+
 /// Parses where to dial instead of the gateway's resolved address, such as
 /// a relay that forwards TCP and UDP to the gateway unchanged: `IP:PORT`,
 /// `[IPv6]:PORT`, or a bare IP that uses `default_port`. The URL, TLS name
@@ -819,7 +886,72 @@ pub async fn measure(
     timeout: Duration,
     cancellation: &CancellationToken,
 ) -> Option<Duration> {
-    h2::measure(url, address, tls, browser, protector, timeout, cancellation).await
+    measure_with_sni(
+        url,
+        address,
+        tls,
+        None,
+        browser,
+        protector,
+        timeout,
+        cancellation,
+    )
+    .await
+}
+
+/// Like [`measure`], with an optional TLS `ClientHello` SNI override `tls_sni`
+/// so pre-connect latency probes match tunnel SNI cloaking.
+#[allow(clippy::too_many_arguments)]
+pub async fn measure_with_sni(
+    url: &url::Url,
+    address: SocketAddr,
+    tls: &Arc<RustlsClientConfig>,
+    tls_sni: Option<&str>,
+    browser: crate::fingerprint::Browser,
+    protector: Option<&Arc<dyn SocketProtector>>,
+    timeout: Duration,
+    cancellation: &CancellationToken,
+) -> Option<Duration> {
+    h2::measure(
+        url,
+        address,
+        tls,
+        tls_sni,
+        browser,
+        protector,
+        timeout,
+        cancellation,
+    )
+    .await
+}
+
+pub(super) fn prepare_tls_and_sni(
+    base_tls: &RustlsClientConfig,
+    browser: crate::fingerprint::Browser,
+    quic: bool,
+    http1_only: bool,
+    url_host: &str,
+    tls_sni: Option<&str>,
+) -> Result<(RustlsClientConfig, String), ClientError> {
+    let mut tls = if http1_only {
+        browser.tls_http1(base_tls)
+    } else {
+        browser.tls(base_tls, quic)
+    };
+    let clean_host = url_host.trim().trim_matches(['[', ']']);
+    if let Some(raw_sni) = tls_sni.map(str::trim).filter(|s| !s.is_empty()) {
+        let normalized_sni = raw_sni.to_ascii_lowercase();
+        if !porta_wire::manifest::valid_tls_sni_host(&normalized_sni) {
+            return Err(ClientError::permanent(format!(
+                "TLS SNI override {raw_sni:?} must be a valid DNS hostname"
+            )));
+        }
+        crate::tls::override_verify_hostname(&mut tls, clean_host)
+            .map_err(|err| ClientError::permanent(err.to_string()))?;
+        Ok((tls, normalized_sni))
+    } else {
+        Ok((tls, clean_host.to_owned()))
+    }
 }
 
 /// Checks that the gateway at `url` answers with a certificate `tls`

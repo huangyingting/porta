@@ -313,7 +313,7 @@ where
     };
     let response = if let Some(response) = server.portal.handle(&context).await {
         response
-    } else if let Some(response) = server.landing.handle(&context) {
+    } else if let Some(response) = server.landing.handle_async(&context).await {
         response
     } else {
         WebResponse::not_found()
@@ -1773,6 +1773,13 @@ pub(crate) fn address_response(
     Ok((control.freeze(), becomes_assigned))
 }
 
+pub(crate) fn clamp_packet_mss(packet: Bytes, mtu: usize) -> Bytes {
+    match crate::wire::ip::clamped_tcp_mss(&packet, mtu) {
+        Some(clamped) => Bytes::from(clamped),
+        None => packet,
+    }
+}
+
 pub(crate) async fn inject_packet(session: &Session, packet: Bytes, mtu: u16) -> Result<()> {
     if packet.len() > usize::from(mtu) {
         session.services().metrics.dropped_from_client();
@@ -1786,6 +1793,7 @@ pub(crate) async fn inject_packet(session: &Session, packet: Bytes, mtu: u16) ->
         session.services().metrics.dropped_from_client();
         return Ok(());
     }
+    let packet = clamp_packet_mss(packet, usize::from(mtu));
     session
         .services()
         .router
@@ -1867,6 +1875,7 @@ async fn send_downlink(
         } else {
             usize::from(mtu)
         };
+        let packet = clamp_packet_mss(packet, limit);
         if packet.len() > limit
             && diagnostics.datagrams_enabled
             && limit < crate::wire::ip::IPV6_MIN_MTU

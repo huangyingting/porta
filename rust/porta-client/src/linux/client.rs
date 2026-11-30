@@ -40,6 +40,7 @@ pub struct Config {
     pub identity_path: Option<PathBuf>,
     pub ca_path: Option<PathBuf>,
     pub thumbprint: Option<String>,
+    pub tls_sni: Option<String>,
     pub insecure: bool,
     pub reconnect: bool,
     pub reconnect_max_delay: Duration,
@@ -68,6 +69,8 @@ pub struct Config {
     pub gateway_weights: Vec<u16>,
     /// Optional per-gateway transport hints from a manifest.
     pub gateway_transports: Vec<Option<Transport>>,
+    /// Optional per-gateway TLS `ClientHello` SNI overrides from a manifest.
+    pub gateway_snis: Vec<Option<String>>,
     /// Full-tunnel prefixes bypassed locally (`--exclude-route`, `--bypass-china`).
     pub exclude_routes: Vec<ipnet::IpNet>,
     /// Keep the device key in the computer's TPM, so that the gateway can
@@ -386,6 +389,7 @@ pub async fn run(
     let mut effective_relays = config.relays.clone();
     let mut gateway_weights = config.gateway_weights.clone();
     let mut gateway_transports = config.gateway_transports.clone();
+    let mut gateway_snis = config.gateway_snis.clone();
     let mut gateway_tls: Vec<Option<Arc<rustls::ClientConfig>>> = Vec::new();
     let mut manifest_bootstrapped = false;
 
@@ -425,6 +429,7 @@ pub async fn run(
                 effective_server_urls.clear();
                 gateway_weights.clear();
                 gateway_transports.clear();
+                gateway_snis.clear();
                 gateway_tls.clear();
                 for gw in &manifest.gateways {
                     effective_server_urls.push(gw.url.clone());
@@ -434,6 +439,12 @@ pub async fn run(
                         other => Some(Transport::from(other)),
                     };
                     gateway_transports.push(hint);
+                    let sni = gw.sni.trim();
+                    gateway_snis.push(if sni.is_empty() {
+                        None
+                    } else {
+                        Some(sni.to_ascii_lowercase())
+                    });
                     let tp = gw.thumbprint.trim();
                     if tp.is_empty() {
                         gateway_tls.push(None);
@@ -593,6 +604,7 @@ pub async fn run(
         token: config.token.clone(),
         transport: config.transport,
         tls,
+        tls_sni: config.tls_sni.clone(),
         timeout: CONNECT_TIMEOUT,
         dial_address: None,
         proof: Arc::new(move |method: &str, path: &str| {
@@ -614,6 +626,7 @@ pub async fn run(
         &bootstrap_tls,
         &mut gateway_weights,
         &mut gateway_transports,
+        &mut gateway_snis,
         &mut gateway_tls,
         &mut gateways,
         manifest_bootstrapped,
@@ -683,6 +696,7 @@ struct RefreshedManifestPool {
     gateways: Vec<Url>,
     weights: Vec<u16>,
     transports: Vec<Option<Transport>>,
+    snis: Vec<Option<String>>,
     tls: Vec<Option<Arc<rustls::ClientConfig>>>,
     mapped_relays: Vec<Vec<SocketAddr>>,
     doh_urls: Vec<Url>,
@@ -751,6 +765,7 @@ async fn refresh_manifest_pool_in_tunnel(
         let mut next_gateways = Vec::new();
         let mut next_weights = Vec::new();
         let mut next_transports = Vec::new();
+        let mut next_snis = Vec::new();
         let mut next_tls = Vec::new();
         let mut next_relays = config.relays.clone();
 
@@ -777,9 +792,15 @@ async fn refresh_manifest_pool_in_tunnel(
                 porta_wire::manifest::ManifestTransport::Auto => None,
                 other => Some(Transport::from(other)),
             };
+            let sni = gw.sni.trim();
             next_gateways.push(parsed);
             next_weights.push(gw.weight);
             next_transports.push(hint);
+            next_snis.push(if sni.is_empty() {
+                None
+            } else {
+                Some(sni.to_ascii_lowercase())
+            });
             next_tls.push(gw_tls);
         }
         if next_gateways.is_empty() {
@@ -810,6 +831,7 @@ async fn refresh_manifest_pool_in_tunnel(
                 gateways: next_gateways,
                 weights: next_weights,
                 transports: next_transports,
+                snis: next_snis,
                 tls: next_tls,
                 mapped_relays: next_mapped,
                 doh_urls: current_doh.clone(),
@@ -829,6 +851,7 @@ async fn run_loop(
     bootstrap_tls: &Arc<rustls::ClientConfig>,
     gateway_weights: &mut Vec<u16>,
     gateway_transports: &mut Vec<Option<Transport>>,
+    gateway_snis: &mut Vec<Option<String>>,
     gateway_tls: &mut Vec<Option<Arc<rustls::ClientConfig>>>,
     gateways: &mut Vec<Url>,
     manifest_bootstrapped: bool,
@@ -882,6 +905,7 @@ async fn run_loop(
             *gateways = refreshed.gateways;
             *gateway_weights = refreshed.weights;
             *gateway_transports = refreshed.transports;
+            *gateway_snis = refreshed.snis;
             *gateway_tls = refreshed.tls;
             *mapped_relays = refreshed.mapped_relays;
             *doh_urls = refreshed.doh_urls;
@@ -907,11 +931,13 @@ async fn run_loop(
                         // Before protection is active, every gateway can be
                         // measured; fail over in that order afterwards.
                         *candidates = if resolved.len() > 1 && !runtime.network_started {
-                            let latencies = failover::probe_with_options(
+                            let latencies = failover::probe_with_options_and_sni(
                                 gateways,
                                 &resolved,
                                 &base_tunnel_config.tls,
                                 gateway_tls,
+                                base_tunnel_config.tls_sni.as_deref(),
+                                gateway_snis,
                                 base_tunnel_config.browser,
                                 None,
                                 failover::PROBE_TIMEOUT,
@@ -975,6 +1001,9 @@ async fn run_loop(
         tunnel_config.dial_address = dial_address;
         if let Some(Some(custom_tls)) = gateway_tls.get(gateway) {
             tunnel_config.tls = custom_tls.clone();
+        }
+        if let Some(Some(custom_sni)) = gateway_snis.get(gateway) {
+            tunnel_config.tls_sni = Some(custom_sni.clone());
         }
         if tunnel_config.transport == Transport::Auto {
             if let Some(Some(override_transport)) = gateway_transports.get(gateway) {
@@ -1399,7 +1428,8 @@ async fn resolve_endpoints(
     Ok(addresses)
 }
 
-/// Every endpoint of every gateway, in profile order.
+/// Every endpoint of every gateway, resolved concurrently with bounded
+/// parallelism and emitted in deterministic profile order.
 async fn gateway_candidates(
     gateways: &[Url],
     mapped_relays: &[Vec<SocketAddr>],
@@ -1408,17 +1438,32 @@ async fn gateway_candidates(
     browser: crate::fingerprint::Browser,
     cancellation: &CancellationToken,
 ) -> Result<Vec<Candidate>, ClientError> {
+    let semaphore = Arc::new(tokio::sync::Semaphore::new(
+        failover::MAX_CONCURRENT_RESOLVES,
+    ));
+    let results =
+        futures_util::future::join_all(gateways.iter().enumerate().map(|(index, gateway)| {
+            let semaphore = Arc::clone(&semaphore);
+            let pinned = mapped_relays.get(index).cloned().unwrap_or_default();
+            async move {
+                if !pinned.is_empty() {
+                    return Ok::<Vec<SocketAddr>, ClientError>(pinned);
+                }
+                let _permit = tokio::select! {
+                    _ = cancellation.cancelled() => return Err(ClientError::Closed),
+                    permit = semaphore.acquire_owned() => {
+                        permit.map_err(|_| ClientError::Closed)?
+                    }
+                };
+                resolve_endpoints(gateway, doh_urls, bootstrap_tls, browser, cancellation).await
+            }
+        }))
+        .await;
+
     let mut candidates = Vec::new();
     let mut last_error = None;
-    for (index, gateway) in gateways.iter().enumerate() {
-        if let Some(relays) = mapped_relays.get(index).filter(|r| !r.is_empty()) {
-            candidates.extend(relays.iter().copied().map(|address| Candidate {
-                gateway: index,
-                address,
-            }));
-            continue;
-        }
-        match resolve_endpoints(gateway, doh_urls, bootstrap_tls, browser, cancellation).await {
+    for (index, result) in results.into_iter().enumerate() {
+        match result {
             Ok(addresses) => candidates.extend(addresses.into_iter().map(|address| Candidate {
                 gateway: index,
                 address,

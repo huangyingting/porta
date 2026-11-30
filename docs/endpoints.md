@@ -111,15 +111,20 @@ The operations listener defaults to `127.0.0.1:9090`:
     `porta_public_connection_rejections_total`;
   - traffic: `porta_traffic_bytes_total{direction}`,
     `porta_node_monthly_transfer_bytes`, `porta_node_monthly_limit_bytes`,
+    `porta_node_egress_limit_bps`, `porta_node_egress_shaped_packets_total`,
     packet counters, and `porta_router_dropped_packets_total{reason}`;
-  - manifests: `porta_manifest_requests_total`;
+  - manifests: `porta_manifest_requests_total` (`GET /v1/manifest` also emits
+    `ETag` and `Cache-Control: public, max-age=60, stale-while-revalidate=300`
+    and answers conditional `If-None-Match` requests with `304 Not Modified`);
   - authentication: `porta_auth_failures_total`, `porta_abuse_rejections_total`;
   - `porta_tls_certificate_expiry_timestamp_seconds` for the certificate being
     served;
   - `porta_dns_answers_total{outcome}` with the built-in resolver;
   - `porta_upstream_*` on cascade relays;
   - `porta_federation_connected`, `porta_federation_last_sync_timestamp_seconds`
-    and `porta_federation_clients` on replicas;
+    and `porta_federation_clients` on replicas, plus
+    `porta_federation_replicas_total` and `porta_federation_replicas_stale` on
+    primaries;
   - `porta_direct_path_devices` with `--peer-to-peer`.
 
   `deploy/prometheus/porta-alerts.yml` holds alerting rules built on them.
@@ -181,7 +186,13 @@ clients:
   the manifest signer) and optional `manifest_secret` (AES-256-GCM decryption
   secret);
 - `doh` (repeatable): `auto` or numeric-IP RFC 8484 DoH HTTPS URLs;
-- `transport`: `auto`, `prefer-h2`, `h3`, `h2`, or `ws`.
+- `transport`: `auto`, `prefer-h2`, `h3`, `h2`, or `ws`;
+- `sni`: benign TLS `ClientHello` SNI override verified against the gateway's
+  true X.509 certificate;
+- `bypass_china`: `1`/`true` to route domestic Mainland China supernets directly
+  outside full tunnels;
+- `exclude` (repeatable): non-default routable IPv4/IPv6 CIDRs kept on the local
+  ISP interface in full-tunnel mode.
 
 Unknown fields, other versions, malformed encoding, and non-HTTPS server
 origins are rejected. The server cannot contain credentials, a query, a

@@ -102,6 +102,12 @@ mod linux {
         #[arg(long, help = "Optional SHA-256 gateway certificate thumbprint")]
         thumbprint: Option<String>,
         #[arg(
+            long = "tls-sni",
+            value_name = "HOSTNAME",
+            help = "Override the TLS ClientHello SNI hostname for SNI-cloaked gateways (X.509 certificate still verifies against --server)"
+        )]
+        tls_sni: Option<String>,
+        #[arg(
             long,
             action = ArgAction::SetTrue,
             help = "Skip TLS certificate verification (development only)"
@@ -269,6 +275,8 @@ mod linux {
         let thumbprint = arguments.thumbprint;
         let mut transport: Transport = arguments.transport.into();
         let mut token = super::token(arguments.token_file.as_deref())?;
+        let mut bypass_china = arguments.bypass_china;
+        let mut profile_excludes: Vec<String> = Vec::new();
 
         if let Some(p) = profile {
             if token.is_empty() {
@@ -306,10 +314,19 @@ mod linux {
             {
                 transport = p.transport.into();
             }
+            bypass_china |= p.bypass_china;
+            profile_excludes = p.exclude_routes;
         }
 
+        let mut raw_exclude_nets = arguments.exclude_routes;
+        for cidr in &profile_excludes {
+            let net: ipnet::IpNet = cidr
+                .parse()
+                .map_err(|_| format!("invalid profile excluded route CIDR {cidr:?}"))?;
+            raw_exclude_nets.push(net);
+        }
         let exclude_routes =
-            super::parse_client_exclude_routes(&arguments.exclude_routes, arguments.bypass_china)?;
+            porta_client::tunnel::expand_client_exclude_ipnets(&raw_exclude_nets, bypass_china)?;
 
         Ok(client::Config {
             server_urls,
@@ -320,6 +337,10 @@ mod linux {
             identity_path: arguments.identity,
             ca_path: arguments.ca,
             thumbprint,
+            tls_sni: arguments
+                .tls_sni
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty()),
             insecure: arguments.insecure,
             reconnect: arguments.reconnect,
             reconnect_max_delay: arguments.reconnect_max_delay,
@@ -335,6 +356,7 @@ mod linux {
             manifest_secret,
             gateway_weights: Vec::new(),
             gateway_transports: Vec::new(),
+            gateway_snis: Vec::new(),
             exclude_routes,
             hardware_key: arguments.hardware_key,
         })
@@ -405,7 +427,7 @@ mod linux {
             let profile_path = dir.path().join("profile.uri");
             std::fs::write(
                 &profile_path,
-                "porta://profile?v=1&server=https%3A%2F%2Fjp1.example.com&backup=https%3A%2F%2Fsg1.example.com&token=tok-secret-123456&transport=prefer-h2&doh=auto\n",
+                "porta://profile?v=1&server=https%3A%2F%2Fjp1.example.com&backup=https%3A%2F%2Fsg1.example.com&token=tok-secret-123456&transport=prefer-h2&doh=auto&bypass_china=1&exclude=198.51.100.0%2F24\n",
             )
             .unwrap();
             std::fs::set_permissions(&profile_path, std::fs::Permissions::from_mode(0o600))
@@ -415,6 +437,8 @@ mod linux {
                 "porta-client",
                 "--profile-file",
                 profile_path.to_str().unwrap(),
+                "--tls-sni",
+                "cdn.cloudflare.com",
             ])
             .unwrap();
             let cfg = build_linux_config(arguments).unwrap();
@@ -425,6 +449,11 @@ mod linux {
             assert_eq!(cfg.token, "tok-secret-123456");
             assert_eq!(cfg.transport, Transport::PreferHttp2);
             assert_eq!(cfg.doh_urls, vec!["auto"]);
+            assert_eq!(cfg.tls_sni.as_deref(), Some("cdn.cloudflare.com"));
+            assert!(cfg
+                .exclude_routes
+                .contains(&"198.51.100.0/24".parse().unwrap()));
+            assert!(cfg.exclude_routes.len() > 20);
         }
     }
 }
@@ -508,6 +537,12 @@ mod windows {
         ca: Option<PathBuf>,
         #[arg(long, help = "Optional SHA-256 gateway certificate thumbprint")]
         thumbprint: Option<String>,
+        #[arg(
+            long = "tls-sni",
+            value_name = "HOSTNAME",
+            help = "Override the TLS ClientHello SNI hostname for SNI-cloaked gateways (X.509 certificate still verifies against --server)"
+        )]
+        tls_sni: Option<String>,
         #[arg(
             long,
             action = ArgAction::SetTrue,
@@ -634,6 +669,8 @@ mod windows {
             "PORTA_MANIFEST_SECRET",
         )
         .map_err(client::RunError::Invalid)?;
+        let mut bypass_china = arguments.bypass_china;
+        let mut profile_excludes: Vec<String> = Vec::new();
         if let Some(p) = profile {
             if token.is_empty() {
                 token = p.token;
@@ -668,6 +705,8 @@ mod windows {
             {
                 transport = p.transport.into();
             }
+            bypass_china |= p.bypass_china;
+            profile_excludes = p.exclude_routes;
         }
         if raw_servers.is_empty() && manifest_sources.is_empty() {
             return Err(client::RunError::Invalid(
@@ -697,14 +736,25 @@ mod windows {
             let _ = tokio::signal::ctrl_c().await;
             signal_cancellation.cancel();
         });
+        let mut raw_exclude_nets = arguments.exclude_routes;
+        for cidr in &profile_excludes {
+            let net: ipnet::IpNet = cidr.parse().map_err(|_| {
+                client::RunError::Invalid(format!("invalid profile excluded route CIDR {cidr:?}"))
+            })?;
+            raw_exclude_nets.push(net);
+        }
         let exclude_routes =
-            super::parse_client_exclude_routes(&arguments.exclude_routes, arguments.bypass_china)
+            porta_client::tunnel::expand_client_exclude_ipnets(&raw_exclude_nets, bypass_china)
                 .map_err(client::RunError::Invalid)?;
         let result = client::run(
             client::Config {
                 servers,
                 token,
                 tls,
+                tls_sni: arguments
+                    .tls_sni
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .filter(|s| !s.is_empty()),
                 transport,
                 browser: arguments.browser,
                 interface_name: arguments.interface,
@@ -725,6 +775,7 @@ mod windows {
                 manifest_secret,
                 gateway_weights: Vec::new(),
                 gateway_transports: Vec::new(),
+                gateway_snis: Vec::new(),
                 exclude_routes,
             },
             cancellation,
@@ -838,53 +889,6 @@ mod windows {
             assert_eq!(error.kind(), clap::error::ErrorKind::UnknownArgument);
         }
     }
-}
-
-/// Validates and normalizes client-side `--exclude-route` / `--bypass-china` prefixes.
-#[cfg(any(
-    all(target_os = "linux", not(target_os = "android")),
-    target_os = "windows"
-))]
-fn parse_client_exclude_routes(
-    raw: &[ipnet::IpNet],
-    bypass_china: bool,
-) -> Result<Vec<ipnet::IpNet>, String> {
-    let mut routes = Vec::with_capacity(raw.len());
-    for route in raw {
-        let normalized = route.trunc();
-        if normalized.prefix_len() == 0 {
-            return Err(format!(
-                "--exclude-route {normalized} excludes the entire address family"
-            ));
-        }
-        if normalized.addr().is_unspecified()
-            || normalized.addr().is_loopback()
-            || normalized.addr().is_multicast()
-        {
-            return Err(format!(
-                "--exclude-route {normalized} is not a routable unicast prefix"
-            ));
-        }
-        if let ipnet::IpNet::V6(v6) = normalized {
-            if v6.addr().is_unicast_link_local() {
-                return Err(format!(
-                    "--exclude-route {normalized} is not a routable unicast prefix"
-                ));
-            }
-        }
-        routes.push(normalized);
-    }
-    if bypass_china {
-        routes.extend(porta_wire::routes::china_domestic_cidrs());
-    }
-    let normalized = porta_wire::routes::normalize_ip_nets(&routes);
-    if normalized.len() > porta_wire::routes::MAX_EXCLUDE_ROUTES {
-        return Err(format!(
-            "at most {} excluded prefixes are supported",
-            porta_wire::routes::MAX_EXCLUDE_ROUTES
-        ));
-    }
-    Ok(normalized)
 }
 
 /// The IPv6 address of a dual-stack lease, for the connected line.

@@ -31,6 +31,10 @@ Options:
                             device names under porta.internal
   --dns-upstreams IP[,IP]   Resolvers the built-in resolver forwards to
                             (default: the host's resolvers)
+  --dns-china-upstreams S[,S]
+                            Domestic China DNS resolvers (auto or IP[:PORT])
+                            with /24 & /56 ECS for Mainland CDN routing
+                            (--dns-china-upstream S appends; = clears)
   --dns-forwards D=IP[,...] Send a domain's queries to another resolver, such
                             as an internal zone (DOMAIN=IP or DOMAIN=IP:PORT)
   --dns-blocklist FILE      Domains the built-in resolver refuses; installed as
@@ -54,9 +58,11 @@ Options:
   --upstream-transport MODE Next-hop transport: auto, prefer-h2, h3, h2, or ws
   --upstream-dial IP[:PORT] Dial this IP[:PORT] directly for --upstream while
                             preserving TLS SNI and Host
+  --upstream-tls-sni HOST   Send benign TLS SNI HOST when dialing --upstream
+                            while verifying --upstream's X.509 certificate
   --upstream-thumbprint HEX Pin --upstream to a 64-hex SHA-256 certificate digest
   --upstream-backups S[,..] Fail-over next-hop gateways for --upstream
-                            (HTTPS_ORIGIN[+transport=MODE+dial=IP:PORT+thumbprint=HEX];
+                            (HTTPS_ORIGIN[+transport=MODE+dial=IP:PORT+sni=HOST+thumbprint=HEX];
                             --upstream-backup S appends; = clears)
   --upstream-doh U[,U...]   Encrypted DNS-over-HTTPS resolvers (auto or https://
                             URLs) for next-hop hostnames; = clears
@@ -84,6 +90,12 @@ Options:
   --max-monthly-bytes BYTES Cap node-wide monthly transfer (e.g. 1TB, 2000GiB):
                             drains manifest weight above 80% and sheds new
                             sessions with HTTP 503 at 100%; = removes the cap
+  --max-egress-mbps MBPS    Cap node-wide peak egress bandwidth in Mbps to
+                            prevent provider port throttling; = removes the cap
+  --public-origin URL       Canonical public HTTPS origin reported by this
+                            node in federated load-balancing telemetry; = clears
+  --camouflage-upstream URL Reverse-proxy unauthenticated web/probe requests
+                            to this decoy HTTP(S) origin; = clears
   --download-base-url URL   Redirect signed-in /download/<artifact> requests to
                             an external HTTPS CDN/bucket URL; --download-base-url=
                             serves local files again
@@ -163,6 +175,11 @@ Options:
                             from signed manifests (needs --manifest-signing-key)
   --profile-relays R[,R...] Dial relays ([HTTPS_ORIGIN=]IP:PORT) embedded in
                             portal porta://profile setup URIs; = clears them
+  --profile-bypass-china[=BOOL]
+                            Embed bypass_china=1 in portal porta://profile URIs
+  --profile-exclude-routes C[,C...]
+                            Embed excluded CIDRs in portal porta://profile URIs
+                            (--profile-exclude-route C appends; = clears)
   --release VERSION         GitHub release to deploy (default: latest)
   --build-local             Build the server from the current checkout instead
   --help                    Show this help
@@ -220,6 +237,7 @@ upstream_ca=
 upstream_interface=porta-up0
 upstream_transport=
 upstream_dial=
+upstream_tls_sni=
 upstream_thumbprint=
 upstream_backups=
 upstream_doh=
@@ -229,6 +247,9 @@ client_host_access=false
 allow_smtp=false
 max_tunnels=
 max_monthly_bytes=
+max_egress_mbps=
+public_origin=
+camouflage_upstream=
 download_base_url=
 verify_tpm=false
 routes=
@@ -258,7 +279,10 @@ profile_transport=
 profile_doh=
 profile_manifest_only=false
 profile_relays=
+profile_bypass_china=false
+profile_exclude_routes=
 dns_upstreams=
+dns_china_upstreams=
 dns_forwards=
 dns_blocklist=
 ipv6_pool=
@@ -271,16 +295,17 @@ deploy_config=/etc/porta/deploy.conf
 saved_option_names=(
   domain certificate private_key tls_sni acme_email port admin_port external_interface
   tun_interface pool dns mtu auto_mtu trust_proxy_headers trusted_proxies forward_proxy upstream
-  upstream_ca upstream_interface upstream_transport upstream_dial upstream_thumbprint
+  upstream_ca upstream_interface upstream_transport upstream_dial upstream_tls_sni upstream_thumbprint
   upstream_backups upstream_doh
   client_to_client peer_to_peer client_host_access
-  allow_smtp max_tunnels max_monthly_bytes download_base_url verify_tpm routes
+  allow_smtp max_tunnels max_monthly_bytes max_egress_mbps public_origin camouflage_upstream download_base_url verify_tpm routes
   exclude_routes bypass_china
-  dns_domains exits local_exit dns_resolver dns_upstreams dns_forwards dns_blocklist oidc_issuer
+  dns_domains exits local_exit dns_resolver dns_upstreams dns_china_upstreams dns_forwards dns_blocklist oidc_issuer
   min_client_version sso_user_domains sso_max_devices
   oidc_client_id federation_primary federation_backups federation_dials federation_proxy_enrollment
   manifest_signing_key manifest_extra_signing_key manifest_gateways manifest_bootstrap_urls manifest_doh_urls
   profile_backup_servers profile_transport profile_doh profile_manifest_only profile_relays
+  profile_bypass_china profile_exclude_routes
   ipv6_pool ipv6_routed
 )
 declare -A saved_options=()
@@ -356,6 +381,8 @@ while [[ $# -gt 0 ]]; do
     --upstream-transport=*) upstream_transport=${1#*=}; shift ;;
     --upstream-dial) require_value "$@"; upstream_dial=$2; shift 2 ;;
     --upstream-dial=*) upstream_dial=${1#*=}; shift ;;
+    --upstream-tls-sni) require_value "$@"; upstream_tls_sni=$2; shift 2 ;;
+    --upstream-tls-sni=*) upstream_tls_sni=${1#*=}; shift ;;
     --upstream-thumbprint) require_value "$@"; upstream_thumbprint=$2; shift 2 ;;
     --upstream-thumbprint=*) upstream_thumbprint=${1#*=}; shift ;;
     --upstream-backups) require_value "$@"; upstream_backups=${2//[;|]/+}; shift 2 ;;
@@ -378,7 +405,7 @@ while [[ $# -gt 0 ]]; do
       ;;
     --upstream-doh) require_value "$@"; upstream_doh=$2; shift 2 ;;
     --upstream-doh=*) upstream_doh=${1#*=}; shift ;;
-    --no-upstream) upstream=; upstream_ca=; upstream_transport=; upstream_dial=; upstream_thumbprint=; upstream_backups=; upstream_doh=; shift ;;
+    --no-upstream) upstream=; upstream_ca=; upstream_transport=; upstream_dial=; upstream_tls_sni=; upstream_thumbprint=; upstream_backups=; upstream_doh=; shift ;;
     --client-to-client) client_to_client=true; shift ;;
     --client-to-client=*) client_to_client=$(parse_bool --client-to-client "${1#*=}"); shift ;;
     --peer-to-peer) peer_to_peer=true; shift ;;
@@ -391,6 +418,12 @@ while [[ $# -gt 0 ]]; do
     --max-tunnels=*) max_tunnels=${1#*=}; shift ;;
     --max-monthly-bytes) require_value "$@"; max_monthly_bytes=$2; shift 2 ;;
     --max-monthly-bytes=*) max_monthly_bytes=${1#*=}; shift ;;
+    --max-egress-mbps) require_value "$@"; max_egress_mbps=$2; shift 2 ;;
+    --max-egress-mbps=*) max_egress_mbps=${1#*=}; shift ;;
+    --public-origin) require_value "$@"; public_origin=$2; shift 2 ;;
+    --public-origin=*) public_origin=${1#*=}; shift ;;
+    --camouflage-upstream) require_value "$@"; camouflage_upstream=$2; shift 2 ;;
+    --camouflage-upstream=*) camouflage_upstream=${1#*=}; shift ;;
     --download-base-url) require_value "$@"; download_base_url=$2; shift 2 ;;
     --download-base-url=*) download_base_url=${1#*=}; shift ;;
     --verify-tpm) verify_tpm=true; shift ;;
@@ -477,6 +510,23 @@ while [[ $# -gt 0 ]]; do
     --profile-manifest-only=*) profile_manifest_only=$(parse_bool --profile-manifest-only "${1#*=}"); shift ;;
     --profile-relays) require_value "$@"; profile_relays=$2; shift 2 ;;
     --profile-relays=*) profile_relays=${1#*=}; shift ;;
+    --profile-bypass-china) profile_bypass_china=true; shift ;;
+    --profile-bypass-china=*) profile_bypass_china=$(parse_bool --profile-bypass-china "${1#*=}"); shift ;;
+    --profile-exclude-routes) require_value "$@"; profile_exclude_routes=$2; shift 2 ;;
+    --profile-exclude-routes=*) profile_exclude_routes=${1#*=}; shift ;;
+    --profile-exclude-route)
+      require_value "$@"
+      profile_exclude_routes="${profile_exclude_routes:+$profile_exclude_routes,}$2"
+      shift 2
+      ;;
+    --profile-exclude-route=*)
+      if [[ -z ${1#*=} ]]; then
+        profile_exclude_routes=
+      else
+        profile_exclude_routes="${profile_exclude_routes:+$profile_exclude_routes,}${1#*=}"
+      fi
+      shift
+      ;;
     --oidc-issuer) require_value "$@"; oidc_issuer=$2; shift 2 ;;
     --min-client-version) require_value "$@"; min_client_version=$2; shift 2 ;;
     --min-client-version=*) min_client_version=${1#*=}; shift ;;
@@ -491,6 +541,21 @@ while [[ $# -gt 0 ]]; do
     --dns-resolver=*) dns_resolver=$(parse_bool --dns-resolver "${1#*=}"); shift ;;
     --dns-upstreams) require_value "$@"; dns_upstreams=$2; shift 2 ;;
     --dns-upstreams=*) dns_upstreams=${1#*=}; shift ;;
+    --dns-china-upstreams) require_value "$@"; dns_china_upstreams=$2; shift 2 ;;
+    --dns-china-upstreams=*) dns_china_upstreams=${1#*=}; shift ;;
+    --dns-china-upstream)
+      require_value "$@"
+      dns_china_upstreams="${dns_china_upstreams:+$dns_china_upstreams,}$2"
+      shift 2
+      ;;
+    --dns-china-upstream=*)
+      if [[ -z ${1#*=} ]]; then
+        dns_china_upstreams=
+      else
+        dns_china_upstreams="${dns_china_upstreams:+$dns_china_upstreams,}${1#*=}"
+      fi
+      shift
+      ;;
     --dns-forwards) require_value "$@"; dns_forwards=$2; shift 2 ;;
     --dns-forwards=*) dns_forwards=${1#*=}; shift ;;
     --dns-blocklist) require_value "$@"; dns_blocklist=$2; shift 2 ;;
@@ -533,7 +598,7 @@ while [[ $# -gt 0 ]]; do
 done
 
 [[ $EUID -eq 0 ]] || die "run this script with sudo"
-for option in auto_mtu trust_proxy_headers forward_proxy client_to_client peer_to_peer client_host_access allow_smtp verify_tpm local_exit dns_resolver federation_proxy_enrollment ipv6_routed profile_manifest_only bypass_china; do
+for option in auto_mtu trust_proxy_headers forward_proxy client_to_client peer_to_peer client_host_access allow_smtp verify_tpm local_exit dns_resolver federation_proxy_enrollment ipv6_routed profile_manifest_only bypass_china profile_bypass_china; do
   [[ ${!option} == true || ${!option} == false ]] || die "invalid saved value for $option"
 done
 [[ -n $domain ]] || die "--domain is required on the first deployment"
@@ -646,6 +711,18 @@ mtu=$((10#$mtu))
   die "invalid --max-tunnels"
 [[ -z $max_monthly_bytes || $max_monthly_bytes =~ ^[1-9][0-9]{0,18}([KkMmGgTt][Ii]?[Bb]?)?$ ]] ||
   die "invalid --max-monthly-bytes; use a positive byte count or KB/MB/GB/TB/KiB/MiB/GiB/TiB suffix"
+[[ -z $max_egress_mbps || $max_egress_mbps =~ ^[1-9][0-9]{0,5}$ ]] ||
+  die "invalid --max-egress-mbps"
+if [[ -n $public_origin ]]; then
+  [[ $public_origin =~ ^https://[A-Za-z0-9.-]+(:[0-9]{1,5})?/?$ ]] ||
+    die "--public-origin must be an HTTPS origin such as https://gw.example.com"
+  public_origin=${public_origin%/}
+fi
+if [[ -n $camouflage_upstream ]]; then
+  [[ $camouflage_upstream =~ ^https?://[][A-Za-z0-9.:-]+(/[A-Za-z0-9._~/-]*)?$ ]] ||
+    die "--camouflage-upstream must be an HTTP or HTTPS URL without credentials"
+  camouflage_upstream=${camouflage_upstream%/}
+fi
 if [[ -n $download_base_url ]]; then
   [[ $download_base_url =~ ^https://[A-Za-z0-9.-]+(:[0-9]{1,5})?(/[A-Za-z0-9._~/-]*)?$ ]] ||
     die "--download-base-url must be an HTTPS URL"
@@ -812,6 +889,24 @@ if $dns_resolver; then
       resolver_arguments+=" --dns-upstream $upstream_resolver"
     done
   fi
+  if [[ -n $dns_china_upstreams ]]; then
+    normalized_china_dns=
+    IFS=, read -ra china_resolvers <<<"$dns_china_upstreams"
+    for china_resolver in "${china_resolvers[@]}"; do
+      [[ -n $china_resolver ]] || continue
+      if [[ ${china_resolver,,} == auto ]]; then
+        china_resolver=auto
+      else
+        [[ $china_resolver =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}(:[0-9]{1,5})?$ ||
+           $china_resolver =~ ^\[[0-9A-Fa-f:]+\](:[0-9]{1,5})?$ ]] ||
+          die "invalid --dns-china-upstreams entry: $china_resolver"
+      fi
+      normalized_china_dns="${normalized_china_dns:+$normalized_china_dns,}$china_resolver"
+      resolver_arguments+=" --dns-china-upstream $china_resolver"
+    done
+    [[ -n $normalized_china_dns ]] || die "--dns-china-upstreams must not be blank"
+    dns_china_upstreams=$normalized_china_dns
+  fi
   if [[ -n $dns_forwards ]]; then
     IFS=, read -ra forward_specs <<<"$dns_forwards"
     for forward_spec in "${forward_specs[@]}"; do
@@ -826,8 +921,8 @@ if $dns_resolver; then
     resolver_arguments+=" --dns-blocklist /etc/porta/dns-blocklist.txt"
   fi
 else
-  [[ -z $dns_upstreams && -z $dns_forwards && -z $dns_blocklist ]] ||
-    die "--dns-upstreams, --dns-forwards and --dns-blocklist require --dns-resolver"
+  [[ -z $dns_upstreams && -z $dns_china_upstreams && -z $dns_forwards && -z $dns_blocklist ]] ||
+    die "--dns-upstreams, --dns-china-upstreams, --dns-forwards and --dns-blocklist require --dns-resolver"
 fi
 exit_names=()
 exit_urls=()
@@ -902,6 +997,7 @@ fi
 if [[ -z $upstream ]]; then
   [[ -z $upstream_token_file ]] || die "--upstream-token-file requires --upstream"
   [[ -z $upstream_dial ]] || die "--upstream-dial requires --upstream"
+  [[ -z $upstream_tls_sni ]] || die "--upstream-tls-sni requires --upstream"
   [[ -z $upstream_ca || ${#exit_names[@]} -gt 0 ]] || die "--upstream-ca requires --upstream or --exits"
   [[ -z $upstream_transport || ${#exit_names[@]} -gt 0 ]] || die "--upstream-transport requires --upstream or --exits"
   [[ -z $upstream_thumbprint || ${#exit_names[@]} -gt 0 ]] || die "--upstream-thumbprint requires --upstream or --exits"
@@ -920,6 +1016,14 @@ else
     [[ $upstream_dial =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}(:[0-9]{1,5})?$ ||
        $upstream_dial =~ ^\[[0-9A-Fa-f:]+\](:[0-9]{1,5})?$ ]] ||
       die "--upstream-dial must be an IP[:PORT] address"
+  fi
+  if [[ -n $upstream_tls_sni ]]; then
+    upstream_tls_sni=${upstream_tls_sni%.}
+    upstream_tls_sni=${upstream_tls_sni,,}
+    [[ ${#upstream_tls_sni} -le 253 &&
+       ! $upstream_tls_sni =~ ^[0-9.]+$ &&
+       $upstream_tls_sni =~ ^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$ ]] ||
+      die "--upstream-tls-sni must be a DNS hostname"
   fi
   if [[ -n $upstream_token_file ]]; then
     [[ -f $upstream_token_file && -r $upstream_token_file ]] ||
@@ -1002,6 +1106,15 @@ fi
 if [[ -n $max_monthly_bytes ]]; then
   distribution_arguments+=" --max-monthly-bytes $max_monthly_bytes"
 fi
+if [[ -n $max_egress_mbps ]]; then
+  distribution_arguments+=" --max-egress-mbps $max_egress_mbps"
+fi
+if [[ -n $public_origin ]]; then
+  distribution_arguments+=" --public-origin $public_origin"
+fi
+if [[ -n $camouflage_upstream ]]; then
+  distribution_arguments+=" --camouflage-upstream $camouflage_upstream"
+fi
 if [[ -n $download_base_url ]]; then
   distribution_arguments+=" --download-base-url $download_base_url"
 fi
@@ -1078,6 +1191,39 @@ if [[ -n $profile_doh ]]; then
     [[ $doh_entry == auto || $doh_entry =~ ^https://[A-Za-z0-9.:-]+(/[A-Za-z0-9._~/-]*)?$ ]] ||
       die "invalid --profile-doh entry: $doh_entry"
     distribution_arguments+=" --profile-doh $doh_entry"
+  done
+fi
+if $profile_bypass_china; then
+  distribution_arguments+=" --profile-bypass-china"
+fi
+if [[ -n $profile_exclude_routes ]]; then
+  profile_exclude_routes=$(python3 - "$profile_exclude_routes" <<'PY'
+import ipaddress
+import sys
+
+normalized = []
+for raw in sys.argv[1].split(","):
+    item = raw.strip()
+    if not item:
+        continue
+    try:
+        net = ipaddress.ip_network(item, strict=False)
+    except ValueError as error:
+        raise SystemExit(f"invalid --profile-exclude-routes entry {raw!r}: {error}")
+    if net.prefixlen == 0 or net.is_unspecified or net.is_loopback or net.is_multicast or net.is_link_local:
+        raise SystemExit(f"invalid --profile-exclude-routes entry {raw!r}: must be a routable unicast prefix")
+    text = str(net)
+    if text not in normalized:
+        normalized.append(text)
+if not normalized:
+    raise SystemExit("--profile-exclude-routes must name at least one CIDR")
+print(",".join(normalized))
+PY
+) || die "invalid --profile-exclude-routes"
+  IFS=, read -ra profile_exclude_list <<<"$profile_exclude_routes"
+  (( ${#profile_exclude_list[@]} <= 32 )) || die "--profile-exclude-routes supports at most 32 prefixes"
+  for p_ex in "${profile_exclude_list[@]}"; do
+    distribution_arguments+=" --profile-exclude-route $p_ex"
   done
 fi
 exit_tokens=()
@@ -1362,6 +1508,27 @@ fi
 if [[ -n $federation_dials ]] && ! grep -q -- '--federation-dial' <<<"$server_help"; then
   die "selected server release does not support --federation-dial"
 fi
+if [[ -n $max_egress_mbps ]] && ! grep -q -- '--max-egress-mbps' <<<"$server_help"; then
+  die "selected server release does not support --max-egress-mbps"
+fi
+if [[ -n $public_origin ]] && ! grep -q -- '--public-origin' <<<"$server_help"; then
+  die "selected server release does not support --public-origin"
+fi
+if [[ -n $camouflage_upstream ]] && ! grep -q -- '--camouflage-upstream' <<<"$server_help"; then
+  die "selected server release does not support --camouflage-upstream"
+fi
+if [[ -n $upstream_tls_sni ]] && ! grep -q -- '--upstream-tls-sni' <<<"$server_help"; then
+  die "selected server release does not support --upstream-tls-sni"
+fi
+if [[ -n $dns_china_upstreams ]] && ! grep -q -- '--dns-china-upstream' <<<"$server_help"; then
+  die "selected server release does not support --dns-china-upstream"
+fi
+if $profile_bypass_china && ! grep -q -- '--profile-bypass-china' <<<"$server_help"; then
+  die "selected server release does not support --profile-bypass-china"
+fi
+if [[ -n $profile_exclude_routes ]] && ! grep -q -- '--profile-exclude-route' <<<"$server_help"; then
+  die "selected server release does not support --profile-exclude-route"
+fi
 
 lease_state=/var/lib/porta/leases.json
 if [[ -s $lease_state ]] && ! python3 - "$pool" "$lease_state" <<'PY'
@@ -1417,9 +1584,17 @@ if [[ " $available_cc " == *" bbr "* ]] &&
    sysctl -n net.ipv4.tcp_congestion_control >/dev/null 2>&1; then
   enable_bbr=true
 fi
+enable_tcp_tuning=false
+if sysctl -n net.ipv4.tcp_mtu_probing >/dev/null 2>&1 &&
+   sysctl -n net.ipv4.tcp_slow_start_after_idle >/dev/null 2>&1; then
+  enable_tcp_tuning=true
+fi
 sysctl_keys=(net.core.rmem_max net.core.wmem_max net.ipv4.ip_forward)
 if $enable_bbr; then
   sysctl_keys+=(net.core.default_qdisc net.ipv4.tcp_congestion_control)
+fi
+if $enable_tcp_tuning; then
+  sysctl_keys+=(net.ipv4.tcp_mtu_probing net.ipv4.tcp_slow_start_after_idle)
 fi
 sysctl_values=()
 for key in "${sysctl_keys[@]}"; do
@@ -1486,6 +1661,7 @@ rollback() {
       rollback_run restore_file sync-cert.sh /usr/local/libexec/porta/sync-cert.sh
       rollback_run restore_file 99-porta-quic.conf /etc/sysctl.d/99-porta-quic.conf
       rollback_run restore_file 99-porta-bbr.conf /etc/sysctl.d/99-porta-bbr.conf
+      rollback_run restore_file 99-porta-tcp.conf /etc/sysctl.d/99-porta-tcp.conf
       rollback_run restore_file porta-tmpfiles.conf /etc/tmpfiles.d/porta.conf
       rollback_run restore_directory configuration /etc/porta
       rollback_run restore_directory downloads /var/lib/porta/downloads
@@ -1623,6 +1799,7 @@ backup_file /usr/local/libexec/porta/server-down.sh server-down.sh
 backup_file /usr/local/libexec/porta/sync-cert.sh sync-cert.sh
 backup_file /etc/sysctl.d/99-porta-quic.conf 99-porta-quic.conf
 backup_file /etc/sysctl.d/99-porta-bbr.conf 99-porta-bbr.conf
+backup_file /etc/sysctl.d/99-porta-tcp.conf 99-porta-tcp.conf
 backup_file /etc/tmpfiles.d/porta.conf porta-tmpfiles.conf
 backup_directory /etc/porta configuration
 backup_directory /var/lib/porta/downloads downloads
@@ -1657,6 +1834,17 @@ if $enable_bbr; then
   install -m 0644 deploy/99-porta-bbr.conf /etc/sysctl.d/99-porta-bbr.conf
 else
   rm -f /etc/sysctl.d/99-porta-bbr.conf
+fi
+if $enable_tcp_tuning; then
+  cat >/etc/sysctl.d/99-porta-tcp.conf <<'EOF'
+# Enable RFC 4821 blackhole PMTU probing and keep TCP congestion windows warm
+# across short idle intervals on HTTP/2 and WebSocket tunnels.
+net.ipv4.tcp_mtu_probing = 1
+net.ipv4.tcp_slow_start_after_idle = 0
+EOF
+  chmod 0644 /etc/sysctl.d/99-porta-tcp.conf
+else
+  rm -f /etc/sysctl.d/99-porta-tcp.conf
 fi
 install -m 0644 deploy/porta-tmpfiles.conf /etc/tmpfiles.d/porta.conf
 systemd-tmpfiles --create /etc/tmpfiles.d/porta.conf
@@ -1822,6 +2010,9 @@ if [[ -n $upstream ]]; then
   if [[ -n $upstream_dial ]]; then
     upstream_arguments+=" --upstream-dial $upstream_dial"
   fi
+  if [[ -n $upstream_tls_sni ]]; then
+    upstream_arguments+=" --upstream-tls-sni $upstream_tls_sni"
+  fi
   for backup_spec in "${upstream_backup_list[@]}"; do
     upstream_arguments+=" --upstream-backup $backup_spec"
   done
@@ -1946,6 +2137,9 @@ fi
 sysctl -p /etc/sysctl.d/99-porta-quic.conf >/dev/null
 if $enable_bbr; then
   sysctl -p /etc/sysctl.d/99-porta-bbr.conf >/dev/null
+fi
+if $enable_tcp_tuning; then
+  sysctl -p /etc/sysctl.d/99-porta-tcp.conf >/dev/null
 fi
 systemctl daemon-reload
 systemctl enable porta.service >/dev/null

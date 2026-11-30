@@ -435,6 +435,8 @@ pub struct RouteRequest {
     pub account_id: String,
     pub device_id: String,
     pub network: NetworkPolicy,
+    /// Verified public peer IP of the tunnel client, when known.
+    pub client_ip: Option<IpAddr>,
 }
 
 pub trait PacketSource: Send + Sync {
@@ -1006,6 +1008,7 @@ impl Services {
                 account_id: authenticated.identity.account_id.clone(),
                 device_id: proof.device_id.clone(),
                 network: authenticated.network.clone(),
+                client_ip: Some(peer.ip()),
             })
             .await
         {
