@@ -2095,8 +2095,31 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(1));
         assert!(blackhole_aborted.load(std::sync::atomic::Ordering::SeqCst));
 
-        // Real TCP socket check: immediate ECONNREFUSED on candidate 0 advances
-        // straight to candidate 1 without waiting for the 250ms stagger!
+        // Immediate ECONNREFUSED on candidate 0 advances straight to candidate 1
+        // without waiting for the 250ms Happy Eyeballs stagger.
+        let instant_fail_start = Instant::now();
+        let fast_winner = race_happy_eyeballs(
+            &ordered,
+            HAPPY_EYEBALLS_DELAY,
+            &cancel,
+            |addr, _branch_cancel| async move {
+                if addr == v4_a {
+                    Ok(Err(std::io::Error::new(
+                        std::io::ErrorKind::ConnectionRefused,
+                        "refused",
+                    )))
+                } else {
+                    Ok(Ok(addr))
+                }
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(fast_winner, v6_a);
+        assert!(instant_fail_start.elapsed() < HAPPY_EYEBALLS_DELAY);
+
+        // Real OS TCP socket check: reaches live_addr well under 1s (including on
+        // Windows where Winsock SYN-retransmits closed loopback ports for ~2s).
         let closed_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let closed_addr = closed_listener.local_addr().unwrap();
         drop(closed_listener);
@@ -2111,7 +2134,7 @@ mod tests {
                 .await
                 .unwrap();
         assert_eq!(connected_addr, live_addr);
-        assert!(fast_start.elapsed() < HAPPY_EYEBALLS_DELAY);
+        assert!(fast_start.elapsed() < Duration::from_secs(1));
         let _ = accept_task.await.unwrap();
     }
 }
