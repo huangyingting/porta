@@ -23,6 +23,9 @@ use thiserror::Error;
 pub const MANIFEST_VERSION: u8 = 1;
 pub const MANIFEST_PATH: &str = "/v1/manifest";
 pub const MANIFEST_DNS_TXT_PREFIX: &str = "porta-manifest=";
+pub const MANIFEST_DNS_TXT_PART_PREFIX: &str = "porta-manifest-part=";
+pub const MAX_DNS_TXT_CHARACTER_STRING: usize = 255;
+pub const MAX_DNS_TXT_PARTS: usize = 64;
 pub const MAX_MANIFEST_BYTES: usize = 64 << 10;
 pub const MAX_MANIFEST_GATEWAYS: usize = 32;
 pub const MAX_GATEWAY_DIALS: usize = 8;
@@ -575,6 +578,210 @@ fn valid_sha256_hex(value: &str) -> bool {
     clean.len() == 64 && clean.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
+const DNS_TXT_PART_CHUNK_LEN: usize = 220;
+
+/// Encodes a signed or encrypted manifest JSON document into one or more DNS
+/// `TXT` record values, each guaranteed to fit within a single 255-octet RFC
+/// 1035 `<character-string>` so operators can publish large multi-gateway
+/// manifests on any DNS provider (Cloudflare, DNSPod, Aliyun, Route53, BIND)
+/// even when records are returned in arbitrary RRset order.
+pub fn encode_dns_txt_records(document: &str) -> Result<Vec<String>, ManifestError> {
+    let trimmed = document.trim();
+    if trimmed.is_empty() || trimmed.len() > MAX_MANIFEST_BYTES * 2 {
+        return Err(ManifestError::TooLarge);
+    }
+    let encoded = URL_SAFE_NO_PAD.encode(trimmed.as_bytes());
+    let single = format!("{MANIFEST_DNS_TXT_PREFIX}{encoded}");
+    if single.len() <= MAX_DNS_TXT_CHARACTER_STRING {
+        return Ok(vec![single]);
+    }
+    let chunks: Vec<&str> = encoded
+        .as_bytes()
+        .chunks(DNS_TXT_PART_CHUNK_LEN)
+        .map(|slice| std::str::from_utf8(slice).expect("base64url is ASCII"))
+        .collect();
+    if chunks.is_empty() || chunks.len() > MAX_DNS_TXT_PARTS {
+        return Err(ManifestError::TooLarge);
+    }
+    let total = chunks.len();
+    let records = chunks
+        .into_iter()
+        .enumerate()
+        .map(|(idx, chunk)| format!("{MANIFEST_DNS_TXT_PART_PREFIX}{}/{total}:{chunk}", idx + 1))
+        .collect();
+    Ok(records)
+}
+
+/// Formats an arbitrary ASCII `TXT` value as RFC 1035 zone-file quoted
+/// `<character-string>` segments (`<= 255` octets each).
+pub fn format_dns_txt_zone_rdata(value: &str) -> String {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return "\"\"".to_owned();
+    }
+    let mut parts = Vec::new();
+    let bytes = trimmed.as_bytes();
+    let mut cursor = 0;
+    while cursor < bytes.len() {
+        let mut end = (cursor + MAX_DNS_TXT_CHARACTER_STRING).min(bytes.len());
+        while end > cursor && !trimmed.is_char_boundary(end) {
+            end -= 1;
+        }
+        if end == cursor {
+            break;
+        }
+        let seg = &trimmed[cursor..end];
+        let escaped = seg.replace('\\', "\\\\").replace('"', "\\\"");
+        parts.push(format!("\"{escaped}\""));
+        cursor = end;
+    }
+    parts.join(" ")
+}
+
+fn normalize_txt_record(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if !(trimmed.starts_with('"') && trimmed.ends_with('"') && trimmed.len() >= 2) {
+        return trimmed.to_owned();
+    }
+    let mut out = String::with_capacity(trimmed.len());
+    let mut chars = trimmed.chars().peekable();
+    let mut in_quotes = false;
+    while let Some(ch) = chars.next() {
+        match ch {
+            '"' => in_quotes = !in_quotes,
+            '\\' if in_quotes => {
+                if let Some(escaped) = chars.next() {
+                    out.push(escaped);
+                }
+            }
+            c if in_quotes => out.push(c),
+            c if c.is_whitespace() => {}
+            _ => return trimmed.to_owned(),
+        }
+    }
+    if in_quotes {
+        trimmed.to_owned()
+    } else {
+        out
+    }
+}
+
+fn decode_manifest_txt_payload(encoded: &str) -> Option<String> {
+    let trimmed = encoded.trim();
+    if trimmed.is_empty() || trimmed.len() > MAX_MANIFEST_BYTES * 3 {
+        return None;
+    }
+    if trimmed.starts_with('{') {
+        return Some(trimmed.to_owned());
+    }
+    use base64::engine::general_purpose::{STANDARD, URL_SAFE};
+    let bytes = URL_SAFE_NO_PAD
+        .decode(trimmed)
+        .or_else(|_| URL_SAFE.decode(trimmed))
+        .or_else(|_| STANDARD.decode(trimmed))
+        .ok()?;
+    if bytes.len() > MAX_MANIFEST_BYTES * 2 {
+        return None;
+    }
+    let text = String::from_utf8(bytes).ok()?;
+    text.trim_start().starts_with('{').then_some(text)
+}
+
+/// Extracts and reassembles all candidate Porta manifest JSON documents from a
+/// DNS `TXT` RRset, supporting:
+/// - single-record `porta-manifest=<base64url>` (including multi-string RFC 1035
+///   RDATA and accidentally double-quoted zone strings), and
+/// - multi-record `porta-manifest-part=<i>/<total>:<chunk>` split across up to
+///   [`MAX_DNS_TXT_PARTS`] sibling `TXT` records returned in any order.
+pub fn extract_dns_txt_manifests(records: &[String]) -> Vec<String> {
+    use std::collections::BTreeMap;
+
+    let mut candidates = Vec::new();
+    let mut parts_by_total: BTreeMap<usize, BTreeMap<usize, String>> = BTreeMap::new();
+    let mut conflicted_totals: std::collections::BTreeSet<usize> =
+        std::collections::BTreeSet::new();
+
+    for raw in records {
+        let normalized = normalize_txt_record(raw);
+        let trimmed = normalized.trim();
+        if let Some(rest) = trimmed.strip_prefix(MANIFEST_DNS_TXT_PART_PREFIX) {
+            let Some((header, chunk)) = rest.split_once(':') else {
+                continue;
+            };
+            let Some((idx_str, total_str)) = header.split_once('/') else {
+                continue;
+            };
+            let (Ok(idx), Ok(total)) = (idx_str.parse::<usize>(), total_str.parse::<usize>())
+            else {
+                continue;
+            };
+            let chunk = chunk.trim();
+            if idx == 0
+                || total == 0
+                || idx > total
+                || total > MAX_DNS_TXT_PARTS
+                || chunk.is_empty()
+                || chunk.len() > MAX_MANIFEST_BYTES * 2
+            {
+                continue;
+            }
+            let bucket = parts_by_total.entry(total).or_default();
+            if let Some(existing) = bucket.get(&idx) {
+                if existing != chunk {
+                    conflicted_totals.insert(total);
+                }
+            } else {
+                bucket.insert(idx, chunk.to_owned());
+            }
+            continue;
+        }
+        let body = if let Some(stripped) = trimmed.strip_prefix(MANIFEST_DNS_TXT_PREFIX) {
+            stripped
+        } else if trimmed.starts_with('{') {
+            trimmed
+        } else {
+            continue;
+        };
+        if let Some(json) = decode_manifest_txt_payload(body) {
+            if !candidates.contains(&json) {
+                candidates.push(json);
+            }
+        }
+    }
+
+    for (total, parts) in parts_by_total {
+        if conflicted_totals.contains(&total) || parts.len() != total {
+            continue;
+        }
+        let mut combined = String::new();
+        let mut complete = true;
+        for idx in 1..=total {
+            match parts.get(&idx) {
+                Some(chunk) => {
+                    if combined.len() + chunk.len() > MAX_MANIFEST_BYTES * 3 {
+                        complete = false;
+                        break;
+                    }
+                    combined.push_str(chunk);
+                }
+                None => {
+                    complete = false;
+                    break;
+                }
+            }
+        }
+        if complete {
+            if let Some(json) = decode_manifest_txt_payload(&combined) {
+                if !candidates.contains(&json) {
+                    candidates.push(json);
+                }
+            }
+        }
+    }
+
+    candidates
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -718,5 +925,59 @@ xZ8H6Y5t7N2mK0qP4vR8sC1jF9ehRANCAATk9u7L4mP2xQ8vW1nK5rT9yH3jC6fD
             verify_signed_payload(&new_only, &old_pub),
             Err(ManifestError::UntrustedPublicKey)
         );
+    }
+
+    #[test]
+    fn dns_txt_chunking_reassembles_out_of_order_and_rejects_conflicting_parts() {
+        let small = r#"{"v":1,"s":"tiny"}"#;
+        let small_records = encode_dns_txt_records(small).unwrap();
+        assert_eq!(small_records.len(), 1);
+        assert!(small_records[0].starts_with(MANIFEST_DNS_TXT_PREFIX));
+        assert!(small_records[0].len() <= MAX_DNS_TXT_CHARACTER_STRING);
+        assert_eq!(extract_dns_txt_manifests(&small_records), vec![small]);
+
+        // Multi-gateway document exceeding RFC 1035's 255-byte <character-string> limit.
+        let large_doc = format!(
+            r#"{{"version":1,"sequence":99,"gateways":[{}]}}"#,
+            (0..12)
+                .map(|idx| format!(
+                    r#"{{"url":"https://gw{idx}.global-edge.example.com","region":"ap-{idx}","weight":100}}"#
+                ))
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+        let records = encode_dns_txt_records(&large_doc).unwrap();
+        assert!(records.len() >= 4);
+        assert!(records
+            .iter()
+            .all(|rec| rec.len() <= MAX_DNS_TXT_CHARACTER_STRING
+                && rec.starts_with(MANIFEST_DNS_TXT_PART_PREFIX)));
+
+        // Simulate DNS RRset shuffling, unrelated TXT records (SPF/ACME), and duplicate RRs.
+        let mut rrset = vec![
+            "v=spf1 include:_spf.example.com ~all".to_owned(),
+            records.last().unwrap().clone(),
+        ];
+        for rec in records.iter().rev() {
+            rrset.push(rec.clone());
+        }
+        assert_eq!(extract_dns_txt_manifests(&rrset), vec![large_doc.clone()]);
+
+        // Zone-quoted multi-segment single-record RDATA also normalizes cleanly.
+        let single_long = format!(
+            "{MANIFEST_DNS_TXT_PREFIX}{}",
+            URL_SAFE_NO_PAD.encode(large_doc.as_bytes())
+        );
+        let zone_quoted = format_dns_txt_zone_rdata(&single_long);
+        assert!(zone_quoted.starts_with('"') && zone_quoted.contains("\" \""));
+        assert_eq!(extract_dns_txt_manifests(&[zone_quoted]), vec![large_doc]);
+
+        // Conflicting duplicate index must be rejected rather than producing a corrupt splice.
+        let mut conflicted = records.clone();
+        conflicted.push(format!(
+            "{MANIFEST_DNS_TXT_PART_PREFIX}1/{}:AAAA",
+            records.len()
+        ));
+        assert!(extract_dns_txt_manifests(&conflicted).is_empty());
     }
 }

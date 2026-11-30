@@ -106,15 +106,18 @@ pub struct PortalProfileOptions {
     pub manifest_only: bool,
 }
 
-/// Live capacity and cascade-relay health snapshot used by [`ManifestPublisher`]
-/// to scale down or drain (`weight = 0`) this gateway in `GET /v1/manifest`
-/// before clients encounter `503 server-overloaded` or a dead upstream hop.
+/// Live capacity, monthly transfer budget, and cascade-relay health snapshot
+/// used by [`ManifestPublisher`] to scale down or drain (`weight = 0`) this
+/// gateway in `GET /v1/manifest` before clients encounter `503 server-overloaded`
+/// or cloud bandwidth overage bills.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct LocalNodeLoad {
     pub active_tunnels: usize,
     pub max_tunnels: Option<usize>,
+    pub monthly_bytes: u64,
+    pub max_monthly_bytes: Option<u64>,
     /// `false` when this node requires an `--upstream` relay that is currently
-    /// disconnected.
+    /// disconnected or replica sync is not yet ready.
     pub healthy: bool,
 }
 
@@ -123,6 +126,8 @@ impl Default for LocalNodeLoad {
         Self {
             active_tunnels: 0,
             max_tunnels: None,
+            monthly_bytes: 0,
+            max_monthly_bytes: None,
             healthy: true,
         }
     }
@@ -134,20 +139,31 @@ pub fn scale_gateway_weight(base_weight: u16, load: LocalNodeLoad) -> u16 {
     if !load.healthy {
         return 0;
     }
-    let Some(max) = load.max_tunnels.filter(|&m| m > 0) else {
-        return base_weight;
+    let tunnel_weight = match load.max_tunnels.filter(|&m| m > 0) {
+        None => base_weight,
+        Some(max) if load.active_tunnels >= max => return 0,
+        Some(max) if load.active_tunnels.saturating_mul(10) > max.saturating_mul(7) => {
+            // Begin smoothly shifting new clients to sibling gateways above 70% load.
+            let remaining = load.active_tunnels.abs_diff(max) as u64;
+            let window = (max.saturating_mul(3)).div_ceil(10).max(1) as u64;
+            ((u64::from(base_weight).saturating_mul(remaining)) / window)
+                .clamp(1, u64::from(base_weight)) as u16
+        }
+        Some(_) => base_weight,
     };
-    if load.active_tunnels >= max {
-        return 0;
-    }
-    // Begin smoothly shifting new clients to sibling gateways above 70% load.
-    if load.active_tunnels.saturating_mul(10) > max.saturating_mul(7) {
-        let remaining = max.saturating_sub(load.active_tunnels) as u64;
-        let window = (max.saturating_mul(3)).div_ceil(10).max(1) as u64;
-        return ((u64::from(base_weight).saturating_mul(remaining)) / window)
-            .clamp(1, u64::from(base_weight)) as u16;
-    }
-    base_weight
+    let bandwidth_weight = match load.max_monthly_bytes.filter(|&m| m > 0) {
+        None => base_weight,
+        Some(max_bytes) if load.monthly_bytes >= max_bytes => return 0,
+        Some(max_bytes) if u128::from(load.monthly_bytes) * 10 > u128::from(max_bytes) * 8 => {
+            // Drain smoothly between 80% and 100% of the monthly transfer cap.
+            let remaining = u128::from(max_bytes - load.monthly_bytes);
+            let window = (u128::from(max_bytes) * 2).div_ceil(10).max(1);
+            ((u128::from(base_weight) * remaining) / window).clamp(1, u128::from(base_weight))
+                as u16
+        }
+        Some(_) => base_weight,
+    };
+    tunnel_weight.min(bandwidth_weight)
 }
 
 /// Signs (and optionally AES-256-GCM encrypts) dynamic gateway manifests at
@@ -3654,6 +3670,7 @@ mod tests {
                 active_tunnels: active_ref.load(Ordering::Relaxed),
                 max_tunnels: Some(100),
                 healthy: healthy_ref.load(Ordering::Relaxed),
+                ..LocalNodeLoad::default()
             }),
         );
         assert_eq!(
@@ -3725,5 +3742,42 @@ mod tests {
         )
         .unwrap();
         assert_eq!(unhealthy.gateways[0].weight, 0);
+
+        // 5. Monthly bandwidth budget drains smoothly above 80% and hits 0 at 100%.
+        let cap = crate::config::parse_byte_limit("2TiB").unwrap();
+        assert_eq!(cap, 2_199_023_255_552);
+        assert_eq!(
+            scale_gateway_weight(
+                300,
+                LocalNodeLoad {
+                    monthly_bytes: (cap / 10) * 8,
+                    max_monthly_bytes: Some(cap),
+                    ..LocalNodeLoad::default()
+                }
+            ),
+            300
+        );
+        assert_eq!(
+            scale_gateway_weight(
+                300,
+                LocalNodeLoad {
+                    monthly_bytes: (cap / 10) * 9,
+                    max_monthly_bytes: Some(cap),
+                    ..LocalNodeLoad::default()
+                }
+            ),
+            150
+        );
+        assert_eq!(
+            scale_gateway_weight(
+                300,
+                LocalNodeLoad {
+                    monthly_bytes: cap,
+                    max_monthly_bytes: Some(cap),
+                    ..LocalNodeLoad::default()
+                }
+            ),
+            0
+        );
     }
 }

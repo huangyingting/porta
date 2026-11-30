@@ -441,7 +441,8 @@ class TunnelService : VpnService() {
                         emptyList()
                     }
                 }
-                if (resolved.isEmpty() && poisonedSystemDns && relay.isEmpty()) {
+                if (resolved.isEmpty() && relay.isEmpty()) {
+                    val rescueCacheDir = filesDir.resolve("manifests").apply { mkdirs() }
                     val rescueConfig = JSONObject()
                         .put("serverUrls", JSONArray(servers))
                         .put("relays", JSONArray())
@@ -450,9 +451,16 @@ class TunnelService : VpnService() {
                         .put("manifestSecret", "")
                         .put("dohUrls", JSONArray(listOf("auto")))
                         .put("transport", currentTransport)
-                        .put("cacheDir", "")
+                        .put("cacheDir", rescueCacheDir.absolutePath)
                         .toString()
-                    dialer.resolveCandidates(rescueConfig, protector)
+                    try {
+                        dialer.resolveCandidates(rescueConfig, protector)
+                    } catch (rescueError: Exception) {
+                        if (!poisonedSystemDns && resolveFailure != null) {
+                            throw IOException("Could not resolve the gateway on the underlying network", resolveFailure)
+                        }
+                        throw rescueError
+                    }
                 } else {
                     if (resolved.isEmpty()) {
                         throw IOException("Could not resolve the gateway on the underlying network", resolveFailure)
@@ -813,11 +821,18 @@ class TunnelService : VpnService() {
             .addAddress(configuration.address, configuration.prefix)
             .setBlocking(true)
         if (sourceAddress6 != null) builder.addAddress(configuration.address6, 128)
-        if (configuration.routing.isFullTunnel && configuration.localAccess) {
-            // Local network access routes everything except the local
-            // networks and the multicast and broadcast discovery uses.
-            val excluded = configuration.localNetworks + LOCAL_DISCOVERY
+        if (configuration.routing.isFullTunnel && (configuration.localAccess || configuration.routing.excludedRoutes.isNotEmpty())) {
+            // Local network access and full-tunnel excluded routes (such as
+            // --bypass-china) route everything except the excluded prefixes.
+            val excluded = buildList {
+                if (configuration.localAccess) {
+                    addAll(configuration.localNetworks)
+                    addAll(LOCAL_DISCOVERY)
+                }
+                addAll(configuration.routing.excludedRoutes)
+            }
             routesExcluding(ipv6 = false, excluded).forEach { builder.addRoute(it.address, it.prefixLength) }
+            if (configuration.dns.isNotBlank()) builder.addRoute(configuration.dns, 32)
             if (sourceAddress6 != null) {
                 routesExcluding(ipv6 = true, excluded).forEach { builder.addRoute(it.address, it.prefixLength) }
             }

@@ -25,7 +25,7 @@ const STATE_VERSION: u8 = 2;
 const ROUTE_PROTOCOL: u16 = 186;
 const MAX_STATE_SIZE: u64 = 1024 * 1024;
 const MAX_ENDPOINTS: usize = 256;
-const MAX_ACTIONS: usize = 2048;
+const MAX_ACTIONS: usize = 4096;
 
 #[derive(Debug, Error)]
 pub enum NetworkError {
@@ -121,6 +121,11 @@ struct NetworkState {
     /// private networks the firewall lets through outside the tunnel.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     local_networks: Vec<String>,
+    /// Full tunnel route exclusions (`--exclude-route`, `--bypass-china`, or
+    /// `x-porta-exclude-routes`): prefixes permitted outside the tunnel on
+    /// non-DNS ports without enabling LAN multicast/broadcast discovery.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    excluded_routes: Vec<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -465,14 +470,36 @@ impl NetworkManager {
                 .await?;
             }
         }
+        let keep_v4: Vec<Ipv4Addr> = std::iter::once(lease.address.addr())
+            .chain(lease.dns)
+            .collect();
+        let excluded_v4 = if routing.is_full_tunnel() {
+            routing.effective_exclusions_v4(&keep_v4)
+        } else {
+            Vec::new()
+        };
+        let excluded_v6 = if routing.is_full_tunnel() && address6.is_some() {
+            let keep_v6: Vec<std::net::Ipv6Addr> =
+                lease.ipv6().map(|net| net.addr()).into_iter().collect();
+            routing.effective_exclusions_v6(&keep_v6)
+        } else {
+            Vec::new()
+        };
         let mut destinations: Vec<String> = if routing.is_full_tunnel() {
-            vec!["0.0.0.0/1".to_owned(), "128.0.0.0/1".to_owned()]
+            porta_wire::routes::full_tunnel_ipv4_prefixes(&excluded_v4)
+                .into_iter()
+                .map(|net| net.to_string())
+                .collect()
         } else {
             routing.routes.iter().map(ToString::to_string).collect()
         };
         if address6.is_some() {
             if routing.is_full_tunnel() {
-                destinations.extend(["::/1".to_owned(), "8000::/1".to_owned()]);
+                destinations.extend(
+                    porta_wire::routes::full_tunnel_ipv6_prefixes(&excluded_v6)
+                        .into_iter()
+                        .map(|net| net.to_string()),
+                );
             } else {
                 destinations.extend(routing.routes6.iter().map(ToString::to_string));
             }
@@ -526,14 +553,25 @@ impl NetworkManager {
         } else {
             Vec::new()
         };
+        let excluded_routes: Vec<String> = if split_prefixes.is_empty() {
+            excluded_v4
+                .iter()
+                .map(ToString::to_string)
+                .chain(excluded_v6.iter().map(ToString::to_string))
+                .collect()
+        } else {
+            Vec::new()
+        };
         let previous_split = std::mem::replace(&mut self.state.split_prefixes, split_prefixes);
         let previous_subnets = std::mem::replace(&mut self.state.subnet_routes, subnet_routes);
         let previous_local = std::mem::replace(&mut self.state.local_networks, local_networks);
+        let previous_excluded = std::mem::replace(&mut self.state.excluded_routes, excluded_routes);
         if let Err(error) = self.persist() {
             self.state.endpoints = previous;
             self.state.split_prefixes = previous_split;
             self.state.subnet_routes = previous_subnets;
             self.state.local_networks = previous_local;
+            self.state.excluded_routes = previous_excluded;
             return Err(error);
         }
         self.protect().await?;
@@ -792,6 +830,20 @@ impl NetworkManager {
         }
         add("udp dport { 53, 853 } drop");
         add("tcp dport { 53, 853 } drop");
+        if !self.state.excluded_routes.is_empty() {
+            let (ipv6, ipv4): (Vec<_>, Vec<_>) = self
+                .state
+                .excluded_routes
+                .iter()
+                .map(String::as_str)
+                .partition(|network| network.contains(':'));
+            if !ipv4.is_empty() {
+                add(&format!("ip daddr {{ {} }} accept", ipv4.join(", ")));
+            }
+            if !ipv6.is_empty() {
+                add(&format!("ip6 daddr {{ {} }} accept", ipv6.join(", ")));
+            }
+        }
         // Local network access: connected private networks, and the
         // multicast and broadcast that discovery (mDNS, SSDP) uses. DNS
         // stays in the tunnel because the rules above come first.
@@ -1691,6 +1743,17 @@ fn validate_state(state: &NetworkState) -> Result<(), NetworkError> {
     {
         return Err(NetworkError::Invalid(
             "invalid network journal split route".to_owned(),
+        ));
+    }
+    if state.excluded_routes.len() > porta_wire::routes::MAX_EXCLUDE_ROUTES
+        || state.excluded_routes.iter().any(|prefix| {
+            prefix.parse::<IpNet>().map_or(true, |parsed| {
+                parsed.prefix_len() == 0 || parsed != parsed.trunc()
+            })
+        })
+    {
+        return Err(NetworkError::Invalid(
+            "invalid network journal excluded route".to_owned(),
         ));
     }
     if state.subnet_routes.len() > 16

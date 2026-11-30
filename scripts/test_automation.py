@@ -2567,8 +2567,13 @@ mkdir porta
             "--build-local",
             "--allow-smtp",
             "--max-tunnels", "250",
+            "--max-monthly-bytes", "2TB",
+            "--exclude-routes", "198.51.100.0/24",
+            "--bypass-china",
             "--download-base-url", "https://cdn.example.com/releases/",
             "--federation-primary", "https://primary.example/",
+            "--federation-backups", "https://primary-standby.example/",
+            "--federation-dials", "primary.example=198.51.100.10:443",
             "--federation-proxy-enrollment",
             "--manifest-signing-key", manifest_key,
             "--manifest-extra-signing-key", extra_manifest_key,
@@ -2591,8 +2596,16 @@ mkdir porta
         self.assertTrue(installed_extra_key.is_file())
         self.assertEqual(installed_key.stat().st_mode & 0o777, 0o640)
         self.assertEqual(installed_extra_key.stat().st_mode & 0o777, 0o640)
-        self.assertIn(f"--federation-primary https://primary.example --federation-proxy-enrollment", unit)
+        self.assertIn(
+            "--federation-primary https://primary.example "
+            "--federation-backup https://primary-standby.example "
+            "--federation-dial primary.example=198.51.100.10:443 "
+            "--federation-proxy-enrollment",
+            unit,
+        )
         self.assertIn("--max-tunnels 250", unit)
+        self.assertIn("--max-monthly-bytes 2TB", unit)
+        self.assertIn("--exclude-route 198.51.100.0/24 --bypass-china", unit)
         self.assertIn("--download-base-url https://cdn.example.com/releases", unit)
         self.assertIn(f"--manifest-signing-key {installed_key}", unit)
         self.assertIn(f"--manifest-extra-signing-key {installed_extra_key}", unit)
@@ -2610,6 +2623,7 @@ mkdir porta
         self.assertIn(" --allow-smtp;", unit)
         self.assertIn("Outbound SMTP:   allowed from clients", result.stdout)
         self.assertIn("Tunnel cap:      250", result.stdout)
+        self.assertIn("Monthly cap:     2TB", result.stdout)
         self.assertIn("proxying enrollment", result.stdout)
         self.assertIn("redirected after portal sign-in to https://cdn.example.com/releases", result.stdout)
 
@@ -2631,6 +2645,9 @@ mkdir porta
             "--build-local",
             "--allow-smtp=false",
             "--max-tunnels=",
+            "--max-monthly-bytes=",
+            "--exclude-routes=",
+            "--bypass-china=false",
             "--download-base-url=",
             "--federation-primary=",
             "--manifest-signing-key=",
@@ -2643,7 +2660,9 @@ mkdir porta
         self.assertFalse(installed_key.exists())
         self.assertFalse(installed_extra_key.exists())
         self.assertNotIn("PORTA_MANIFEST_SECRET", (self.root / "system/etc/porta/porta.env").read_text())
-        for removed in ("--max-tunnels", "--download-base-url", "--federation-primary",
+        for removed in ("--max-tunnels", "--max-monthly-bytes", "--exclude-route",
+                        "--bypass-china", "--download-base-url", "--federation-primary",
+                        "--federation-backup", "--federation-dial",
                         "--federation-proxy-enrollment", "--manifest-signing-key",
                         "--manifest-extra-signing-key",
                         "--manifest-gateway", "--profile-backup-server",
@@ -2653,11 +2672,17 @@ mkdir porta
 
         for invalid in (
             ("--federation-proxy-enrollment",),
+            ("--federation-backups", "https://primary-standby.example"),
+            ("--federation-dials", "198.51.100.10:443"),
             ("--manifest-extra-signing-key", str(extra_manifest_key)),
             ("--manifest-gateways", "https://hk.example.com"),
             ("--profile-manifest-only",),
             ("--profile-relays", "bad relay"),
             ("--max-tunnels", "0"),
+            ("--max-monthly-bytes", "0"),
+            ("--max-monthly-bytes", "5PB"),
+            ("--exclude-routes", "0.0.0.0/0"),
+            ("--routes", "10.20.0.0/16", "--bypass-china"),
             ("--download-base-url", "http://insecure.example.com"),
             ("--profile-transport", "quic"),
         ):

@@ -11,5 +11,6 @@ pub mod mtu;
 pub mod nat;
 pub mod peer;
 pub mod profile;
+pub mod routes;
 pub mod tpm;
 pub mod ws;

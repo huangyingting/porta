@@ -810,6 +810,7 @@ impl Daemon {
                     .then(|| profile.manifest_secret.clone()),
                 gateway_weights: Vec::new(),
                 gateway_transports: Vec::new(),
+                exclude_routes: Vec::new(),
                 hardware_key: self.config.hardware_key,
             },
             &cancellation,

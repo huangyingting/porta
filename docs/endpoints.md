@@ -105,10 +105,14 @@ The operations listener defaults to `127.0.0.1:9090`:
 - `GET /metrics` is available only when `PORTA_METRICS_TOKEN` is configured and
   requires that bearer token. It serves Prometheus text:
   - `porta_build_info{version}`;
-  - tunnels and connections: `porta_active_tunnels`, `porta_connections_total`,
-    `porta_public_connections`, `porta_public_connection_rejections_total`;
-  - traffic: `porta_traffic_bytes_total{direction}`, packet counters, and
-    `porta_router_dropped_packets_total{reason}`;
+  - tunnels and connections: `porta_active_tunnels`, `porta_max_tunnels`,
+    `porta_tunnel_capacity_rejections_total`, `porta_websocket_tunnels_active`,
+    `porta_connections_total`, `porta_public_connections`,
+    `porta_public_connection_rejections_total`;
+  - traffic: `porta_traffic_bytes_total{direction}`,
+    `porta_node_monthly_transfer_bytes`, `porta_node_monthly_limit_bytes`,
+    packet counters, and `porta_router_dropped_packets_total{reason}`;
+  - manifests: `porta_manifest_requests_total`;
   - authentication: `porta_auth_failures_total`, `porta_abuse_rejections_total`;
   - `porta_tls_certificate_expiry_timestamp_seconds` for the certificate being
     served;
@@ -325,11 +329,13 @@ clients treat as a signal to try another gateway.
 `GET /api/gateway` returns the server version and, on a cascade relay, the
 next hop: `{"version":"0.1.40","upstream":{"url":"https://exit.example.com","interface":"porta-up0","connected":true,"address":"10.66.0.2","transport":"h3"}}`.
 While disconnected, `connected` is `false` and `error` holds the last failure.
-A split-tunnel gateway adds `routes` and `dns_domains`, a dual-stack gateway
+A split-tunnel gateway adds `routes` and `dns_domains`, a full-tunnel gateway
+with domestic bypass prefixes adds `exclude_routes`, a dual-stack gateway
 adds `ipv6_pool`, `client_to_client`
 reports `--client-to-client`, `peer_to_peer` reports `--peer-to-peer`, `exits` lists the exit names access policies
-may select, and `upstreams` lists every next hop, with `name` set for named
-exits. `federation` reports `role` (`primary` or `replica`) and, on a
+may select, `upstreams` lists every next hop (with `name` set for named
+exits), and `monthly_transfer_period`, `monthly_transfer_bytes`, and optional
+`max_monthly_bytes` report node-wide UTC calendar-month bandwidth accounting. `federation` reports `role` (`primary` or `replica`) and, on a
 replica, the `primary`, whether it is `connected`, the `last_sync` time,
 the mirrored `clients` count and the last `error`. The admin page shows the routing and next hop as
 banners.

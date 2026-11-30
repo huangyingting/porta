@@ -91,6 +91,14 @@ internal fun isUsableResolvedEndpoint(address: InetAddress, host: String): Boole
             val s1 = ((b[2].toInt() and 0xff) shl 8) or (b[3].toInt() and 0xff)
             val s2 = ((b[4].toInt() and 0xff) shl 8) or (b[5].toInt() and 0xff)
             val s3 = ((b[6].toInt() and 0xff) shl 8) or (b[7].toInt() and 0xff)
+            val s4 = ((b[8].toInt() and 0xff) shl 8) or (b[9].toInt() and 0xff)
+            val s5 = ((b[10].toInt() and 0xff) shl 8) or (b[11].toInt() and 0xff)
+            val isNat64Wkp = s0 == 0x0064 && s1 == 0xff9b && s2 == 0 && s3 == 0 && s4 == 0 && s5 == 0
+            val isNat64Local = s0 == 0x0064 && s1 == 0xff9b && s2 == 1 && s4 == 0 && s5 == 0
+            if (isNat64Wkp || isNat64Local) {
+                val embeddedV4 = InetAddress.getByAddress(byteArrayOf(b[12], b[13], b[14], b[15]))
+                return isUsableResolvedEndpoint(embeddedV4, host)
+            }
             val isDiscard = s0 == 0x0100 && s1 == 0 && s2 == 0 && s3 == 0
             if (isDiscard) return false
             val isUniqueLocal = (s0 and 0xfe00) == 0xfc00

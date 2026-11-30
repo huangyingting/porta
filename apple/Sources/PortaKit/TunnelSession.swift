@@ -22,9 +22,64 @@ public struct SessionInfo: Codable, Equatable {
     /// Split-tunnel prefixes; empty for a full tunnel.
     public var routes: [String]
     public var routes6: [String]
+    /// Full-tunnel prefixes bypassed outside the tunnel (`x-porta-exclude-routes`).
+    public var excludeRoutes: [String]
+    public var excludeRoutes6: [String]
     public var dnsDomains: [String]
     public var fullTunnel: Bool
     public var account: Account
+
+    public init(
+        address: String,
+        gateway: String?,
+        address6: String?,
+        dns: String?,
+        mtu: Int,
+        transport: String,
+        routes: [String],
+        routes6: [String],
+        excludeRoutes: [String] = [],
+        excludeRoutes6: [String] = [],
+        dnsDomains: [String],
+        fullTunnel: Bool,
+        account: Account
+    ) {
+        self.address = address
+        self.gateway = gateway
+        self.address6 = address6
+        self.dns = dns
+        self.mtu = mtu
+        self.transport = transport
+        self.routes = routes
+        self.routes6 = routes6
+        self.excludeRoutes = excludeRoutes
+        self.excludeRoutes6 = excludeRoutes6
+        self.dnsDomains = dnsDomains
+        self.fullTunnel = fullTunnel
+        self.account = account
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case address, gateway, address6, dns, mtu, transport, routes, routes6
+        case excludeRoutes, excludeRoutes6, dnsDomains, fullTunnel, account
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        address = try container.decode(String.self, forKey: .address)
+        gateway = try container.decodeIfPresent(String.self, forKey: .gateway)
+        address6 = try container.decodeIfPresent(String.self, forKey: .address6)
+        dns = try container.decodeIfPresent(String.self, forKey: .dns)
+        mtu = try container.decode(Int.self, forKey: .mtu)
+        transport = try container.decode(String.self, forKey: .transport)
+        routes = try container.decode([String].self, forKey: .routes)
+        routes6 = try container.decode([String].self, forKey: .routes6)
+        excludeRoutes = try container.decodeIfPresent([String].self, forKey: .excludeRoutes) ?? []
+        excludeRoutes6 = try container.decodeIfPresent([String].self, forKey: .excludeRoutes6) ?? []
+        dnsDomains = try container.decode([String].self, forKey: .dnsDomains)
+        fullTunnel = try container.decode(Bool.self, forKey: .fullTunnel)
+        account = try container.decode(Account.self, forKey: .account)
+    }
 }
 
 /// Which protocol carries the tunnel.

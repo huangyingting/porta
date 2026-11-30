@@ -19,7 +19,9 @@ use porta_server_rust::ops::acme::{AutomaticCertificateConfig, AutomaticCertific
 use porta_server_rust::ops::admission::{ConnectionAdmission, RetryController};
 use porta_server_rust::ops::audit::AuditLog;
 use porta_server_rust::ops::exits::ExitRules;
-use porta_server_rust::ops::federation::{FederationHub, FederationSync};
+use porta_server_rust::ops::federation::{
+    FederationEndpointOptions, FederationHub, FederationSync,
+};
 use porta_server_rust::ops::metrics::Metrics;
 use porta_server_rust::ops::shutdown::Drain;
 use porta_server_rust::ops::system_readiness::{
@@ -182,31 +184,45 @@ async fn run() -> Result<Stop> {
             .iter()
             .map(ToString::to_string)
             .collect::<Vec<_>>();
+        let exclude_routes = config
+            .exclude_routes
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>();
         let dns_domains = config.dns_domains.clone();
         let client_to_client = config.client_to_client;
         let peer_to_peer = config.peer_to_peer;
         let dns_resolver = config.dns_resolver;
         let exits = config.exit_names();
         let ipv6_pool = config.ipv6_pool.map(|prefix| prefix.to_string());
-        let provider: GatewayStatusProvider = Arc::new(move || GatewayStatus {
-            routes: routes.clone(),
-            ipv6_pool: ipv6_pool.clone(),
-            dns_domains: dns_domains.clone(),
-            client_to_client,
-            peer_to_peer,
-            dns_resolver,
-            exits: exits.clone(),
-            federation: match &federation {
-                Some(status) => Some(FederationInfo {
-                    role: "replica",
-                    status: status.lock().clone(),
-                }),
-                None => serves_replicas.then(|| FederationInfo {
-                    role: "primary",
-                    ..FederationInfo::default()
-                }),
-            },
-            ..base()
+        let usage_for_status = usage.clone();
+        let max_monthly_bytes = config.max_monthly_bytes;
+        let provider: GatewayStatusProvider = Arc::new(move || {
+            let (period, bytes) = usage_for_status.monthly_transfer();
+            GatewayStatus {
+                routes: routes.clone(),
+                exclude_routes: exclude_routes.clone(),
+                ipv6_pool: ipv6_pool.clone(),
+                dns_domains: dns_domains.clone(),
+                client_to_client,
+                peer_to_peer,
+                dns_resolver,
+                exits: exits.clone(),
+                federation: match &federation {
+                    Some(status) => Some(FederationInfo {
+                        role: "replica",
+                        status: status.lock().clone(),
+                    }),
+                    None => serves_replicas.then(|| FederationInfo {
+                        role: "primary",
+                        ..FederationInfo::default()
+                    }),
+                },
+                monthly_transfer_period: Some(period),
+                monthly_transfer_bytes: Some(bytes),
+                max_monthly_bytes,
+                ..base()
+            }
         });
         provider
     };
@@ -224,13 +240,17 @@ async fn run() -> Result<Stop> {
     drop(bootstrap_token);
     let federation_token = Zeroizing::new(std::mem::take(&mut config.federation_token));
     let federation_sync = match (&config.federation_primary, &federation_status) {
-        (Some(primary), Some(status)) => Some(FederationSync::with_usage(
+        (Some(primary), Some(status)) => Some(FederationSync::with_options(
             primary,
             federation_token.clone(),
             config.federation_ca.as_deref(),
             registry.clone(),
             Some(usage.clone()),
             status.clone(),
+            FederationEndpointOptions {
+                backups: config.federation_backups.clone(),
+                dial_overrides: config.parsed_federation_dials.clone(),
+            },
         )?),
         _ => None,
     };
@@ -322,6 +342,8 @@ async fn run() -> Result<Stop> {
     };
     {
         let configured_max_tunnels = config.max_tunnels.unwrap_or(0);
+        let configured_max_monthly_bytes = config.max_monthly_bytes.unwrap_or(0);
+        let usage_for_metrics = usage.clone();
         metrics.register(Box::new(move |output| {
             porta_server_rust::ops::metrics::metric(
                 output,
@@ -329,6 +351,20 @@ async fn run() -> Result<Stop> {
                 "gauge",
                 "Configured --max-tunnels ceiling (0 when unlimited).",
                 configured_max_tunnels,
+            );
+            porta_server_rust::ops::metrics::metric(
+                output,
+                "porta_node_monthly_transfer_bytes",
+                "gauge",
+                "Node-wide IP bytes transferred (upload + download) during the current UTC calendar month.",
+                usage_for_metrics.monthly_transfer_bytes(),
+            );
+            porta_server_rust::ops::metrics::metric(
+                output,
+                "porta_node_monthly_limit_bytes",
+                "gauge",
+                "Configured --max-monthly-bytes ceiling (0 when unlimited).",
+                configured_max_monthly_bytes,
             );
         }));
     }
@@ -350,9 +386,16 @@ async fn run() -> Result<Stop> {
         router: packet_router,
         usage: UsageAdapter::with_audit(usage.clone(), Some(audit.clone())),
         metrics: metrics.clone(),
-        capacity: config
-            .max_tunnels
-            .map_or_else(TunnelCapacity::unlimited, TunnelCapacity::limited),
+        capacity: {
+            let usage_for_capacity = usage.clone();
+            config
+                .max_tunnels
+                .map_or_else(TunnelCapacity::unlimited, TunnelCapacity::limited)
+                .with_monthly_limit(
+                    config.max_monthly_bytes,
+                    Arc::new(move || usage_for_capacity.monthly_transfer_bytes()),
+                )
+        },
         routing: TunnelRouting {
             // Split tunnels also route the client pool so that peers and
             // their subnets stay reachable.
@@ -366,6 +409,7 @@ async fn run() -> Result<Stop> {
                 }
                 routes
             },
+            exclude_routes: config.exclude_routes.clone(),
             dns_domains: config.dns_domains.clone(),
             subnets: Vec::new(),
             ipv6: false,
@@ -577,6 +621,8 @@ async fn run() -> Result<Stop> {
             Arc::new(move || LocalNodeLoad {
                 active_tunnels: capacity_for_manifest.active_tunnels(),
                 max_tunnels: capacity_for_manifest.max_tunnels(),
+                monthly_bytes: capacity_for_manifest.monthly_transfer_bytes(),
+                max_monthly_bytes: capacity_for_manifest.max_monthly_bytes(),
                 healthy: (!requires_upstream || metrics_for_manifest.is_upstream_connected())
                     && registry_for_manifest.is_ready(),
             }),
@@ -642,7 +688,7 @@ async fn run() -> Result<Stop> {
             trust_proxy_headers,
             drain.cancellation(),
         )
-        .with_trusted_proxies(trusted_proxies)
+        .with_trusted_proxies(trusted_proxies.clone())
         .with_attestation(attestation),
     );
     let admin_handler: Arc<dyn Handler> = Arc::new(AdminHttpHandler::new(
@@ -711,7 +757,8 @@ async fn run() -> Result<Stop> {
         }
         None => None,
     };
-    let admission = Arc::new(ConnectionAdmission::new(metrics.clone()));
+    let admission =
+        Arc::new(ConnectionAdmission::new(metrics.clone()).with_trusted_proxies(trusted_proxies));
     let retry = Arc::new(RetryController::new(admission.as_ref(), metrics.clone()));
     let mut acme_manager = None;
     let mut tls_reload_task = None;
@@ -912,13 +959,6 @@ async fn run() -> Result<Stop> {
             run_error = Some(error.into());
         }
     }
-    federation_shutdown.cancel();
-    if let Some(task) = federation_task {
-        let error = task_error(task.await);
-        if run_error.is_none() {
-            run_error = error;
-        }
-    }
     resolver_shutdown.cancel();
     if let Some(task) = resolver_task.take() {
         let error = task_error(task.await);
@@ -952,6 +992,18 @@ async fn run() -> Result<Stop> {
     usage_shutdown.cancel();
     if !usage_completed {
         let error = task_error(usage_task.await);
+        if run_error.is_none() {
+            run_error = error;
+        }
+    }
+    if let Err(error) = usage.flush() {
+        if run_error.is_none() {
+            run_error = Some(error.into());
+        }
+    }
+    federation_shutdown.cancel();
+    if let Some(task) = federation_task {
+        let error = task_error(task.await);
         if run_error.is_none() {
             run_error = error;
         }

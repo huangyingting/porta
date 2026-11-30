@@ -63,11 +63,20 @@ pub(super) async fn connect(config: ClientConfig) -> Result<Connection, ClientEr
     } else {
         tokio::select! {
             _ = config.cancellation.cancelled() => return Err(ClientError::Closed),
-            result = timeout_at(deadline, tokio::net::lookup_host((host.as_str(), port))) => {
+            result = timeout_at(
+                deadline,
+                crate::doh::resolve_host_resilient_with_protector(
+                    &[],
+                    &host,
+                    port,
+                    Some(&config.tls),
+                    config.browser,
+                    config.socket_protector.as_ref(),
+                    &config.cancellation,
+                ),
+            ) => {
                 result
-                    .map_err(|_| ClientError::unavailable("HTTP/3 establishment timed out"))?
-                    .map_err(ClientError::unavailable)?
-                    .collect::<Vec<_>>()
+                    .map_err(|_| ClientError::unavailable("HTTP/3 establishment timed out"))??
             }
         }
     };
@@ -78,7 +87,15 @@ pub(super) async fn connect(config: ClientConfig) -> Result<Connection, ClientEr
     }
 
     let mut last_error = None;
-    for remote_address in addresses {
+    for candidate in addresses {
+        let remote_address = match candidate {
+            SocketAddr::V4(v4)
+                if crate::doh::ipv4_route_unavailable(v4, config.socket_protector.as_ref()) =>
+            {
+                crate::doh::synthesize_nat64_socket_addr(v4, &config.cancellation).await
+            }
+            other => other,
+        };
         match connect_address(&config, &parsed, &host, remote_address, deadline).await {
             Ok(connection) => return Ok(connection),
             Err(error) if error.is_transport_unavailable() => last_error = Some(error),
@@ -123,7 +140,10 @@ async fn connect_address(
     config
         .browser
         .quic_client(&mut quinn_config, &mut transport);
-    transport.keep_alive_interval(Some(Duration::from_secs(20)));
+    transport.keep_alive_interval(Some(Duration::from_secs(12)));
+    if let Ok(idle_timeout) = quinn::IdleTimeout::try_from(Duration::from_secs(24)) {
+        transport.max_idle_timeout(Some(idle_timeout));
+    }
     transport.datagram_receive_buffer_size(Some(1 << 20));
     transport.datagram_send_buffer_size(1 << 20);
     quinn_config.transport_config(Arc::new(transport));
@@ -193,13 +213,15 @@ async fn connect_address(
     let driver_cancellation = cancellation.clone();
     let driver_inbound = inbound_tx.clone();
     let driver_failure = failure.clone();
+    let driver_quic = quic.clone();
     tasks.spawn(async move {
         let error = poll_fn(|context| driver.poll_close(context)).await;
         if !driver_cancellation.is_cancelled() {
-            report_failure(
+            report_quic_failure(
                 &driver_inbound,
                 &driver_failure,
                 &driver_cancellation,
+                driver_quic.close_reason(),
                 ClientError::retryable(format!("HTTP/3 connection stopped: {error}")),
             );
         }
@@ -249,10 +271,12 @@ async fn connect_address(
             let reader_cancellation = cancellation.clone();
             let reader_inbound = inbound_tx.clone();
             let reader_failure = failure.clone();
+            let reader_quic = quic.clone();
             tasks.spawn(run_reader(
                 receive_stream,
                 datagram_reader,
                 stream_id,
+                reader_quic,
                 reader_cancellation,
                 reader_inbound,
                 reader_failure,
@@ -785,6 +809,9 @@ trait WriterTransport: Send {
         value: Bytes,
     ) -> impl Future<Output = Result<(), ClientError>> + Send;
     fn stop(&mut self);
+    fn close_reason(&self) -> Option<quinn::ConnectionError> {
+        None
+    }
 }
 
 struct H3Writer<S, B: Buf, H: h3_datagram::quic_traits::SendDatagram<B>> {
@@ -826,6 +853,10 @@ where
 
     fn stop(&mut self) {
         self.stream.stop_stream(h3::error::Code::H3_NO_ERROR);
+    }
+
+    fn close_reason(&self) -> Option<quinn::ConnectionError> {
+        self.quic.close_reason()
     }
 }
 
@@ -1153,10 +1184,11 @@ async fn run_writer(
             }
         };
         if let Some(error) = failure {
-            report_failure(
+            report_quic_failure(
                 &signals.inbound,
                 &signals.failures,
                 &signals.cancellation,
+                transport.close_reason(),
                 error,
             );
             break;
@@ -1188,6 +1220,7 @@ async fn run_reader<S, B, H>(
     mut stream: h3::client::RequestStream<S, B>,
     mut datagrams: h3_datagram::datagram_handler::DatagramReader<H>,
     stream_id: h3::quic::StreamId,
+    quic: quinn::Connection,
     cancellation: CancellationToken,
     inbound: mpsc::Sender<Inbound>,
     failure: Arc<FailureSignal>,
@@ -1236,14 +1269,21 @@ async fn run_reader<S, B, H>(
                                 "HTTP/3 response stream ended",
                             )
                         };
-                        report_failure(&inbound, &failure, &cancellation, error);
-                        break;
-                    }
-                    Err(error) => {
-                        report_failure(
+                        report_quic_failure(
                             &inbound,
                             &failure,
                             &cancellation,
+                            quic.close_reason(),
+                            error,
+                        );
+                        break;
+                    }
+                    Err(error) => {
+                        report_quic_failure(
+                            &inbound,
+                            &failure,
+                            &cancellation,
+                            quic.close_reason(),
                             ClientError::retryable(error),
                         );
                         break;
@@ -1291,10 +1331,11 @@ async fn run_reader<S, B, H>(
                     }
                     Ok(_) => {}
                     Err(error) => {
-                        report_failure(
+                        report_quic_failure(
                             &inbound,
                             &failure,
                             &cancellation,
+                            quic.close_reason(),
                             ClientError::retryable(error),
                         );
                         break;
@@ -1436,6 +1477,34 @@ fn report_failure(
     cancellation.cancel();
 }
 
+fn report_quic_failure(
+    inbound: &mpsc::Sender<Inbound>,
+    failure: &FailureSignal,
+    cancellation: &CancellationToken,
+    close_reason: Option<quinn::ConnectionError>,
+    error: ClientError,
+) {
+    let graceful =
+        matches!(error, ClientError::Retryable(_)) && is_graceful_quic_close(close_reason.as_ref());
+    let recorded = if graceful {
+        failure.set_peer_drain(error.clone())
+    } else {
+        failure.set(error.clone())
+    };
+    if recorded {
+        let _ = inbound.try_send(Inbound::Failure(error));
+    }
+    cancellation.cancel();
+}
+
+fn is_graceful_quic_close(reason: Option<&quinn::ConnectionError>) -> bool {
+    matches!(
+        reason,
+        Some(quinn::ConnectionError::ApplicationClosed(close))
+            if matches!(u64::from(close.error_code), 0 | 0x100)
+    )
+}
+
 fn header<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
     headers.get(name).and_then(|value| value.to_str().ok())
 }
@@ -1447,7 +1516,12 @@ fn classify_quic_connection(error: quinn::ConnectionError) -> ClientError {
         {
             ClientError::permanent(format!("QUIC TLS handshake failed: {error}"))
         }
-        quinn::ConnectionError::ApplicationClosed(_) => ClientError::permanent(error),
+        quinn::ConnectionError::ApplicationClosed(close)
+            if matches!(u64::from(close.error_code), 0 | 0x100) =>
+        {
+            ClientError::retryable(error)
+        }
+        quinn::ConnectionError::ApplicationClosed(_) => ClientError::unavailable(error),
         _ => ClientError::unavailable(error),
     }
 }
@@ -2536,5 +2610,38 @@ mod tests {
             Err(ClientError::Permanent(message)) if message == "malformed HTTP/3 capsule"
         ));
         assert!(cancellation.is_cancelled());
+    }
+
+    #[test]
+    fn graceful_quic_application_close_is_retryable_not_permanent() {
+        let restart_close = quinn::ConnectionError::ApplicationClosed(quinn::ApplicationClose {
+            error_code: 0_u32.into(),
+            reason: Bytes::from_static(b"gateway restarting"),
+        });
+        assert!(is_graceful_quic_close(Some(&restart_close)));
+        assert!(matches!(
+            classify_quic_connection(restart_close),
+            ClientError::Retryable(_)
+        ));
+
+        let h3_no_error = quinn::ConnectionError::ApplicationClosed(quinn::ApplicationClose {
+            error_code: 0x100_u32.into(),
+            reason: Bytes::new(),
+        });
+        assert!(is_graceful_quic_close(Some(&h3_no_error)));
+        assert!(matches!(
+            classify_quic_connection(h3_no_error),
+            ClientError::Retryable(_)
+        ));
+
+        let overloaded = quinn::ConnectionError::ApplicationClosed(quinn::ApplicationClose {
+            error_code: 0x107_u32.into(),
+            reason: Bytes::from_static(b"excessive load"),
+        });
+        assert!(!is_graceful_quic_close(Some(&overloaded)));
+        assert!(matches!(
+            classify_quic_connection(overloaded),
+            ClientError::TransportUnavailable(_)
+        ));
     }
 }

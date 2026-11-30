@@ -17,8 +17,10 @@ use rand::Rng as _;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::io::Write as _;
+use std::net::SocketAddr;
 use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use time::OffsetDateTime;
@@ -99,6 +101,13 @@ pub struct FederationAttestationResponse {
     pub registry: Option<RegistryFile>,
 }
 
+/// Backup origin and static dial configuration for [`FederationClient`].
+#[derive(Clone, Debug, Default)]
+pub struct FederationEndpointOptions {
+    pub backups: Vec<String>,
+    pub dial_overrides: Vec<(String, SocketAddr)>,
+}
+
 /// Shared client handle used by a replica gateway to mirror accounts, push
 /// usage totals, and optionally proxy device enrollments and hardware
 /// attestation to a non-public primary gateway.
@@ -108,7 +117,8 @@ pub struct FederationClient {
 }
 
 struct FederationClientInner {
-    base_url: String,
+    endpoints: Vec<String>,
+    preferred: AtomicUsize,
     replica_id: String,
     token: Zeroizing<String>,
     http: reqwest::Client,
@@ -124,6 +134,24 @@ impl FederationClient {
         registry: Arc<ClientRegistry>,
         usage: Option<Arc<usage::Store>>,
     ) -> anyhow::Result<Self> {
+        Self::with_options(
+            primary,
+            token,
+            ca,
+            registry,
+            usage,
+            FederationEndpointOptions::default(),
+        )
+    }
+
+    pub fn with_options(
+        primary: &str,
+        token: Zeroizing<String>,
+        ca: Option<&Path>,
+        registry: Arc<ClientRegistry>,
+        usage: Option<Arc<usage::Store>>,
+        options: FederationEndpointOptions,
+    ) -> anyhow::Result<Self> {
         let mut builder = reqwest::Client::builder()
             .timeout(REQUEST_TIMEOUT)
             .redirect(reqwest::redirect::Policy::none());
@@ -131,10 +159,30 @@ impl FederationClient {
             let pem = std::fs::read(path)?;
             builder = builder.add_root_certificate(reqwest::Certificate::from_pem(&pem)?);
         }
+        let mut by_host: BTreeMap<String, Vec<SocketAddr>> = BTreeMap::new();
+        for (host, addr) in options.dial_overrides {
+            let entry = by_host.entry(host).or_default();
+            if !entry.contains(&addr) {
+                entry.push(addr);
+            }
+        }
+        for (host, addrs) in by_host {
+            builder = builder.resolve_to_addrs(&host, &addrs);
+        }
+        let mut endpoints = Vec::with_capacity(1 + options.backups.len());
+        let primary_clean = primary.trim_end_matches('/').to_owned();
+        endpoints.push(primary_clean);
+        for backup in options.backups {
+            let clean = backup.trim_end_matches('/').to_owned();
+            if !clean.is_empty() && !endpoints.contains(&clean) {
+                endpoints.push(clean);
+            }
+        }
         let replica_id = load_or_create_replica_id(registry.path());
         Ok(Self {
             inner: Arc::new(FederationClientInner {
-                base_url: primary.trim_end_matches('/').to_owned(),
+                endpoints,
+                preferred: AtomicUsize::new(0),
                 replica_id,
                 token,
                 http: builder.build()?,
@@ -148,21 +196,98 @@ impl FederationClient {
         &self.inner.replica_id
     }
 
+    pub fn active_url(&self) -> String {
+        let count = self.inner.endpoints.len();
+        let idx = self.inner.preferred.load(Ordering::Relaxed) % count;
+        self.inner.endpoints[idx].clone()
+    }
+
+    fn ordered_endpoints(&self) -> Vec<(usize, &str)> {
+        let count = self.inner.endpoints.len();
+        let start = self.inner.preferred.load(Ordering::Relaxed) % count;
+        (0..count)
+            .map(|offset| {
+                let idx = (start + offset) % count;
+                (idx, self.inner.endpoints[idx].as_str())
+            })
+            .collect()
+    }
+
+    async fn get_with_failover(&self, path: &str) -> Result<reqwest::Response, String> {
+        let candidates = self.ordered_endpoints();
+        let mut last_error = String::new();
+        for (idx, base_url) in candidates {
+            match self
+                .inner
+                .http
+                .get(format!("{base_url}{path}"))
+                .header(
+                    "Authorization",
+                    format!("Bearer {}", self.inner.token.as_str()),
+                )
+                .send()
+                .await
+            {
+                Ok(resp) if resp.status().is_server_error() || resp.status().as_u16() == 429 => {
+                    last_error = format!("primary returned {}", resp.status());
+                }
+                Ok(resp) => {
+                    if resp.status().is_success() {
+                        self.inner.preferred.store(idx, Ordering::Relaxed);
+                    }
+                    return Ok(resp);
+                }
+                Err(error) => {
+                    last_error = format!("request failed: {error}");
+                }
+            }
+        }
+        Err(last_error)
+    }
+
+    async fn post_json_with_failover(
+        &self,
+        path: &str,
+        body: &[u8],
+    ) -> Result<reqwest::Response, String> {
+        let candidates = self.ordered_endpoints();
+        let mut last_error = String::new();
+        for (idx, base_url) in candidates {
+            match self
+                .inner
+                .http
+                .post(format!("{base_url}{path}"))
+                .header(
+                    "Authorization",
+                    format!("Bearer {}", self.inner.token.as_str()),
+                )
+                .header("Content-Type", "application/json")
+                .body(body.to_vec())
+                .send()
+                .await
+            {
+                Ok(resp) if resp.status().is_server_error() || resp.status().as_u16() == 429 => {
+                    last_error = format!("primary returned {}", resp.status());
+                }
+                Ok(resp) => {
+                    if resp.status().is_success() {
+                        self.inner.preferred.store(idx, Ordering::Relaxed);
+                    }
+                    return Ok(resp);
+                }
+                Err(error) => {
+                    last_error = format!("request failed: {error}");
+                }
+            }
+        }
+        Err(last_error)
+    }
+
     pub async fn sync(&self) -> Result<usize, String> {
         if let Err(error) = self.push_usage().await {
             tracing::debug!(%error, "could not push replica usage to primary gateway");
         }
-        let response = self
-            .inner
-            .http
-            .get(format!("{}{REGISTRY_PATH}", self.inner.base_url))
-            .header(
-                "Authorization",
-                format!("Bearer {}", self.inner.token.as_str()),
-            )
-            .send()
-            .await
-            .map_err(|error| format!("request failed: {error}"))?;
+        let response = self.get_with_failover(REGISTRY_PATH).await?;
         if !response.status().is_success() {
             return Err(format!("primary returned {}", response.status()));
         }
@@ -208,16 +333,7 @@ impl FederationClient {
         let body =
             serde_json::to_vec(&report).map_err(|error| format!("encode usage report: {error}"))?;
         let response = self
-            .inner
-            .http
-            .post(format!("{}{USAGE_PATH}", self.inner.base_url))
-            .header(
-                "Authorization",
-                format!("Bearer {}", self.inner.token.as_str()),
-            )
-            .header("Content-Type", "application/json")
-            .body(body)
-            .send()
+            .post_json_with_failover(USAGE_PATH, &body)
             .await
             .map_err(|error| format!("usage report failed: {error}"))?;
         if response.status().is_success() || response.status().as_u16() == 404 {
@@ -252,16 +368,7 @@ impl FederationClient {
         };
         let body = serde_json::to_vec(&payload).map_err(|_| RegistryError::EnrollOnPrimary)?;
         let response = self
-            .inner
-            .http
-            .post(format!("{}{ENROLL_PATH}", self.inner.base_url))
-            .header(
-                "Authorization",
-                format!("Bearer {}", self.inner.token.as_str()),
-            )
-            .header("Content-Type", "application/json")
-            .body(body)
-            .send()
+            .post_json_with_failover(ENROLL_PATH, &body)
             .await
             .map_err(|error| {
                 tracing::warn!(%error, "could not reach primary gateway for device enrollment");
@@ -313,16 +420,7 @@ impl FederationClient {
             );
         };
         let response = match self
-            .inner
-            .http
-            .post(format!("{}{ATTESTATION_PROXY_PATH}", self.inner.base_url))
-            .header(
-                "Authorization",
-                format!("Bearer {}", self.inner.token.as_str()),
-            )
-            .header("Content-Type", "application/json")
-            .body(body)
-            .send()
+            .post_json_with_failover(ATTESTATION_PROXY_PATH, &body)
             .await
         {
             Ok(resp) if resp.status().is_success() => resp,
@@ -565,7 +663,27 @@ impl FederationSync {
         usage: Option<Arc<usage::Store>>,
         status: Arc<Mutex<FederationStatus>>,
     ) -> anyhow::Result<Self> {
-        let client = FederationClient::new(primary, token, ca, registry, usage)?;
+        Self::with_options(
+            primary,
+            token,
+            ca,
+            registry,
+            usage,
+            status,
+            FederationEndpointOptions::default(),
+        )
+    }
+
+    pub fn with_options(
+        primary: &str,
+        token: Zeroizing<String>,
+        ca: Option<&Path>,
+        registry: Arc<ClientRegistry>,
+        usage: Option<Arc<usage::Store>>,
+        status: Arc<Mutex<FederationStatus>>,
+        options: FederationEndpointOptions,
+    ) -> anyhow::Result<Self> {
+        let client = FederationClient::with_options(primary, token, ca, registry, usage, options)?;
         Ok(Self { client, status })
     }
 
@@ -582,7 +700,9 @@ impl FederationSync {
         loop {
             let delay = match self.client.sync().await {
                 Ok(clients) => {
+                    let active = self.client.active_url();
                     let mut status = self.status.lock();
+                    status.primary = active;
                     status.connected = true;
                     status.last_sync = Some(OffsetDateTime::now_utc());
                     status.clients = clients;
@@ -590,9 +710,10 @@ impl FederationSync {
                     SYNC_INTERVAL
                 }
                 Err(error) => {
+                    let active = self.client.active_url();
                     tracing::warn!(
                         %error,
-                        primary = %self.client.inner.base_url,
+                        primary = %active,
                         "could not mirror accounts from the primary gateway"
                     );
                     let mut status = self.status.lock();
@@ -602,7 +723,16 @@ impl FederationSync {
                 }
             };
             tokio::select! {
-                _ = cancellation.cancelled() => return Ok(()),
+                _ = cancellation.cancelled() => {
+                    if !crate::ops::shutdown::restarting() {
+                        let _ = tokio::time::timeout(
+                            Duration::from_secs(2),
+                            self.client.push_usage(),
+                        )
+                        .await;
+                    }
+                    return Ok(());
+                }
                 _ = tokio::time::sleep(delay) => {}
             }
         }
@@ -868,17 +998,22 @@ mod tests {
         );
         let replica_usage = Arc::new(usage::Store::in_memory());
         let fed_status = Arc::new(Mutex::new(FederationStatus::default()));
-        let fed_sync = FederationSync::with_usage(
-            &format!("https://localhost:{}", primary_addr.port()),
+        let fed_sync = FederationSync::with_options(
+            "https://127.0.0.1:1",
             fed_token,
             Some(&cert_path),
             replica_registry.clone(),
             Some(replica_usage.clone()),
             fed_status,
+            FederationEndpointOptions {
+                backups: vec!["https://localhost".to_owned()],
+                dial_overrides: vec![("localhost".to_owned(), primary_addr)],
+            },
         )
         .unwrap();
         let fed_client = fed_sync.client();
         assert_eq!(fed_client.sync().await.unwrap(), 1);
+        assert_eq!(fed_client.active_url(), "https://localhost");
 
         let replica_auth = NativeAuthenticator::with_federation_proxy(
             replica_registry.clone(),

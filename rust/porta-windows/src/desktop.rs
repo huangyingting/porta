@@ -694,6 +694,7 @@ impl Controller {
                         .then(|| profile.manifest_secret.clone()),
                     gateway_weights: Vec::new(),
                     gateway_transports: Vec::new(),
+                    exclude_routes: Vec::new(),
                 },
                 cancellation,
                 Arc::new(move |event| {
@@ -800,6 +801,7 @@ impl Controller {
                     add_activity(&mut state, "Configuring fail-closed network")
                 }
                 Event::Connected(info) => {
+                    let info = *info;
                     state.status = "Connected".to_owned();
                     state.detail = match info.transport {
                         Transport::Http3 => format!(

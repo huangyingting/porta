@@ -63,7 +63,9 @@ What to do when an alert fires:
     replica without an initial snapshot holds `/readyz` (`federation_sync`) and
     returns retryable `503` until its first sync succeeds.
   - Check `GET /api/gateway` for the federation `error`, then the
-    `PORTA_FEDERATION_TOKEN` on both sides.
+    `PORTA_FEDERATION_TOKEN` on both sides. If the primary sits across a
+    censored border, configure `--federation-backups` and `--federation-dials`
+    so replicas fail over or dial clean IPs directly.
 - **PortaAuthenticationFailures**
   - Usually a revoked token still in use, or a scan.
   - The audit log and `journalctl -u porta | grep "authentication"` show
@@ -87,6 +89,16 @@ What to do when an alert fires:
     regions; check `porta_websocket_tunnels_active` and
     `porta_manifest_requests_total` to see whether regional UDP/TCP blocking
     concentrated rescue traffic onto one edge.
+- **PortaMonthlyBandwidthHigh** / **PortaMonthlyBandwidthExhausted**
+  - The node has consumed over 85% (warning) or 100% (critical) of its
+    configured `--max-monthly-bytes` allowance (`porta_node_monthly_transfer_bytes`
+    vs `porta_node_monthly_limit_bytes`, reset automatically each UTC calendar
+    month).
+  - Above 80% the gateway progressively lowers its advertised manifest `weight`
+    to `0`, and at 100% it sheds new distinct sessions with HTTP `503`
+    (`server-overloaded`) so clients fail over to sibling regions before cloud
+    egress overage charges accrue. Shift traffic to unmetered/flat-rate nodes or
+    raise `--max-monthly-bytes` if the allowance increased.
 
 ## Backups
 

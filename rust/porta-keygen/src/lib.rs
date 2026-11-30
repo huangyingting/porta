@@ -8,9 +8,8 @@ use aws_lc_rs::hkdf::{KeyType, Salt, HKDF_SHA256};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
 use porta_wire::manifest::{
-    sign_payload_with_extra_keys, EncryptedManifest, Manifest, ManifestGateway,
-    ENCRYPTED_MANIFEST_AAD, ENCRYPTED_MANIFEST_HKDF_INFO, MANIFEST_DNS_TXT_PREFIX,
-    MANIFEST_VERSION,
+    encode_dns_txt_records, sign_payload_with_extra_keys, EncryptedManifest, Manifest,
+    ManifestGateway, ENCRYPTED_MANIFEST_AAD, ENCRYPTED_MANIFEST_HKDF_INFO, MANIFEST_VERSION,
 };
 use rand::RngExt as _;
 use rcgen::{
@@ -330,11 +329,11 @@ pub fn sign_manifest_file(options: SignManifestOptions<'_>) -> Result<Manifest, 
     };
 
     if let Some(txt_path) = options.dns_txt_output_path {
-        let txt_record = format!(
-            "{MANIFEST_DNS_TXT_PREFIX}{}\n",
-            URL_SAFE_NO_PAD.encode(document.trim().as_bytes())
-        );
-        write_overwrite_atomic(txt_path, 0o644, txt_record.as_bytes())?;
+        let txt_records = encode_dns_txt_records(&document)
+            .map_err(|err| GenerateError::Manifest(err.to_string()))?;
+        let mut txt_output = txt_records.join("\n");
+        txt_output.push('\n');
+        write_overwrite_atomic(txt_path, 0o644, txt_output.as_bytes())?;
     }
     document.push('\n');
     write_overwrite_atomic(options.output_path, 0o644, document.as_bytes())?;
@@ -524,7 +523,15 @@ mod tests {
         let decoded: Manifest = serde_json::from_slice(&payload).unwrap();
         assert_eq!(decoded, signed_manifest);
         let txt = fs::read_to_string(&txt_out).unwrap();
-        assert!(txt.starts_with(MANIFEST_DNS_TXT_PREFIX));
+        let txt_lines: Vec<String> = txt.lines().map(str::to_owned).collect();
+        assert!(!txt_lines.is_empty());
+        assert!(txt_lines
+            .iter()
+            .all(|line| line.len() <= porta_wire::manifest::MAX_DNS_TXT_CHARACTER_STRING));
+        let mut shuffled = txt_lines.clone();
+        shuffled.reverse();
+        let reassembled = porta_wire::manifest::extract_dns_txt_manifests(&shuffled);
+        assert_eq!(reassembled, vec![raw_signed.trim().to_owned()]);
 
         let secret_path = dir.path().join("manifest.secret");
         fs::write(&secret_path, "super-secret-manifest-seed-1234\n").unwrap();

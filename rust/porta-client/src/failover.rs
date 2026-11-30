@@ -27,6 +27,12 @@ const ENDPOINT_PENALTY_STEP: Duration = Duration::from_millis(500);
 const ENDPOINT_PENALTY_MAX: Duration = Duration::from_millis(4000);
 const MAX_PENALTY_ENTRIES: usize = 256;
 
+/// Session age below which an unexpected HTTP/3 drop is classified as a mid-
+/// session ISP UDP/QUIC blackhole, demoting `Transport::Auto` to
+/// `Transport::PreferHttp2` for [`QUIC_DEMOTION_TTL`].
+pub(crate) const QUIC_BLACKHOLE_SESSION_WINDOW: Duration = Duration::from_secs(45);
+const QUIC_DEMOTION_TTL: Duration = Duration::from_secs(600);
+
 #[derive(Clone, Copy, Debug)]
 struct EndpointPenalty {
     failures: u32,
@@ -35,6 +41,79 @@ struct EndpointPenalty {
 
 static ENDPOINT_COOLDOWNS: LazyLock<Mutex<HashMap<String, EndpointPenalty>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
+
+static QUIC_DEMOTIONS: LazyLock<Mutex<HashMap<String, Instant>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// Records a mid-session HTTP/3 QUIC drop so subsequent `Transport::Auto`
+/// connections to `origin_url` / `address` skip UDP/QUIC and dial TCP HTTP/2
+/// directly for [`QUIC_DEMOTION_TTL`].
+pub fn record_quic_blackhole(origin_url: &str, address: Option<SocketAddr>) {
+    let now = Instant::now();
+    let Some(expires_at) = now.checked_add(QUIC_DEMOTION_TTL) else {
+        return;
+    };
+    let Ok(mut map) = QUIC_DEMOTIONS.lock() else {
+        return;
+    };
+    map.retain(|_, exp| *exp > now);
+    for key in [
+        endpoint_key(origin_url, address),
+        address.and_then(|_| endpoint_key(origin_url, None)),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if !map.contains_key(&key) && map.len() >= MAX_PENALTY_ENTRIES {
+            if let Some(oldest) = map
+                .iter()
+                .min_by_key(|(_, exp)| **exp)
+                .map(|(k, _)| k.clone())
+            {
+                map.remove(&oldest);
+            }
+        }
+        map.insert(key, expires_at);
+    }
+}
+
+/// Clears any active QUIC blackhole demotion on `origin_url` / `address`.
+pub fn clear_quic_blackhole(origin_url: &str, address: Option<SocketAddr>) {
+    let Ok(mut map) = QUIC_DEMOTIONS.lock() else {
+        return;
+    };
+    if let Some(specific) = endpoint_key(origin_url, address) {
+        map.remove(&specific);
+    }
+    if let Some(origin_only) = endpoint_key(origin_url, None) {
+        map.remove(&origin_only);
+    }
+}
+
+/// Returns `true` when `origin_url` / `address` recently experienced a mid-
+/// session QUIC blackhole and `Transport::Auto` should prefer TCP (`PreferHttp2`).
+pub fn is_quic_demoted(origin_url: &str, address: Option<SocketAddr>) -> bool {
+    let now = Instant::now();
+    let Ok(mut map) = QUIC_DEMOTIONS.lock() else {
+        return false;
+    };
+    for key in [
+        endpoint_key(origin_url, address),
+        address.and_then(|_| endpoint_key(origin_url, None)),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        match map.get(&key).copied() {
+            Some(exp) if exp > now => return true,
+            Some(_) => {
+                map.remove(&key);
+            }
+            None => {}
+        }
+    }
+    false
+}
 
 fn endpoint_key(origin_url: &str, address: Option<SocketAddr>) -> Option<String> {
     let parsed = Url::parse(origin_url.trim()).ok()?;
@@ -851,5 +930,20 @@ mod tests {
         record_endpoint_success(gateways[0].as_str(), Some(candidates[0].address));
         let restored = penalize_latencies(&gateways, &candidates, &raw_latencies);
         assert_eq!(restored[0], Some(Duration::from_millis(8)));
+    }
+
+    #[test]
+    fn quic_blackhole_demotes_auto_to_http2_until_cleared() {
+        let origin = "https://quic-qos-test.example.com";
+        let addr: SocketAddr = "198.51.100.77:443".parse().unwrap();
+        assert!(!is_quic_demoted(origin, Some(addr)));
+
+        record_quic_blackhole(origin, Some(addr));
+        assert!(is_quic_demoted(origin, Some(addr)));
+        assert!(is_quic_demoted(origin, None));
+
+        clear_quic_blackhole(origin, Some(addr));
+        assert!(!is_quic_demoted(origin, Some(addr)));
+        assert!(!is_quic_demoted(origin, None));
     }
 }

@@ -68,6 +68,8 @@ pub struct Config {
     pub gateway_weights: Vec<u16>,
     /// Optional per-gateway transport hints from a manifest.
     pub gateway_transports: Vec<Option<Transport>>,
+    /// Full-tunnel prefixes bypassed locally (`--exclude-route`, `--bypass-china`).
+    pub exclude_routes: Vec<ipnet::IpNet>,
     /// Keep the device key in the computer's TPM, so that the gateway can
     /// verify it is hardware-protected.
     pub hardware_key: bool,
@@ -983,7 +985,10 @@ async fn run_loop(
         let connection = tokio::select! {
             _ = cancellation.cancelled() => return Err(RunError::Cancelled),
             result = tunnel::connect(tunnel_config) => match result {
-                Ok(connection) => connection,
+                Ok(mut connection) => {
+                    connection.routing = connection.routing.with_exclusions(&config.exclude_routes);
+                    connection
+                }
                 Err(error) => {
                     let key = identity.tpm_key().filter(|_| !attested);
                     if let (Some(crate::tunnel::AccountDenial::HardwareRequired), Some(key)) = (error.denial(), key) {

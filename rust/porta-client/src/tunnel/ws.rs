@@ -417,21 +417,28 @@ async fn run_ws_writer<W>(
                         Err(_) => break,
                     }
                 }
-                // Coalesce an unsolicited RFC 6455 Pong chaff frame into the
-                // same TLS record during early small handshake packets (DNS,
-                // TCP SYN, inner TLS ClientHello) to defeat packet-size DPI.
+                // Coalesce 1..=4 unsolicited RFC 6455 Pong chaff frames (each
+                // <= 120 payload bytes per RFC 6455 §5.5, totaling up to ~500
+                // bytes) into the same TLS record during early small handshake
+                // packets (DNS, TCP SYN, inner TLS ClientHello) to smear record
+                // sizes against DPI classifiers.
                 if chaff_remaining > 0 && !batch.is_empty() && batch.len() < SMALL_BATCH_THRESHOLD {
                     chaff_remaining -= 1;
-                    let mut random_buf = [0_u8; 100];
-                    rand::rng().fill_bytes(&mut random_buf);
-                    let mask = [random_buf[0], random_buf[1], random_buf[2], random_buf[3]];
-                    let pad_len = 12 + usize::from(random_buf[4]) % 80;
-                    let _ = encode_frame(
-                        Opcode::Pong,
-                        &random_buf[5..5 + pad_len],
-                        Some(mask),
-                        &mut batch,
-                    );
+                    let mut count_seed = [0_u8; 1];
+                    rand::rng().fill_bytes(&mut count_seed);
+                    let frames = 1 + usize::from(count_seed[0]) % 4;
+                    let mut random_buf = [0_u8; 128];
+                    for _ in 0..frames {
+                        rand::rng().fill_bytes(&mut random_buf);
+                        let mask = [random_buf[0], random_buf[1], random_buf[2], random_buf[3]];
+                        let pad_len = 16 + usize::from(random_buf[4]) % 105;
+                        let _ = encode_frame(
+                            Opcode::Pong,
+                            &random_buf[5..5 + pad_len],
+                            Some(mask),
+                            &mut batch,
+                        );
+                    }
                 }
             }
         }
@@ -548,7 +555,19 @@ async fn run_ws_reader<R>(
                         }
                         Opcode::Pong => {}
                         Opcode::Close => {
-                            fail(ClientError::retryable("gateway closed WebSocket tunnel"));
+                            let close_code = (frame.payload.len() >= 2)
+                                .then(|| u16::from_be_bytes([frame.payload[0], frame.payload[1]]));
+                            if matches!(close_code, Some(1000 | 1001)) {
+                                let err = ClientError::retryable(
+                                    "gateway closed WebSocket tunnel (going away)",
+                                );
+                                if failure.set_peer_drain(err.clone()) {
+                                    let _ = inbound.try_send(Inbound::Failure(err));
+                                }
+                                cancellation.cancel();
+                            } else {
+                                fail(ClientError::retryable("gateway closed WebSocket tunnel"));
+                            }
                             return;
                         }
                         Opcode::Continuation | Opcode::Text => {

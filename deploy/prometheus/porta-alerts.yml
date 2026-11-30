@@ -105,3 +105,20 @@ groups:
         annotations:
           summary: "{{ $labels.instance }} sheds {{ $value | humanize }} tunnel sessions per second at --max-tunnels"
 
+      - alert: PortaMonthlyBandwidthHigh
+        expr: porta_node_monthly_limit_bytes > 0 and (porta_node_monthly_transfer_bytes / porta_node_monthly_limit_bytes) > 0.85
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $labels.instance }} has used {{ $value | humanizePercentage }} of its --max-monthly-bytes transfer cap; manifest weight is draining"
+
+      - alert: PortaMonthlyBandwidthExhausted
+        expr: porta_node_monthly_limit_bytes > 0 and porta_node_monthly_transfer_bytes >= porta_node_monthly_limit_bytes
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "{{ $labels.instance }} reached --max-monthly-bytes and is shedding new tunnel sessions with HTTP 503"
+
+

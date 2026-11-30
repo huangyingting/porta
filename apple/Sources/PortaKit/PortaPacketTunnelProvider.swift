@@ -195,12 +195,27 @@ open class PortaPacketTunnelProvider: NEPacketTunnelProvider {
             if !singleRelay.isEmpty, initialServers.count == 1 {
                 combinedRelays.insert("\(initialServers[0])=\(singleRelay)", at: 0)
             }
-            let cacheDir = FileManager.default
+            let fm = FileManager.default
+            let legacyCacheDir = fm
                 .urls(for: .cachesDirectory, in: .userDomainMask)
                 .first?
                 .appendingPathComponent("porta-manifests", isDirectory: true)
+            let cacheDir = (fm.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+                ?? fm.urls(for: .cachesDirectory, in: .userDomainMask).first)?
+                .appendingPathComponent("porta-manifests", isDirectory: true)
             if let cacheDir {
-                try? FileManager.default.createDirectory(at: cacheDir, withIntermediateDirectories: true)
+                try? fm.createDirectory(at: cacheDir, withIntermediateDirectories: true)
+                if let legacyCacheDir, legacyCacheDir.path != cacheDir.path {
+                    let existing = (try? fm.contentsOfDirectory(atPath: cacheDir.path)) ?? []
+                    if existing.isEmpty, let legacyFiles = try? fm.contentsOfDirectory(atPath: legacyCacheDir.path) {
+                        for file in legacyFiles {
+                            try? fm.copyItem(
+                                at: legacyCacheDir.appendingPathComponent(file),
+                                to: cacheDir.appendingPathComponent(file)
+                            )
+                        }
+                    }
+                }
             }
             let cacheWasEmpty = cacheDir.map {
                 ((try? FileManager.default.contentsOfDirectory(atPath: $0.path)) ?? []).isEmpty

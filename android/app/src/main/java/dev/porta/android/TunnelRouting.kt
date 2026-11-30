@@ -12,6 +12,7 @@ internal data class RoutePrefix(val address: String, val prefixLength: Int) {
 internal data class TunnelRouting(
     val routes: List<RoutePrefix> = emptyList(),
     val dnsDomains: List<String> = emptyList(),
+    val excludedRoutes: List<RoutePrefix> = emptyList(),
 ) {
     val isFullTunnel: Boolean
         get() = routes.isEmpty()
@@ -25,27 +26,37 @@ internal data class TunnelRouting(
 }
 
 /**
- * Parses the native bridge's `route,route|domain,domain` encoding. Malformed
- * input yields null because guessing a split could leak traffic.
+ * Parses the native bridge's `route,route|domain,domain[|excluded,excluded]`
+ * encoding. Malformed input yields null because guessing a split could leak
+ * traffic.
  */
 internal fun parseTunnelRouting(value: String): TunnelRouting? {
     val fields = value.split('|')
-    if (fields.size != 2) return null
-    val routes = fields[0].split(',').filter { it.isNotEmpty() }.map { route ->
-        val parts = route.split('/')
-        if (parts.size != 2) return null
-        val maximum = when {
-            parseIPv4Address(parts[0]) != null -> 32
-            parseIPv6Address(parts[0]) != null -> 128
-            else -> return null
+    if (fields.size != 2 && fields.size != 3) return null
+    fun parsePrefixList(raw: String): List<RoutePrefix>? {
+        return raw.split(',').filter { it.isNotEmpty() }.map { route ->
+            val parts = route.split('/')
+            if (parts.size != 2) return null
+            val maximum = when {
+                parseIPv4Address(parts[0]) != null -> 32
+                parseIPv6Address(parts[0]) != null -> 128
+                else -> return null
+            }
+            val length = parts[1].toIntOrNull()?.takeIf { it in 1..maximum } ?: return null
+            RoutePrefix(parts[0], length)
         }
-        val length = parts[1].toIntOrNull()?.takeIf { it in 1..maximum } ?: return null
-        RoutePrefix(parts[0], length)
     }
+    val routes = parsePrefixList(fields[0]) ?: return null
     val domains = fields[1].split(',').filter { it.isNotEmpty() }
+    val excludedRoutes = if (fields.size == 3) {
+        parsePrefixList(fields[2]) ?: return null
+    } else {
+        emptyList()
+    }
     val ipv4Routes = routes.count { !it.isIPv6 }
     if ((domains.isNotEmpty() || routes.isNotEmpty()) && ipv4Routes == 0) return null
-    return TunnelRouting(routes, domains)
+    if (routes.isNotEmpty() && excludedRoutes.isNotEmpty()) return null
+    return TunnelRouting(routes, domains, excludedRoutes)
 }
 
 /**

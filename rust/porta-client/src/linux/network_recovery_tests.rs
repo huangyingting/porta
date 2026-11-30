@@ -702,6 +702,34 @@ async fn subnet_router_leaves_forwarding_it_did_not_enable() {
 }
 
 #[tokio::test]
+async fn full_tunnel_with_excluded_routes_carves_routes_and_blocks_dns_leaks() {
+    let (_directory, _path, commands, mut manager) = new_fake();
+    let endpoint = "198.51.100.10:443".parse().unwrap();
+    let routing = crate::tunnel::Routing {
+        exclude_routes: vec!["36.0.0.0/8".parse().unwrap()],
+        ..crate::tunnel::Routing::default()
+    };
+    manager.prepare(endpoint).await.unwrap();
+    manager
+        .up("porta0", endpoint, test_lease(), &routing)
+        .await
+        .unwrap();
+    {
+        let state = snapshot(&commands);
+        assert_eq!(state.dns.get("porta0").map(String::as_str), Some("1.1.1.1"));
+        assert!(!state.routes.contains_key("-4 0.0.0.0/1"));
+        assert!(!state.routes.contains_key("-4 36.0.0.0/8"));
+        assert!(state.routes.contains_key("-4 128.0.0.0/1"));
+        let script = state.scripts.last().unwrap();
+        let dns_drop = script.find("tcp dport { 53, 853 } drop").unwrap();
+        let bypass_accept = script.find("ip daddr { 36.0.0.0/8 } accept").unwrap();
+        assert!(dns_drop < bypass_accept);
+        assert!(!script.contains("224.0.0.0/4"));
+    }
+    manager.down().await.unwrap();
+}
+
+#[tokio::test]
 async fn split_tunnel_without_dns_domains_leaves_dns_alone() {
     let (_directory, _path, commands, mut manager) = new_fake();
     let endpoint = "198.51.100.10:443".parse().unwrap();

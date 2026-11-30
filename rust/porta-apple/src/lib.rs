@@ -457,6 +457,10 @@ pub unsafe extern "C" fn porta_session_info(
     let connection = &session.connection;
     let lease = connection.lease;
     let account = connection.account();
+    let keep_v4: Vec<std::net::Ipv4Addr> = std::iter::once(lease.address.addr())
+        .chain(lease.dns)
+        .collect();
+    let keep_v6: Vec<std::net::Ipv6Addr> = lease.ipv6().map(|net| net.addr()).into_iter().collect();
     let info = json!({
         "address": lease.address.to_string(),
         "gateway": lease.gateway.map(|gateway| gateway.to_string()),
@@ -467,6 +471,22 @@ pub unsafe extern "C" fn porta_session_info(
         "routes": connection.routing.routes.iter().map(ToString::to_string).collect::<Vec<_>>(),
         "routes6": if lease.ipv6().is_some() {
             connection.routing.routes6.iter().map(ToString::to_string).collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        },
+        "excludeRoutes": connection
+            .routing
+            .effective_exclusions_v4(&keep_v4)
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>(),
+        "excludeRoutes6": if lease.ipv6().is_some() {
+            connection
+                .routing
+                .effective_exclusions_v6(&keep_v6)
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
         } else {
             Vec::new()
         },

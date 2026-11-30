@@ -61,6 +61,8 @@ pub struct Config {
     pub gateway_weights: Vec<u16>,
     /// Optional per-gateway preferred transports (index-aligned with `servers`).
     pub gateway_transports: Vec<Option<Transport>>,
+    /// Full-tunnel prefixes bypassed locally (`--exclude-route`, `--bypass-china`).
+    pub exclude_routes: Vec<ipnet::IpNet>,
 }
 
 #[derive(Clone, Debug)]
@@ -86,7 +88,7 @@ pub enum Event {
         remote_address: SocketAddr,
     },
     ConfiguringNetwork,
-    Connected(ConnectionInfo),
+    Connected(Box<ConnectionInfo>),
     Progress {
         uploaded_bytes: u64,
         downloaded_bytes: u64,
@@ -438,7 +440,10 @@ pub async fn run(
         let attestation_config = tunnel_config.clone();
         let connected = tunnel::connect(tunnel_config).await;
         let connection = match connected {
-            Ok(connection) => Arc::new(connection),
+            Ok(mut connection) => {
+                connection.routing = connection.routing.with_exclusions(&config.exclude_routes);
+                Arc::new(connection)
+            }
             Err(error)
                 if error.denial() == Some(crate::tunnel::AccountDenial::HardwareRequired)
                     && !(attested && upgraded) =>
@@ -636,7 +641,7 @@ pub async fn run(
                 let _ = crate::tpm::attest(&attestation_config, key).await;
             });
         }
-        observer.event(Event::Connected(ConnectionInfo {
+        observer.event(Event::Connected(Box::new(ConnectionInfo {
             transport: connection.transport,
             delivery_mode: connection.delivery_mode,
             remote_address: connection.remote_address,
@@ -644,7 +649,7 @@ pub async fn run(
             account: connection.account(),
             routing: connection.routing.clone(),
             connected_at: Instant::now(),
-        }));
+        })));
 
         let refresh_guard = if !config.manifest_sources.is_empty() && relay.is_none() {
             let token = cancellation.child_token();

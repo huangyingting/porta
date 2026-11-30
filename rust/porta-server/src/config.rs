@@ -56,6 +56,12 @@ pub struct Config {
     /// so multi-gateway clients fail over cleanly.
     #[arg(long, value_name = "COUNT")]
     pub max_tunnels: Option<usize>,
+    /// Node-wide monthly transfer budget (upload + download bytes, e.g.
+    /// `1800GB` or `2TiB`) reset at each UTC calendar month; drains manifest
+    /// weight above 80% and sheds new tunnels with `503 server-overloaded` at
+    /// 100% to prevent cloud bandwidth overage charges.
+    #[arg(long, value_name = "BYTES", value_parser = parse_byte_limit)]
+    pub max_monthly_bytes: Option<u64>,
     /// ECDSA P-256 PKCS#8 private key file used to sign dynamic gateway
     /// manifests at `GET /v1/manifest` and embed `manifest_key` in portal
     /// setup profiles.
@@ -154,6 +160,17 @@ pub struct Config {
     /// managing them here. Needs PORTA_FEDERATION_TOKEN.
     #[arg(long)]
     pub federation_primary: Option<String>,
+    /// Backup HTTPS origin(s) for `--federation-primary` (repeatable), used
+    /// automatically when the primary route is unreachable or returns 5xx.
+    #[arg(long = "federation-backup", value_name = "HTTPS_ORIGIN")]
+    pub federation_backups: Vec<String>,
+    /// Static DNS override (`[HOST=]IP[:PORT]`, repeatable) for federation
+    /// HTTPS requests so Mainland entry relays can reach the primary via a
+    /// clean IP or private tunnel without DNS poisoning.
+    #[arg(long = "federation-dial", value_name = "[HOST=]IP[:PORT]")]
+    pub federation_dials: Vec<String>,
+    #[arg(skip)]
+    pub parsed_federation_dials: Vec<(String, SocketAddr)>,
     /// Extra CA certificate for a privately signed primary.
     #[arg(long, value_parser = parse_path)]
     pub federation_ca: Option<PathBuf>,
@@ -185,6 +202,15 @@ pub struct Config {
     /// any, clients use a full tunnel. IPv6 prefixes need --ipv6-pool.
     #[arg(long = "route", value_name = "CIDR")]
     pub routes: Vec<ipnet::IpNet>,
+    /// IPv4 or IPv6 prefix bypassed outside a full tunnel (repeatable), so
+    /// domestic destinations stay on the client's local ISP.
+    #[arg(long = "exclude-route", value_name = "CIDR")]
+    pub exclude_routes: Vec<ipnet::IpNet>,
+    /// Advertise curated Mainland China domestic IPv4/IPv6 supernets in
+    /// x-porta-exclude-routes so full-tunnel clients keep domestic traffic
+    /// direct and save overseas gateway bandwidth.
+    #[arg(long, default_value_t = false, num_args = 0..=1, default_missing_value = "true", action = ArgAction::Set)]
+    pub bypass_china: bool,
     /// With --route: DNS domain resolved through the tunnel's DNS server
     /// (repeatable). Other names keep using the device's resolver.
     #[arg(long = "dns-domain", value_name = "DOMAIN")]
@@ -495,6 +521,7 @@ impl fmt::Debug for Config {
             .field("client_downloads", &self.client_downloads)
             .field("download_base_url", &self.download_base_url)
             .field("max_tunnels", &self.max_tunnels)
+            .field("max_monthly_bytes", &self.max_monthly_bytes)
             .field("manifest_signing_key", &self.manifest_signing_key)
             .field(
                 "manifest_extra_signing_keys",
@@ -521,6 +548,8 @@ impl fmt::Debug for Config {
             .field("dns", &self.dns)
             .field("mtu", &self.mtu)
             .field("routes", &self.routes)
+            .field("exclude_routes", &self.exclude_routes)
+            .field("bypass_china", &self.bypass_china)
             .field("dns_domains", &self.dns_domains)
             .field("auto_mtu", &self.auto_mtu)
             .field("token", &redacted(&self.token))
@@ -557,6 +586,8 @@ impl fmt::Debug for Config {
             .field("sso_users", &self.sso_users)
             .field("tpm_ca_dir", &self.tpm_ca_dir)
             .field("federation_primary", &self.federation_primary)
+            .field("federation_backups", &self.federation_backups)
+            .field("federation_dials", &self.federation_dials)
             .field("federation_ca", &self.federation_ca)
             .field(
                 "federation_proxy_enrollment",
@@ -872,14 +903,40 @@ impl Config {
             );
         }
         if let Some(primary) = &self.federation_primary {
-            self.federation_primary =
-                Some(normalize_https_origin(primary).context(
-                    "--federation-primary must be the HTTPS origin of the primary gateway",
-                )?);
+            let normalized_primary = normalize_https_origin(primary)
+                .context("--federation-primary must be the HTTPS origin of the primary gateway")?;
             if self.federation_token.is_empty() {
                 bail!("PORTA_FEDERATION_TOKEN is required with --federation-primary");
             }
+            let mut normalized_backups = Vec::with_capacity(self.federation_backups.len());
+            for raw_backup in &self.federation_backups {
+                let backup = normalize_https_origin(raw_backup).context(
+                    "--federation-backup must be an HTTPS origin, for example https://hub2.example.com",
+                )?;
+                if backup != normalized_primary && !normalized_backups.contains(&backup) {
+                    normalized_backups.push(backup);
+                }
+            }
+            let mut all_origins = Vec::with_capacity(1 + normalized_backups.len());
+            all_origins.push(normalized_primary.clone());
+            all_origins.extend(normalized_backups.iter().cloned());
+            let mut parsed_dials = Vec::with_capacity(self.federation_dials.len());
+            for spec in &self.federation_dials {
+                let entry = parse_federation_dial_spec(spec, &all_origins)?;
+                if !parsed_dials.contains(&entry) {
+                    parsed_dials.push(entry);
+                }
+            }
+            self.federation_primary = Some(normalized_primary);
+            self.federation_backups = normalized_backups;
+            self.parsed_federation_dials = parsed_dials;
         } else {
+            if !self.federation_backups.is_empty() {
+                bail!("--federation-backup requires --federation-primary");
+            }
+            if !self.federation_dials.is_empty() {
+                bail!("--federation-dial requires --federation-primary");
+            }
             if self.federation_ca.is_some() {
                 bail!("--federation-ca requires --federation-primary");
             }
@@ -893,6 +950,9 @@ impl Config {
     fn validate_distribution(&mut self) -> Result<()> {
         if self.max_tunnels == Some(0) {
             bail!("--max-tunnels must be at least 1");
+        }
+        if self.max_monthly_bytes == Some(0) {
+            bail!("--max-monthly-bytes must be greater than zero");
         }
         if let Some(raw_url) = self.download_base_url.clone() {
             let trimmed = raw_url.trim().trim_end_matches('/').to_owned();
@@ -1238,6 +1298,41 @@ impl Config {
         }
         self.dns_domains.sort();
         self.dns_domains.dedup();
+        if !self.routes.is_empty() && (!self.exclude_routes.is_empty() || self.bypass_china) {
+            bail!(
+                "--exclude-route and --bypass-china apply to full tunnels and cannot be combined with --route"
+            );
+        }
+        for route in &mut self.exclude_routes {
+            *route = route.trunc();
+            if route.prefix_len() == 0 {
+                bail!("--exclude-route {route} excludes the entire address family");
+            }
+            if route.addr().is_unspecified()
+                || route.addr().is_loopback()
+                || route.addr().is_multicast()
+            {
+                bail!("--exclude-route {route} is not a routable unicast prefix");
+            }
+            if let ipnet::IpNet::V6(v6) = route {
+                if v6.addr().is_unicast_link_local() {
+                    bail!("--exclude-route {route} is not a routable unicast prefix");
+                }
+            }
+        }
+        if self.bypass_china {
+            self.exclude_routes
+                .extend(porta_wire::routes::china_domestic_cidrs());
+        }
+        if !self.exclude_routes.is_empty() {
+            self.exclude_routes = porta_wire::routes::normalize_ip_nets(&self.exclude_routes);
+        }
+        if self.exclude_routes.len() > porta_wire::routes::MAX_EXCLUDE_ROUTES {
+            bail!(
+                "at most {} excluded prefixes are supported",
+                porta_wire::routes::MAX_EXCLUDE_ROUTES
+            );
+        }
         Ok(())
     }
 
@@ -1458,6 +1553,44 @@ fn parse_duration(value: &str) -> Result<Duration, String> {
     crate::wire::duration::parse_duration(value).map_err(|error| error.to_string())
 }
 
+pub fn parse_byte_limit(value: &str) -> std::result::Result<u64, String> {
+    let cleaned = value.trim().replace('_', "");
+    if cleaned.is_empty() {
+        return Err("byte size is required".to_owned());
+    }
+    let split = cleaned
+        .find(|ch: char| !ch.is_ascii_digit())
+        .unwrap_or(cleaned.len());
+    let (digits, unit) = cleaned.split_at(split);
+    if digits.is_empty() {
+        return Err(format!("invalid byte size {value:?}"));
+    }
+    let number: u64 = digits
+        .parse()
+        .map_err(|_| format!("invalid byte count in {value:?}"))?;
+    let multiplier: u64 = match unit.trim().to_ascii_lowercase().as_str() {
+        "" | "b" => 1,
+        "k" | "kb" => 1_000,
+        "m" | "mb" => 1_000_000,
+        "g" | "gb" => 1_000_000_000,
+        "t" | "tb" => 1_000_000_000_000,
+        "p" | "pb" => 1_000_000_000_000_000,
+        "kib" => 1_024,
+        "mib" => 1_024 * 1_024,
+        "gib" => 1_024 * 1_024 * 1_024,
+        "tib" => 1_024_u64.pow(4),
+        "pib" => 1_024_u64.pow(5),
+        _ => return Err(format!("unsupported byte unit in {value:?}")),
+    };
+    let total = number
+        .checked_mul(multiplier)
+        .ok_or_else(|| format!("byte size {value:?} overflows u64"))?;
+    if total == 0 {
+        return Err("byte limit must be greater than zero".to_owned());
+    }
+    Ok(total)
+}
+
 fn parse_min_client_version(value: &str) -> Result<String, String> {
     crate::transport::session::parse_version(value)
         .map(|_| value.trim().to_owned())
@@ -1657,6 +1790,66 @@ fn parse_upstream_target_spec(spec: &str, flag_label: &str) -> Result<UpstreamTa
         dial_address,
         thumbprint,
     })
+}
+
+pub fn parse_federation_dial_spec(spec: &str, origins: &[String]) -> Result<(String, SocketAddr)> {
+    let trimmed = spec.trim();
+    if trimmed.is_empty() {
+        bail!("--federation-dial cannot be empty");
+    }
+    let (host, addr_raw) = if let Some((raw_host, raw_addr)) = trimmed.split_once('=') {
+        let host = raw_host.trim().trim_end_matches('.').to_ascii_lowercase();
+        if host.is_empty()
+            || host.contains('/')
+            || host.chars().any(|ch| ch.is_whitespace() || ch.is_control())
+        {
+            bail!("--federation-dial host {raw_host:?} is invalid");
+        }
+        (host, raw_addr.trim())
+    } else {
+        let primary = origins
+            .first()
+            .context("--federation-dial requires --federation-primary")?;
+        let parsed = reqwest::Url::parse(primary)?;
+        let host = parsed
+            .host_str()
+            .context("--federation-primary is missing a hostname")?
+            .trim_matches(['[', ']'])
+            .to_ascii_lowercase();
+        (host, trimmed)
+    };
+    let default_port = origins
+        .iter()
+        .filter_map(|origin| reqwest::Url::parse(origin).ok())
+        .find(|url| {
+            url.host_str()
+                .map(|h| h.trim_matches(['[', ']']).eq_ignore_ascii_case(&host))
+                .unwrap_or(false)
+        })
+        .and_then(|url| url.port_or_known_default())
+        .unwrap_or(443);
+    let addr: SocketAddr = if let Ok(sock) = addr_raw.parse::<SocketAddr>() {
+        sock
+    } else if let Ok(ip) = addr_raw.trim_matches(['[', ']']).parse::<IpAddr>() {
+        SocketAddr::new(ip, default_port)
+    } else {
+        bail!("--federation-dial {spec:?}: target must be IP:PORT or IP");
+    };
+    let ip = match addr.ip() {
+        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => IpAddr::V4(v4),
+            None => IpAddr::V6(v6),
+        },
+        other => other,
+    };
+    if addr.port() == 0
+        || ip.is_unspecified()
+        || ip.is_multicast()
+        || ip == IpAddr::V4(Ipv4Addr::BROADCAST)
+    {
+        bail!("--federation-dial {spec:?}: target must be a routable unicast or loopback IP with port 1..=65535");
+    }
+    Ok((host, SocketAddr::new(ip, addr.port())))
 }
 
 fn normalize_https_origin(value: &str) -> Result<String> {

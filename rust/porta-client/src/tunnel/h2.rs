@@ -48,15 +48,22 @@ const LANE_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(25);
 const LANE_IDLE_TIMEOUT: Duration = Duration::from_secs(95);
 const STARTUP_CHAFF_BATCHES: usize = 16;
 const SMALL_BATCH_THRESHOLD: usize = 600;
-static ZERO_FRAME_CHAFF: [u8; 64] = [0_u8; 64];
+static ZERO_FRAME_CHAFF: [u8; 512] = [0_u8; 512];
 
 /// Returns `1..=max_frames` coalesced zero-length frame headers (`[0, 0]`,
 /// skipped by Porta v2 decoders) with zero heap allocation.
 pub fn random_h2_chaff(max_frames: usize) -> Bytes {
-    let mut seed = [0_u8; 1];
+    random_h2_chaff_range(1, max_frames)
+}
+
+fn random_h2_chaff_range(min_frames: usize, max_frames: usize) -> Bytes {
+    let cap = ZERO_FRAME_CHAFF.len() / 2;
+    let low = min_frames.clamp(1, cap);
+    let high = max_frames.clamp(low, cap);
+    let mut seed = [0_u8; 2];
     rand::rng().fill_bytes(&mut seed);
-    let max_capped = max_frames.clamp(1, ZERO_FRAME_CHAFF.len() / 2);
-    let count = 1 + usize::from(seed[0]) % max_capped;
+    let span = high - low + 1;
+    let count = low + (usize::from(u16::from_le_bytes(seed)) % span);
     Bytes::from_static(&ZERO_FRAME_CHAFF[..count * 2])
 }
 
@@ -689,38 +696,23 @@ pub(super) async fn dial_tcp(
     let addresses = if let Some(address) = pinned {
         vec![address]
     } else {
-        tokio::net::lookup_host((host, port))
-            .await
-            .map_err(ClientError::unavailable)?
-            .collect::<Vec<_>>()
+        crate::doh::resolve_host_resilient_with_protector(
+            &[],
+            host,
+            port,
+            None,
+            Browser::Chrome,
+            protector,
+            cancellation,
+        )
+        .await?
     };
     if addresses.is_empty() {
         return Err(ClientError::unavailable(
             "gateway hostname resolved to no addresses",
         ));
     }
-    let mut last_error = None;
-    for address in addresses {
-        let socket = match address {
-            SocketAddr::V4(_) => TcpSocket::new_v4(),
-            SocketAddr::V6(_) => TcpSocket::new_v6(),
-        }
-        .map_err(ClientError::unavailable)?;
-        if let Some(protector) = protector {
-            protector.prepare(tcp_socket_descriptor(&socket))?;
-        }
-        let connected = tokio::select! {
-            _ = cancellation.cancelled() => return Err(ClientError::Closed),
-            result = socket.connect(address) => result,
-        };
-        match connected {
-            Ok(stream) => return Ok((stream, address)),
-            Err(error) => last_error = Some(error),
-        }
-    }
-    Err(ClientError::unavailable(
-        last_error.expect("at least one TCP address was attempted"),
-    ))
+    crate::doh::connect_tcp_with_nat64_fallback(&addresses, protector, cancellation).await
 }
 
 /// Completes a TLS handshake with the gateway, verifying its certificate,
@@ -1027,7 +1019,7 @@ async fn upload_lane(
             }
         };
         let mut framed =
-            Vec::with_capacity(batch.iter().map(|packet| packet.len() + 2).sum::<usize>() + 64);
+            Vec::with_capacity(batch.iter().map(|packet| packet.len() + 2).sum::<usize>() + 512);
         for packet in batch {
             let size = u16::try_from(packet.len())
                 .map_err(|_| ClientError::permanent("packet exceeds HTTP/2 frame size"))?;
@@ -1036,7 +1028,7 @@ async fn upload_lane(
         }
         if chaff_remaining > 0 && framed.len() < SMALL_BATCH_THRESHOLD {
             chaff_remaining -= 1;
-            let chaff = random_h2_chaff(32);
+            let chaff = random_h2_chaff_range(8, 256);
             framed.extend_from_slice(&chaff);
         }
         send_h2_data(sender, Bytes::from(framed), &group.cancellation).await?;

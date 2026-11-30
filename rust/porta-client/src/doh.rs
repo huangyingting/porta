@@ -35,13 +35,15 @@ use crate::tunnel::{tcp_socket_descriptor, ClientError, SocketProtector};
 pub const DEFAULT_DOH_URLS: &[&str] = &[
     "https://1.1.1.1/dns-query",
     "https://1.0.0.1/dns-query",
+    "https://[2606:4700:4700::1111]/dns-query",
     "https://223.5.5.5/dns-query",
     "https://1.12.12.12/dns-query",
+    "https://[2400:3200::1]/dns-query",
 ];
 
 const DOH_CONTENT_TYPE: &str = "application/dns-message";
 const DOH_TIMEOUT: Duration = Duration::from_secs(5);
-const MAX_DNS_MESSAGE: usize = 16 * 1024;
+const MAX_DNS_MESSAGE: usize = 64 * 1024;
 const MIN_CACHE_TTL: Duration = Duration::from_secs(15);
 const DEFAULT_CACHE_TTL: Duration = Duration::from_secs(60);
 const MAX_CACHE_TTL: Duration = Duration::from_secs(300);
@@ -153,7 +155,8 @@ pub fn default_doh_tls() -> Result<Arc<rustls::ClientConfig>, ClientError> {
 /// to public internet DoH resolvers when no explicit `--doh` was configured.
 pub(crate) fn is_local_or_reserved_domain(host: &str) -> bool {
     let lower = host.trim().trim_end_matches('.').to_ascii_lowercase();
-    lower == "localhost"
+    !lower.contains('.')
+        || lower == "localhost"
         || lower.ends_with(".localhost")
         || lower.ends_with(".local")
         || lower.ends_with(".internal")
@@ -295,7 +298,17 @@ pub async fn resolve_ips_with_protector(
             .map(|ip| SocketAddr::new(ip, port))
             .filter(|addr| seen.insert(*addr))
             .collect::<Vec<_>>();
-        addrs.sort_by_key(|addr| if addr.is_ipv4() { 0 } else { 1 });
+        let prefer_ipv6 = addrs
+            .iter()
+            .find_map(|addr| match addr {
+                SocketAddr::V4(v4) => Some(*v4),
+                SocketAddr::V6(_) => None,
+            })
+            .is_some_and(|v4| ipv4_route_unavailable(v4, protector));
+        addrs.sort_by_key(|addr| match (prefer_ipv6, addr.is_ipv6()) {
+            (true, true) | (false, false) => 0,
+            _ => 1,
+        });
         if !addrs.is_empty() {
             let ordered_ips = addrs.iter().map(SocketAddr::ip).collect::<Vec<_>>();
             store_cached_ips(doh_urls, host, &ordered_ips, min_ttl);
@@ -381,7 +394,6 @@ pub async fn resolve_host_resilient_with_protector(
         }
     }
 
-    let mut system_had_raw = false;
     let system_lookup = tokio::select! {
         _ = cancellation.cancelled() => return Err(ClientError::Closed),
         res = tokio::net::lookup_host((host, port)) => res,
@@ -389,14 +401,24 @@ pub async fn resolve_host_resilient_with_protector(
     match system_lookup {
         Ok(iter) => {
             let raw = iter.collect::<Vec<_>>();
-            system_had_raw = !raw.is_empty();
+            let system_had_raw = !raw.is_empty();
             let mut seen = HashSet::new();
             let mut usable = raw
                 .into_iter()
                 .filter(|addr| is_usable_resolved_ip(addr.ip(), host))
                 .filter(|addr| seen.insert(*addr))
                 .collect::<Vec<_>>();
-            usable.sort_by_key(|addr| if addr.is_ipv4() { 0 } else { 1 });
+            let prefer_ipv6 = usable
+                .iter()
+                .find_map(|addr| match addr {
+                    SocketAddr::V4(v4) => Some(*v4),
+                    SocketAddr::V6(_) => None,
+                })
+                .is_some_and(|v4| ipv4_route_unavailable(v4, protector));
+            usable.sort_by_key(|addr| match (prefer_ipv6, addr.is_ipv6()) {
+                (true, true) | (false, false) => 0,
+                _ => 1,
+            });
             if !usable.is_empty() {
                 return Ok(usable);
             }
@@ -413,7 +435,9 @@ pub async fn resolve_host_resilient_with_protector(
         }
     }
 
-    if doh_urls.is_empty() && system_had_raw && !is_local_or_reserved_domain(host) {
+    // Rescue via built-in numeric-IP DoH whenever system UDP/53 was either
+    // poisoned (returned bogons) OR dropped/blocked (`lookup_host` failed/empty).
+    if doh_urls.is_empty() && !is_local_or_reserved_domain(host) {
         if let Ok(platform_tls) = default_doh_tls() {
             let builtin = builtin_doh_urls();
             match resolve_ips_with_protector(
@@ -430,7 +454,11 @@ pub async fn resolve_host_resilient_with_protector(
                 Ok(addrs) if !addrs.is_empty() => return Ok(addrs),
                 Ok(_) => {}
                 Err(ClientError::Closed) => return Err(ClientError::Closed),
-                Err(err) => last_error = Some(err),
+                Err(err) => {
+                    if last_error.is_none() {
+                        last_error = Some(err);
+                    }
+                }
             }
         }
     }
@@ -438,6 +466,220 @@ pub async fn resolve_host_resilient_with_protector(
     Err(last_error.unwrap_or_else(|| {
         ClientError::unavailable(format!("host {host} resolved to no usable addresses"))
     }))
+}
+
+/// Extracts an IPv4 address embedded inside an RFC 6052 Well-Known NAT64
+/// (`64:ff9b::/96`) or RFC 8215 Local-Use NAT64 (`64:ff9b:1:<subnet>::/96`)
+/// IPv6 address so poisoned DNS64 answers (`64:ff9b::127.0.0.1`,
+/// `64:ff9b::198.18.0.1`, etc.) are subject to the same bogon rules as `A` RRs.
+pub(crate) fn extract_nat64_embedded_ipv4(v6: Ipv6Addr) -> Option<Ipv4Addr> {
+    let s = v6.segments();
+    let is_wkp_96 =
+        s[0] == 0x0064 && s[1] == 0xff9b && s[2] == 0 && s[3] == 0 && s[4] == 0 && s[5] == 0;
+    let is_local_nat64_96 = s[0] == 0x0064 && s[1] == 0xff9b && s[2] == 1 && s[4] == 0 && s[5] == 0;
+    if is_wkp_96 || is_local_nat64_96 {
+        return Some(Ipv4Addr::new(
+            (s[6] >> 8) as u8,
+            s[6] as u8,
+            (s[7] >> 8) as u8,
+            s[7] as u8,
+        ));
+    }
+    None
+}
+
+pub(crate) const RFC6052_WELL_KNOWN_PREFIX96: [u16; 6] = [0x0064, 0xff9b, 0, 0, 0, 0];
+
+/// Synthesizes an IPv6 address from a `/96` NAT64 prefix and an IPv4 target.
+pub(crate) fn synthesize_nat64_ipv6(prefix96: [u16; 6], v4: Ipv4Addr) -> Ipv6Addr {
+    let o = v4.octets();
+    Ipv6Addr::new(
+        prefix96[0],
+        prefix96[1],
+        prefix96[2],
+        prefix96[3],
+        prefix96[4],
+        prefix96[5],
+        u16::from_be_bytes([o[0], o[1]]),
+        u16::from_be_bytes([o[2], o[3]]),
+    )
+}
+
+/// Extracts the active `/96` DNS64/NAT64 prefix from RFC 7050 (`ipv4only.arpa`
+/// -> `192.0.0.170` / `192.0.0.171`) `AAAA` responses.
+pub(crate) fn extract_rfc7050_nat64_prefix(addrs: &[IpAddr]) -> Option<[u16; 6]> {
+    for addr in addrs {
+        if let IpAddr::V6(v6) = addr {
+            if v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || v6.is_unicast_link_local()
+                || v6.to_ipv4_mapped().is_some()
+            {
+                continue;
+            }
+            let s = v6.segments();
+            if s[6] == 0xc000 && (s[7] == 0x00aa || s[7] == 0x00ab) {
+                return Some([s[0], s[1], s[2], s[3], s[4], s[5]]);
+            }
+        }
+    }
+    None
+}
+
+type Nat64PrefixCache = Mutex<Option<([u16; 6], Instant)>>;
+
+fn nat64_prefix_cache() -> &'static Nat64PrefixCache {
+    static CACHE: OnceLock<Nat64PrefixCache> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(None))
+}
+
+/// Discovers the local network's `/96` NAT64 prefix via RFC 7050
+/// (`ipv4only.arpa`), falling back to `64:ff9b::/96` and caching for 60s.
+pub(crate) async fn discover_nat64_prefix96(cancellation: &CancellationToken) -> [u16; 6] {
+    let now = Instant::now();
+    if let Ok(guard) = nat64_prefix_cache().lock() {
+        if let Some((prefix, expires)) = *guard {
+            if expires > now {
+                return prefix;
+            }
+        }
+    }
+    let lookup = tokio::select! {
+        _ = cancellation.cancelled() => None,
+        res = timeout(Duration::from_millis(1200), tokio::net::lookup_host(("ipv4only.arpa", 443))) => {
+            res.ok().and_then(Result::ok).map(|iter| iter.map(|sa| sa.ip()).collect::<Vec<_>>())
+        }
+    };
+    let prefix = lookup
+        .as_deref()
+        .and_then(extract_rfc7050_nat64_prefix)
+        .unwrap_or(RFC6052_WELL_KNOWN_PREFIX96);
+    if let Ok(mut guard) = nat64_prefix_cache().lock() {
+        if let Some(expires) = Instant::now().checked_add(Duration::from_secs(60)) {
+            *guard = Some((prefix, expires));
+        }
+    }
+    prefix
+}
+
+/// Performs a zero-packet kernel routing-table probe to detect IPv6-only
+/// networks where IPv4 destinations have no local FIB route (`ENETUNREACH` /
+/// `EADDRNOTAVAIL`).
+pub(crate) fn ipv4_route_unavailable(
+    target: std::net::SocketAddrV4,
+    protector: Option<&Arc<dyn SocketProtector>>,
+) -> bool {
+    if !is_usable_resolved_ip(IpAddr::V4(*target.ip()), "") {
+        return false;
+    }
+    let Ok(udp) = std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)) else {
+        return true;
+    };
+    if let Some(protector) = protector {
+        #[cfg(unix)]
+        let fd = {
+            use std::os::fd::AsRawFd as _;
+            i64::from(udp.as_raw_fd())
+        };
+        #[cfg(windows)]
+        let fd = {
+            use std::os::windows::io::AsRawSocket as _;
+            udp.as_raw_socket() as i64
+        };
+        if protector.prepare(fd).is_err() {
+            return false;
+        }
+    }
+    match udp.connect(SocketAddr::V4(target)) {
+        Ok(()) => false,
+        Err(err) => is_ipv4_unroutable_io_error(&err),
+    }
+}
+
+pub(crate) fn is_ipv4_unroutable_io_error(err: &std::io::Error) -> bool {
+    if matches!(err.kind(), std::io::ErrorKind::AddrNotAvailable) {
+        return true;
+    }
+    match err.raw_os_error() {
+        // Linux/Android: ENETUNREACH=101, EADDRNOTAVAIL=99, EHOSTUNREACH=113, ENETDOWN=100
+        // Apple/BSD: ENETUNREACH=51, EADDRNOTAVAIL=49, EHOSTUNREACH=65, ENETDOWN=50
+        // Windows: WSAENETUNREACH=10051, WSAEADDRNOTAVAIL=10049, WSAEHOSTUNREACH=10065, WSAENETDOWN=10050
+        Some(101 | 99 | 113 | 100 | 51 | 49 | 65 | 50 | 10051 | 10049 | 10065 | 10050) => true,
+        _ => err.to_string().to_ascii_lowercase().contains("unreachable"),
+    }
+}
+
+/// Synthesizes a NAT64 `SocketAddr::V6` for a public IPv4 socket address.
+pub(crate) async fn synthesize_nat64_socket_addr(
+    target: std::net::SocketAddrV4,
+    cancellation: &CancellationToken,
+) -> SocketAddr {
+    let prefix = discover_nat64_prefix96(cancellation).await;
+    SocketAddr::new(
+        IpAddr::V6(synthesize_nat64_ipv6(prefix, *target.ip())),
+        target.port(),
+    )
+}
+
+/// Connects a TCP stream to the first reachable candidate in `addresses`,
+/// automatically falling back to RFC 7050 / RFC 6052 NAT64 synthesis when a
+/// public IPv4 target fails with `ENETUNREACH`/`EADDRNOTAVAIL` on IPv6-only
+/// mobile or Wi-Fi networks.
+pub(crate) async fn connect_tcp_with_nat64_fallback(
+    addresses: &[SocketAddr],
+    protector: Option<&Arc<dyn SocketProtector>>,
+    cancellation: &CancellationToken,
+) -> Result<(tokio::net::TcpStream, SocketAddr), ClientError> {
+    let mut last_error: Option<std::io::Error> = None;
+    for &address in addresses {
+        match connect_one_tcp(address, protector, cancellation).await? {
+            Ok(stream) => return Ok((stream, address)),
+            Err(err) => {
+                if let SocketAddr::V4(v4) = address {
+                    if is_usable_resolved_ip(IpAddr::V4(*v4.ip()), "")
+                        && is_ipv4_unroutable_io_error(&err)
+                    {
+                        let nat64_addr = synthesize_nat64_socket_addr(v4, cancellation).await;
+                        match connect_one_tcp(nat64_addr, protector, cancellation).await? {
+                            Ok(stream) => return Ok((stream, nat64_addr)),
+                            Err(nat64_err) => {
+                                last_error = Some(nat64_err);
+                                continue;
+                            }
+                        }
+                    }
+                }
+                last_error = Some(err);
+            }
+        }
+    }
+    Err(ClientError::unavailable(last_error.unwrap_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::NotFound, "no TCP addresses to connect")
+    })))
+}
+
+async fn connect_one_tcp(
+    address: SocketAddr,
+    protector: Option<&Arc<dyn SocketProtector>>,
+    cancellation: &CancellationToken,
+) -> Result<Result<tokio::net::TcpStream, std::io::Error>, ClientError> {
+    let socket = match address {
+        SocketAddr::V4(_) => TcpSocket::new_v4(),
+        SocketAddr::V6(_) => TcpSocket::new_v6(),
+    }
+    .map_err(ClientError::unavailable)?;
+    if let Some(protector) = protector {
+        protector.prepare(tcp_socket_descriptor(&socket))?;
+    }
+    let connected = tokio::select! {
+        _ = cancellation.cancelled() => return Err(ClientError::Closed),
+        result = socket.connect(address) => result,
+    };
+    if let Ok(ref stream) = connected {
+        let _ = stream.set_nodelay(true);
+    }
+    Ok(connected)
 }
 
 /// Filters out DNS sinkhole, non-routable bogon, private RFC 1918, CGNAT,
@@ -478,6 +720,9 @@ pub(crate) fn is_usable_resolved_ip(ip: IpAddr, host: &str) -> bool {
         IpAddr::V6(v6) => {
             if let Some(mapped) = v6.to_ipv4_mapped() {
                 return is_usable_resolved_ip(IpAddr::V4(mapped), host);
+            }
+            if let Some(nat64_v4) = extract_nat64_embedded_ipv4(v6) {
+                return is_usable_resolved_ip(IpAddr::V4(nat64_v4), host);
             }
             let segments = v6.segments();
             let is_discard =
@@ -603,27 +848,7 @@ async fn query_doh(
                 "DoH host resolved to no addresses",
             ));
         }
-        let mut tcp = None;
-        let mut dial_err = None;
-        for addr in addresses {
-            let socket = match addr {
-                SocketAddr::V4(_) => TcpSocket::new_v4(),
-                SocketAddr::V6(_) => TcpSocket::new_v6(),
-            }
-            .map_err(ClientError::unavailable)?;
-            if let Some(protector) = protector {
-                protector.prepare(tcp_socket_descriptor(&socket))?;
-            }
-            match socket.connect(addr).await {
-                Ok(stream) => {
-                    let _ = stream.set_nodelay(true);
-                    tcp = Some(stream);
-                    break;
-                }
-                Err(err) => dial_err = Some(err),
-            }
-        }
-        let tcp = tcp.ok_or_else(|| ClientError::unavailable(dial_err.unwrap()))?;
+        let (tcp, _) = connect_tcp_with_nat64_fallback(&addresses, protector, cancellation).await?;
         let tls_cfg = browser.tls(tls, false);
         let stream = TlsConnector::from(Arc::new(tls_cfg))
             .connect(server_name, tcp)
@@ -985,8 +1210,47 @@ mod tests {
     fn default_doh_queries_uncensored_global_ip_before_domestic_fallback() {
         assert_eq!(DEFAULT_DOH_URLS[0], "https://1.1.1.1/dns-query");
         assert_eq!(DEFAULT_DOH_URLS[1], "https://1.0.0.1/dns-query");
+        assert!(DEFAULT_DOH_URLS.contains(&"https://[2606:4700:4700::1111]/dns-query"));
         assert!(DEFAULT_DOH_URLS.contains(&"https://223.5.5.5/dns-query"));
         assert!(DEFAULT_DOH_URLS.contains(&"https://1.12.12.12/dns-query"));
+        assert!(DEFAULT_DOH_URLS.contains(&"https://[2400:3200::1]/dns-query"));
+        assert_eq!(builtin_doh_urls().len(), DEFAULT_DOH_URLS.len());
+    }
+
+    #[test]
+    fn filters_nat64_bogon_ips_and_synthesizes_rfc7050_nat64_addresses() {
+        for poisoned_nat64 in [
+            "64:ff9b::127.0.0.1",
+            "64:ff9b::0.0.0.0",
+            "64:ff9b::10.0.0.1",
+            "64:ff9b::198.18.0.10",
+            "64:ff9b:1::192.168.1.1",
+        ] {
+            assert!(
+                !is_usable_resolved_ip(poisoned_nat64.parse().unwrap(), "hk1.porta-edge.io"),
+                "expected NAT64 bogon {poisoned_nat64} to be rejected"
+            );
+        }
+        assert!(is_usable_resolved_ip(
+            "64:ff9b::198.51.100.42".parse().unwrap(),
+            "hk1.porta-edge.io"
+        ));
+        assert!(is_usable_resolved_ip(
+            "64:ff9b:1:2::203.0.113.10".parse().unwrap(),
+            "hk1.porta-edge.io"
+        ));
+
+        let custom_dns64_answers = vec![
+            IpAddr::V6("2001:db8:6464::192.0.0.170".parse().unwrap()),
+            IpAddr::V6("2001:db8:6464::192.0.0.171".parse().unwrap()),
+        ];
+        let prefix = extract_rfc7050_nat64_prefix(&custom_dns64_answers).unwrap();
+        assert_eq!(prefix, [0x2001, 0x0db8, 0x6464, 0, 0, 0]);
+        let synth = synthesize_nat64_ipv6(prefix, "203.0.113.10".parse().unwrap());
+        assert_eq!(
+            synth,
+            "2001:db8:6464::203.0.113.10".parse::<Ipv6Addr>().unwrap()
+        );
     }
 
     #[test]

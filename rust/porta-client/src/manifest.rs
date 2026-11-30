@@ -22,15 +22,13 @@ use http::{Method, Request, StatusCode};
 use p256::ecdsa::SigningKey;
 use porta_wire::manifest::{
     verify_signed_payload, EncryptedManifest, Manifest, ManifestError, SignedManifest,
-    ENCRYPTED_MANIFEST_AAD, ENCRYPTED_MANIFEST_HKDF_INFO, MANIFEST_DNS_TXT_PREFIX,
-    MANIFEST_VERSION, MAX_MANIFEST_BYTES,
+    ENCRYPTED_MANIFEST_AAD, ENCRYPTED_MANIFEST_HKDF_INFO, MANIFEST_VERSION, MAX_MANIFEST_BYTES,
 };
 use rand::Rng as _;
 use rustls::pki_types::ServerName;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use thiserror::Error;
-use tokio::net::TcpSocket;
 use tokio::time::timeout;
 use tokio_rustls::TlsConnector;
 use tokio_util::sync::CancellationToken;
@@ -39,7 +37,7 @@ use url::Url;
 
 use crate::doh;
 use crate::fingerprint::Browser;
-use crate::tunnel::{tcp_socket_descriptor, SocketProtector};
+use crate::tunnel::SocketProtector;
 
 const NONCE_LEN: usize = 12;
 const FETCH_TIMEOUT: Duration = Duration::from_secs(8);
@@ -434,8 +432,8 @@ pub async fn resolve_manifest_with_protector(
         if cancellation.is_cancelled() {
             return Err(ManifestClientError::Fetch("cancelled".to_owned()));
         }
-        let fetched = if let Some(domain) = source.trim().strip_prefix("dns:") {
-            fetch_dns_manifest(
+        let fetched_docs = if let Some(domain) = source.trim().strip_prefix("dns:") {
+            fetch_dns_manifests(
                 domain.trim(),
                 doh_urls,
                 tls,
@@ -454,27 +452,34 @@ pub async fn resolve_manifest_with_protector(
                 cancellation,
             )
             .await
+            .map(|doc| vec![doc])
         };
-        match fetched {
-            Ok(raw) => {
-                let floor = best.as_ref().map(|(m, _)| m.sequence).or(min_sequence);
-                match decode_manifest_document(
-                    raw.as_bytes(),
-                    trusted_public_key_b64,
-                    secret,
-                    now_unix,
-                    floor,
-                ) {
-                    Ok(manifest) => {
-                        if best
-                            .as_ref()
-                            .is_none_or(|(current, _)| manifest.sequence > current.sequence)
-                        {
-                            best = Some((manifest, raw));
+        match fetched_docs {
+            Ok(docs) => {
+                let mut matched_source = false;
+                for raw in docs {
+                    let floor = best.as_ref().map(|(m, _)| m.sequence).or(min_sequence);
+                    match decode_manifest_document(
+                        raw.as_bytes(),
+                        trusted_public_key_b64,
+                        secret,
+                        now_unix,
+                        floor,
+                    ) {
+                        Ok(manifest) => {
+                            if best
+                                .as_ref()
+                                .is_none_or(|(current, _)| manifest.sequence > current.sequence)
+                            {
+                                best = Some((manifest, raw));
+                            }
+                            matched_source = true;
                         }
-                        break;
+                        Err(err) => last_error = Some(err),
                     }
-                    Err(err) => last_error = Some(err),
+                }
+                if matched_source {
+                    break;
                 }
             }
             Err(err) => last_error = Some(err),
@@ -498,14 +503,14 @@ pub async fn resolve_manifest_with_protector(
         .unwrap_or_else(|| ManifestClientError::Fetch("no manifest sources succeeded".to_owned())))
 }
 
-async fn fetch_dns_manifest(
+async fn fetch_dns_manifests(
     domain: &str,
     doh_urls: &[Url],
     tls: &Arc<rustls::ClientConfig>,
     browser: Browser,
     protector: Option<&Arc<dyn SocketProtector>>,
     cancellation: &CancellationToken,
-) -> Result<String, ManifestClientError> {
+) -> Result<Vec<String>, ManifestClientError> {
     let effective_doh = if doh_urls.is_empty() {
         doh::parse_doh_urls(&["auto".to_owned()]).map_err(ManifestClientError::Fetch)?
     } else {
@@ -521,21 +526,9 @@ async fn fetch_dns_manifest(
     )
     .await
     .map_err(|err| ManifestClientError::Fetch(err.to_string()))?;
-    for record in records {
-        let trimmed = record.trim();
-        let encoded = trimmed
-            .strip_prefix(MANIFEST_DNS_TXT_PREFIX)
-            .unwrap_or(trimmed);
-        if encoded.starts_with('{') {
-            return Ok(encoded.to_owned());
-        }
-        if let Some(decoded) = decode_b64(encoded) {
-            if let Ok(json) = String::from_utf8(decoded) {
-                if json.trim_start().starts_with('{') {
-                    return Ok(json);
-                }
-            }
-        }
+    let candidates = porta_wire::manifest::extract_dns_txt_manifests(&records);
+    if !candidates.is_empty() {
+        return Ok(candidates);
     }
     Err(ManifestClientError::Fetch(format!(
         "DNS TXT records at {domain} held no valid Porta manifest"
@@ -613,30 +606,9 @@ async fn fetch_https_manifest(
                 "manifest host {host} resolved to no addresses"
             )));
         }
-        let mut stream_opt = None;
-        let mut last_io = None;
-        for addr in addresses {
-            let socket = match addr {
-                std::net::SocketAddr::V4(_) => TcpSocket::new_v4(),
-                std::net::SocketAddr::V6(_) => TcpSocket::new_v6(),
-            }
+        let (tcp, _) = doh::connect_tcp_with_nat64_fallback(&addresses, protector, cancellation)
+            .await
             .map_err(|err| ManifestClientError::Fetch(err.to_string()))?;
-            if let Some(protector) = protector {
-                protector
-                    .prepare(tcp_socket_descriptor(&socket))
-                    .map_err(|err| ManifestClientError::Fetch(err.to_string()))?;
-            }
-            match socket.connect(addr).await {
-                Ok(tcp) => {
-                    let _ = tcp.set_nodelay(true);
-                    stream_opt = Some(tcp);
-                    break;
-                }
-                Err(err) => last_io = Some(err),
-            }
-        }
-        let tcp =
-            stream_opt.ok_or_else(|| ManifestClientError::Fetch(last_io.unwrap().to_string()))?;
         let tls_cfg = browser.tls(tls, false);
         let tls_stream = TlsConnector::from(Arc::new(tls_cfg))
             .connect(server_name, tcp)

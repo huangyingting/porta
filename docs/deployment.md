@@ -425,14 +425,19 @@ sudo PORTA_FEDERATION_TOKEN=... ./scripts/deploy.sh --domain us.example.com \
 ```
 
 The daemon options are `PORTA_FEDERATION_TOKEN` and, on replicas,
-`--federation-primary URL`, `--federation-ca PATH` (`deploy.sh` passes
-`--upstream-ca` for a privately signed primary), and
-`--federation-proxy-enrollment`. The primary serves its accounts and global
-usage totals to replicas at `GET /federation/v1/registry` on its public
-listener, only to the federation token. Replicas poll and push local usage
-(`POST /federation/v1/usage`, identified by `/var/lib/porta/replica.id`) every
-15 seconds and keep the last registry copy, so they keep working while the
-primary is down:
+`--federation-primary URL`, repeatable `--federation-backup URL`
+(`deploy.sh --federation-backups`), repeatable `--federation-dial
+[HOST=]IP[:PORT]` (`deploy.sh --federation-dials`, to reach the primary over a
+clean IP or WireGuard/private IP without relying on local DNS),
+`--federation-ca PATH` (`deploy.sh` passes `--upstream-ca` for a privately
+signed primary), and `--federation-proxy-enrollment`. The primary serves its
+accounts and global usage totals to replicas at `GET /federation/v1/registry`
+on its public listener, only to the federation token. Replicas poll and push
+local usage (`POST /federation/v1/usage`, identified by
+`/var/lib/porta/replica.id`) every 15 seconds (automatically failing over across
+`--federation-backup` origins when the primary is unreachable, and pushing a
+final usage snapshot on clean `SIGTERM` shutdown) and keep the last registry
+copy, so they keep working while the primary is down:
 
 - Accounts are read-only on a replica; the admin page says so and changes
   are refused. Manage accounts on the primary.
@@ -478,14 +483,18 @@ sudo --preserve-env=PORTA_MANIFEST_SECRET ./scripts/deploy.sh \
   --profile-doh auto
 ```
 
-- `--max-tunnels COUNT` sheds excess distinct native tunnel leases with `503`
-  (`server-overloaded`) so clients immediately select the next healthy gateway
-  by RTT and `weight`. When `GET /v1/manifest` is enabled on a gateway, its own
-  advertised `weight` also scales down automatically above 70% of
-  `--max-tunnels` and drops to `0` (drain/standby mode) at 100% capacity or
-  whenever a required `--upstream` cascade relay disconnects, steering new
-  clients away before they encounter a `503`. Set `weight=0` explicitly in any
-  gateway spec to place a node in manual drain/standby mode.
+- `--max-tunnels COUNT` and `--max-monthly-bytes BYTES` (accepting suffixes
+  such as `1TB` or `2000GiB`, tracked per UTC calendar month in `usage.json`)
+  shed excess distinct native tunnel leases with `503` (`server-overloaded`) so
+  clients immediately select the next healthy gateway by RTT and `weight`—a
+  critical cost guardrail on cloud VPS plans with 1–4 TB monthly transfer caps
+  that charge steep per-GB overages. When `GET /v1/manifest` is enabled on a
+  gateway, its own advertised `weight` scales down automatically above 70% of
+  `--max-tunnels` or 80% of `--max-monthly-bytes`, dropping to `0`
+  (drain/standby mode) at 100% of either ceiling or whenever a required
+  `--upstream` cascade relay disconnects, steering new clients away before they
+  encounter a `503`. Set `weight=0` explicitly in any gateway spec to place a
+  node in manual drain/standby mode.
 - Zero-downtime manifest key rotation: attach `--manifest-extra-signing-key
   ./manifest-next.key` on `porta-server`, `deploy.sh`, or `porta-keygen
   --sign-manifest` to dual-sign manifests with both the retiring and incoming
@@ -497,7 +506,8 @@ sudo --preserve-env=PORTA_MANIFEST_SECRET ./scripts/deploy.sh \
   all: edit an unsigned `GatewayManifest` JSON file (including per-gateway
   `dial` IPs, `transport`, `weight`, and optional SHA-256 `thumbprint` pins) and
   sign/encrypt it locally for Cloudflare R2/Pages, GitHub, S3, or `dns:` TXT
-  records:
+  records (automatically split into RFC 1035 `<=255`-byte `porta-manifest-part=i/N:...`
+  TXT records and reassembled out-of-order by clients regardless of fleet size):
   ```sh
   porta-keygen \
     --manifest-signing-key ./manifest.key \
@@ -732,6 +742,15 @@ it reconnects, and everything else is unaffected. DNS behaves per platform:
 
 The admin page shows a **Split tunnel** banner listing the advertised routes,
 and every client shows whether its connection is a full or split tunnel.
+
+For the inverse policy—keeping a full tunnel for international traffic while
+routing specific domestic networks directly via the local ISP to save cross-border
+relay bandwidth and latency—pass `--exclude-routes CIDR[,CIDR...]` (`porta-server
+--exclude-route CIDR`) or `--bypass-china` (which advertises curated Mainland
+China domestic IPv4/IPv6 supernets via `x-porta-exclude-routes` and subtracts
+them from HTTP/3 `ROUTE_ADVERTISEMENT` prefixes while keeping tunnel DNS
+fail-closed inside the tunnel). Clear them with `--exclude-routes=` and
+`--bypass-china=false`.
 
 ## IPv6 (dual stack)
 

@@ -13,6 +13,14 @@ public enum TunnelSettings {
         let ipv4 = NEIPv4Settings(addresses: [host(info.address)], subnetMasks: ["255.255.255.255"])
         if info.fullTunnel {
             ipv4.includedRoutes = [NEIPv4Route.default()]
+            if !info.excludeRoutes.isEmpty {
+                ipv4.excludedRoutes = info.excludeRoutes.compactMap { prefix in
+                    guard let (address, length) = split(prefix), let mask = ipv4Mask(prefixLength: length) else {
+                        return nil
+                    }
+                    return NEIPv4Route(destinationAddress: address, subnetMask: mask)
+                }
+            }
         } else {
             ipv4.includedRoutes = info.routes.compactMap { prefix in
                 guard let (address, length) = split(prefix), let mask = ipv4Mask(prefixLength: length) else {
@@ -27,6 +35,12 @@ public enum TunnelSettings {
             let ipv6 = NEIPv6Settings(addresses: [host(address6)], networkPrefixLengths: [128])
             if info.fullTunnel {
                 ipv6.includedRoutes = [NEIPv6Route.default()]
+                if !info.excludeRoutes6.isEmpty {
+                    ipv6.excludedRoutes = info.excludeRoutes6.compactMap { prefix in
+                        guard let (address, length) = split(prefix) else { return nil }
+                        return NEIPv6Route(destinationAddress: address, networkPrefixLength: NSNumber(value: length))
+                    }
+                }
             } else {
                 ipv6.includedRoutes = info.routes6.compactMap { prefix in
                     guard let (address, length) = split(prefix) else { return nil }

@@ -22,6 +22,13 @@ class TunnelRoutingTest {
         assertTrue(dns.usesTunnelDns)
         assertEquals(listOf("corp.example"), dns.dnsDomains)
         assertEquals("10.20.0.0/16", dns.routes.single().toString())
+
+        val chinaBypass = parseTunnelRouting("||36.0.0.0/10,223.5.5.0/24,240e::/18")!!
+        assertTrue(chinaBypass.isFullTunnel)
+        assertTrue(chinaBypass.usesTunnelDns)
+        assertEquals(3, chinaBypass.excludedRoutes.size)
+        assertEquals("240e::/18", chinaBypass.excludedRoutes.last().toString())
+        assertNull(parseTunnelRouting("10.20.0.0/16||36.0.0.0/10"))
     }
 
     @Test

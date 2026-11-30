@@ -336,7 +336,7 @@ elif name == "ss":
 elif name == "make":
     binary = safe(Path.cwd() / "bin/porta-server")
     binary.parent.mkdir(exist_ok=True)
-    binary.write_text("#!/bin/sh\nprintf 'client-downloads\\nlanding-template-dir\\ntrust-proxy-headers\\n  --trusted-proxy <CIDR_OR_CLOUDFLARE>\\n  --tls-sni <DOMAIN_OR_WILDCARD>\\n  --upstream [<UPSTREAM>]\\n  --upstream-backup <URL>\\n  --upstream-doh <URL_OR_AUTO>\\n'\n")
+    binary.write_text("#!/bin/sh\nprintf 'client-downloads\\nlanding-template-dir\\ntrust-proxy-headers\\n  --trusted-proxy <CIDR_OR_CLOUDFLARE>\\n  --tls-sni <DOMAIN_OR_WILDCARD>\\n  --upstream [<UPSTREAM>]\\n  --upstream-backup <URL>\\n  --upstream-doh <URL_OR_AUTO>\\n  --max-monthly-bytes <BYTES>\\n  --exclude-route <CIDR>\\n  --bypass-china\\n  --federation-backup <URL>\\n  --federation-dial <SPEC>\\n'\n")
     binary.chmod(0o755)
 elif name == "mv":
     source, destination = map(safe, args[-2:])

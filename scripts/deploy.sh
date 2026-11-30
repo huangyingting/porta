@@ -81,6 +81,9 @@ Options:
   --max-tunnels COUNT       Refuse new distinct device tunnels with HTTP 503
                             after COUNT active sessions so clients fail over;
                             --max-tunnels= removes the cap
+  --max-monthly-bytes BYTES Cap node-wide monthly transfer (e.g. 1TB, 2000GiB):
+                            drains manifest weight above 80% and sheds new
+                            sessions with HTTP 503 at 100%; = removes the cap
   --download-base-url URL   Redirect signed-in /download/<artifact> requests to
                             an external HTTPS CDN/bucket URL; --download-base-url=
                             serves local files again
@@ -90,6 +93,11 @@ Options:
   --routes CIDR[,CIDR...]   Split tunnel: clients route only these prefixes
                             through Porta (IPv6 ones need IPv6); --routes=
                             restores a full tunnel
+  --exclude-routes C[,C...] Full-tunnel exclusions: clients keep these CIDRs on
+                            their local ISP instead of tunneling them
+                            (--exclude-route C appends; = clears)
+  --bypass-china[=BOOL]     In full-tunnel mode, advertise domestic Mainland
+                            China supernets for direct local routing
   --ipv6                    Give clients IPv6 too, from a random unique local
                             /64 masqueraded through the external interface
   --ipv6-pool CIDR          Use this IPv6 prefix instead, such as one routed to
@@ -112,6 +120,11 @@ Options:
   --federation-primary URL  Mirror accounts from this primary gateway, so one
                             profile can fail over between them; --federation-primary=
                             makes this gateway manage its own accounts again
+  --federation-backups U[..] Backup HTTPS origins for --federation-primary
+                            (--federation-backup U appends; = clears)
+  --federation-dials S[,..] Direct [HOST=]IP[:PORT] dial overrides for
+                            federation control-plane origins (--federation-dial
+                            S appends; = clears)
   --federation-proxy-enrollment[=BOOL]
                             On a replica (--federation-primary), proxy device
                             enrollment and hardware attestation to the primary
@@ -215,9 +228,12 @@ peer_to_peer=false
 client_host_access=false
 allow_smtp=false
 max_tunnels=
+max_monthly_bytes=
 download_base_url=
 verify_tpm=false
 routes=
+exclude_routes=
+bypass_china=false
 dns_domains=
 exits=
 local_exit=false
@@ -228,6 +244,8 @@ oidc_client_id=
 sso_user_domains=
 sso_max_devices=5
 federation_primary=
+federation_backups=
+federation_dials=
 federation_proxy_enrollment=false
 disable_federation=false
 manifest_signing_key=
@@ -256,10 +274,11 @@ saved_option_names=(
   upstream_ca upstream_interface upstream_transport upstream_dial upstream_thumbprint
   upstream_backups upstream_doh
   client_to_client peer_to_peer client_host_access
-  allow_smtp max_tunnels download_base_url verify_tpm routes
+  allow_smtp max_tunnels max_monthly_bytes download_base_url verify_tpm routes
+  exclude_routes bypass_china
   dns_domains exits local_exit dns_resolver dns_upstreams dns_forwards dns_blocklist oidc_issuer
   min_client_version sso_user_domains sso_max_devices
-  oidc_client_id federation_primary federation_proxy_enrollment
+  oidc_client_id federation_primary federation_backups federation_dials federation_proxy_enrollment
   manifest_signing_key manifest_extra_signing_key manifest_gateways manifest_bootstrap_urls manifest_doh_urls
   profile_backup_servers profile_transport profile_doh profile_manifest_only profile_relays
   ipv6_pool ipv6_routed
@@ -370,6 +389,8 @@ while [[ $# -gt 0 ]]; do
     --allow-smtp=*) allow_smtp=$(parse_bool --allow-smtp "${1#*=}"); shift ;;
     --max-tunnels) require_value "$@"; max_tunnels=$2; shift 2 ;;
     --max-tunnels=*) max_tunnels=${1#*=}; shift ;;
+    --max-monthly-bytes) require_value "$@"; max_monthly_bytes=$2; shift 2 ;;
+    --max-monthly-bytes=*) max_monthly_bytes=${1#*=}; shift ;;
     --download-base-url) require_value "$@"; download_base_url=$2; shift 2 ;;
     --download-base-url=*) download_base_url=${1#*=}; shift ;;
     --verify-tpm) verify_tpm=true; shift ;;
@@ -377,7 +398,41 @@ while [[ $# -gt 0 ]]; do
     --federation-primary) require_value "$@"; federation_primary=$2; shift 2 ;;
     --federation-primary=*)
       federation_primary=${1#*=}
-      [[ -n $federation_primary ]] || federation_proxy_enrollment=false
+      if [[ -z $federation_primary ]]; then
+        federation_backups=
+        federation_dials=
+        federation_proxy_enrollment=false
+      fi
+      shift
+      ;;
+    --federation-backups) require_value "$@"; federation_backups=$2; shift 2 ;;
+    --federation-backups=*) federation_backups=${1#*=}; shift ;;
+    --federation-backup)
+      require_value "$@"
+      federation_backups="${federation_backups:+$federation_backups,}$2"
+      shift 2
+      ;;
+    --federation-backup=*)
+      if [[ -z ${1#*=} ]]; then
+        federation_backups=
+      else
+        federation_backups="${federation_backups:+$federation_backups,}${1#*=}"
+      fi
+      shift
+      ;;
+    --federation-dials) require_value "$@"; federation_dials=$2; shift 2 ;;
+    --federation-dials=*) federation_dials=${1#*=}; shift ;;
+    --federation-dial)
+      require_value "$@"
+      federation_dials="${federation_dials:+$federation_dials,}$2"
+      shift 2
+      ;;
+    --federation-dial=*)
+      if [[ -z ${1#*=} ]]; then
+        federation_dials=
+      else
+        federation_dials="${federation_dials:+$federation_dials,}${1#*=}"
+      fi
       shift
       ;;
     --federation-proxy-enrollment) federation_proxy_enrollment=true; shift ;;
@@ -451,6 +506,23 @@ while [[ $# -gt 0 ]]; do
     --ipv6-routed=*) ipv6_routed=$(parse_bool --ipv6-routed "${1#*=}"); shift ;;
     --routes) require_value "$@"; routes=$2; shift 2 ;;
     --routes=*) routes=${1#*=}; shift ;;
+    --exclude-routes) require_value "$@"; exclude_routes=$2; shift 2 ;;
+    --exclude-routes=*) exclude_routes=${1#*=}; shift ;;
+    --exclude-route)
+      require_value "$@"
+      exclude_routes="${exclude_routes:+$exclude_routes,}$2"
+      shift 2
+      ;;
+    --exclude-route=*)
+      if [[ -z ${1#*=} ]]; then
+        exclude_routes=
+      else
+        exclude_routes="${exclude_routes:+$exclude_routes,}${1#*=}"
+      fi
+      shift
+      ;;
+    --bypass-china) bypass_china=true; shift ;;
+    --bypass-china=*) bypass_china=$(parse_bool --bypass-china "${1#*=}"); shift ;;
     --dns-domains) require_value "$@"; dns_domains=$2; shift 2 ;;
     --dns-domains=*) dns_domains=${1#*=}; shift ;;
     --release) require_value "$@"; release=$2; shift 2 ;;
@@ -461,7 +533,7 @@ while [[ $# -gt 0 ]]; do
 done
 
 [[ $EUID -eq 0 ]] || die "run this script with sudo"
-for option in auto_mtu trust_proxy_headers forward_proxy client_to_client peer_to_peer client_host_access allow_smtp verify_tpm local_exit dns_resolver federation_proxy_enrollment ipv6_routed profile_manifest_only; do
+for option in auto_mtu trust_proxy_headers forward_proxy client_to_client peer_to_peer client_host_access allow_smtp verify_tpm local_exit dns_resolver federation_proxy_enrollment ipv6_routed profile_manifest_only bypass_china; do
   [[ ${!option} == true || ${!option} == false ]] || die "invalid saved value for $option"
 done
 [[ -n $domain ]] || die "--domain is required on the first deployment"
@@ -486,9 +558,9 @@ else
 fi
 tls_sni_list=()
 if [[ -n $tls_sni ]]; then
-  tls_sni=$(tr 'A-Z' 'a-z' <<<"$tls_sni")
+  tls_sni=${tls_sni,,}
   IFS=, read -ra raw_tls_snis <<<"$tls_sni"
-  domain_lower=$(tr 'A-Z' 'a-z' <<<"$domain")
+  domain_lower=${domain,,}
   domain_covered=false
   normalized_tls_snis=()
   for sni_entry in "${raw_tls_snis[@]}"; do
@@ -572,6 +644,8 @@ mtu=$((10#$mtu))
   die "invalid --min-client-version; use MAJOR.MINOR.PATCH"
 [[ -z $max_tunnels || $max_tunnels =~ ^[1-9][0-9]{0,5}$ ]] ||
   die "invalid --max-tunnels"
+[[ -z $max_monthly_bytes || $max_monthly_bytes =~ ^[1-9][0-9]{0,18}([KkMmGgTt][Ii]?[Bb]?)?$ ]] ||
+  die "invalid --max-monthly-bytes; use a positive byte count or KB/MB/GB/TB/KiB/MiB/GiB/TiB suffix"
 if [[ -n $download_base_url ]]; then
   [[ $download_base_url =~ ^https://[A-Za-z0-9.-]+(:[0-9]{1,5})?(/[A-Za-z0-9._~/-]*)?$ ]] ||
     die "--download-base-url must be an HTTPS URL"
@@ -609,6 +683,9 @@ elif $ipv6_routed; then
 fi
 route_arguments=
 if [[ -n $routes ]]; then
+  if [[ -n $exclude_routes ]] || $bypass_china; then
+    die "--exclude-routes and --bypass-china cannot be combined with split-tunnel --routes"
+  fi
   IFS=, read -ra route_list <<<"$routes"
   for route in "${route_list[@]}"; do
     if [[ $route =~ ^[0-9A-Fa-f:]+/[0-9]{1,3}$ && $route == *:* ]]; then
@@ -618,6 +695,39 @@ if [[ -n $routes ]]; then
     fi
     route_arguments+=" --route $route"
   done
+fi
+if [[ -n $exclude_routes ]]; then
+  exclude_routes=$(python3 - "$exclude_routes" <<'PY'
+import ipaddress
+import sys
+
+normalized = []
+for raw in sys.argv[1].split(","):
+    item = raw.strip()
+    if not item:
+        continue
+    try:
+        net = ipaddress.ip_network(item, strict=False)
+    except ValueError as error:
+        raise SystemExit(f"invalid --exclude-routes entry {raw!r}: {error}")
+    if net.prefixlen == 0 or net.is_unspecified or net.is_loopback or net.is_multicast or net.is_link_local:
+        raise SystemExit(f"invalid --exclude-routes entry {raw!r}: must be a routable unicast prefix")
+    text = str(net)
+    if text not in normalized:
+        normalized.append(text)
+if not normalized:
+    raise SystemExit("--exclude-routes must name at least one CIDR")
+print(",".join(normalized))
+PY
+) || die "invalid --exclude-routes"
+  IFS=, read -ra exclude_route_list <<<"$exclude_routes"
+  (( ${#exclude_route_list[@]} <= 64 )) || die "--exclude-routes supports at most 64 prefixes"
+  for ex_route in "${exclude_route_list[@]}"; do
+    route_arguments+=" --exclude-route $ex_route"
+  done
+fi
+if $bypass_china; then
+  route_arguments+=" --bypass-china"
 fi
 if [[ -n $dns_domains ]]; then
   [[ -n $routes ]] || die "--dns-domains requires --routes"
@@ -637,14 +747,41 @@ if [[ -n $federation_primary ]]; then
     die "--federation-primary must be an HTTPS origin such as https://primary.example.com"
   federation_primary=${federation_primary%/}
   federation_arguments=" --federation-primary $federation_primary"
+  if [[ -n $federation_backups ]]; then
+    normalized_fed_backups=
+    IFS=, read -ra raw_fed_backups <<<"$federation_backups"
+    for fed_backup in "${raw_fed_backups[@]}"; do
+      [[ -n $fed_backup ]] || continue
+      fed_backup=${fed_backup%/}
+      [[ $fed_backup =~ ^https://[A-Za-z0-9.-]+(:[0-9]{1,5})?$ ]] ||
+        die "invalid --federation-backups entry: $fed_backup"
+      normalized_fed_backups="${normalized_fed_backups:+$normalized_fed_backups,}$fed_backup"
+      federation_arguments+=" --federation-backup $fed_backup"
+    done
+    [[ -n $normalized_fed_backups ]] || die "--federation-backups must not be blank"
+    federation_backups=$normalized_fed_backups
+  fi
+  if [[ -n $federation_dials ]]; then
+    normalized_fed_dials=
+    IFS=, read -ra raw_fed_dials <<<"$federation_dials"
+    for fed_dial in "${raw_fed_dials[@]}"; do
+      [[ -n $fed_dial ]] || continue
+      [[ $fed_dial =~ ^([A-Za-z0-9.-]+=)?([0-9]{1,3}(\.[0-9]{1,3}){3}|\[[0-9A-Fa-f:]+\])(:[0-9]{1,5})?$ ]] ||
+        die "invalid --federation-dials entry: $fed_dial"
+      normalized_fed_dials="${normalized_fed_dials:+$normalized_fed_dials,}$fed_dial"
+      federation_arguments+=" --federation-dial $fed_dial"
+    done
+    [[ -n $normalized_fed_dials ]] || die "--federation-dials must not be blank"
+    federation_dials=$normalized_fed_dials
+  fi
   if [[ -n $upstream_ca ]]; then
     federation_arguments+=" --federation-ca /etc/porta/upstream-ca.pem"
   fi
   if $federation_proxy_enrollment; then
     federation_arguments+=" --federation-proxy-enrollment"
   fi
-elif $federation_proxy_enrollment; then
-  die "--federation-proxy-enrollment requires --federation-primary"
+elif $federation_proxy_enrollment || [[ -n $federation_backups || -n $federation_dials ]]; then
+  die "--federation-proxy-enrollment, --federation-backups, and --federation-dials require --federation-primary"
 fi
 oidc_arguments=
 if [[ -n $oidc_issuer || -n $oidc_client_id ]]; then
@@ -861,6 +998,9 @@ fi
 distribution_arguments=
 if [[ -n $max_tunnels ]]; then
   distribution_arguments+=" --max-tunnels $max_tunnels"
+fi
+if [[ -n $max_monthly_bytes ]]; then
+  distribution_arguments+=" --max-monthly-bytes $max_monthly_bytes"
 fi
 if [[ -n $download_base_url ]]; then
   distribution_arguments+=" --download-base-url $download_base_url"
@@ -1206,6 +1346,21 @@ if [[ -n $upstream_backups ]] && ! grep -q -- '--upstream-backup' <<<"$server_he
 fi
 if [[ -n $upstream_doh ]] && ! grep -q -- '--upstream-doh' <<<"$server_help"; then
   die "selected server release does not support --upstream-doh"
+fi
+if [[ -n $max_monthly_bytes ]] && ! grep -q -- '--max-monthly-bytes' <<<"$server_help"; then
+  die "selected server release does not support --max-monthly-bytes"
+fi
+if [[ -n $exclude_routes ]] && ! grep -q -- '--exclude-route' <<<"$server_help"; then
+  die "selected server release does not support --exclude-route"
+fi
+if $bypass_china && ! grep -q -- '--bypass-china' <<<"$server_help"; then
+  die "selected server release does not support --bypass-china"
+fi
+if [[ -n $federation_backups ]] && ! grep -q -- '--federation-backup' <<<"$server_help"; then
+  die "selected server release does not support --federation-backup"
+fi
+if [[ -n $federation_dials ]] && ! grep -q -- '--federation-dial' <<<"$server_help"; then
+  die "selected server release does not support --federation-dial"
 fi
 
 lease_state=/var/lib/porta/leases.json
@@ -1898,6 +2053,7 @@ Client DNS:      $([[ $dns_resolver == true ]] && echo "built-in resolver on ${g
 Client routing:  $([[ -n $routes ]] && echo "split tunnel: ${routes//,/, }${dns_domains:+ (DNS for ${dns_domains//,/, })}" || echo "full tunnel")
 Outbound SMTP:   $([[ $allow_smtp == true ]] && echo "allowed from clients" || echo "blocked on TCP 25, 465, 587")
 Tunnel cap:      ${max_tunnels:-unlimited}
+Monthly cap:     ${max_monthly_bytes:-unlimited}
 Manifest feed:   $([[ -n $manifest_signing_key ]] && echo "https://$domain$([[ $port == 443 ]] || printf ':%s' "$port")/v1/manifest" || echo "disabled")
 Accounts:        $([[ -n $federation_primary ]] && echo "mirrored from $federation_primary ($([[ $federation_proxy_enrollment == true ]] && echo "proxying enrollment" || echo "read-only here"))" || echo "managed here")
 Admin endpoint:  http://127.0.0.1:$admin_port

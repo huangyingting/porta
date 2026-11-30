@@ -52,6 +52,7 @@ struct AdmissionInner {
     unverified_quic: AtomicUsize,
     tcp_sources: Box<[Mutex<HashMap<IpAddr, usize>>]>,
     quic_sources: Box<[Mutex<HashMap<IpAddr, usize>>]>,
+    trusted_proxies: crate::config::TrustedProxies,
     max_global: usize,
     max_per_source: usize,
     max_unverified: usize,
@@ -91,6 +92,7 @@ impl ConnectionAdmission {
                 unverified_quic: AtomicUsize::new(0),
                 tcp_sources: sources(),
                 quic_sources: sources(),
+                trusted_proxies: crate::config::TrustedProxies::default(),
                 max_global,
                 max_per_source,
                 max_unverified,
@@ -98,6 +100,16 @@ impl ConnectionAdmission {
                 metrics,
             }),
         }
+    }
+
+    /// Exempts trusted reverse proxies, Cloudflare CDN POPs, and local relays
+    /// from the per-source connection cap while continuing to enforce the
+    /// node-wide `max_global` capacity ceiling.
+    pub fn with_trusted_proxies(mut self, trusted_proxies: crate::config::TrustedProxies) -> Self {
+        Arc::get_mut(&mut self.inner)
+            .expect("ConnectionAdmission has not been shared yet")
+            .trusted_proxies = trusted_proxies;
+        self
     }
 
     pub fn admit_tcp(&self, remote: SocketAddr) -> Result<AdmissionPermit, Rejection> {
@@ -142,7 +154,8 @@ impl ConnectionAdmission {
             return Err(Rejection::Unverified);
         }
         let source = normalize_address(source);
-        if verified && self.inner.max_per_source > 0 {
+        let exempt_source = self.inner.trusted_proxies.contains(source);
+        if verified && !exempt_source && self.inner.max_per_source > 0 {
             let shards = match transport {
                 Transport::Tcp => &self.inner.tcp_sources,
                 Transport::Quic => &self.inner.quic_sources,
@@ -162,7 +175,7 @@ impl ConnectionAdmission {
         Ok(AdmissionPermit {
             inner: self.inner.clone(),
             transport,
-            source: verified.then_some(source),
+            source: (verified && !exempt_source).then_some(source),
             verified,
         })
     }
@@ -210,7 +223,8 @@ impl AdmissionPermit {
             return Ok(());
         }
         let source = normalize_address(remote.ip());
-        if self.inner.max_per_source > 0 {
+        let exempt_source = self.inner.trusted_proxies.contains(source);
+        if !exempt_source && self.inner.max_per_source > 0 {
             let mut shard = self.inner.quic_sources[address_shard(source, SOURCE_SHARDS)].lock();
             let count = shard.entry(source).or_default();
             if *count >= self.inner.max_per_source {
@@ -222,7 +236,7 @@ impl AdmissionPermit {
             *count += 1;
         }
         self.inner.unverified_quic.fetch_sub(1, Ordering::AcqRel);
-        self.source = Some(source);
+        self.source = (!exempt_source).then_some(source);
         self.verified = true;
         Ok(())
     }
@@ -279,7 +293,14 @@ impl RetryController {
             }
             allowed
         };
-        let bucket_index = address_shard(normalize_address(remote.ip()), RETRY_BUCKETS);
+        let normalized_source = normalize_address(remote.ip());
+        if self.admission.trusted_proxies.contains(normalized_source) {
+            if !global_allowed {
+                self.metrics.quic_retry();
+            }
+            return !global_allowed;
+        }
+        let bucket_index = address_shard(normalized_source, RETRY_BUCKETS);
         let shard_index = bucket_index / RETRY_BUCKETS_PER_SHARD;
         let local_index = bucket_index % RETRY_BUCKETS_PER_SHARD;
         let source_allowed = {
@@ -375,5 +396,32 @@ mod tests {
         assert_eq!(second.mark_verified(remote), Err(Rejection::Source));
         drop(first);
         second.mark_verified(remote).unwrap();
+    }
+
+    #[test]
+    fn trusted_proxies_bypass_per_source_cap_but_respect_global_limit() {
+        let metrics = Arc::new(Metrics::default());
+        let mut proxies = crate::config::TrustedProxies::default();
+        proxies.add_spec("loopback").unwrap();
+        proxies.add_spec("173.245.48.0/20").unwrap();
+        let admission =
+            ConnectionAdmission::with_limits(3, 1, 2, 2, metrics).with_trusted_proxies(proxies);
+
+        // Trusted Cloudflare POP and loopback reverse proxy can exceed max_per_source=1.
+        let cf_peer: SocketAddr = "173.245.48.10:443".parse().unwrap();
+        let p1 = admission.admit_tcp(cf_peer).unwrap();
+        let p2 = admission.admit_tcp(cf_peer).unwrap();
+
+        // Untrusted client IP is still capped at max_per_source=1.
+        let direct_peer: SocketAddr = "198.51.100.25:55000".parse().unwrap();
+        let p3 = admission.admit_tcp(direct_peer).unwrap();
+
+        // Global limit (3) still applies even to trusted proxy peers.
+        assert!(matches!(
+            admission.admit_tcp(cf_peer),
+            Err(Rejection::Global)
+        ));
+        drop((p1, p2, p3));
+        assert!(admission.admit_tcp(direct_peer).is_ok());
     }
 }

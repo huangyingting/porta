@@ -903,7 +903,8 @@ pub extern "system" fn Java_portamobile_Portamobile_nativeSessionAccount(
     .resolve::<jni::errors::ThrowRuntimeExAndDefault>()
 }
 
-/// Split-tunnel routing as `route,route|domain,domain`; no routes is a full tunnel.
+/// Split-tunnel routing as `route,route|domain,domain[|excluded,excluded]`;
+/// no routes is a full tunnel.
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_portamobile_Portamobile_nativeSessionRouting(
     mut env: EnvUnowned<'_>,
@@ -912,8 +913,11 @@ pub extern "system" fn Java_portamobile_Portamobile_nativeSessionRouting(
 ) -> jstring {
     env.with_env(|env| -> Result<jstring, BridgeError> {
         let session = get_session(id)?;
-        let ipv6 = session.connection.lease.ipv6().is_some();
-        Ok(JString::from_str(env, encode_routing(&session.connection.routing, ipv6))?.into_raw())
+        Ok(JString::from_str(
+            env,
+            encode_routing(&session.connection.routing, &session.connection.lease),
+        )?
+        .into_raw())
     })
     .resolve::<jni::errors::ThrowRuntimeExAndDefault>()
 }
@@ -946,7 +950,11 @@ pub extern "system" fn Java_portamobile_Portamobile_nativeSessionDirectPeers(
 }
 
 /// IPv6 routes are included only for a session with an IPv6 address.
-fn encode_routing(routing: &porta_client::tunnel::Routing, ipv6: bool) -> String {
+fn encode_routing(
+    routing: &porta_client::tunnel::Routing,
+    lease: &porta_client::tunnel::Lease,
+) -> String {
+    let ipv6 = lease.ipv6().is_some();
     let routes = routing
         .routes
         .iter()
@@ -959,7 +967,32 @@ fn encode_routing(routing: &porta_client::tunnel::Routing, ipv6: bool) -> String
                 .map(ToString::to_string),
         )
         .collect::<Vec<_>>();
-    format!("{}|{}", routes.join(","), routing.dns_domains.join(","))
+    let keep_v4: Vec<std::net::Ipv4Addr> = std::iter::once(lease.address.addr())
+        .chain(lease.dns)
+        .collect();
+    let keep_v6: Vec<std::net::Ipv6Addr> = lease.ipv6().map(|net| net.addr()).into_iter().collect();
+    let excluded = routing
+        .effective_exclusions_v4(&keep_v4)
+        .iter()
+        .map(ToString::to_string)
+        .chain(
+            routing
+                .effective_exclusions_v6(&keep_v6)
+                .iter()
+                .filter(|_| ipv6)
+                .map(ToString::to_string),
+        )
+        .collect::<Vec<_>>();
+    if excluded.is_empty() {
+        format!("{}|{}", routes.join(","), routing.dns_domains.join(","))
+    } else {
+        format!(
+            "{}|{}|{}",
+            routes.join(","),
+            routing.dns_domains.join(","),
+            excluded.join(",")
+        )
+    }
 }
 
 fn encode_account(account: &porta_client::tunnel::AccountStatus) -> String {

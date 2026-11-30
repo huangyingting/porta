@@ -147,6 +147,18 @@ mod linux {
         )]
         allow_lan: bool,
         #[arg(
+            long = "exclude-route",
+            value_name = "CIDR",
+            help = "Bypass this IPv4/IPv6 CIDR outside a full tunnel on non-DNS ports (repeatable)"
+        )]
+        exclude_routes: Vec<ipnet::IpNet>,
+        #[arg(
+            long,
+            action = ArgAction::SetTrue,
+            help = "Bypass Mainland China domestic ISP/ICP IPv4 and IPv6 supernets outside a full tunnel"
+        )]
+        bypass_china: bool,
+        #[arg(
             long,
             value_name = "IP[:PORT]",
             help = "Dial a relay that forwards TCP and UDP to the gateway, instead of the gateway's own address; the gateway's name and certificate are still verified"
@@ -296,6 +308,9 @@ mod linux {
             }
         }
 
+        let exclude_routes =
+            super::parse_client_exclude_routes(&arguments.exclude_routes, arguments.bypass_china)?;
+
         Ok(client::Config {
             server_urls,
             token,
@@ -320,6 +335,7 @@ mod linux {
             manifest_secret,
             gateway_weights: Vec::new(),
             gateway_transports: Vec::new(),
+            exclude_routes,
             hardware_key: arguments.hardware_key,
         })
     }
@@ -532,6 +548,18 @@ mod windows {
         )]
         allow_lan: bool,
         #[arg(
+            long = "exclude-route",
+            value_name = "CIDR",
+            help = "Bypass this IPv4/IPv6 CIDR outside a full tunnel on non-DNS ports (repeatable)"
+        )]
+        exclude_routes: Vec<ipnet::IpNet>,
+        #[arg(
+            long,
+            action = ArgAction::SetTrue,
+            help = "Bypass Mainland China domestic ISP/ICP IPv4 and IPv6 supernets outside a full tunnel"
+        )]
+        bypass_china: bool,
+        #[arg(
             long,
             value_name = "IP[:PORT]",
             help = "Dial a relay that forwards TCP and UDP to the gateway, instead of the gateway's own address; the gateway's name and certificate are still verified"
@@ -669,6 +697,9 @@ mod windows {
             let _ = tokio::signal::ctrl_c().await;
             signal_cancellation.cancel();
         });
+        let exclude_routes =
+            super::parse_client_exclude_routes(&arguments.exclude_routes, arguments.bypass_china)
+                .map_err(client::RunError::Invalid)?;
         let result = client::run(
             client::Config {
                 servers,
@@ -694,6 +725,7 @@ mod windows {
                 manifest_secret,
                 gateway_weights: Vec::new(),
                 gateway_transports: Vec::new(),
+                exclude_routes,
             },
             cancellation,
             Arc::new(print_event),
@@ -806,6 +838,53 @@ mod windows {
             assert_eq!(error.kind(), clap::error::ErrorKind::UnknownArgument);
         }
     }
+}
+
+/// Validates and normalizes client-side `--exclude-route` / `--bypass-china` prefixes.
+#[cfg(any(
+    all(target_os = "linux", not(target_os = "android")),
+    target_os = "windows"
+))]
+fn parse_client_exclude_routes(
+    raw: &[ipnet::IpNet],
+    bypass_china: bool,
+) -> Result<Vec<ipnet::IpNet>, String> {
+    let mut routes = Vec::with_capacity(raw.len());
+    for route in raw {
+        let normalized = route.trunc();
+        if normalized.prefix_len() == 0 {
+            return Err(format!(
+                "--exclude-route {normalized} excludes the entire address family"
+            ));
+        }
+        if normalized.addr().is_unspecified()
+            || normalized.addr().is_loopback()
+            || normalized.addr().is_multicast()
+        {
+            return Err(format!(
+                "--exclude-route {normalized} is not a routable unicast prefix"
+            ));
+        }
+        if let ipnet::IpNet::V6(v6) = normalized {
+            if v6.addr().is_unicast_link_local() {
+                return Err(format!(
+                    "--exclude-route {normalized} is not a routable unicast prefix"
+                ));
+            }
+        }
+        routes.push(normalized);
+    }
+    if bypass_china {
+        routes.extend(porta_wire::routes::china_domestic_cidrs());
+    }
+    let normalized = porta_wire::routes::normalize_ip_nets(&routes);
+    if normalized.len() > porta_wire::routes::MAX_EXCLUDE_ROUTES {
+        return Err(format!(
+            "at most {} excluded prefixes are supported",
+            porta_wire::routes::MAX_EXCLUDE_ROUTES
+        ));
+    }
+    Ok(normalized)
 }
 
 /// The IPv6 address of a dual-stack lease, for the connected line.

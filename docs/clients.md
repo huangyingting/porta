@@ -98,39 +98,48 @@ profiles (see
 Both Linux and Windows CLIs accept `--profile-file` (`PORTA_PROFILE`),
 repeatable `--server`, `--transport` (`auto`, `prefer-h2`, `h3`, `h2`, `ws`),
 repeatable `--manifest`, `--manifest-key`, `--manifest-secret-file`
-(`PORTA_MANIFEST_SECRET`), repeatable `--doh` (`auto` queries uncensored
-numeric-IP DoH resolvers first and filters sinkholed/bogon responses), and
-repeatable `--relay ORIGIN=IP:PORT` mappings. Linux and Windows desktop apps,
-Android, and Apple clients support the same fields in saved profiles and
-`porta://profile` setup links.
+(`PORTA_MANIFEST_SECRET`), repeatable `--doh` (`auto` queries uncensored IPv4
+and IPv6 numeric-IP DoH resolvers first and filters sinkholed/bogon responses,
+including NAT64-embedded bogons), repeatable `--relay ORIGIN=IP:PORT` mappings,
+repeatable `--exclude-route CIDR`, and `--bypass-china` (to bypass Mainland
+China domestic prefixes locally in full-tunnel mode while keeping DNS protected
+inside the tunnel). Linux and Windows desktop apps, Android, and Apple clients
+support the same fields in saved profiles and `porta://profile` setup links.
 
 Before connecting, clients resolve hostnames via DoH when configured (caching
 positive answers in memory to avoid repeating handshakes on mobile flaps,
-rejecting private, CGNAT, `198.18.0.0/15` fake-IP, ULA, and other sinkhole
-answers for public hosts, automatically rescuing over built-in encrypted DoH
-resolvers when local UDP/53 DNS returns only poisoned/bogon answers, or using
-manifest-supplied clean dial IPs directly without DNS),
+rejecting private, CGNAT, `198.18.0.0/15` fake-IP, ULA, NAT64-embedded bogons,
+and other sinkhole answers for public hosts, automatically rescuing over
+built-in encrypted DoH resolvers whenever local UDP/53 DNS is either dropped or
+poisoned, synthesizing RFC 7050 / RFC 6052 NAT64 IPv6 targets on IPv6-only
+mobile networks such as China Mobile/Unicom/Telecom 5G when a gateway or `dial=`
+IP is IPv4-only, or using manifest-supplied clean dial IPs directly without DNS),
 probe candidates with a browser-impersonated TLS preconnect, and score healthy
 gateways by RTT and manifest weight (`effective_rtt_ms = rtt_ms * 100 / weight`,
 plus jitter within near-ties) to spread load across regions while preferring
 nearby nodes (`weight=0` keeps a gateway in standby/drain behind positive-weight
 nodes, and `manifest_key` accepts comma-separated SPKI keys during key
 rotation). In `auto` mode, QUIC handshakes cap at 2.5 seconds before falling
-back to HTTP/2 and WebSocket so UDP/443 blackholes fail over quickly, startup
-inner-TLS bursts are padded with randomized chaff frames, and endpoints that
-reject or rapidly drop sessions (<15s) enter an automatic cooldown penalty so a
-low-RTT broken CDN edge or post-handshake GFW reset never traps reconnects on
-one gateway. If the original manifest URLs are later blocked after a cached
-manifest expires, clients still verify its signature and try any mirror
-`bootstrap_urls` learned from that signed manifest, and once connected on Linux,
-Windows, Android, or Apple they periodically refresh the manifest inside the
-encrypted tunnel so rotated gateways, clean IPs, and pins are ready before the
-next reconnect. Bidirectional jittered keepalive frames and idle-read watchdogs
-on HTTP/2 and WebSocket tunnels detect silent cross-border TCP blackholes or NAT
-drops within ~75–95 seconds and fail over cleanly. When a gateway returns `503`
-(`server-overloaded` from `--max-tunnels`, or an unknown device on a
-non-proxying replica), clients immediately fail over to the next candidate
-without waiting for backoff, keeping fail-closed leak protection on throughout.
+back to HTTP/2 and WebSocket so UDP/443 blackholes fail over quickly; if a QUIC
+session establishes and is then throttled or dropped mid-session (<45s) by an
+ISP QoS policer, the client automatically demotes that endpoint to TCP HTTP/2
+for 10 minutes (while ignoring clean `SIGHUP` zero-downtime server restarts),
+startup inner-TLS bursts are padded with randomized chaff frames up to 512 bytes,
+and endpoints that reject or rapidly drop sessions (<15s) enter an automatic
+cooldown penalty so a low-RTT broken CDN edge or post-handshake GFW reset never
+traps reconnects on one gateway. If the original manifest URLs are later blocked
+after a cached manifest expires, clients still verify its signature from
+persistent app-support storage and try any mirror `bootstrap_urls` (including
+multi-record `<=255`-byte chunked `dns:` TXT manifests) learned from that signed
+manifest, and once connected on Linux, Windows, Android, or Apple they
+periodically refresh the manifest inside the encrypted tunnel so rotated
+gateways, clean IPs, and pins are ready before the next reconnect. Bidirectional
+jittered keepalive frames and idle-read watchdogs on HTTP/3 (~24s), HTTP/2, and
+WebSocket tunnels detect silent cross-border blackholes or NAT drops and fail
+over cleanly. When a gateway returns `503` (`server-overloaded` from
+`--max-tunnels` or `--max-monthly-bytes`, or an unknown device on a non-proxying
+replica), clients immediately fail over to the next candidate without waiting
+for backoff, keeping fail-closed leak protection on throughout.
 
 ## Hardware-protected keys
 

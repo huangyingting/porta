@@ -69,6 +69,15 @@ final class ProfileTests: XCTestCase {
         XCTAssertEqual(fullSettings.ipv4Settings?.includedRoutes?.first?.destinationAddress, NEIPv4Route.default().destinationAddress)
         XCTAssertNil(fullSettings.ipv6Settings)
         XCTAssertEqual(fullSettings.dnsSettings?.matchDomains, [""])
+
+        var chinaBypass = split
+        chinaBypass.fullTunnel = true
+        chinaBypass.routes = []
+        chinaBypass.excludeRoutes = ["36.0.0.0/10", "223.5.5.0/24"]
+        chinaBypass.excludeRoutes6 = ["240e::/18"]
+        let bypassSettings = TunnelSettings.make(info: chinaBypass, remoteAddress: "192.0.2.1")
+        XCTAssertEqual(bypassSettings.ipv4Settings?.excludedRoutes?.map(\.destinationAddress), ["36.0.0.0", "223.5.5.0"])
+        XCTAssertEqual(bypassSettings.ipv6Settings?.excludedRoutes?.map(\.destinationAddress), ["240e::"])
     }
 
     func testMasksAndKeyEncoding() {
