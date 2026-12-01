@@ -1851,18 +1851,18 @@ pub(crate) fn address_response(
     }
     let assignment = encode_address_assign(&responses)?;
     let mut control = BytesMut::with_capacity(assignment.len() + 352);
+    if becomes_assigned && !assigned {
+        use bytes::BufMut as _;
+        use rand::Rng as _;
+        let mut entropy = [0_u8; STARTUP_GREASE_ENTROPY_LEN];
+        rand::rng().fill_bytes(&mut entropy);
+        let mut writer = (&mut control).writer();
+        write_startup_grease_capsules(&mut Encoder::new(&mut writer), &entropy)?;
+    }
     append_capsule(&mut control, CAPSULE_ADDRESS_ASSIGN, &assignment)?;
     if becomes_assigned {
         let routes = encode_route_advertisement(&routing.advertisement())?;
         append_capsule(&mut control, CAPSULE_ROUTE_ADVERTISEMENT, &routes)?;
-        if !assigned {
-            use bytes::BufMut as _;
-            use rand::Rng as _;
-            let mut entropy = [0_u8; STARTUP_GREASE_ENTROPY_LEN];
-            rand::rng().fill_bytes(&mut entropy);
-            let mut writer = (&mut control).writer();
-            write_startup_grease_capsules(&mut Encoder::new(&mut writer), &entropy)?;
-        }
     }
     Ok((control.freeze(), becomes_assigned))
 }
