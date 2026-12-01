@@ -109,9 +109,10 @@ public struct ResolvedCandidate: Codable, Equatable {
     public var thumbprint: String
     public var sni: String
     public var wsPath: String
+    public var weight: UInt16
 
     private enum CodingKeys: String, CodingKey {
-        case server, remoteAddress, transport, thumbprint, sni, wsPath
+        case server, remoteAddress, transport, thumbprint, sni, wsPath, weight
     }
 
     public init(
@@ -120,7 +121,8 @@ public struct ResolvedCandidate: Codable, Equatable {
         transport: String,
         thumbprint: String,
         sni: String = "",
-        wsPath: String = ""
+        wsPath: String = "",
+        weight: UInt16 = 100
     ) {
         self.server = server
         self.remoteAddress = remoteAddress
@@ -128,6 +130,7 @@ public struct ResolvedCandidate: Codable, Equatable {
         self.thumbprint = thumbprint
         self.sni = sni
         self.wsPath = wsPath
+        self.weight = weight
     }
 
     public init(from decoder: Decoder) throws {
@@ -138,6 +141,37 @@ public struct ResolvedCandidate: Codable, Equatable {
         thumbprint = try container.decode(String.self, forKey: .thumbprint)
         sni = try container.decodeIfPresent(String.self, forKey: .sni) ?? ""
         wsPath = try container.decodeIfPresent(String.self, forKey: .wsPath) ?? ""
+        weight = try container.decodeIfPresent(UInt16.self, forKey: .weight) ?? 100
+    }
+
+    public static func shouldMigrateDrainingGateway(
+        activeServer: String,
+        candidates: [ResolvedCandidate]
+    ) -> Bool {
+        guard !activeServer.isEmpty else { return false }
+        let activeKey = normalizedOriginKey(activeServer)
+        let activeHealthy = candidates.contains { candidate in
+            normalizedOriginKey(candidate.server) == activeKey && candidate.weight > 0
+        }
+        if activeHealthy { return false }
+        return candidates.contains { candidate in
+            normalizedOriginKey(candidate.server) != activeKey && candidate.weight > 0
+        }
+    }
+
+    private static func normalizedOriginKey(_ raw: String) -> String {
+        guard let components = URLComponents(string: raw),
+              let scheme = components.scheme?.lowercased(),
+              let host = components.host?.lowercased()
+        else {
+            return raw.trimmingCharacters(in: CharacterSet(charactersIn: "/")).lowercased()
+        }
+        let defaultPort = (scheme == "https") ? 443 : ((scheme == "http") ? 80 : nil)
+        let port = components.port ?? defaultPort
+        if let port {
+            return "\(scheme)://\(host):\(port)"
+        }
+        return "\(scheme)://\(host)"
     }
 }
 

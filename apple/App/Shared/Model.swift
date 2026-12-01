@@ -26,7 +26,7 @@ struct VPNProfile: Identifiable, Equatable {
         if !server.isEmpty, let components = URLComponents(string: server), let host = components.host {
             return components.port.map { "\(host):\($0)" } ?? host
         }
-        if let firstManifest = manifestUrls.first {
+        if let firstManifest = manifestUrls.first(where: { !$0.hasPrefix("inline:") }) {
             if firstManifest.hasPrefix("dns:") {
                 return String(firstManifest.dropFirst(4))
             }
@@ -34,6 +34,9 @@ struct VPNProfile: Identifiable, Equatable {
                 return host
             }
             return firstManifest
+        }
+        if manifestUrls.contains(where: { $0.hasPrefix("inline:") }) {
+            return "Porta Fleet"
         }
         return server
     }
@@ -91,12 +94,14 @@ struct ProfileDraft: Identifiable, Equatable {
         let fallbackName: String
         if let host = URLComponents(string: setup.server)?.host, !host.isEmpty {
             fallbackName = host
-        } else if let firstManifest = setup.manifestUrls.first {
+        } else if let firstManifest = setup.manifestUrls.first(where: { !$0.hasPrefix("inline:") }) {
             if firstManifest.hasPrefix("dns:") {
                 fallbackName = String(firstManifest.dropFirst(4)).replacingOccurrences(of: "_porta.", with: "")
             } else {
                 fallbackName = URLComponents(string: firstManifest)?.host ?? "Porta"
             }
+        } else if setup.manifestUrls.contains(where: { $0.hasPrefix("inline:") }) {
+            fallbackName = "Porta"
         } else {
             fallbackName = ""
         }
@@ -124,7 +129,8 @@ struct ProfileDraft: Identifiable, Equatable {
     }
     var displayEndpoint: String {
         if !trimmedServer.isEmpty { return trimmedServer }
-        if let first = manifestUrls.first { return first }
+        if let first = manifestUrls.first(where: { !$0.hasPrefix("inline:") }) { return first }
+        if manifestUrls.contains(where: { $0.hasPrefix("inline:") }) { return "inline manifest" }
         return "porta"
     }
     var trimmedRelay: String { relayAddress.trimmingCharacters(in: .whitespacesAndNewlines) }

@@ -169,3 +169,35 @@ internal fun isUsableResolvedEndpoint(address: InetAddress, host: String): Boole
     }
 }
 
+internal fun shouldMigrateDrainingGateway(
+    activeServer: String,
+    candidates: List<portamobile.ResolvedEndpoint>,
+): Boolean {
+    if (activeServer.isBlank()) return false
+    val activeKey = normalizeGatewayOrigin(activeServer)
+    val activeHealthy = candidates.any { candidate ->
+        normalizeGatewayOrigin(candidate.server) == activeKey && candidate.weight > 0
+    }
+    if (activeHealthy) return false
+    return candidates.any { candidate ->
+        normalizeGatewayOrigin(candidate.server) != activeKey && candidate.weight > 0
+    }
+}
+
+private fun normalizeGatewayOrigin(raw: String): String {
+    return try {
+        val uri = java.net.URI(raw.trim())
+        val scheme = uri.scheme?.lowercase() ?: return raw.trim().trimEnd('/').lowercase()
+        val host = uri.host?.lowercase() ?: return raw.trim().trimEnd('/').lowercase()
+        val port = when {
+            uri.port > 0 -> uri.port
+            scheme == "https" -> 443
+            scheme == "http" -> 80
+            else -> -1
+        }
+        if (port > 0) "$scheme://$host:$port" else "$scheme://$host"
+    } catch (_: Exception) {
+        raw.trim().trimEnd('/').lowercase()
+    }
+}
+

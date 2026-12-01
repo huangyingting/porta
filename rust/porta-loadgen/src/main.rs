@@ -404,6 +404,7 @@ async fn connect_all(
                 tls,
                 tls_sni: None,
                 ws_path: None,
+                doh_urls: Vec::new(),
                 timeout: Duration::from_secs(10),
                 dial_address: None,
                 proof,

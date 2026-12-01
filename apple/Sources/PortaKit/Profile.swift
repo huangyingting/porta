@@ -55,7 +55,7 @@ public struct Profile: Equatable {
         func invalid(_ reason: String) -> PortaError {
             .permanent("invalid setup link: \(reason)")
         }
-        guard setupLink.utf8.count <= 4096 else { throw invalid("too long") }
+        guard setupLink.utf8.count <= 12288 else { throw invalid("too long") }
         guard setupLink == setupLink.trimmingCharacters(in: .whitespacesAndNewlines),
               !setupLink.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) })
         else { throw invalid("surrounding whitespace or control characters") }
@@ -115,9 +115,18 @@ public struct Profile: Equatable {
                   })
             else { throw invalid("manifest URLs require 1..8 base64url manifest_key values") }
             for manifest in manifests {
-                guard !manifest.isEmpty, manifest.utf8.count <= 512,
-                      manifest.hasPrefix("https://") || manifest.hasPrefix("dns:")
-                else { throw invalid("manifest must be an https:// URL or dns: domain") }
+                if let inlinePayload = manifest.hasPrefix("inline:") ? String(manifest.dropFirst(7)) : nil {
+                    guard (16 ... 8185).contains(inlinePayload.utf8.count),
+                          inlinePayload.unicodeScalars.allSatisfy({
+                              ("0"..."9").contains($0) || ("a"..."z").contains($0) || ("A"..."Z").contains($0)
+                                  || $0 == "-" || $0 == "_" || $0 == "+" || $0 == "/" || $0 == "="
+                          })
+                    else { throw invalid("inline manifest must be base64/base64url within 8 KiB") }
+                } else {
+                    guard !manifest.isEmpty, manifest.utf8.count <= 512,
+                          manifest.hasPrefix("https://") || manifest.hasPrefix("dns:")
+                    else { throw invalid("manifest must be an https:// URL, dns: domain, or inline: seed") }
+                }
             }
         } else if joinedManifestKey != nil || fields["manifest_secret"] != nil {
             throw invalid("manifest_key and manifest_secret require a manifest URL")

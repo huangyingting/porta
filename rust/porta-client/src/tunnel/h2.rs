@@ -466,6 +466,8 @@ async fn establish_lane(group: &Group, index: usize) -> Result<LaneConnection, C
         host,
         port,
         group.config.dial_address,
+        &group.config.doh_urls,
+        group.config.browser,
         group.config.socket_protector.as_ref(),
         &group.cancellation,
     )
@@ -611,6 +613,8 @@ pub(super) async fn post_signed(
             &host,
             port,
             config.dial_address,
+            &config.doh_urls,
+            config.browser,
             config.socket_protector.as_ref(),
             &config.cancellation,
         )
@@ -706,6 +710,8 @@ pub(super) async fn dial_tcp(
     host: &str,
     port: u16,
     pinned: Option<SocketAddr>,
+    doh_urls: &[Url],
+    browser: Browser,
     protector: Option<&Arc<dyn super::SocketProtector>>,
     cancellation: &CancellationToken,
 ) -> Result<(TcpStream, SocketAddr), ClientError> {
@@ -713,11 +719,11 @@ pub(super) async fn dial_tcp(
         vec![address]
     } else {
         crate::doh::resolve_host_resilient_with_protector(
-            &[],
+            doh_urls,
             host,
             port,
             None,
-            Browser::Chrome,
+            browser,
             protector,
             cancellation,
         )
@@ -774,7 +780,7 @@ pub(super) async fn probe(
         }
         crate::doh::connect_tcp_with_nat64_fallback(&addresses, None, cancellation).await?
     } else {
-        dial_tcp(host, port, None, None, cancellation).await?
+        dial_tcp(host, port, None, &[], browser, None, cancellation).await?
     };
     tokio::select! {
         _ = cancellation.cancelled() => Err(ClientError::Closed),
@@ -1219,7 +1225,7 @@ async fn dispatch_outbound(group: Arc<Group>, mut outbound: mpsc::Receiver<Outbo
                     "invalid outbound operation for HTTP/2",
                 )));
             }
-            Outbound::Capsule { result, .. } => {
+            Outbound::Capsule { result, .. } | Outbound::CapsuleBatch { result, .. } => {
                 let _ = result.send(Err(ClientError::permanent(
                     "invalid outbound operation for HTTP/2",
                 )));
@@ -1536,6 +1542,7 @@ mod tests {
                     tls: Arc::new(tls),
                     tls_sni: None,
                     ws_path: None,
+                    doh_urls: Vec::new(),
                     timeout: Duration::from_secs(1),
                     dial_address: None,
                     proof: Arc::new(|_: &str, _: &str| {

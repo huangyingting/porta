@@ -133,7 +133,11 @@ impl PublicHttpHandler {
         if request.uri().path() == self.ws_path
             && is_websocket_upgrade_request(&request)
             && (!self.landing.enabled
-                || has_bearer_authorization(request.headers())
+                || (camouflage_active
+                    && has_bearer_authorization(request.headers())
+                    && request
+                        .headers()
+                        .contains_key(porta_wire::frame::HEADER_VERSION))
                 || (!camouflage_active
                     && (request.headers().contains_key(http::header::AUTHORIZATION)
                         || request
@@ -147,20 +151,25 @@ impl PublicHttpHandler {
         }
 
         if request.uri().path() == TUNNEL_PATH {
-            let context = request_context(&request, peer.ip(), client_ip, Bytes::new());
-            if let Some(response) = self.portal.handle(&context).await {
-                return web_response(response).await;
+            let eligible_tunnel_post = !camouflage_active
+                || (request.method() == http::Method::POST
+                    && has_bearer_authorization(request.headers())
+                    && request
+                        .headers()
+                        .contains_key(porta_wire::frame::HEADER_VERSION));
+            if eligible_tunnel_post {
+                let context = request_context(&request, peer.ip(), client_ip, Bytes::new());
+                if let Some(response) = self.portal.handle(&context).await {
+                    return web_response(response).await;
+                }
+                if let Some(response) = self.landing.handle_async(&context).await {
+                    return web_response(response).await;
+                }
+                request
+                    .extensions_mut()
+                    .insert(EffectiveClientAddress(client_ip));
+                return self.transport.clone().call(request, peer).await;
             }
-            if let Some(response) = self.landing.handle_async(&context).await {
-                return web_response(response).await;
-            }
-            if camouflage_active && !has_bearer_authorization(request.headers()) {
-                return Ok(plain_response(StatusCode::NOT_FOUND, "not found\n"));
-            }
-            request
-                .extensions_mut()
-                .insert(EffectiveClientAddress(client_ip));
-            return self.transport.clone().call(request, peer).await;
         }
 
         let context = match collect_request(request, peer.ip(), client_ip).await {
@@ -859,6 +868,7 @@ mod tests {
             tls: tls_client.clone(),
             tls_sni: None,
             ws_path: None,
+            doh_urls: Vec::new(),
             timeout: Duration::from_secs(5),
             dial_address: Some(addr),
             proof: Arc::new(move |method: &str, path: &str| {
@@ -904,6 +914,7 @@ mod tests {
                     keepalive_interval: Duration::from_secs(30),
                     response_queue_chunks: 8,
                     ws_path: "/api/v2/realtime".into(),
+                    ..Default::default()
                 },
             )
             .unwrap(),
@@ -973,6 +984,7 @@ mod tests {
                 tls: tls_client.clone(),
                 tls_sni: None,
                 ws_path: None,
+                doh_urls: Vec::new(),
                 timeout: Duration::from_secs(3),
                 dial_address: Some(custom_addr),
                 proof: Arc::new(move |method: &str, path: &str| {
@@ -997,6 +1009,7 @@ mod tests {
             tls: tls_client,
             tls_sni: None,
             ws_path: Some("/api/v2/realtime".into()),
+            doh_urls: Vec::new(),
             timeout: Duration::from_secs(5),
             dial_address: Some(custom_addr),
             proof: Arc::new(move |method: &str, path: &str| {
@@ -1264,6 +1277,7 @@ mod tests {
                 tls: tls_client.clone(),
                 tls_sni,
                 ws_path: None,
+                doh_urls: Vec::new(),
                 timeout: Duration::from_secs(3),
                 dial_address: Some(addr),
                 proof: Arc::new(move |method: &str, path: &str| {
@@ -1411,8 +1425,12 @@ mod tests {
                     let mut buf = [0_u8; 2048];
                     let n = stream.read(&mut buf).await.unwrap_or(0);
                     let req = String::from_utf8_lossy(&buf[..n]);
-                    let line = req.lines().next().unwrap_or_default();
-                    let body = format!("decoy-upstream:{line}");
+                    let method = req
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().next())
+                        .unwrap_or_default();
+                    let body = format!("decoy-upstream:{method} ");
                     let resp = format!(
                         "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                         body.len()
@@ -1482,6 +1500,7 @@ mod tests {
                     dns: None,
                     keepalive_interval: Duration::from_secs(30),
                     response_queue_chunks: 8,
+                    camouflage_stealth: true,
                     ..Default::default()
                 },
             )
@@ -1491,18 +1510,23 @@ mod tests {
         let mut portal_inner = Portal::new(web_reg, "admin-secret-0123456789", "", false).unwrap();
         portal_inner.set_abuse_guard(Some(abuse));
         portal_inner.set_camouflage(true);
+        portal_inner.set_public_portal_disabled(true);
         portal_inner.set_federation_hub(Some(Arc::new(FederationHub::new(
             zeroize::Zeroizing::new(fed_token.to_owned()),
             registry.clone(),
         ))));
         let portal = Arc::new(portal_inner);
-        let landing = Arc::new(LandingSite::new(true).with_camouflage(Some(
-            CamouflageProxy::new(format!("http://{decoy_addr}")).unwrap(),
-        )));
-        let attestation = Arc::new(AttestationService::new(
-            registry.clone(),
-            Arc::new(AndroidVerifier::new()),
-        ));
+        let landing = Arc::new(
+            LandingSite::new(true)
+                .with_camouflage(Some(
+                    CamouflageProxy::new(format!("http://{decoy_addr}")).unwrap(),
+                ))
+                .with_public_portal_disabled(true),
+        );
+        let attestation = Arc::new(
+            AttestationService::new(registry.clone(), Arc::new(AndroidVerifier::new()))
+                .with_camouflage(true),
+        );
         let drain = Drain::new();
         let public_handler: Arc<dyn Handler> = Arc::new(
             PublicHttpHandler::new(
@@ -1596,15 +1620,22 @@ mod tests {
             }
         };
 
-        // 1. Unauthenticated GET probes across all internal endpoints see the live decoy upstream!
+        // 1. Unauthenticated and bogus-Bearer GET probes across all internal and portal endpoints see the live decoy upstream!
         for probe_req in [
             "GET /v1/tunnel HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n".to_owned(),
             "GET /v1/devices/attest HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
                 .to_owned(),
+            "GET /v1/devices/attest HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer bogus-probe-token\r\nConnection: close\r\n\r\n"
+                .to_owned(),
+            "GET /join HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n".to_owned(),
+            "GET /access HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n".to_owned(),
+            "GET /admin/sign-in HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n".to_owned(),
+            "GET /assets/porta-mark.svg HTTP/1.1\r\nHost: localhost\r\nCookie: porta_session=forged\r\nReferer: https://localhost/admin\r\nConnection: close\r\n\r\n".to_owned(),
             "GET /federation/v1/registry HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
                 .to_owned(),
             "GET /federation/v1/registry HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer wrong-guessed-token\r\nConnection: close\r\n\r\n".to_owned(),
             "GET /v1/ws HTTP/1.1\r\nHost: localhost\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nX-Porta-Version: 1\r\n\r\n".to_owned(),
+            "GET /v1/ws HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer bogus-probe-token\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n".to_owned(),
         ] {
             let resp = raw_probe(probe_req.clone()).await;
             assert_zero_porta_leak(&probe_req, &resp);
@@ -1614,32 +1645,38 @@ mod tests {
             );
         }
 
-        // 2. Unauthenticated POST / CONNECT probes return generic 404 without leaking Porta fingerprints.
+        // 2. Unauthenticated AND bogus-Bearer POST / CONNECT / WS-upgrade probes return generic 404 without leaking Porta fingerprints.
         for probe_req in [
             "POST /v1/tunnel HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_owned(),
+            "POST /v1/tunnel HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer bogus-probe-token\r\nX-Porta-Version: 2\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_owned(),
             "POST /v1/devices/attest HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}".to_owned(),
+            "POST /v1/devices/attest HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer bogus-probe-token\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}".to_owned(),
             "CONNECT /.well-known/masque/ip/%2A/%2A/ HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n".to_owned(),
+            "CONNECT /.well-known/masque/ip/%2A/%2A/ HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer bogus-probe-token\r\nConnection: close\r\n\r\n".to_owned(),
+            "GET /v1/ws HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer bogus-probe-token\r\nX-Porta-Version: 2\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n".to_owned(),
         ] {
             let resp = raw_probe(probe_req.clone()).await;
             assert_zero_porta_leak(&probe_req, &resp);
             assert!(resp.starts_with("HTTP/1.1 404 "), "{resp}");
         }
 
-        // 3. TLS ALPN h2 unauthenticated POST /v1/tunnel also returns 404 without X-Porta-Version / WWW-Authenticate.
+        // 3. TLS ALPN h2 unauthenticated and bogus-Bearer POST /v1/tunnel also return 404 without X-Porta-Version / WWW-Authenticate.
         let h2_probe = reqwest::Client::builder()
             .add_root_certificate(
                 reqwest::Certificate::from_pem(cert.cert.pem().as_bytes()).unwrap(),
             )
             .build()
             .unwrap();
-        let h2_resp = h2_probe
-            .post(format!("https://localhost:{}/v1/tunnel", addr.port()))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(h2_resp.status(), reqwest::StatusCode::NOT_FOUND);
-        assert!(!h2_resp.headers().contains_key("www-authenticate"));
-        assert!(!h2_resp.headers().contains_key("x-porta-version"));
+        for bearer in [None, Some("Bearer bogus-h2-probe-token")] {
+            let mut req = h2_probe.post(format!("https://localhost:{}/v1/tunnel", addr.port()));
+            if let Some(auth) = bearer {
+                req = req.header("authorization", auth);
+            }
+            let h2_resp = req.send().await.unwrap();
+            assert_eq!(h2_resp.status(), reqwest::StatusCode::NOT_FOUND);
+            assert!(!h2_resp.headers().contains_key("www-authenticate"));
+            assert!(!h2_resp.headers().contains_key("x-porta-version"));
+        }
 
         // 4. Legitimate replica with valid federation token STILL syncs `/federation/v1/registry`!
         let fed_ok = h2_probe
@@ -1667,6 +1704,7 @@ mod tests {
             tls: tls_client,
             tls_sni: None,
             ws_path: None,
+            doh_urls: Vec::new(),
             timeout: Duration::from_secs(5),
             dial_address: Some(addr),
             proof: Arc::new(move |method: &str, path: &str| {

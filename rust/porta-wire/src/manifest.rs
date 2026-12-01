@@ -40,8 +40,10 @@ const SIGNING_DOMAIN: &[u8] = b"porta/manifest/v1\0";
 const MAX_PUBLIC_KEY_BYTES: usize = 256;
 const MAX_SIGNATURE_BYTES: usize = 128;
 
+pub const DEFAULT_GATEWAY_WEIGHT: u16 = 100;
+
 const fn default_weight() -> u16 {
-    100
+    DEFAULT_GATEWAY_WEIGHT
 }
 
 const fn default_version() -> u8 {
@@ -612,6 +614,14 @@ pub fn valid_https_url(value: &str) -> bool {
     valid_https_origin(&format!("https://{}", &rest[..end]))
 }
 
+/// Prefix for an offline/zero-network gzipped + base64url-encoded signed or
+/// encrypted manifest embedded directly inside `porta://profile?...` URIs.
+pub const INLINE_MANIFEST_PREFIX: &str = "inline:";
+
+/// Maximum UTF-8 byte length of an `inline:<base64url>` manifest bootstrap
+/// source so multi-gateway manifests remain bounded in setup links.
+pub const MAX_INLINE_MANIFEST_SOURCE_LEN: usize = 8192;
+
 pub fn valid_bootstrap_source(value: &str) -> bool {
     if let Some(domain) = value.strip_prefix("dns:") {
         return !domain.is_empty()
@@ -622,6 +632,13 @@ pub fn valid_bootstrap_source(value: &str) -> bool {
                     && label
                         .bytes()
                         .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+            });
+    }
+    if let Some(encoded) = value.strip_prefix(INLINE_MANIFEST_PREFIX) {
+        return encoded.len() >= 16
+            && value.len() <= MAX_INLINE_MANIFEST_SOURCE_LEN
+            && encoded.bytes().all(|b| {
+                b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'+' | b'/' | b'=')
             });
     }
     valid_https_url(value)

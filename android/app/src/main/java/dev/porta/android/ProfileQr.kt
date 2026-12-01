@@ -43,7 +43,7 @@ internal class ProfileQr private constructor(
     )
 
     companion object {
-        const val MAX_RAW_LENGTH = 4096
+        const val MAX_RAW_LENGTH = 12288
 
         private val SINGLE_KEYS = setOf(
             "v", "server", "token", "name", "manifest_secret", "transport", "ws_path", "bypass_china",
@@ -106,8 +106,17 @@ internal class ProfileQr private constructor(
                     }
                 ) return null
                 if (manifests.any {
-                        it.isEmpty() || it.toByteArray(Charsets.UTF_8).size > 512 ||
-                            !(it.startsWith("https://") || it.startsWith("dns:"))
+                        if (it.startsWith("inline:")) {
+                            val payloadPart = it.removePrefix("inline:")
+                            payloadPart.length < 16 || it.toByteArray(Charsets.UTF_8).size > 8192 ||
+                                !payloadPart.all { c ->
+                                    c in '0'..'9' || c in 'a'..'z' || c in 'A'..'Z' ||
+                                        c == '-' || c == '_' || c == '+' || c == '/' || c == '='
+                                }
+                        } else {
+                            it.isEmpty() || it.toByteArray(Charsets.UTF_8).size > 512 ||
+                                !(it.startsWith("https://") || it.startsWith("dns:"))
+                        }
                     }
                 ) return null
                 if (manifestSecret != null &&
@@ -175,7 +184,11 @@ internal class ProfileQr private constructor(
                 name.any { Character.isISOControl(it) }
             ) return null
             val resolvedName = name.ifEmpty {
-                if (server.isNotEmpty()) profileName(server) else manifestDefaultName(manifests.first())
+                if (server.isNotEmpty()) {
+                    profileName(server)
+                } else {
+                    manifestDefaultName(manifests)
+                }
             }
             return ProfileQr(
                 server = server,
@@ -195,12 +208,14 @@ internal class ProfileQr private constructor(
             )
         }
 
-        private fun manifestDefaultName(source: String): String =
-            if (source.startsWith("dns:")) {
-                source.removePrefix("dns:").removePrefix("_porta.").ifBlank { "VPN server" }
+        private fun manifestDefaultName(sources: List<String>): String {
+            val primary = sources.firstOrNull { !it.startsWith("inline:") } ?: return "Porta"
+            return if (primary.startsWith("dns:")) {
+                primary.removePrefix("dns:").removePrefix("_porta.").ifBlank { "VPN server" }
             } else {
-                profileName(source)
+                profileName(primary)
             }
+        }
 
         private fun decodeForm(value: String): String? {
             val bytes = ByteArray(value.length)

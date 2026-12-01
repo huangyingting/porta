@@ -33,10 +33,11 @@ use crate::wire::ip::parse_ipv4;
 use crate::wire::masque::{
     decode_address_assign, decode_address_request, decode_mtu_probe, decode_mtu_selection,
     decode_route_advertisement, encode_address_assign, encode_mtu_selection,
-    encode_route_advertisement, parse_varint, Address, MasqueError, MtuProbe, MtuToken,
-    CAPSULE_ADDRESS_ASSIGN, CAPSULE_ADDRESS_REQUEST, CAPSULE_DATAGRAM, CAPSULE_MTU_SELECT,
-    CAPSULE_MTU_SELECTED, CAPSULE_ROUTE_ADVERTISEMENT, MAX_CAPSULE_SIZE, MAX_DISCOVERED_MTU,
-    MTU_DISCOVERY_HEADER, SAFE_MTU,
+    encode_route_advertisement, parse_varint, write_startup_grease_capsules, Address, Encoder,
+    MasqueError, MtuProbe, MtuToken, CAPSULE_ADDRESS_ASSIGN, CAPSULE_ADDRESS_REQUEST,
+    CAPSULE_DATAGRAM, CAPSULE_MTU_SELECT, CAPSULE_MTU_SELECTED, CAPSULE_ROUTE_ADVERTISEMENT,
+    MAX_CAPSULE_SIZE, MAX_DISCOVERED_MTU, MTU_DISCOVERY_HEADER, SAFE_MTU,
+    STARTUP_GREASE_ENTROPY_LEN,
 };
 use crate::wire::peer::{self, Peer, CAPSULE_PEERS, CAPSULE_PEER_OFFER, PEERS_HEADER};
 
@@ -451,6 +452,7 @@ where
     RecvHandler: h3_datagram::quic_traits::RecvDatagram + Send + 'static,
     RecvHandler::Buffer: Send + 'static,
 {
+    let stealth = server.landing.has_camouflage();
     if !is_masque_path(request.uri().path()) {
         send_error(
             &mut stream,
@@ -462,14 +464,32 @@ where
         return Ok(());
     }
     if request.method() != http::Method::CONNECT {
-        send_method_not_allowed(&mut stream).await?;
+        if stealth {
+            send_error(
+                &mut stream,
+                http::StatusCode::NOT_FOUND,
+                "not found\n",
+                false,
+            )
+            .await?;
+        } else {
+            send_method_not_allowed(&mut stream).await?;
+        }
         return Ok(());
     }
     if !is_connect_ip(&request) {
         send_error(
             &mut stream,
-            http::StatusCode::BAD_REQUEST,
-            "CONNECT-IP requires HTTP Extended CONNECT\n",
+            if stealth {
+                http::StatusCode::NOT_FOUND
+            } else {
+                http::StatusCode::BAD_REQUEST
+            },
+            if stealth {
+                "not found\n"
+            } else {
+                "CONNECT-IP requires HTTP Extended CONNECT\n"
+            },
             false,
         )
         .await?;
@@ -483,8 +503,16 @@ where
     {
         send_error(
             &mut stream,
-            http::StatusCode::BAD_REQUEST,
-            "Capsule-Protocol: ?1 is required\n",
+            if stealth {
+                http::StatusCode::NOT_FOUND
+            } else {
+                http::StatusCode::BAD_REQUEST
+            },
+            if stealth {
+                "not found\n"
+            } else {
+                "Capsule-Protocol: ?1 is required\n"
+            },
             false,
         )
         .await?;
@@ -500,9 +528,17 @@ where
     {
         send_error(
             &mut stream,
-            http::StatusCode::UPGRADE_REQUIRED,
-            "unsupported Porta protocol version\n",
-            true,
+            if stealth {
+                http::StatusCode::NOT_FOUND
+            } else {
+                http::StatusCode::UPGRADE_REQUIRED
+            },
+            if stealth {
+                "not found\n"
+            } else {
+                "unsupported Porta protocol version\n"
+            },
+            !stealth,
         )
         .await?;
         return Ok(());
@@ -518,8 +554,16 @@ where
         {
             send_error(
                 &mut stream,
-                http::StatusCode::REQUEST_TIMEOUT,
-                "peer HTTP/3 SETTINGS were not received\n",
+                if stealth {
+                    http::StatusCode::NOT_FOUND
+                } else {
+                    http::StatusCode::REQUEST_TIMEOUT
+                },
+                if stealth {
+                    "not found\n"
+                } else {
+                    "peer HTTP/3 SETTINGS were not received\n"
+                },
                 false,
             )
             .await?;
@@ -533,7 +577,17 @@ where
         Ok(token) => token,
         Err(_) => {
             server.services.metrics.authentication_failed();
-            send_unauthorized(&mut stream).await?;
+            if stealth {
+                send_error(
+                    &mut stream,
+                    http::StatusCode::NOT_FOUND,
+                    "not found\n",
+                    false,
+                )
+                .await?;
+            } else {
+                send_unauthorized(&mut stream).await?;
+            }
             return Ok(());
         }
     };
@@ -579,7 +633,17 @@ where
     {
         Ok(session) => session,
         Err(error) => {
-            send_open_error(&mut stream, error).await?;
+            if stealth && matches!(error, OpenSessionError::Unauthorized) {
+                send_error(
+                    &mut stream,
+                    http::StatusCode::NOT_FOUND,
+                    "not found\n",
+                    false,
+                )
+                .await?;
+            } else {
+                send_open_error(&mut stream, error).await?;
+            }
             return Ok(());
         }
     };
@@ -1786,11 +1850,19 @@ pub(crate) fn address_response(
         }
     }
     let assignment = encode_address_assign(&responses)?;
-    let mut control = BytesMut::with_capacity(assignment.len() + 32);
+    let mut control = BytesMut::with_capacity(assignment.len() + 352);
     append_capsule(&mut control, CAPSULE_ADDRESS_ASSIGN, &assignment)?;
     if becomes_assigned {
         let routes = encode_route_advertisement(&routing.advertisement())?;
         append_capsule(&mut control, CAPSULE_ROUTE_ADVERTISEMENT, &routes)?;
+        if !assigned {
+            use bytes::BufMut as _;
+            use rand::Rng as _;
+            let mut entropy = [0_u8; STARTUP_GREASE_ENTROPY_LEN];
+            rand::rng().fill_bytes(&mut entropy);
+            let mut writer = (&mut control).writer();
+            write_startup_grease_capsules(&mut Encoder::new(&mut writer), &entropy)?;
+        }
     }
     Ok((control.freeze(), becomes_assigned))
 }
@@ -2853,6 +2925,10 @@ mod tests {
             tokio::time::timeout(Duration::from_secs(2), async {
                 loop {
                     if let Some(capsule) = take_capsule(&mut self.capsules).unwrap() {
+                        if crate::wire::masque::is_grease_capsule_type(capsule.0) {
+                            assert!((16..=96).contains(&capsule.1.len()));
+                            continue;
+                        }
                         return capsule;
                     }
                     let mut data = self
@@ -3471,6 +3547,13 @@ mod tests {
             decode_route_advertisement(&route).unwrap()[0].end,
             IpAddr::V4(Ipv4Addr::BROADCAST)
         );
+        let mut grease_capsules = 0_usize;
+        while let Some((kind, grease_payload)) = take_capsule(&mut buffered).unwrap() {
+            assert!(crate::wire::masque::is_grease_capsule_type(kind));
+            assert!((16..=96).contains(&grease_payload.len()));
+            grease_capsules += 1;
+        }
+        assert!((1..=3).contains(&grease_capsules));
 
         let mut datagram = BytesMut::new();
         append_ip_capsule(&mut datagram, &[0x45; 20]).unwrap();

@@ -433,6 +433,11 @@ async fn run() -> Result<Stop> {
             ipv6: false,
         },
     });
+    let camouflage_stealth = config.landing_page
+        && config
+            .camouflage_upstream
+            .as_deref()
+            .is_some_and(|u| !u.trim().is_empty());
     let dns = config.dns_address()?;
     let transport: Arc<dyn Handler> = Arc::new(Http2Handler::new(
         services.clone(),
@@ -440,6 +445,7 @@ async fn run() -> Result<Stop> {
             mtu: config.mtu,
             dns,
             ws_path: config.ws_path.clone(),
+            camouflage_stealth,
             ..Http2Config::default()
         },
     )?);
@@ -539,7 +545,8 @@ async fn run() -> Result<Stop> {
         });
     }
     let mut attestation = AttestationService::new(registry.clone(), android_attestation)
-        .with_federation_proxy(federation_proxy_client);
+        .with_federation_proxy(federation_proxy_client)
+        .with_camouflage(camouflage_stealth);
     if let Some(directory) = &config.tpm_ca_dir {
         let tpm = TpmVerifier::from_directory(directory)
             .with_context(|| format!("read the TPM vendor CAs in {}", directory.display()))?;
@@ -648,12 +655,19 @@ async fn run() -> Result<Stop> {
         None
     };
 
+    if let Some(fed_client) = &federation_client {
+        portal.set_mirrored_manifest(
+            Some(fed_client.mirrored_manifest()),
+            config.manifest_path.clone(),
+        );
+    }
     portal.set_profile_options(PortalProfileOptions {
         backup_servers: config.profile_backup_servers.clone(),
         transport: config.profile_transport.clone(),
         doh_urls: config.profile_doh.clone(),
         relays: config.profile_relays.clone(),
         manifest_only: config.profile_manifest_only,
+        inline_manifest: config.profile_inline_manifest,
         bypass_china: config.profile_bypass_china || config.bypass_china,
         exclude_routes: config
             .profile_exclude_routes
@@ -719,6 +733,9 @@ async fn run() -> Result<Stop> {
             publisher = publisher.with_peer_loads(Arc::new(move || hub_for_manifest.peer_loads()));
         }
         let publisher = Arc::new(publisher);
+        if let Some(hub) = &federation_hub {
+            hub.set_manifest(Some(publisher.clone()));
+        }
         if publisher.export_path().is_some() {
             let now_init = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -765,6 +782,7 @@ async fn run() -> Result<Stop> {
         .transpose()
         .map_err(anyhow::Error::msg)?;
     portal.set_camouflage(config.landing_page && camouflage.is_some());
+    portal.set_public_portal_disabled(config.disable_public_portal);
     let portal = Arc::new(portal);
     let landing = Arc::new(
         match &config.landing_template_dir {
@@ -774,7 +792,8 @@ async fn run() -> Result<Stop> {
             ),
             None => LandingSite::new(config.landing_page),
         }
-        .with_camouflage(camouflage),
+        .with_camouflage(camouflage)
+        .with_public_portal_disabled(config.disable_public_portal),
     );
     let proxy = if config.disable_forward_proxy {
         None
@@ -887,10 +906,11 @@ async fn run() -> Result<Stop> {
     let (tls, quinn_tls) = if config.behind_proxy {
         (None, None)
     } else if let (Some(certificate), Some(private_key)) = (&config.tls_cert, &config.tls_key) {
-        let resolver = StaticCertificateResolver::open_with_sni(
+        let resolver = StaticCertificateResolver::open_for_gateway(
             certificate,
             private_key,
             config.tls_sni.clone(),
+            config.allow_any_sni,
         )?;
         resolver.expiry().export(&metrics);
         tls_reload_task = Some(resolver.spawn_reload(Duration::from_secs(1), drain.cancellation()));

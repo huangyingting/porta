@@ -65,7 +65,7 @@ open class PortaPacketTunnelProvider: NEPacketTunnelProvider {
                         return
                     }
                     let refresher = connected.manifestRefresh.map { spec in
-                        Self.startManifestRefresher(spec)
+                        Self.startManifestRefresher(spec, provider: self)
                     }
                     let installed = self.lock.withLock { () -> Bool in
                         if self.stopped {
@@ -192,6 +192,7 @@ open class PortaPacketTunnelProvider: NEPacketTunnelProvider {
     }
 
     private struct ManifestRefreshSpec: Sendable {
+        let activeServer: String
         let serverUrls: [String]
         let relays: [String]
         let manifestSources: [String]
@@ -210,15 +211,18 @@ open class PortaPacketTunnelProvider: NEPacketTunnelProvider {
         let manifestRefresh: ManifestRefreshSpec?
     }
 
-    private static func startManifestRefresher(_ spec: ManifestRefreshSpec) -> Task<Void, Never> {
-        Task.detached(priority: .utility) {
+    private static func startManifestRefresher(
+        _ spec: ManifestRefreshSpec,
+        provider: PortaPacketTunnelProvider
+    ) -> Task<Void, Never> {
+        Task.detached(priority: .utility) { [weak provider] in
             var firstPass = true
             while !Task.isCancelled {
                 let delaySeconds: UInt64 = (firstPass && spec.warmStart) ? 15 : 30 * 60
                 firstPass = false
                 try? await Task.sleep(nanoseconds: delaySeconds * 1_000_000_000)
                 if Task.isCancelled { break }
-                _ = try? TunnelSession.resolveCandidates(
+                guard let refreshed = try? TunnelSession.resolveCandidates(
                     serverUrls: spec.serverUrls,
                     relays: spec.relays,
                     manifestSources: spec.manifestSources,
@@ -229,7 +233,20 @@ open class PortaPacketTunnelProvider: NEPacketTunnelProvider {
                     transport: spec.transport,
                     cacheDir: spec.cachePath,
                     skipProbes: true
-                )
+                ) else {
+                    continue
+                }
+                if ResolvedCandidate.shouldMigrateDrainingGateway(
+                    activeServer: spec.activeServer,
+                    candidates: refreshed
+                ) {
+                    let jitterMillis = UInt64.random(in: 5_000 ... 25_000)
+                    try? await Task.sleep(nanoseconds: jitterMillis * 1_000_000)
+                    if Task.isCancelled { break }
+                    provider?.record("Active gateway is draining; migrating to a healthy gateway")
+                    provider?.reconnect()
+                    break
+                }
             }
         }
     }
@@ -301,20 +318,7 @@ open class PortaPacketTunnelProvider: NEPacketTunnelProvider {
             let cacheWasEmpty = cacheDir.map {
                 ((try? FileManager.default.contentsOfDirectory(atPath: $0.path)) ?? []).isEmpty
             } ?? false
-            let refreshSpec: ManifestRefreshSpec? = (!manifestUrls.isEmpty && !(manifestPublicKey ?? "").isEmpty)
-                ? ManifestRefreshSpec(
-                    serverUrls: initialServers,
-                    relays: combinedRelays,
-                    manifestSources: manifestUrls,
-                    manifestKey: manifestPublicKey ?? "",
-                    manifestSecret: manifestSecret,
-                    dohUrls: dohUrls,
-                    wsPath: profileWsPath,
-                    transport: rawTransport,
-                    cachePath: cacheDir?.path,
-                    warmStart: cacheWasEmpty
-                )
-                : nil
+            let hasManifestRefresh = !manifestUrls.isEmpty && !(manifestPublicKey ?? "").isEmpty
             let candidates = try TunnelSession.resolveCandidates(
                 serverUrls: initialServers,
                 relays: combinedRelays,
@@ -349,6 +353,21 @@ open class PortaPacketTunnelProvider: NEPacketTunnelProvider {
                         transport: candidateTransport
                     )
                     recordConnected(session)
+                    let refreshSpec: ManifestRefreshSpec? = hasManifestRefresh
+                        ? ManifestRefreshSpec(
+                            activeServer: candidate.server,
+                            serverUrls: initialServers,
+                            relays: combinedRelays,
+                            manifestSources: manifestUrls,
+                            manifestKey: manifestPublicKey ?? "",
+                            manifestSecret: manifestSecret,
+                            dohUrls: dohUrls,
+                            wsPath: profileWsPath,
+                            transport: rawTransport,
+                            cachePath: cacheDir?.path,
+                            warmStart: cacheWasEmpty
+                        )
+                        : nil
                     return Connected(
                         session: session,
                         remoteAddress: Self.relayHost(candidate.remoteAddress),
@@ -525,7 +544,7 @@ open class PortaPacketTunnelProvider: NEPacketTunnelProvider {
                             return
                         }
                         let refresher = connected.manifestRefresh.map { spec in
-                            Self.startManifestRefresher(spec)
+                            Self.startManifestRefresher(spec, provider: self)
                         }
                         let installed = self.lock.withLock { () -> Bool in
                             guard self.running, !self.stopped else {

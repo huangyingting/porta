@@ -26,23 +26,26 @@ use crate::fingerprint::Browser;
 use crate::tunnel::{tcp_socket_descriptor, ClientError, SocketProtector};
 
 /// Built-in numeric-IP DoH endpoints requiring zero UDP/53 bootstrap:
-/// uncensored global IP-SAN endpoints (`1.1.1.1`, `1.0.0.1` — IP-literal TLS
-/// omits plaintext SNI per RFC 6066) are queried first so target gateway names
-/// never leak to domestic resolvers or hit domestic DNS sinkholes, followed by
-/// mainland China resolvers (`223.5.5.5`, `1.12.12.12`) as fallback for custom
-/// unblocked domains and encrypted `dns:` TXT manifests during international
-/// IP blackouts.
+/// uncensored global IP-SAN endpoints (`1.1.1.1` Cloudflare, `9.9.9.9` Quad9 —
+/// IP-literal TLS omits plaintext SNI per RFC 6066) are queried first across
+/// independent ASNs so target gateway names never leak to domestic resolvers or
+/// hit domestic DNS sinkholes when global DoH is reachable, followed by
+/// mainland China resolvers (`223.5.5.5`, `1.12.12.12`) and secondary IPv4/IPv6
+/// endpoints raced with a 250ms Happy-Eyeballs stagger during blackouts.
 pub const DEFAULT_DOH_URLS: &[&str] = &[
     "https://1.1.1.1/dns-query",
-    "https://1.0.0.1/dns-query",
-    "https://[2606:4700:4700::1111]/dns-query",
+    "https://9.9.9.9/dns-query",
     "https://223.5.5.5/dns-query",
     "https://1.12.12.12/dns-query",
+    "https://1.0.0.1/dns-query",
+    "https://[2606:4700:4700::1111]/dns-query",
     "https://[2400:3200::1]/dns-query",
 ];
 
 const DOH_CONTENT_TYPE: &str = "application/dns-message";
 const DOH_TIMEOUT: Duration = Duration::from_secs(5);
+const DOH_STAGGER_DELAY: Duration = Duration::from_millis(250);
+const MAX_CONCURRENT_DOH: usize = 4;
 const DOH_COOLDOWN_DURATION: Duration = Duration::from_secs(90);
 const MAX_DNS_MESSAGE: usize = 64 * 1024;
 const MIN_CACHE_TTL: Duration = Duration::from_secs(15);
@@ -317,6 +320,130 @@ pub async fn resolve_ips(
     resolve_ips_with_protector(doh_urls, host, port, tls, browser, None, cancellation).await
 }
 
+enum DohAttemptOutcome<T> {
+    Winner(T),
+    EmptyClean(ClientError),
+    Failed(ClientError),
+    Cancelled,
+}
+
+/// Races ordered DoH resolvers with a 250ms Happy-Eyeballs stagger (up to
+/// [`MAX_CONCURRENT_DOH`] in flight) so blackholed international DoH IPs never
+/// cause multi-resolver sequential `5s` timeouts while fast primary resolvers
+/// still win before secondary resolvers are ever contacted.
+async fn race_doh_resolvers<T, F, Fut>(
+    ordered_resolvers: Vec<Url>,
+    cancellation: &CancellationToken,
+    mut attempt: F,
+    fallback_error: impl FnOnce() -> ClientError,
+) -> Result<T, ClientError>
+where
+    F: FnMut(Url, CancellationToken) -> Fut,
+    Fut: std::future::Future<Output = (Url, DohAttemptOutcome<T>)>,
+{
+    use futures_util::stream::{FuturesUnordered, StreamExt as _};
+
+    if ordered_resolvers.is_empty() {
+        return Err(fallback_error());
+    }
+    if ordered_resolvers.len() == 1 {
+        let single = ordered_resolvers.into_iter().next().expect("len == 1");
+        if cancellation.is_cancelled() {
+            return Err(ClientError::Closed);
+        }
+        let (resolver, outcome) = attempt(single, cancellation.child_token()).await;
+        return match outcome {
+            DohAttemptOutcome::Winner(value) => {
+                note_doh_success(&resolver);
+                Ok(value)
+            }
+            DohAttemptOutcome::EmptyClean(err) => {
+                note_doh_success(&resolver);
+                Err(err)
+            }
+            DohAttemptOutcome::Failed(err) => {
+                if !cancellation.is_cancelled() {
+                    note_doh_failure(&resolver);
+                }
+                Err(err)
+            }
+            DohAttemptOutcome::Cancelled => Err(ClientError::Closed),
+        };
+    }
+
+    let race_cancel = cancellation.child_token();
+    let mut in_flight = FuturesUnordered::new();
+    let mut next_idx = 0usize;
+    let mut last_error: Option<ClientError> = None;
+
+    in_flight.push(attempt(
+        ordered_resolvers[next_idx].clone(),
+        race_cancel.clone(),
+    ));
+    next_idx += 1;
+
+    let stagger = tokio::time::sleep(DOH_STAGGER_DELAY);
+    tokio::pin!(stagger);
+
+    while next_idx < ordered_resolvers.len() || !in_flight.is_empty() {
+        let can_stagger_next =
+            next_idx < ordered_resolvers.len() && in_flight.len() < MAX_CONCURRENT_DOH;
+        tokio::select! {
+            _ = cancellation.cancelled() => {
+                race_cancel.cancel();
+                return Err(ClientError::Closed);
+            }
+            Some((resolver, outcome)) = in_flight.next(), if !in_flight.is_empty() => {
+                match outcome {
+                    DohAttemptOutcome::Winner(value) => {
+                        note_doh_success(&resolver);
+                        race_cancel.cancel();
+                        return Ok(value);
+                    }
+                    DohAttemptOutcome::EmptyClean(err) => {
+                        note_doh_success(&resolver);
+                        last_error = Some(err);
+                    }
+                    DohAttemptOutcome::Failed(err) => {
+                        if !race_cancel.is_cancelled() {
+                            note_doh_failure(&resolver);
+                        }
+                        last_error = Some(err);
+                    }
+                    DohAttemptOutcome::Cancelled => {
+                        if cancellation.is_cancelled() {
+                            race_cancel.cancel();
+                            return Err(ClientError::Closed);
+                        }
+                    }
+                }
+                if next_idx < ordered_resolvers.len() && in_flight.len() < MAX_CONCURRENT_DOH {
+                    in_flight.push(attempt(
+                        ordered_resolvers[next_idx].clone(),
+                        race_cancel.clone(),
+                    ));
+                    next_idx += 1;
+                    stagger
+                        .as_mut()
+                        .reset(tokio::time::Instant::now() + DOH_STAGGER_DELAY);
+                }
+            }
+            _ = &mut stagger, if can_stagger_next => {
+                in_flight.push(attempt(
+                    ordered_resolvers[next_idx].clone(),
+                    race_cancel.clone(),
+                ));
+                next_idx += 1;
+                stagger
+                    .as_mut()
+                    .reset(tokio::time::Instant::now() + DOH_STAGGER_DELAY);
+            }
+        }
+    }
+
+    Err(last_error.unwrap_or_else(fallback_error))
+}
+
 pub async fn resolve_ips_with_protector(
     doh_urls: &[Url],
     host: &str,
@@ -339,102 +466,139 @@ pub async fn resolve_ips_with_protector(
             .map(|ip| SocketAddr::new(ip, port))
             .collect());
     }
-    let query_a = encode_dns_query(host, QTYPE_A)?;
-    let query_aaaa = encode_dns_query(host, QTYPE_AAAA)?;
+    let query_a = Arc::new(encode_dns_query(host, QTYPE_A)?);
+    let query_aaaa = Arc::new(encode_dns_query(host, QTYPE_AAAA)?);
+    let ordered = order_resolvers_by_cooldown(doh_urls)
+        .into_iter()
+        .cloned()
+        .collect::<Vec<_>>();
+    let host_owned = host.to_owned();
 
-    let mut last_error = None;
-    for resolver in order_resolvers_by_cooldown(doh_urls) {
-        if cancellation.is_cancelled() {
-            return Err(ClientError::Closed);
-        }
-        let (res_a, res_aaaa) = query_doh_pair(
-            resolver,
-            &query_a,
-            &query_aaaa,
-            tls,
-            browser,
-            protector,
-            cancellation,
-        )
-        .await;
-        let mut raw_ips = Vec::new();
-        let mut min_ttl: Option<u32> = None;
-        let mut any_valid_response = false;
-        match res_a {
-            Ok(bytes) => match decode_dns_ips_with_ttl(&bytes, QTYPE_A) {
-                Ok((found, ttl)) => {
-                    any_valid_response = true;
-                    if let Some(t) = ttl {
-                        min_ttl = Some(min_ttl.map_or(t, |cur| cur.min(t)));
-                    }
-                    raw_ips.extend(found);
+    let raced = race_doh_resolvers(
+        ordered,
+        cancellation,
+        |resolver, attempt_cancel| {
+            let qa = Arc::clone(&query_a);
+            let qaaaa = Arc::clone(&query_aaaa);
+            let tls = Arc::clone(tls);
+            let protector = protector.cloned();
+            let host_ref = host_owned.clone();
+            async move {
+                if attempt_cancel.is_cancelled() {
+                    return (resolver, DohAttemptOutcome::Cancelled);
                 }
-                Err(error) => last_error = Some(error),
-            },
-            Err(ClientError::Closed) => return Err(ClientError::Closed),
-            Err(error) => last_error = Some(error),
-        }
-        match res_aaaa {
-            Ok(bytes) => match decode_dns_ips_with_ttl(&bytes, QTYPE_AAAA) {
-                Ok((found, ttl)) => {
-                    any_valid_response = true;
-                    if let Some(t) = ttl {
-                        min_ttl = Some(min_ttl.map_or(t, |cur| cur.min(t)));
-                    }
-                    raw_ips.extend(found);
+                let (res_a, res_aaaa) = query_doh_pair(
+                    &resolver,
+                    &qa,
+                    &qaaaa,
+                    &tls,
+                    browser,
+                    protector.as_ref(),
+                    &attempt_cancel,
+                )
+                .await;
+                let mut raw_ips = Vec::new();
+                let mut min_ttl: Option<u32> = None;
+                let mut any_valid_response = false;
+                let mut err_out: Option<ClientError> = None;
+                match res_a {
+                    Ok(bytes) => match decode_dns_ips_with_ttl(&bytes, QTYPE_A) {
+                        Ok((found, ttl)) => {
+                            any_valid_response = true;
+                            if let Some(t) = ttl {
+                                min_ttl = Some(min_ttl.map_or(t, |cur| cur.min(t)));
+                            }
+                            raw_ips.extend(found);
+                        }
+                        Err(error) => err_out = Some(error),
+                    },
+                    Err(ClientError::Closed) => return (resolver, DohAttemptOutcome::Cancelled),
+                    Err(error) => err_out = Some(error),
                 }
-                Err(error) => last_error = Some(error),
-            },
-            Err(ClientError::Closed) => return Err(ClientError::Closed),
-            Err(error) => last_error = Some(error),
-        }
-        if !any_valid_response {
-            note_doh_failure(resolver);
-            continue;
-        }
-        let had_raw = !raw_ips.is_empty();
-        let mut seen = HashSet::new();
-        let mut addrs = raw_ips
-            .into_iter()
-            .filter(|ip| is_usable_resolved_ip(*ip, host))
-            .map(|ip| SocketAddr::new(ip, port))
-            .filter(|addr| seen.insert(*addr))
-            .collect::<Vec<_>>();
-        let prefer_ipv6 = addrs
-            .iter()
-            .find_map(|addr| match addr {
-                SocketAddr::V4(v4) => Some(*v4),
-                SocketAddr::V6(_) => None,
-            })
-            .is_some_and(|v4| ipv4_route_unavailable(v4, protector));
-        addrs.sort_by_key(|addr| match (prefer_ipv6, addr.is_ipv6()) {
-            (true, true) | (false, false) => 0,
-            _ => 1,
-        });
-        if !addrs.is_empty() {
-            note_doh_success(resolver);
+                match res_aaaa {
+                    Ok(bytes) => match decode_dns_ips_with_ttl(&bytes, QTYPE_AAAA) {
+                        Ok((found, ttl)) => {
+                            any_valid_response = true;
+                            if let Some(t) = ttl {
+                                min_ttl = Some(min_ttl.map_or(t, |cur| cur.min(t)));
+                            }
+                            raw_ips.extend(found);
+                        }
+                        Err(error) => err_out = Some(error),
+                    },
+                    Err(ClientError::Closed) => return (resolver, DohAttemptOutcome::Cancelled),
+                    Err(error) => err_out = Some(error),
+                }
+                if !any_valid_response {
+                    return (
+                        resolver.clone(),
+                        DohAttemptOutcome::Failed(err_out.unwrap_or_else(|| {
+                            ClientError::unavailable(format!(
+                                "DoH resolver {resolver} failed for {host_ref}"
+                            ))
+                        })),
+                    );
+                }
+                let had_raw = !raw_ips.is_empty();
+                let mut seen = HashSet::new();
+                let mut addrs = raw_ips
+                    .into_iter()
+                    .filter(|ip| is_usable_resolved_ip(*ip, &host_ref))
+                    .map(|ip| SocketAddr::new(ip, port))
+                    .filter(|addr| seen.insert(*addr))
+                    .collect::<Vec<_>>();
+                let prefer_ipv6 = addrs
+                    .iter()
+                    .find_map(|addr| match addr {
+                        SocketAddr::V4(v4) => Some(*v4),
+                        SocketAddr::V6(_) => None,
+                    })
+                    .is_some_and(|v4| ipv4_route_unavailable(v4, protector.as_ref()));
+                addrs.sort_by_key(|addr| match (prefer_ipv6, addr.is_ipv6()) {
+                    (true, true) | (false, false) => 0,
+                    _ => 1,
+                });
+                if !addrs.is_empty() {
+                    return (resolver, DohAttemptOutcome::Winner((addrs, min_ttl)));
+                }
+                if had_raw {
+                    (
+                        resolver.clone(),
+                        DohAttemptOutcome::Failed(ClientError::unavailable(format!(
+                            "DoH resolver {resolver} returned sinkhole/bogon address for {host_ref}"
+                        ))),
+                    )
+                } else {
+                    (
+                        resolver.clone(),
+                        DohAttemptOutcome::EmptyClean(ClientError::unavailable(format!(
+                            "DoH resolver {resolver} returned no addresses for {host_ref}"
+                        ))),
+                    )
+                }
+            }
+        },
+        || ClientError::unavailable(format!("DoH resolvers returned no addresses for {host}")),
+    )
+    .await;
+
+    match raced {
+        Ok((addrs, min_ttl)) => {
             let ordered_ips = addrs.iter().map(SocketAddr::ip).collect::<Vec<_>>();
             store_cached_ips(doh_urls, host, &ordered_ips, min_ttl);
-            return Ok(addrs);
+            Ok(addrs)
         }
-        if had_raw {
-            note_doh_failure(resolver);
-            last_error = Some(ClientError::unavailable(format!(
-                "DoH resolver {resolver} returned sinkhole/bogon address for {host}"
-            )));
-        } else {
-            note_doh_success(resolver);
+        Err(ClientError::Closed) => Err(ClientError::Closed),
+        Err(last_error) => {
+            if let Some(stale_ips) = lookup_stale_cached_ips(doh_urls, host) {
+                return Ok(stale_ips
+                    .into_iter()
+                    .map(|ip| SocketAddr::new(ip, port))
+                    .collect());
+            }
+            Err(last_error)
         }
     }
-    if let Some(stale_ips) = lookup_stale_cached_ips(doh_urls, host) {
-        return Ok(stale_ips
-            .into_iter()
-            .map(|ip| SocketAddr::new(ip, port))
-            .collect());
-    }
-    Err(last_error.unwrap_or_else(|| {
-        ClientError::unavailable(format!("DoH resolvers returned no addresses for {host}"))
-    }))
 }
 
 /// Resolves `host:port` resiliently across censored networks:
@@ -1025,41 +1189,59 @@ pub async fn resolve_txt_with_protector(
     if doh_urls.is_empty() {
         return Err(ClientError::permanent("no DoH resolver URLs configured"));
     }
-    let query = encode_dns_query(domain, QTYPE_TXT)?;
-    let mut last_error = None;
-    for resolver in order_resolvers_by_cooldown(doh_urls) {
-        if cancellation.is_cancelled() {
-            return Err(ClientError::Closed);
-        }
-        match query_doh(resolver, &query, tls, browser, protector, cancellation).await {
-            Ok(bytes) => match decode_dns_txt(&bytes) {
-                Ok(records) if !records.is_empty() => {
-                    note_doh_success(resolver);
-                    return Ok(records);
+    let query = Arc::new(encode_dns_query(domain, QTYPE_TXT)?);
+    let ordered = order_resolvers_by_cooldown(doh_urls)
+        .into_iter()
+        .cloned()
+        .collect::<Vec<_>>();
+    let domain_owned = domain.to_owned();
+
+    race_doh_resolvers(
+        ordered,
+        cancellation,
+        |resolver, attempt_cancel| {
+            let query = Arc::clone(&query);
+            let tls = Arc::clone(tls);
+            let protector = protector.cloned();
+            let domain_ref = domain_owned.clone();
+            async move {
+                if attempt_cancel.is_cancelled() {
+                    return (resolver, DohAttemptOutcome::Cancelled);
                 }
-                Ok(_) => {
-                    note_doh_success(resolver);
-                    last_error = Some(ClientError::unavailable(format!(
-                        "DoH resolver {resolver} returned no TXT records for {domain}"
-                    )));
+                match query_doh(
+                    &resolver,
+                    &query,
+                    &tls,
+                    browser,
+                    protector.as_ref(),
+                    &attempt_cancel,
+                )
+                .await
+                {
+                    Ok(bytes) => match decode_dns_txt(&bytes) {
+                        Ok(records) if !records.is_empty() => {
+                            (resolver, DohAttemptOutcome::Winner(records))
+                        }
+                        Ok(_) => (
+                            resolver.clone(),
+                            DohAttemptOutcome::EmptyClean(ClientError::unavailable(format!(
+                                "DoH resolver {resolver} returned no TXT records for {domain_ref}"
+                            ))),
+                        ),
+                        Err(error) => (resolver, DohAttemptOutcome::Failed(error)),
+                    },
+                    Err(ClientError::Closed) => (resolver, DohAttemptOutcome::Cancelled),
+                    Err(error) => (resolver, DohAttemptOutcome::Failed(error)),
                 }
-                Err(error) => {
-                    note_doh_failure(resolver);
-                    last_error = Some(error);
-                }
-            },
-            Err(ClientError::Closed) => return Err(ClientError::Closed),
-            Err(error) => {
-                note_doh_failure(resolver);
-                last_error = Some(error);
             }
-        }
-    }
-    Err(last_error.unwrap_or_else(|| {
-        ClientError::unavailable(format!(
-            "DoH resolvers returned no TXT records for {domain}"
-        ))
-    }))
+        },
+        || {
+            ClientError::unavailable(format!(
+                "DoH resolvers returned no TXT records for {domain}"
+            ))
+        },
+    )
+    .await
 }
 
 async fn resolve_doh_endpoint_addrs(
@@ -1619,7 +1801,8 @@ mod tests {
     #[test]
     fn default_doh_queries_uncensored_global_ip_before_domestic_fallback() {
         assert_eq!(DEFAULT_DOH_URLS[0], "https://1.1.1.1/dns-query");
-        assert_eq!(DEFAULT_DOH_URLS[1], "https://1.0.0.1/dns-query");
+        assert_eq!(DEFAULT_DOH_URLS[1], "https://9.9.9.9/dns-query");
+        assert!(DEFAULT_DOH_URLS.contains(&"https://1.0.0.1/dns-query"));
         assert!(DEFAULT_DOH_URLS.contains(&"https://[2606:4700:4700::1111]/dns-query"));
         assert!(DEFAULT_DOH_URLS.contains(&"https://223.5.5.5/dns-query"));
         assert!(DEFAULT_DOH_URLS.contains(&"https://1.12.12.12/dns-query"));
@@ -2136,5 +2319,84 @@ mod tests {
         assert_eq!(connected_addr, live_addr);
         assert!(fast_start.elapsed() < Duration::from_secs(1));
         let _ = accept_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn staggered_doh_race_defeats_blackholed_primary_without_penalizing_cancelled_peers() {
+        let _guard = crate::test_global_state_lock().lock().await;
+        clear_dns_ip_cache();
+
+        let blackhole1 = Url::parse("https://198.51.100.1/dns-query").unwrap();
+        let blackhole2 = Url::parse("https://198.51.100.2/dns-query").unwrap();
+        let slow_healthy = Url::parse("https://198.51.100.3/dns-query").unwrap();
+        let fast_healthy = Url::parse("https://198.51.100.4/dns-query").unwrap();
+
+        let cancel = CancellationToken::new();
+        let started = Instant::now();
+        let winner = race_doh_resolvers(
+            vec![
+                blackhole1.clone(),
+                blackhole2.clone(),
+                slow_healthy.clone(),
+                fast_healthy.clone(),
+            ],
+            &cancel,
+            |resolver, attempt_cancel| async move {
+                match resolver.host_str().unwrap_or_default() {
+                    "198.51.100.1" => {
+                        // Immediate GFW RST / poisoned answer -> marked failed, advances immediately.
+                        (
+                            resolver,
+                            DohAttemptOutcome::Failed(ClientError::unavailable("poisoned")),
+                        )
+                    }
+                    "198.51.100.2" => {
+                        // Silent TCP blackhole -> hangs until cancelled by winner.
+                        tokio::select! {
+                            _ = attempt_cancel.cancelled() => (resolver, DohAttemptOutcome::Cancelled),
+                            _ = tokio::time::sleep(Duration::from_secs(10)) => (
+                                resolver,
+                                DohAttemptOutcome::Failed(ClientError::unavailable("timeout")),
+                            ),
+                        }
+                    }
+                    "198.51.100.3" => {
+                        // Healthy but 2s slow -> cancelled by fast_healthy, MUST NOT enter cooldown!
+                        tokio::select! {
+                            _ = attempt_cancel.cancelled() => (resolver, DohAttemptOutcome::Cancelled),
+                            _ = tokio::time::sleep(Duration::from_secs(2)) => (
+                                resolver,
+                                DohAttemptOutcome::Winner(3_u32),
+                            ),
+                        }
+                    }
+                    _ => {
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                        (resolver, DohAttemptOutcome::Winner(4_u32))
+                    }
+                }
+            },
+            || ClientError::unavailable("all failed"),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(winner, 4);
+        assert!(
+            started.elapsed() < Duration::from_millis(1200),
+            "staggered DoH race took {:?}",
+            started.elapsed()
+        );
+        let guard = doh_cooldowns().lock().unwrap();
+        assert!(
+            guard.contains_key(blackhole1.as_str()),
+            "explicitly failed/poisoned resolver should enter cooldown"
+        );
+        assert!(
+            !guard.contains_key(slow_healthy.as_str()),
+            "cancelled in-flight peer must not be penalized with a 90s cooldown"
+        );
+        drop(guard);
+        clear_dns_ip_cache();
     }
 }

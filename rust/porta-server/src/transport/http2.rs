@@ -45,6 +45,7 @@ pub struct Http2Config {
     pub keepalive_interval: Duration,
     pub response_queue_chunks: usize,
     pub ws_path: String,
+    pub camouflage_stealth: bool,
 }
 
 impl Default for Http2Config {
@@ -55,6 +56,7 @@ impl Default for Http2Config {
             keepalive_interval: Duration::from_secs(20),
             response_queue_chunks: 32,
             ws_path: porta_wire::ws::WS_TUNNEL_PATH.to_owned(),
+            camouflage_stealth: false,
         }
     }
 }
@@ -95,7 +97,11 @@ impl Http2Handler {
         if request.uri().path() != TUNNEL_PATH {
             return Ok(plain_response(StatusCode::NOT_FOUND, "not found\n"));
         }
+        let stealth = self.config.camouflage_stealth;
         if request.method() != http::Method::POST {
+            if stealth {
+                return Ok(plain_response(StatusCode::NOT_FOUND, "not found\n"));
+            }
             let mut response =
                 plain_response(StatusCode::METHOD_NOT_ALLOWED, "Method Not Allowed\n");
             response
@@ -104,15 +110,24 @@ impl Http2Handler {
             return Ok(response);
         }
         if request.version() < Version::HTTP_2 {
+            if stealth {
+                return Ok(plain_response(StatusCode::NOT_FOUND, "not found\n"));
+            }
             return Ok(plain_response(
                 StatusCode::HTTP_VERSION_NOT_SUPPORTED,
                 "HTTP/2 or HTTP/3 is required\n",
             ));
         }
         if !protocol_version_supported(request.headers()) {
+            if stealth {
+                return Ok(plain_response(StatusCode::NOT_FOUND, "not found\n"));
+            }
             return Ok(version_error_response());
         }
         if media_type(request.headers()) != Some(CONTENT_TYPE) {
+            if stealth {
+                return Ok(plain_response(StatusCode::NOT_FOUND, "not found\n"));
+            }
             return Ok(plain_response(
                 StatusCode::UNSUPPORTED_MEDIA_TYPE,
                 "unsupported content type\n",
@@ -121,6 +136,9 @@ impl Http2Handler {
         let lanes = match parse_lane_config(request.headers()) {
             Ok(lanes) => lanes,
             Err(error) => {
+                if stealth {
+                    return Ok(plain_response(StatusCode::NOT_FOUND, "not found\n"));
+                }
                 return Ok(plain_response(
                     StatusCode::BAD_REQUEST,
                     match error {
@@ -134,13 +152,16 @@ impl Http2Handler {
                             "invalid tunnel lane count\n"
                         }
                     },
-                ))
+                ));
             }
         };
         let token = match bearer_token(request.headers()) {
             Ok(token) => token,
             Err(_) => {
                 self.services.metrics.authentication_failed();
+                if stealth {
+                    return Ok(plain_response(StatusCode::NOT_FOUND, "not found\n"));
+                }
                 return Ok(unauthorized_response());
             }
         };
@@ -172,7 +193,7 @@ impl Http2Handler {
             .await
         {
             Ok(session) => session,
-            Err(error) => return Ok(open_error_response(error)),
+            Err(error) => return Ok(open_error_response_with_stealth(error, stealth)),
         };
         if session.collapsed_backend {
             tracing::warn!(
@@ -207,7 +228,11 @@ impl Http2Handler {
         mut request: Request<Incoming>,
         peer: SocketAddr,
     ) -> Result<Response<ResponseBody>> {
+        let stealth = self.config.camouflage_stealth;
         if request.version() != Version::HTTP_2 {
+            if stealth {
+                return Ok(plain_response(StatusCode::NOT_FOUND, "not found\n"));
+            }
             return Ok(plain_response(
                 StatusCode::HTTP_VERSION_NOT_SUPPORTED,
                 "CONNECT-IP requires HTTP/2\n",
@@ -220,6 +245,9 @@ impl Http2Handler {
                 .map(hyper::ext::Protocol::as_str)
                 != Some("connect-ip")
         {
+            if stealth {
+                return Ok(plain_response(StatusCode::NOT_FOUND, "not found\n"));
+            }
             return Ok(plain_response(
                 StatusCode::BAD_REQUEST,
                 "invalid CONNECT-IP request\n",
@@ -231,6 +259,9 @@ impl Http2Handler {
             .and_then(|value| value.to_str().ok())
             != Some("?1")
         {
+            if stealth {
+                return Ok(plain_response(StatusCode::NOT_FOUND, "not found\n"));
+            }
             return Ok(plain_response(
                 StatusCode::BAD_REQUEST,
                 "Capsule-Protocol is required\n",
@@ -238,12 +269,18 @@ impl Http2Handler {
         }
         let standard = is_standard_request(request.headers());
         if !standard && !protocol_version_supported(request.headers()) {
+            if stealth {
+                return Ok(plain_response(StatusCode::NOT_FOUND, "not found\n"));
+            }
             return Ok(version_error_response());
         }
         let token = match bearer_token(request.headers()) {
             Ok(token) => token,
             Err(_) => {
                 self.services.metrics.authentication_failed();
+                if stealth {
+                    return Ok(plain_response(StatusCode::NOT_FOUND, "not found\n"));
+                }
                 return Ok(unauthorized_response());
             }
         };
@@ -274,7 +311,7 @@ impl Http2Handler {
             .await
         {
             Ok(session) => session,
-            Err(error) => return Ok(open_error_response(error)),
+            Err(error) => return Ok(open_error_response_with_stealth(error, stealth)),
         };
 
         let upgrade = hyper::upgrade::on(&mut request);
@@ -311,7 +348,11 @@ impl Http2Handler {
         mut request: Request<Incoming>,
         peer: SocketAddr,
     ) -> Result<Response<ResponseBody>> {
+        let stealth = self.config.camouflage_stealth;
         if request.method() != http::Method::GET {
+            if stealth {
+                return Ok(plain_response(StatusCode::NOT_FOUND, "not found\n"));
+            }
             let mut response =
                 plain_response(StatusCode::METHOD_NOT_ALLOWED, "Method Not Allowed\n");
             response
@@ -320,6 +361,9 @@ impl Http2Handler {
             return Ok(response);
         }
         if request.version() != Version::HTTP_11 {
+            if stealth {
+                return Ok(plain_response(StatusCode::NOT_FOUND, "not found\n"));
+            }
             return Ok(plain_response(
                 StatusCode::HTTP_VERSION_NOT_SUPPORTED,
                 "WebSocket tunnel requires HTTP/1.1 Upgrade\n",
@@ -355,18 +399,27 @@ impl Http2Handler {
             })
             .map(str::to_owned);
         let Some(ws_key) = ws_key.filter(|_| connection_ok && upgrade_ok && ws_version_ok) else {
+            if stealth {
+                return Ok(plain_response(StatusCode::NOT_FOUND, "not found\n"));
+            }
             return Ok(plain_response(
                 StatusCode::BAD_REQUEST,
                 "invalid WebSocket upgrade headers\n",
             ));
         };
         if !protocol_version_supported(request.headers()) {
+            if stealth {
+                return Ok(plain_response(StatusCode::NOT_FOUND, "not found\n"));
+            }
             return Ok(version_error_response());
         }
         let token = match bearer_token(request.headers()) {
             Ok(token) => token,
             Err(_) => {
                 self.services.metrics.authentication_failed();
+                if stealth {
+                    return Ok(plain_response(StatusCode::NOT_FOUND, "not found\n"));
+                }
                 return Ok(unauthorized_response());
             }
         };
@@ -393,7 +446,7 @@ impl Http2Handler {
             .await
         {
             Ok(session) => session,
-            Err(error) => return Ok(open_error_response(error)),
+            Err(error) => return Ok(open_error_response_with_stealth(error, stealth)),
         };
 
         let accept = porta_client::tunnel::ws::ws_accept_key(&ws_key);
@@ -519,6 +572,16 @@ fn unauthorized_response() -> Response<ResponseBody> {
 fn porta_authenticate_header() -> http::HeaderValue {
     http::HeaderValue::from_str(&["Bearer", " realm=\"porta\""].concat())
         .expect("static authentication challenge is valid")
+}
+
+fn open_error_response_with_stealth(
+    error: OpenSessionError,
+    stealth: bool,
+) -> Response<ResponseBody> {
+    if stealth && matches!(error, OpenSessionError::Unauthorized) {
+        return plain_response(StatusCode::NOT_FOUND, "not found\n");
+    }
+    open_error_response(error)
 }
 
 fn open_error_response(error: OpenSessionError) -> Response<ResponseBody> {
@@ -1534,13 +1597,27 @@ mod tests {
             take_capsule(&mut received).unwrap().unwrap().0,
             CAPSULE_ROUTE_ADVERTISEMENT
         );
-        let (capsule_type, value) = take_capsule(&mut received).unwrap().unwrap();
+        let (grease_seen, (capsule_type, value)) = take_non_grease_capsule(&mut received);
+        assert!((1..=3).contains(&grease_seen));
         assert_eq!(capsule_type, CAPSULE_DATAGRAM);
         assert_eq!(&decode_ip_bytes(value).unwrap()[..], &packet);
         assert_eq!(&uploads.lock().unwrap()[0][..], &packet);
 
         cancellation.cancel();
         tunnel.await.unwrap().unwrap();
+    }
+
+    fn take_non_grease_capsule(received: &mut BytesMut) -> (usize, (u64, Bytes)) {
+        let mut grease_seen = 0_usize;
+        loop {
+            let (kind, value) = take_capsule(received).unwrap().unwrap();
+            if crate::wire::masque::is_grease_capsule_type(kind) {
+                assert!((16..=96).contains(&value.len()));
+                grease_seen += 1;
+                continue;
+            }
+            return (grease_seen, (kind, value));
+        }
     }
 
     #[tokio::test]
@@ -1671,7 +1748,8 @@ mod tests {
             take_capsule(&mut received).unwrap().unwrap().0,
             CAPSULE_ROUTE_ADVERTISEMENT
         );
-        let (capsule_type, value) = take_capsule(&mut received).unwrap().unwrap();
+        let (grease_seen, (capsule_type, value)) = take_non_grease_capsule(&mut received);
+        assert!((1..=3).contains(&grease_seen));
         assert_eq!(capsule_type, CAPSULE_DATAGRAM);
         assert_eq!(&decode_ip_bytes(value).unwrap()[..], &packet);
 

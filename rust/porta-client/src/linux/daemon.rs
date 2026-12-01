@@ -777,7 +777,11 @@ impl Daemon {
             reset_connection(&mut status);
             let target = if !profile.server_url.is_empty() {
                 profile.server_url.as_str()
-            } else if let Some(first) = profile.manifest_sources.first() {
+            } else if let Some(first) = profile
+                .manifest_sources
+                .iter()
+                .find(|s| !s.starts_with(porta_wire::manifest::INLINE_MANIFEST_PREFIX))
+            {
                 first.as_str()
             } else {
                 "manifest"

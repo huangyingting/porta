@@ -284,6 +284,11 @@ class TunnelService : VpnService() {
                     clearConnectionDetails(attemptToken)
                     logEvent(finalStatus)
                     break
+                } catch (_: DrainMigrationRequested) {
+                    if (!isRunActive(runGeneration)) break
+                    clearConnectionDetails(attemptToken)
+                    backoff.reset()
+                    continue
                 } catch (error: Exception) {
                     if (!isRunActive(runGeneration)) break
                     logEvent("Connection interrupted: ${safeErrorMessage(error, token)}")
@@ -398,6 +403,7 @@ class TunnelService : VpnService() {
         var unavailable: Exception? = null
         var retryable: Exception? = null
         var connected = false
+        var connectedServerUrl = ""
         var manifestRefreshConfig: String? = null
         var manifestCacheWasEmpty = false
         try {
@@ -572,6 +578,7 @@ class TunnelService : VpnService() {
                         )
                     }
                     connected = true
+                    connectedServerUrl = server
                     if (deviceIdentity.attestation.isNotEmpty() && !attested(server, deviceIdentity.id)) {
                         attestDevice(
                             dialer,
@@ -655,6 +662,7 @@ class TunnelService : VpnService() {
             }
         }, "porta-native-upload")
 
+        val drainMigrating = AtomicBoolean(false)
         try {
             val address = "${activeSession.address()}/${activeSession.prefixLength()}"
             val address6 = activeSession.address6()
@@ -706,6 +714,7 @@ class TunnelService : VpnService() {
             sender.start()
             val manifestRefresher = manifestRefreshConfig?.let { refreshJson ->
                 val warmStart = manifestCacheWasEmpty
+                val activeServer = connectedServerUrl
                 Thread({
                     var firstPass = true
                     while (isRunActive(runGeneration) && attemptActive.get()) {
@@ -722,14 +731,31 @@ class TunnelService : VpnService() {
                         }
                         if (!isRunActive(runGeneration) || !attemptActive.get()) break
                         val refreshDialer = Portamobile.newDialer()
-                        try {
+                        val migrate = try {
                             // Use a no-op Protector so sockets are NOT exempted via
                             // VpnService.protect(fd) and therefore route inside the
                             // active encrypted VPN tunnel.
-                            refreshDialer.resolveCandidates(refreshJson, Protector { "" })
+                            val refreshed = refreshDialer.resolveCandidates(refreshJson, Protector { "" })
+                            shouldMigrateDrainingGateway(activeServer, refreshed)
                         } catch (_: Exception) {
+                            false
                         } finally {
                             closeDialer(refreshDialer)
+                        }
+                        if (migrate) {
+                            val jitterMillis = java.util.concurrent.ThreadLocalRandom.current()
+                                .nextLong(5_000L, 25_001L)
+                            try {
+                                Thread.sleep(jitterMillis)
+                            } catch (_: InterruptedException) {
+                                break
+                            }
+                            if (!isRunActive(runGeneration) || !attemptActive.get()) break
+                            logEvent("Active gateway is draining; migrating to a healthy gateway")
+                            drainMigrating.set(true)
+                            attemptActive.set(false)
+                            runCatching { activeSession.close() }
+                            break
                         }
                     }
                 }, "porta-manifest-refresh").apply {
@@ -756,6 +782,9 @@ class TunnelService : VpnService() {
                     val packet = try {
                         activeSession.receive()
                     } catch (error: Exception) {
+                        if (drainMigrating.get() && isRunActive(runGeneration)) {
+                            throw DrainMigrationRequested()
+                        }
                         throw classifyNativeSessionFailure(error, "Native tunnel receive stopped")
                     }
                     if (!isRunActive(runGeneration) || !attemptActive.get()) break
@@ -764,11 +793,19 @@ class TunnelService : VpnService() {
                         downloadedBytes.addAndGet(packet.size.toLong())
                     }
                 }
+                if (drainMigrating.get() && isRunActive(runGeneration)) {
+                    throw DrainMigrationRequested()
+                }
                 if (isRunActive(runGeneration)) throw IOException("Gateway closed the native tunnel")
             } finally {
                 manifestRefresher?.interrupt()
             }
+        } catch (error: DrainMigrationRequested) {
+            if (isRunActive(runGeneration)) throw error
         } catch (error: Exception) {
+            if (drainMigrating.get() && isRunActive(runGeneration)) {
+                throw DrainMigrationRequested()
+            }
             val uploadError = senderError.get()
             if (uploadError != null) {
                 throw classifyNativeSessionFailure(uploadError, "Native tunnel upload stopped")
@@ -1546,6 +1583,8 @@ class TunnelService : VpnService() {
         message: String,
         cause: Throwable? = null,
     ) : Exception(message, cause)
+
+    private class DrainMigrationRequested : Exception("Active gateway is draining")
 }
 
 internal data class TrafficSnapshot(

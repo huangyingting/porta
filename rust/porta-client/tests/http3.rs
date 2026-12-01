@@ -67,6 +67,7 @@ fn test_pair_with_limits(
         tls: Arc::new(tls),
         tls_sni: None,
         ws_path: None,
+        doh_urls: Vec::new(),
         timeout: Duration::from_secs(3),
         dial_address: Some(address),
         proof: Arc::new(move |method: &str, path: &str| {

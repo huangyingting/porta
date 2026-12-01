@@ -79,7 +79,62 @@ impl LandingTemplateSet {
 #[derive(Clone)]
 pub struct CamouflageProxy {
     base_origin: String,
+    upstream_bare_host: String,
     client: reqwest::Client,
+}
+
+fn normalize_bare_host(host: &str) -> String {
+    let trimmed = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    trimmed
+        .strip_prefix("www.")
+        .map(str::to_owned)
+        .unwrap_or(trimmed)
+}
+
+/// Rewrites absolute `Location` / `Content-Location` URLs pointing back at the
+/// decoy upstream (including scheme `http`/`https`, default/explicit port, or
+/// `www.` host aliases) into relative `/path?query#fragment` targets so active
+/// censors never observe the upstream origin domain in redirect headers.
+pub fn rewrite_camouflage_redirect(
+    raw_location: &str,
+    base_origin: &str,
+    upstream_bare_host: &str,
+) -> String {
+    if let Some(rel) = raw_location.strip_prefix(base_origin) {
+        if rel.is_empty() {
+            return "/".to_owned();
+        }
+        if rel.starts_with('/') {
+            return rel.to_owned();
+        }
+    }
+    let candidate = if raw_location.starts_with("//") {
+        format!("https:{raw_location}")
+    } else if raw_location.starts_with("http://") || raw_location.starts_with("https://") {
+        raw_location.to_owned()
+    } else {
+        return raw_location.to_owned();
+    };
+    if let Ok(parsed) = reqwest::Url::parse(&candidate) {
+        if let Some(host) = parsed.host_str() {
+            if !upstream_bare_host.is_empty() && normalize_bare_host(host) == upstream_bare_host {
+                let mut rel = parsed.path().to_owned();
+                if rel.is_empty() {
+                    rel.push('/');
+                }
+                if let Some(q) = parsed.query() {
+                    rel.push('?');
+                    rel.push_str(q);
+                }
+                if let Some(frag) = parsed.fragment() {
+                    rel.push('#');
+                    rel.push_str(frag);
+                }
+                return rel;
+            }
+        }
+    }
+    raw_location.to_owned()
 }
 
 impl CamouflageProxy {
@@ -87,9 +142,13 @@ impl CamouflageProxy {
         let trimmed = origin.into().trim().trim_end_matches('/').to_owned();
         let parsed = reqwest::Url::parse(&trimmed)
             .map_err(|err| format!("invalid camouflage upstream URL: {err}"))?;
-        if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
+        let Some(host) = parsed.host_str() else {
+            return Err("camouflage upstream must be an HTTP(S) origin".to_owned());
+        };
+        if !matches!(parsed.scheme(), "http" | "https") {
             return Err("camouflage upstream must be an HTTP(S) origin".to_owned());
         }
+        let upstream_bare_host = normalize_bare_host(host);
         let client = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(Duration::from_secs(3))
@@ -99,6 +158,7 @@ impl CamouflageProxy {
             .map_err(|err| format!("build camouflage HTTP client: {err}"))?;
         Ok(Self {
             base_origin: trimmed,
+            upstream_bare_host,
             client,
         })
     }
@@ -162,19 +222,18 @@ impl CamouflageProxy {
                 | "vary" | "content-language" | "accept-ranges" | "content-range" | "allow" => {
                     response.set_header(name.as_str(), val_str);
                 }
-                "location" => {
-                    let rewritten = if let Some(rel) = val_str.strip_prefix(&self.base_origin) {
-                        if rel.is_empty() {
-                            "/".to_owned()
-                        } else if rel.starts_with('/') {
-                            rel.to_owned()
-                        } else {
-                            val_str.to_owned()
-                        }
+                "location" | "content-location" => {
+                    let rewritten = rewrite_camouflage_redirect(
+                        val_str,
+                        &self.base_origin,
+                        &self.upstream_bare_host,
+                    );
+                    let header_name = if name.as_str() == "location" {
+                        "Location"
                     } else {
-                        val_str.to_owned()
+                        "Content-Location"
                     };
-                    response.set_header("Location", rewritten);
+                    response.set_header(header_name, rewritten);
                 }
                 _ => {}
             }
@@ -265,6 +324,7 @@ pub struct LandingSite {
     pub enabled: bool,
     pub templates: LandingTemplateSet,
     pub camouflage: Option<CamouflageProxy>,
+    pub public_portal_disabled: bool,
 }
 
 impl LandingSite {
@@ -273,6 +333,7 @@ impl LandingSite {
             enabled,
             templates: bundled_landing_templates(),
             camouflage: None,
+            public_portal_disabled: false,
         }
     }
 
@@ -281,11 +342,17 @@ impl LandingSite {
             enabled,
             templates,
             camouflage: None,
+            public_portal_disabled: false,
         }
     }
 
     pub fn with_camouflage(mut self, camouflage: Option<CamouflageProxy>) -> Self {
         self.camouflage = camouflage;
+        self
+    }
+
+    pub fn with_public_portal_disabled(mut self, disabled: bool) -> Self {
+        self.public_portal_disabled = disabled;
         self
     }
 
@@ -296,11 +363,14 @@ impl LandingSite {
     }
 
     fn allows_bundled_asset(&self, request: &RequestContext) -> bool {
-        if has_portal_context(request) {
-            return true;
+        if self.public_portal_disabled {
+            return false;
         }
         if self.camouflage.is_some() {
             return false;
+        }
+        if has_portal_context(request) {
+            return true;
         }
         match request.path.as_str() {
             WEB_FONT_PATH => self.templates.uses_bundled_font,
@@ -646,5 +716,47 @@ mod tests {
             .unwrap();
         assert_eq!(fallback.status, 200);
         assert!(String::from_utf8_lossy(&fallback.body).contains("<title>Porta"));
+
+        // Spoofed Cookie / Referer headers cannot leak bundled Porta SVG/font assets under camouflage or --disable-public-portal.
+        let mut spoofed_asset = RequestContext::new("GET", PORTA_MARK_PATH);
+        spoofed_asset
+            .headers
+            .insert("cookie".to_owned(), "porta_session=forged".to_owned());
+        spoofed_asset
+            .headers
+            .insert("referer".to_owned(), "https://localhost/admin".to_owned());
+        let camo_asset = site.handle_async(&spoofed_asset).await.unwrap();
+        assert_ne!(camo_asset.body, PORTA_MARK);
+        assert!(String::from_utf8_lossy(&camo_asset.body).starts_with("decoy:GET "));
+
+        let portal_disabled_site = LandingSite::new(true).with_public_portal_disabled(true);
+        let portal_disabled_asset = portal_disabled_site.handle(&spoofed_asset).unwrap();
+        assert_ne!(portal_disabled_asset.body, PORTA_MARK);
+
+        // Redirect rewriting sanitizes scheme, default port, and www. host aliases of the decoy origin.
+        assert_eq!(
+            rewrite_camouflage_redirect(
+                "https://www.example.org/docs/guide?lang=zh#top",
+                "http://example.org",
+                "example.org"
+            ),
+            "/docs/guide?lang=zh#top"
+        );
+        assert_eq!(
+            rewrite_camouflage_redirect(
+                "//example.org/blog/",
+                "https://www.example.org",
+                "example.org"
+            ),
+            "/blog/"
+        );
+        assert_eq!(
+            rewrite_camouflage_redirect(
+                "https://cdn.other-domain.net/file.zip",
+                "https://www.example.org",
+                "example.org"
+            ),
+            "https://cdn.other-domain.net/file.zip"
+        );
     }
 }

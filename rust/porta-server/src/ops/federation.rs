@@ -37,6 +37,10 @@ pub const ENROLL_PATH: &str = "/federation/v1/enroll";
 pub const USAGE_PATH: &str = "/federation/v1/usage";
 /// Path where replicas proxy hardware attestation requests to the primary.
 pub const ATTESTATION_PROXY_PATH: &str = "/federation/v1/attestation";
+/// Path where keyless edge replicas mirror the primary's pre-signed/encrypted
+/// gateway manifest so every global edge node can serve `/v1/manifest` without
+/// holding ECDSA P-256 private signing keys.
+pub const MANIFEST_FEDERATION_PATH: &str = "/federation/v1/manifest";
 
 const SYNC_INTERVAL: Duration = Duration::from_secs(15);
 const RETRY_INTERVAL: Duration = Duration::from_secs(5);
@@ -138,6 +142,37 @@ pub struct FederationEndpointOptions {
     pub dial_overrides: Vec<(String, SocketAddr)>,
 }
 
+/// Pre-signed (and optionally pre-encrypted) manifest snapshot mirrored from a
+/// federation primary onto a keyless edge replica.
+#[derive(Clone, Debug)]
+pub struct FederatedManifestSnapshot {
+    pub document: String,
+    pub gzip_document: Vec<u8>,
+    pub etag: String,
+    pub gzip_etag: String,
+    pub manifest_path: String,
+    pub public_key_b64: String,
+    pub bootstrap_urls: Vec<String>,
+    pub encrypted: bool,
+}
+
+/// Thread-safe handle to the latest primary-signed manifest mirrored by
+/// [`FederationClient`].
+#[derive(Clone, Default)]
+pub struct MirroredManifest {
+    inner: Arc<Mutex<Option<Arc<FederatedManifestSnapshot>>>>,
+}
+
+impl MirroredManifest {
+    pub fn get(&self) -> Option<Arc<FederatedManifestSnapshot>> {
+        self.inner.lock().clone()
+    }
+
+    pub fn store(&self, snapshot: FederatedManifestSnapshot) {
+        *self.inner.lock() = Some(Arc::new(snapshot));
+    }
+}
+
 /// Shared client handle used by a replica gateway to mirror accounts, push
 /// usage totals, and optionally proxy device enrollments and hardware
 /// attestation to a non-public primary gateway.
@@ -155,6 +190,7 @@ struct FederationClientInner {
     registry: Arc<ClientRegistry>,
     usage: Option<Arc<usage::Store>>,
     telemetry: Mutex<Option<ReplicaTelemetryProvider>>,
+    mirrored_manifest: MirroredManifest,
 }
 
 impl FederationClient {
@@ -220,8 +256,14 @@ impl FederationClient {
                 registry,
                 usage,
                 telemetry: Mutex::new(None),
+                mirrored_manifest: MirroredManifest::default(),
             }),
         })
+    }
+
+    /// Keyless pre-signed manifest snapshot mirrored from the primary gateway.
+    pub fn mirrored_manifest(&self) -> MirroredManifest {
+        self.inner.mirrored_manifest.clone()
     }
 
     /// Attaches a live node capacity/health callback included on every 15s
@@ -251,26 +293,27 @@ impl FederationClient {
             .collect()
     }
 
-    async fn get_with_failover(&self, path: &str) -> Result<reqwest::Response, String> {
+    async fn get_with_failover_etag(
+        &self,
+        path: &str,
+        if_none_match: Option<&str>,
+    ) -> Result<reqwest::Response, String> {
         let candidates = self.ordered_endpoints();
         let mut last_error = String::new();
         for (idx, base_url) in candidates {
-            match self
-                .inner
-                .http
-                .get(format!("{base_url}{path}"))
-                .header(
-                    "Authorization",
-                    format!("Bearer {}", self.inner.token.as_str()),
-                )
-                .send()
-                .await
-            {
+            let mut req = self.inner.http.get(format!("{base_url}{path}")).header(
+                "Authorization",
+                format!("Bearer {}", self.inner.token.as_str()),
+            );
+            if let Some(etag) = if_none_match {
+                req = req.header("If-None-Match", etag);
+            }
+            match req.send().await {
                 Ok(resp) if resp.status().is_server_error() || resp.status().as_u16() == 429 => {
                     last_error = format!("primary returned {}", resp.status());
                 }
                 Ok(resp) => {
-                    if resp.status().is_success() {
+                    if resp.status().is_success() || resp.status().as_u16() == 304 {
                         self.inner.preferred.store(idx, Ordering::Relaxed);
                     }
                     return Ok(resp);
@@ -281,6 +324,10 @@ impl FederationClient {
             }
         }
         Err(last_error)
+    }
+
+    async fn get_with_failover(&self, path: &str) -> Result<reqwest::Response, String> {
+        self.get_with_failover_etag(path, None).await
     }
 
     async fn post_json_with_failover(
@@ -367,7 +414,105 @@ impl FederationClient {
                 "ended sessions the primary gateway revoked"
             );
         }
+        if let Err(error) = self.sync_manifest().await {
+            tracing::debug!(%error, "could not mirror signed manifest from primary gateway");
+        }
         Ok(sync.clients)
+    }
+
+    async fn sync_manifest(&self) -> Result<(), String> {
+        let prev_etag = self.inner.mirrored_manifest.get().map(|s| s.etag.clone());
+        let response = self
+            .get_with_failover_etag(MANIFEST_FEDERATION_PATH, prev_etag.as_deref())
+            .await?;
+        let status = response.status().as_u16();
+        if status == 304 || status == 404 {
+            return Ok(());
+        }
+        if !response.status().is_success() {
+            return Err(format!("primary manifest endpoint returned {status}"));
+        }
+        let manifest_path = response
+            .headers()
+            .get("x-porta-manifest-path")
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|p| !p.is_empty() && porta_wire::manifest::valid_ws_path(p))
+            .unwrap_or(porta_wire::manifest::MANIFEST_PATH)
+            .to_owned();
+        let public_key_b64 = response
+            .headers()
+            .get("x-porta-manifest-key")
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|k| !k.is_empty() && porta_wire::manifest::parse_verifying_keys(k).is_ok())
+            .unwrap_or_default()
+            .to_owned();
+        let header_bootstraps: Vec<String> = response
+            .headers()
+            .get("x-porta-manifest-bootstraps")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|b64| {
+                base64::engine::general_purpose::URL_SAFE_NO_PAD
+                    .decode(b64.trim())
+                    .ok()
+            })
+            .and_then(|raw| serde_json::from_slice::<Vec<String>>(&raw).ok())
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|u| porta_wire::manifest::valid_bootstrap_source(u))
+            .collect();
+        let body = response
+            .bytes()
+            .await
+            .map_err(|err| format!("read primary manifest: {err}"))?;
+        if body.is_empty() || body.len() > porta_wire::manifest::MAX_MANIFEST_BYTES * 2 {
+            return Err("primary manifest exceeds size bounds".into());
+        }
+        let document = String::from_utf8(body.to_vec())
+            .map_err(|_| "primary manifest is not valid UTF-8".to_owned())?;
+        let (encrypted, bootstrap_urls) = if let Ok(env) =
+            serde_json::from_str::<porta_wire::manifest::EncryptedManifest>(&document)
+        {
+            if env.v != porta_wire::manifest::MANIFEST_VERSION
+                || env.nonce.is_empty()
+                || env.ciphertext.is_empty()
+            {
+                return Err("invalid encrypted manifest envelope from primary".into());
+            }
+            (true, header_bootstraps)
+        } else if let Ok(signed) =
+            serde_json::from_str::<porta_wire::manifest::SignedManifest>(&document)
+        {
+            if !public_key_b64.is_empty() {
+                let payload = porta_wire::manifest::verify_signed_payload(&signed, &public_key_b64)
+                    .map_err(|err| format!("primary manifest signature invalid: {err}"))?;
+                let parsed: porta_wire::manifest::Manifest = serde_json::from_slice(&payload)
+                    .map_err(|err| format!("primary manifest payload invalid: {err}"))?;
+                (false, parsed.bootstrap_urls)
+            } else {
+                (false, header_bootstraps)
+            }
+        } else {
+            return Err("unrecognized manifest JSON from primary".into());
+        };
+        let etag = crate::web::portal::manifest_etag(&document);
+        let gzip_etag = crate::web::portal::manifest_gzip_etag(&document);
+        let gzip_document =
+            porta_client::manifest::gzip_compress_manifest(document.as_bytes()).unwrap_or_default();
+        self.inner
+            .mirrored_manifest
+            .store(FederatedManifestSnapshot {
+                document,
+                gzip_document,
+                etag,
+                gzip_etag,
+                manifest_path,
+                public_key_b64,
+                bootstrap_urls,
+                encrypted,
+            });
+        Ok(())
     }
 
     pub async fn push_usage(&self) -> Result<(), String> {
@@ -560,6 +705,7 @@ pub struct FederationHub {
     registry: Arc<ClientRegistry>,
     enforcer: Option<Arc<AccountPolicyEnforcer>>,
     attestation: Option<Arc<AttestationService>>,
+    manifest: Mutex<Option<Arc<crate::web::portal::ManifestPublisher>>>,
     usage_path: Option<PathBuf>,
     replicas: Mutex<HashMap<String, RecordedReplicaNode>>,
 }
@@ -584,6 +730,7 @@ impl FederationHub {
             registry,
             enforcer: None,
             attestation: None,
+            manifest: Mutex::new(None),
             usage_path,
             replicas: Mutex::new(HashMap::new()),
         }
@@ -597,6 +744,15 @@ impl FederationHub {
     pub fn with_attestation(mut self, attestation: Arc<AttestationService>) -> Self {
         self.attestation = Some(attestation);
         self
+    }
+
+    pub fn with_manifest(self, manifest: Arc<crate::web::portal::ManifestPublisher>) -> Self {
+        *self.manifest.lock() = Some(manifest);
+        self
+    }
+
+    pub fn set_manifest(&self, manifest: Option<Arc<crate::web::portal::ManifestPublisher>>) {
+        *self.manifest.lock() = manifest;
     }
 
     pub fn token(&self) -> &str {
@@ -757,6 +913,54 @@ impl FederationHub {
                 );
                 response.set_header("Cache-Control", "no-store");
                 response
+            }
+            ("GET", MANIFEST_FEDERATION_PATH) => {
+                let Some(publisher) = self.manifest.lock().clone() else {
+                    return Response::not_found();
+                };
+                let now_unix = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(1);
+                let host_fallback = request
+                    .header("host")
+                    .map(str::trim)
+                    .filter(|h| !h.is_empty())
+                    .map(|h| format!("https://{h}"));
+                let fallback = publisher.self_origin().or(host_fallback.as_deref());
+                match publisher.render_with_etag(fallback, now_unix) {
+                    Ok((document, etag)) => {
+                        let not_modified = request.header("if-none-match").is_some_and(|inm| {
+                            crate::web::portal::if_none_match_matches(inm, &etag)
+                        });
+                        let mut response = if not_modified {
+                            Response::new(304)
+                        } else {
+                            Response::json(200, document.into_bytes())
+                        };
+                        response.set_header("Cache-Control", "no-store");
+                        response.set_header("ETag", etag);
+                        response.set_header("X-Porta-Manifest-Path", publisher.manifest_path());
+                        response.set_header("X-Porta-Manifest-Key", publisher.public_key_base64());
+                        if !publisher.bootstrap_urls().is_empty() {
+                            if let Ok(json) = serde_json::to_vec(publisher.bootstrap_urls()) {
+                                response.set_header(
+                                    "X-Porta-Manifest-Bootstraps",
+                                    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(json),
+                                );
+                            }
+                        }
+                        response
+                    }
+                    Err(error) => {
+                        tracing::warn!(%error, "could not render /federation/v1/manifest");
+                        Response::text(
+                            503,
+                            "text/plain; charset=utf-8",
+                            b"manifest unavailable\n".to_vec(),
+                        )
+                    }
+                }
             }
             ("POST", USAGE_PATH) => {
                 let Ok(report) = serde_json::from_slice::<ReplicaUsageReport>(&request.body) else {
@@ -1195,10 +1399,36 @@ mod tests {
             false,
         )
         .unwrap();
+        let manifest_signing =
+            p256::ecdsa::SigningKey::from_bytes((&[0x77_u8; 32]).into()).unwrap();
+        let manifest_pub_b64 =
+            porta_wire::manifest::encode_verifying_key(manifest_signing.verifying_key()).unwrap();
+        let primary_manifest = Arc::new(
+            crate::web::portal::ManifestPublisher::new(
+                manifest_signing,
+                None,
+                vec![porta_wire::manifest::ManifestGateway {
+                    url: "https://edge-jp.porta.example".into(),
+                    region: "jp-tyo".into(),
+                    weight: 120,
+                    transport: porta_wire::manifest::ManifestTransport::PreferH2,
+                    dial: Vec::new(),
+                    thumbprint: String::new(),
+                    sni: String::new(),
+                    ws_path: "/api/v2/realtime".into(),
+                }],
+                vec!["https://cdn.porta.example/manifest.json".into()],
+                vec!["https://9.9.9.9/dns-query".into()],
+                Duration::from_secs(3600),
+            )
+            .unwrap()
+            .with_manifest_path("/assets/v2/config.json"),
+        );
         primary_portal.set_federation_hub(Some(Arc::new(
             FederationHub::new(fed_token.clone(), primary_registry.clone())
                 .with_enforcer(primary_enforcer.clone())
-                .with_attestation(primary_attestation.clone()),
+                .with_attestation(primary_attestation.clone())
+                .with_manifest(primary_manifest),
         )));
         let drain = Drain::new();
         let primary_handler: Arc<dyn Handler> = Arc::new(
@@ -1256,6 +1486,70 @@ mod tests {
         let fed_client = fed_sync.client();
         assert_eq!(fed_client.sync().await.unwrap(), 1);
         assert_eq!(fed_client.active_url(), "https://localhost");
+
+        // Keyless replica mirrors primary's pre-signed manifest and serves it
+        // (plain + gzip + 304 ETag + inline setup URI) without private keys!
+        let mirrored_snap = fed_client
+            .mirrored_manifest()
+            .get()
+            .expect("replica should mirror primary signed manifest");
+        assert_eq!(mirrored_snap.manifest_path, "/assets/v2/config.json");
+        assert_eq!(mirrored_snap.public_key_b64, manifest_pub_b64);
+        // Second sync exercises conditional If-None-Match -> 304 Not Modified.
+        assert_eq!(fed_client.sync().await.unwrap(), 1);
+
+        let mut replica_portal = Portal::new(
+            WebRegistryAdapter::new(replica_registry.clone(), replica_usage.clone()),
+            "admin-replica-0123456789",
+            "",
+            false,
+        )
+        .unwrap();
+        replica_portal.set_mirrored_manifest(Some(fed_client.mirrored_manifest()), "/v1/manifest");
+        replica_portal.set_profile_options(crate::web::portal::PortalProfileOptions {
+            manifest_only: true,
+            inline_manifest: true,
+            ..Default::default()
+        });
+        let gz_manifest_resp = replica_portal
+            .handle(
+                &crate::web::session::RequestContext::new("GET", "/assets/v2/config.json")
+                    .with_host("edge-jp.porta.example")
+                    .with_header("Accept-Encoding", "gzip"),
+            )
+            .await
+            .expect("replica portal should serve mirrored manifest");
+        assert_eq!(gz_manifest_resp.status, 200);
+        assert_eq!(gz_manifest_resp.header("Content-Encoding"), Some("gzip"));
+        let gz_etag = gz_manifest_resp.header("ETag").unwrap().to_owned();
+        let decompressed =
+            porta_client::manifest::gunzip_manifest_bounded(&gz_manifest_resp.body).unwrap();
+        let now_check = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        let verified_on_replica = porta_client::manifest::decode_manifest_document(
+            &decompressed,
+            &manifest_pub_b64,
+            None,
+            now_check,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            verified_on_replica.gateways[0].url,
+            "https://edge-jp.porta.example"
+        );
+        let not_mod = replica_portal
+            .handle(
+                &crate::web::session::RequestContext::new("GET", "/assets/v2/config.json")
+                    .with_host("edge-jp.porta.example")
+                    .with_header("Accept-Encoding", "gzip")
+                    .with_header("If-None-Match", &gz_etag),
+            )
+            .await
+            .unwrap();
+        assert_eq!(not_mod.status, 304);
 
         let replica_auth = NativeAuthenticator::with_federation_proxy(
             replica_registry.clone(),

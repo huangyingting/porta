@@ -254,7 +254,15 @@ pub async fn run(
         .await
         {
             Ok(manifest) => {
-                manifest_bootstrapped = true;
+                let now_unix = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs() as i64)
+                    .unwrap_or(0);
+                let has_live_source = config.manifest_sources.iter().any(|s| {
+                    !s.trim()
+                        .starts_with(porta_wire::manifest::INLINE_MANIFEST_PREFIX)
+                });
+                manifest_bootstrapped = has_live_source && manifest.expires_at > now_unix;
                 if doh_urls.is_empty() && !manifest.doh_urls.is_empty() {
                     doh_urls = crate::doh::parse_doh_urls(&manifest.doh_urls)
                         .map_err(RunError::Invalid)?;
@@ -478,6 +486,7 @@ pub async fn run(
             tls: effective_tls,
             tls_sni: effective_sni,
             ws_path: effective_ws_path,
+            doh_urls: doh_urls.clone(),
             timeout: config.connect_timeout,
             dial_address: Some(remote_address),
             proof: proof.clone(),
@@ -699,12 +708,15 @@ pub async fn run(
             connected_at: Instant::now(),
         })));
 
+        let drain_migration = CancellationToken::new();
         let refresh_guard = if !config.manifest_sources.is_empty() && relay.is_none() {
             let token = cancellation.child_token();
             let handle = tokio::spawn(refresh_windows_manifest_in_tunnel(
                 config.clone(),
+                gateway.clone(),
                 doh_urls.clone(),
                 Arc::clone(&hot_pool),
+                drain_migration.clone(),
                 fast_manifest_refresh,
                 token.clone(),
             ));
@@ -720,6 +732,7 @@ pub async fn run(
             &mut packet_rx,
             &mut device_error_rx,
             &cancellation,
+            &drain_migration,
             &observer,
         )
         .await;
@@ -738,6 +751,16 @@ pub async fn run(
                     &observer,
                 )
                 .await;
+            }
+            SessionEnd::DrainMigration => {
+                failures = 0;
+                endpoint_index = 0;
+                observer.event(Event::Reconnecting {
+                    reason: "active gateway is draining; migrating to a healthy gateway".to_owned(),
+                    delay: Duration::ZERO,
+                    sign_in_required: false,
+                });
+                continue;
             }
             SessionEnd::Retry(error) => {
                 if !config.reconnect {
@@ -784,6 +807,7 @@ pub async fn run(
 
 enum SessionEnd {
     Cancelled,
+    DrainMigration,
     Retry(String),
     Terminal(Box<dyn std::error::Error + Send + Sync>),
 }
@@ -803,8 +827,10 @@ struct RefreshedWindowsPool {
 
 async fn refresh_windows_manifest_in_tunnel(
     config: Config,
+    active_gateway: Url,
     doh_urls: Vec<Url>,
     hot_pool: Arc<std::sync::Mutex<Option<RefreshedWindowsPool>>>,
+    drain_migration: CancellationToken,
     fast_initial: bool,
     cancellation: CancellationToken,
 ) {
@@ -930,6 +956,11 @@ async fn refresh_windows_manifest_in_tunnel(
         if next_endpoints.is_empty() {
             continue;
         }
+        let should_migrate = failover::should_migrate_draining_gateway(
+            &active_gateway,
+            &next_servers,
+            &next_weights,
+        );
         if let Ok(mut guard) = hot_pool.lock() {
             *guard = Some(RefreshedWindowsPool {
                 servers: next_servers,
@@ -941,6 +972,15 @@ async fn refresh_windows_manifest_in_tunnel(
                 endpoints: next_endpoints,
             });
         }
+        if should_migrate {
+            let jitter = failover::jittered_drain_migration_delay();
+            tokio::select! {
+                _ = cancellation.cancelled() => return,
+                _ = tokio::time::sleep(jitter) => {}
+            }
+            drain_migration.cancel();
+            return;
+        }
     }
 }
 
@@ -950,6 +990,7 @@ async fn run_session(
     packets: &mut mpsc::Receiver<Vec<u8>>,
     device_errors: &mut mpsc::Receiver<TunError>,
     cancellation: &CancellationToken,
+    drain_migration: &CancellationToken,
     observer: &Arc<dyn Observer>,
 ) -> SessionEnd {
     let mut uploaded_bytes = 0_u64;
@@ -962,6 +1003,7 @@ async fn run_session(
     loop {
         tokio::select! {
             _ = cancellation.cancelled() => return SessionEnd::Cancelled,
+            _ = drain_migration.cancelled() => return SessionEnd::DrainMigration,
             changed = async { direct.as_mut().expect("guarded").changed().await }, if direct.is_some() => {
                 match direct.as_mut().filter(|_| changed.is_ok()) {
                     Some(peers) => observer.event(Event::DirectPeers(peers.borrow_and_update().clone())),

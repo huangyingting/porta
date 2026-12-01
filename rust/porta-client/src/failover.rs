@@ -614,6 +614,57 @@ pub async fn probe_with_options_and_sni(
     futures_util::future::join_all(probes).await
 }
 
+fn default_candidate_weight() -> u16 {
+    porta_wire::manifest::DEFAULT_GATEWAY_WEIGHT
+}
+
+/// Minimum random jitter applied before an active client tunnel proactively
+/// migrates off a gateway whose manifest weight dropped to `0` (draining) or
+/// that was removed from a refreshed manifest, preventing fleet reconnect
+/// stampedes while keeping live traffic flowing during the jitter window.
+pub const DRAIN_MIGRATION_MIN_JITTER: Duration = Duration::from_secs(5);
+
+/// Maximum random jitter applied before proactive gateway drain migration.
+pub const DRAIN_MIGRATION_MAX_JITTER: Duration = Duration::from_secs(25);
+
+/// Returns a uniform random delay in `[5s, 25s]` for proactive drain migration.
+pub fn jittered_drain_migration_delay() -> Duration {
+    let min_ms = DRAIN_MIGRATION_MIN_JITTER.as_millis() as u64;
+    let max_ms = DRAIN_MIGRATION_MAX_JITTER.as_millis() as u64;
+    Duration::from_millis(rand::rng().random_range(min_ms..=max_ms))
+}
+
+fn same_gateway_origin(left: &Url, right: &Url) -> bool {
+    left.scheme().eq_ignore_ascii_case(right.scheme())
+        && left
+            .host_str()
+            .zip(right.host_str())
+            .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b))
+        && left.port_or_known_default() == right.port_or_known_default()
+}
+
+/// Returns `true` when `active_origin` is no longer a positive-weight gateway
+/// in `gateways`/`weights` (either `weight == 0` draining or removed from the
+/// fleet) AND at least one other gateway in `gateways` has `weight > 0`.
+pub fn should_migrate_draining_gateway(
+    active_origin: &Url,
+    gateways: &[Url],
+    weights: &[u16],
+) -> bool {
+    let default_weight = default_candidate_weight();
+    let active_positive = gateways.iter().enumerate().any(|(idx, gw)| {
+        same_gateway_origin(gw, active_origin)
+            && weights.get(idx).copied().unwrap_or(default_weight) > 0
+    });
+    if active_positive {
+        return false;
+    }
+    gateways.iter().enumerate().any(|(idx, gw)| {
+        !same_gateway_origin(gw, active_origin)
+            && weights.get(idx).copied().unwrap_or(default_weight) > 0
+    })
+}
+
 /// Ordered endpoint emitted for mobile/FFI packet tunnel providers (Apple
 /// NetworkExtension and Android `VpnService`) after manifest bootstrap, DoH
 /// resolution, concurrent browser-impersonated probing, and weighted sampling.
@@ -628,6 +679,8 @@ pub struct ResolvedCandidate {
     pub sni: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub ws_path: String,
+    #[serde(default = "default_candidate_weight")]
+    pub weight: u16,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -921,6 +974,10 @@ pub async fn resolve_profile_candidates(
                 .and_then(|ws| ws.clone())
                 .or_else(|| default_ws_path.map(str::to_owned))
                 .unwrap_or_default();
+            let effective_weight = weights
+                .get(cand.gateway)
+                .copied()
+                .unwrap_or_else(default_candidate_weight);
             ResolvedCandidate {
                 server: effective_urls[cand.gateway].clone(),
                 remote_address: cand.address.to_string(),
@@ -928,6 +985,7 @@ pub async fn resolve_profile_candidates(
                 thumbprint: effective_thumbprint,
                 sni: effective_sni,
                 ws_path: effective_ws_path,
+                weight: effective_weight,
             }
         })
         .collect())
@@ -1525,6 +1583,46 @@ mod tests {
         assert_eq!(resolved[0].server, "https://active-sg.porta-edge.io:8443");
         assert_eq!(resolved[0].sni, "cdn.benign.example.com");
         assert_eq!(resolved[0].ws_path, "/api/v2/realtime");
+        assert_eq!(resolved[0].weight, 150);
         assert_eq!(resolved[1].server, "https://draining-jp.porta-edge.io:8443");
+        assert_eq!(resolved[1].weight, 0);
+    }
+
+    #[test]
+    fn proactive_drain_migration_triggers_only_when_active_drains_and_healthy_peer_exists() {
+        let hk = Url::parse("https://hk1.porta-edge.io:443").unwrap();
+        let hk_implicit = Url::parse("https://HK1.porta-edge.io").unwrap();
+        let jp = Url::parse("https://jp1.porta-edge.io").unwrap();
+        let sg = Url::parse("https://sg1.porta-edge.io").unwrap();
+
+        // Active still has positive weight (including case/default-port equivalence) -> stay put.
+        assert!(!should_migrate_draining_gateway(
+            &hk,
+            &[hk_implicit.clone(), jp.clone()],
+            &[100, 100],
+        ));
+        // Active weight dropped to 0 and healthy alternative exists -> migrate!
+        assert!(should_migrate_draining_gateway(
+            &hk,
+            &[hk_implicit.clone(), jp.clone()],
+            &[0, 100],
+        ));
+        // Active gateway retired/removed from manifest and healthy alternative exists -> migrate!
+        assert!(should_migrate_draining_gateway(
+            &hk,
+            &[jp.clone(), sg.clone()],
+            &[50, 100],
+        ));
+        // All gateways have weight 0 (no healthy replacement) -> never churn!
+        assert!(!should_migrate_draining_gateway(
+            &hk,
+            &[hk_implicit, jp],
+            &[0, 0],
+        ));
+
+        for _ in 0..16 {
+            let jitter = jittered_drain_migration_delay();
+            assert!(jitter >= DRAIN_MIGRATION_MIN_JITTER && jitter <= DRAIN_MIGRATION_MAX_JITTER);
+        }
     }
 }

@@ -89,19 +89,22 @@ use the network without the tunnel.
 A single profile (`porta://profile?...`, including decentralized manifest-only
 URIs that omit `server=`) can list backup gateways directly or subscribe to a
 signed, optionally AES-256-GCM encrypted gateway manifest (`GET /v1/manifest`,
-a static mirror on R2/GitHub/Pages, or a `dns:<domain>` TXT record resolved
-over RFC 8484 DNS-over-HTTPS) so endpoints, weights, per-gateway `thumbprint`
-pins, dial IPs, and transports can rotate centrally without re-importing
-profiles (see
+a static mirror on R2/GitHub/Pages, a `dns:<domain>` TXT record resolved over
+RFC 8484 DNS-over-HTTPS, or an embedded zero-network `inline:<base64url>` seed
+manifest that rescues cold-boot first connections even if all bootstrap mirrors
+are blocked and then refreshes in-tunnel once connected) so endpoints, weights,
+per-gateway `thumbprint` pins, dial IPs, and transports can rotate centrally
+without re-importing profiles (see
 [federation and global load balancing](deployment.md#several-gateways-for-one-account-federation)).
 
 Both Linux and Windows CLIs accept `--profile-file` (`PORTA_PROFILE`),
 repeatable `--server`, `--transport` (`auto`, `prefer-h2`, `h3`, `h2`, `ws`),
 `--ws-path PATH` (`PORTA_WS_PATH`, default `/v1/ws`), repeatable `--manifest`,
 `--manifest-key`, `--manifest-secret-file` (`PORTA_MANIFEST_SECRET`), repeatable
-`--doh` (`auto` multiplexes `A` + `AAAA` over a single shared HTTP/2 DoH
-connection to uncensored IPv4 and IPv6 numeric-IP resolvers first, cools down
-unreachable/poisoned resolvers for 90s, and filters sinkholed/bogon responses,
+`--doh` (`auto` races staggered multi-ASN IPv4 and IPv6 numeric-IP resolvers
+including `1.0.0.1`, `9.9.9.9`, `223.5.5.5`, `119.29.29.29`, and `1.1.1.1` with
+`250ms` Happy-Eyeballs delay, multiplexes `A` + `AAAA` over HTTP/2, cools down
+unreachable/poisoned resolvers for 90s without penalizing slower peers, and filters sinkholed/bogon responses,
 including NAT64-embedded bogons), repeatable `--relay ORIGIN=IP:PORT` mappings,
 repeatable `--exclude-route CIDR`, and `--bypass-china` (to bypass Mainland
 China domestic prefixes locally in full-tunnel mode while keeping DNS protected

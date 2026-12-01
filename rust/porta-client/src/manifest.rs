@@ -25,7 +25,8 @@ use http::{Method, Request, StatusCode};
 use p256::ecdsa::SigningKey;
 use porta_wire::manifest::{
     verify_signed_payload, EncryptedManifest, Manifest, ManifestError, SignedManifest,
-    ENCRYPTED_MANIFEST_AAD, ENCRYPTED_MANIFEST_HKDF_INFO, MANIFEST_VERSION, MAX_MANIFEST_BYTES,
+    ENCRYPTED_MANIFEST_AAD, ENCRYPTED_MANIFEST_HKDF_INFO, INLINE_MANIFEST_PREFIX, MANIFEST_VERSION,
+    MAX_INLINE_MANIFEST_SOURCE_LEN, MAX_MANIFEST_BYTES,
 };
 use rand::Rng as _;
 use rustls::pki_types::ServerName;
@@ -283,6 +284,124 @@ pub fn gunzip_manifest_bounded(compressed: &[u8]) -> Result<Vec<u8>, ManifestCli
         return Err(ManifestClientError::Wire(ManifestError::TooLarge));
     }
     Ok(out)
+}
+
+/// Encodes a signed (and optionally AES-256-GCM encrypted) manifest JSON
+/// document as a compact `inline:<base64url>` bootstrap seed suitable for
+/// embedding inside `porta://profile?...` setup URIs when CDN/DNS bootstrap
+/// endpoints may be unreachable on cold boot.
+pub fn encode_inline_manifest_source(raw: &[u8]) -> Result<String, ManifestClientError> {
+    if raw.is_empty() || raw.len() > MAX_MANIFEST_BYTES * 2 {
+        return Err(ManifestClientError::Wire(ManifestError::TooLarge));
+    }
+    let mut best_gz = GzEncoder::new(Vec::new(), Compression::best());
+    best_gz
+        .write_all(raw)
+        .map_err(|err| ManifestClientError::Fetch(format!("gzip inline manifest failed: {err}")))?;
+    let gz_bytes = best_gz.finish().map_err(|err| {
+        ManifestClientError::Fetch(format!("gzip inline manifest finish failed: {err}"))
+    })?;
+    let payload = if gz_bytes.len() < raw.len() {
+        gz_bytes.as_slice()
+    } else {
+        raw
+    };
+    let encoded = format!(
+        "{INLINE_MANIFEST_PREFIX}{}",
+        URL_SAFE_NO_PAD.encode(payload)
+    );
+    if encoded.len() > MAX_INLINE_MANIFEST_SOURCE_LEN {
+        return Err(ManifestClientError::Wire(ManifestError::TooLarge));
+    }
+    Ok(encoded)
+}
+
+/// Decodes an `inline:<base64url>` manifest source back into raw UTF-8 JSON
+/// bytes, transparently decompressing gzip payloads with a strict size cap.
+pub fn decode_inline_manifest_bytes(source: &str) -> Result<Vec<u8>, ManifestClientError> {
+    let trimmed = source.trim();
+    if trimmed.len() > MAX_INLINE_MANIFEST_SOURCE_LEN {
+        return Err(ManifestClientError::Wire(ManifestError::TooLarge));
+    }
+    let payload_b64 = trimmed
+        .strip_prefix(INLINE_MANIFEST_PREFIX)
+        .unwrap_or(trimmed);
+    if payload_b64.is_empty() {
+        return Err(ManifestClientError::Fetch(
+            "empty inline manifest payload".to_owned(),
+        ));
+    }
+    let decoded = decode_b64(payload_b64).ok_or_else(|| {
+        ManifestClientError::Fetch("invalid base64 in inline manifest".to_owned())
+    })?;
+    if decoded.len() > MAX_MANIFEST_BYTES * 2 {
+        return Err(ManifestClientError::Wire(ManifestError::TooLarge));
+    }
+    if decoded.starts_with(&[0x1f, 0x8b]) {
+        gunzip_manifest_bounded(&decoded)
+    } else {
+        Ok(decoded)
+    }
+}
+
+/// Extracts and cryptographically verifies the highest-sequence `inline:` seed
+/// manifest in `sources` (ignoring expiry so aged setup links still bootstrap
+/// first-time connections while strictly enforcing ECDSA P-256 signatures,
+/// optional AES-256-GCM decryption, and `min_sequence` anti-rollback).
+pub fn decode_first_inline_manifest(
+    sources: &[String],
+    trusted_public_key_b64: &str,
+    secret: Option<&[u8]>,
+    min_sequence: Option<u64>,
+) -> Result<Option<(Manifest, String)>, ManifestClientError> {
+    let mut best: Option<(Manifest, String)> = None;
+    let mut last_err: Option<ManifestClientError> = None;
+    for raw_source in sources {
+        let trimmed = raw_source.trim();
+        if !trimmed.starts_with(INLINE_MANIFEST_PREFIX) {
+            continue;
+        }
+        let bytes = match decode_inline_manifest_bytes(trimmed) {
+            Ok(b) => b,
+            Err(err) => {
+                last_err = Some(err);
+                continue;
+            }
+        };
+        let raw_json = match String::from_utf8(bytes) {
+            Ok(s) => s,
+            Err(err) => {
+                last_err = Some(ManifestClientError::Fetch(format!(
+                    "inline manifest is not valid UTF-8: {err}"
+                )));
+                continue;
+            }
+        };
+        let floor = best.as_ref().map(|(m, _)| m.sequence).or(min_sequence);
+        match decode_manifest_ignoring_expiry(
+            raw_json.as_bytes(),
+            trusted_public_key_b64,
+            secret,
+            floor,
+        ) {
+            Ok(manifest) => {
+                if best
+                    .as_ref()
+                    .is_none_or(|(cur, _)| manifest.sequence > cur.sequence)
+                {
+                    best = Some((manifest, raw_json));
+                }
+            }
+            Err(err) => last_err = Some(err),
+        }
+    }
+    if best.is_some() {
+        Ok(best)
+    } else if let Some(err) = last_err {
+        Err(err)
+    } else {
+        Ok(None)
+    }
 }
 
 fn decode_http1_chunked(body: &[u8]) -> Result<Vec<u8>, ManifestClientError> {
@@ -577,13 +696,33 @@ pub async fn resolve_manifest_with_protector(
     let mut effective_sources: Vec<String> = sources
         .iter()
         .map(|s| s.trim())
-        .filter(|s| !s.is_empty())
+        .filter(|s| !s.is_empty() && !s.starts_with(INLINE_MANIFEST_PREFIX))
         .map(ToOwned::to_owned)
         .collect();
+    let inline_seed =
+        match decode_first_inline_manifest(sources, trusted_public_key_b64, secret, min_sequence) {
+            Ok(Some((seed_manifest, seed_raw))) => {
+                for learned in &seed_manifest.bootstrap_urls {
+                    let trimmed = learned.trim();
+                    if !trimmed.is_empty()
+                        && !trimmed.starts_with(INLINE_MANIFEST_PREFIX)
+                        && !effective_sources.iter().any(|s| s == trimmed)
+                    {
+                        effective_sources.push(trimmed.to_owned());
+                    }
+                }
+                Ok(Some((seed_manifest, seed_raw)))
+            }
+            Ok(None) => Ok(None),
+            Err(err) => Err(err),
+        };
     if let Some(cache) = cache {
         for learned in cache.learned_bootstrap_urls(trusted_public_key_b64, secret) {
             let trimmed = learned.trim();
-            if !trimmed.is_empty() && !effective_sources.iter().any(|s| s == trimmed) {
+            if !trimmed.is_empty()
+                && !trimmed.starts_with(INLINE_MANIFEST_PREFIX)
+                && !effective_sources.iter().any(|s| s == trimmed)
+            {
                 effective_sources.push(trimmed.to_owned());
             }
         }
@@ -593,6 +732,16 @@ pub async fn resolve_manifest_with_protector(
             if let Ok(cached) = cache.load_verified(trusted_public_key_b64, secret, now_unix) {
                 return Ok(cached);
             }
+        }
+        if let Ok(Some((seed_manifest, seed_raw))) = inline_seed {
+            if let Some(cache) = cache {
+                if cache.highest_sequence().is_none() {
+                    let _ = cache.save_with_etag(seed_manifest.sequence, &seed_raw, None);
+                }
+            }
+            return Ok(seed_manifest);
+        }
+        if let Some(cache) = cache {
             if let Ok(stale) = cache.load_verified_stale_if_error(
                 trusted_public_key_b64,
                 secret,
@@ -601,6 +750,9 @@ pub async fn resolve_manifest_with_protector(
             ) {
                 return Ok(stale);
             }
+        }
+        if let Err(err) = inline_seed {
+            return Err(err);
         }
         return Err(ManifestClientError::Fetch(
             "no manifest sources succeeded".to_owned(),
@@ -804,18 +956,18 @@ pub async fn resolve_manifest_with_protector(
         }
     }
 
+    let disallow_stale = matches!(
+        last_error,
+        Some(
+            ManifestClientError::InvalidSecret
+                | ManifestClientError::MissingSecret
+                | ManifestClientError::UnencryptedDowngrade
+        )
+    );
     if let Some(cache) = cache {
         if let Ok(cached) = cache.load_verified(trusted_public_key_b64, secret, now_unix) {
             return Ok(cached);
         }
-        let disallow_stale = matches!(
-            last_error,
-            Some(
-                ManifestClientError::InvalidSecret
-                    | ManifestClientError::MissingSecret
-                    | ManifestClientError::UnencryptedDowngrade
-            )
-        );
         if !disallow_stale {
             if let Ok(stale) = cache.load_verified_stale_if_error(
                 trusted_public_key_b64,
@@ -826,6 +978,19 @@ pub async fn resolve_manifest_with_protector(
                 return Ok(stale);
             }
         }
+    }
+    if !disallow_stale {
+        if let Ok(Some((seed_manifest, seed_raw))) = inline_seed {
+            if let Some(cache) = cache {
+                if cache.highest_sequence().is_none() {
+                    let _ = cache.save_with_etag(seed_manifest.sequence, &seed_raw, None);
+                }
+            }
+            return Ok(seed_manifest);
+        }
+    }
+    if let Err(inline_err) = inline_seed {
+        last_error = Some(prefer_manifest_error(last_error, inline_err));
     }
 
     Err(last_error
@@ -1666,5 +1831,108 @@ mod tests {
         )
         .await
         .is_err());
+    }
+
+    #[tokio::test]
+    async fn inline_manifest_seed_rescues_cold_boot_enforces_sequence_and_learns_bootstraps() {
+        let dir = tempfile::tempdir().unwrap();
+        let signing = SigningKey::from_bytes((&[0x53_u8; 32]).into()).unwrap();
+        let pub_b64 = encode_verifying_key(signing.verifying_key()).unwrap();
+        let secret = b"inline-manifest-secret-0123456789";
+
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        // Seed manifest minted 14 days ago (long past 1h TTL AND 7d stale cap!).
+        let mut seed_manifest = sample_manifest(10);
+        seed_manifest.issued_at = now - 14 * 86_400;
+        seed_manifest.expires_at = now - 14 * 86_400 + 3600;
+        seed_manifest.bootstrap_urls = vec!["https://cdn-mirror.example.invalid/m.json".into()];
+
+        let encrypted_doc =
+            encode_manifest_document(&seed_manifest, &signing, Some(secret)).unwrap();
+        let inline_source = encode_inline_manifest_source(encrypted_doc.as_bytes()).unwrap();
+        assert!(inline_source.starts_with(INLINE_MANIFEST_PREFIX));
+        assert!(porta_wire::manifest::valid_bootstrap_source(&inline_source));
+
+        // ProfileUri round-trip with inline seed and zero static server!
+        let profile_uri = porta_wire::profile::ProfileUri {
+            name: "ZeroNet".into(),
+            server: String::new(),
+            token: "tok-inline-0123456789".into(),
+            manifest_urls: vec![inline_source.clone()],
+            manifest_key: pub_b64.clone(),
+            manifest_secret: String::from_utf8(secret.to_vec()).unwrap(),
+            ..Default::default()
+        };
+        let encoded_uri = profile_uri.to_uri().unwrap();
+        let parsed_uri = porta_wire::profile::ProfileUri::parse(&encoded_uri).unwrap();
+        assert_eq!(parsed_uri.manifest_urls, vec![inline_source.clone()]);
+
+        // Cold-boot with empty cache and unreachable network bootstrap rescues via inline seed!
+        let cache = ManifestCache::beside(&dir.path().join("state.json"), &pub_b64);
+        let client_tls = Arc::new(
+            rustls::ClientConfig::builder()
+                .with_root_certificates(rustls::RootCertStore::empty())
+                .with_no_client_auth(),
+        );
+        let resolved = resolve_manifest(
+            &[
+                "http://unreachable-non-https.example/manifest".to_owned(),
+                inline_source.clone(),
+            ],
+            &pub_b64,
+            Some(secret),
+            Some(&cache),
+            &[],
+            &client_tls,
+            Browser::platform_default(),
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(resolved.sequence, 10);
+        assert_eq!(
+            cache.learned_bootstrap_urls(&pub_b64, Some(secret)),
+            vec!["https://cdn-mirror.example.invalid/m.json".to_owned()]
+        );
+
+        // Once cache advances to sequence 20, an older inline seed (sequence 10) cannot roll back!
+        let mut newer = sample_manifest(20);
+        newer.issued_at = now;
+        newer.expires_at = now + 3600;
+        let newer_doc = encode_manifest_document(&newer, &signing, Some(secret)).unwrap();
+        cache.save(20, &newer_doc).unwrap();
+        let after_update = resolve_manifest(
+            std::slice::from_ref(&inline_source),
+            &pub_b64,
+            Some(secret),
+            Some(&cache),
+            &[],
+            &client_tls,
+            Browser::platform_default(),
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(after_update.sequence, 20);
+
+        // Wrong secret on inline-only profile is strictly rejected!
+        let empty_cache = ManifestCache::beside(&dir.path().join("empty.json"), &pub_b64);
+        assert!(matches!(
+            resolve_manifest(
+                &[inline_source],
+                &pub_b64,
+                Some(b"wrong-secret-0123456789abcdef"),
+                Some(&empty_cache),
+                &[],
+                &client_tls,
+                Browser::platform_default(),
+                &CancellationToken::new(),
+            )
+            .await,
+            Err(ManifestClientError::Decrypt)
+        ));
     }
 }

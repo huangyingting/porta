@@ -435,7 +435,15 @@ pub async fn run(
         .await
         {
             Ok(manifest) => {
-                manifest_bootstrapped = true;
+                let now_unix = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs() as i64)
+                    .unwrap_or(0);
+                let has_live_source = config.manifest_sources.iter().any(|s| {
+                    !s.trim()
+                        .starts_with(porta_wire::manifest::INLINE_MANIFEST_PREFIX)
+                });
+                manifest_bootstrapped = has_live_source && manifest.expires_at > now_unix;
                 effective_server_urls.clear();
                 gateway_weights.clear();
                 gateway_transports.clear();
@@ -623,6 +631,7 @@ pub async fn run(
         tls,
         tls_sni: config.tls_sni.clone(),
         ws_path: config.ws_path.clone(),
+        doh_urls: doh_urls.clone(),
         timeout: CONNECT_TIMEOUT,
         dial_address: None,
         proof: Arc::new(move |method: &str, path: &str| {
@@ -726,9 +735,11 @@ struct RefreshedManifestPool {
 #[allow(clippy::too_many_arguments)]
 async fn refresh_manifest_pool_in_tunnel(
     config: Config,
+    active_gateway: Url,
     doh_urls: Vec<Url>,
     bootstrap_tls: Arc<rustls::ClientConfig>,
     hot_pool: Arc<std::sync::Mutex<Option<RefreshedManifestPool>>>,
+    drain_migration: CancellationToken,
     fast_initial: bool,
     cancellation: CancellationToken,
 ) {
@@ -853,6 +864,11 @@ async fn refresh_manifest_pool_in_tunnel(
             };
             failover::order_unprobed_weighted(&next_gateways, &resolved, &next_weights)
         };
+        let should_migrate = failover::should_migrate_draining_gateway(
+            &active_gateway,
+            &next_gateways,
+            &next_weights,
+        ) && (config.manual_network || !next_candidates.is_empty());
         if let Ok(mut guard) = hot_pool.lock() {
             *guard = Some(RefreshedManifestPool {
                 gateways: next_gateways,
@@ -865,6 +881,15 @@ async fn refresh_manifest_pool_in_tunnel(
                 doh_urls: current_doh.clone(),
                 candidates: next_candidates,
             });
+        }
+        if should_migrate {
+            let jitter = failover::jittered_drain_migration_delay();
+            tokio::select! {
+                _ = cancellation.cancelled() => return,
+                _ = tokio::time::sleep(jitter) => {}
+            }
+            drain_migration.cancel();
+            return;
         }
     }
 }
@@ -1028,6 +1053,7 @@ async fn run_loop(
 
         let mut tunnel_config = base_tunnel_config.clone();
         tunnel_config.url = gateways[gateway].to_string();
+        tunnel_config.doh_urls = doh_urls.clone();
         tunnel_config.dial_address = dial_address;
         if let Some(Some(custom_tls)) = gateway_tls.get(gateway) {
             tunnel_config.tls = custom_tls.clone();
@@ -1175,6 +1201,7 @@ async fn run_loop(
         runtime.ensure_reader(cancellation);
         runtime.connected_at.get_or_insert_with(SystemTime::now);
         observer(runtime.event(State::Connected, "Connected"));
+        let active_gateway = gateways[gateway].clone();
         if let Some(key) = identity.tpm_key().filter(|_| !attested) {
             // Let the gateway record the key as hardware-protected; the
             // tunnel does not wait for it.
@@ -1186,13 +1213,16 @@ async fn run_loop(
             });
         }
 
+        let drain_migration = CancellationToken::new();
         let refresh_guard = if !config.manifest_sources.is_empty() && relay.is_none() {
             let token = cancellation.child_token();
             let handle = tokio::spawn(refresh_manifest_pool_in_tunnel(
                 config.clone(),
+                active_gateway,
                 doh_urls.clone(),
                 Arc::clone(bootstrap_tls),
                 Arc::clone(&hot_pool),
+                drain_migration.clone(),
                 fast_manifest_refresh,
                 token.clone(),
             ));
@@ -1202,29 +1232,56 @@ async fn run_loop(
         };
 
         let started = Instant::now();
-        let error = run_connection(connection, runtime, cancellation, observer).await;
+        let exit = run_connection(
+            connection,
+            runtime,
+            cancellation,
+            &drain_migration,
+            observer,
+        )
+        .await;
         if let Some((token, handle)) = refresh_guard {
             token.cancel();
             let _ = handle.await;
         }
-        if started.elapsed() >= STABLE_CONNECTION {
-            failures = 0;
-        } else {
-            attempts = attempts.wrapping_add(1);
-        }
-        match error {
-            RunError::Tunnel(error) => retry_error = Some(error),
-            error => return Err(error),
+        match exit {
+            SessionExit::DrainMigration => {
+                failures = 0;
+                attempts = 0;
+                retry_error = None;
+                observer(runtime.event(
+                    State::Reconnecting,
+                    "Active gateway is draining; migrating to a healthy gateway",
+                ));
+                continue;
+            }
+            SessionExit::Run(error) => {
+                if started.elapsed() >= STABLE_CONNECTION {
+                    failures = 0;
+                } else {
+                    attempts = attempts.wrapping_add(1);
+                }
+                match error {
+                    RunError::Tunnel(error) => retry_error = Some(error),
+                    error => return Err(error),
+                }
+            }
         }
     }
+}
+
+enum SessionExit {
+    Run(RunError),
+    DrainMigration,
 }
 
 async fn run_connection(
     connection: Connection,
     runtime: &mut Runtime,
     cancellation: &CancellationToken,
+    drain_migration: &CancellationToken,
     observer: &mut impl FnMut(Event),
-) -> RunError {
+) -> SessionExit {
     enum PumpError {
         Tunnel(ClientError),
         Device(io::Error),
@@ -1319,7 +1376,8 @@ async fn run_connection(
     let mut direct = connection.direct_peers();
     let result = loop {
         tokio::select! {
-            _ = cancellation.cancelled() => break RunError::Cancelled,
+            _ = cancellation.cancelled() => break SessionExit::Run(RunError::Cancelled),
+            _ = drain_migration.cancelled() => break SessionExit::DrainMigration,
             changed = async { direct.as_mut().expect("guarded").changed().await }, if direct.is_some() => {
                 let Some(peers) = direct.as_mut().filter(|_| changed.is_ok()) else {
                     direct = None;
@@ -1332,14 +1390,14 @@ async fn run_connection(
                 ));
             }
             error = runtime.device_error_rx.recv() => {
-                break RunError::Device(error.unwrap_or_else(|| io::Error::from(io::ErrorKind::UnexpectedEof)));
+                break SessionExit::Run(RunError::Device(error.unwrap_or_else(|| io::Error::from(io::ErrorKind::UnexpectedEof))));
             }
             error = errors_rx.recv() => {
-                break match error {
+                break SessionExit::Run(match error {
                     Some(PumpError::Tunnel(error)) => RunError::Tunnel(error),
                     Some(PumpError::Device(error)) => RunError::Device(error),
                     None => RunError::Tunnel(ClientError::Closed),
-                };
+                });
             }
             _ = progress.tick() => {
                 runtime.account = connection.account();
@@ -1351,7 +1409,7 @@ async fn run_connection(
     connection.close().await;
     for task in [upload, download] {
         if let Err(error) = task.await {
-            return RunError::Task(error);
+            return SessionExit::Run(RunError::Task(error));
         }
     }
     result

@@ -1112,6 +1112,11 @@ impl Upstream {
     ) -> ClientConfig {
         let identity = self.identity.clone();
         let token = self.config.token.clone();
+        let doh_urls = if !self.config.doh_urls.is_empty() {
+            self.config.doh_urls.clone()
+        } else {
+            self.manifest_doh_urls.lock().clone()
+        };
         ClientConfig {
             url: target.url.clone(),
             token: self.config.token.to_string(),
@@ -1119,6 +1124,7 @@ impl Upstream {
             tls: target.tls.clone(),
             tls_sni: target.tls_sni.clone(),
             ws_path: target.ws_path.clone(),
+            doh_urls,
             timeout: CONNECT_TIMEOUT,
             dial_address,
             proof: Arc::new(move |method: &str, path: &str| {

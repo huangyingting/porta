@@ -1378,15 +1378,23 @@ class AutomationTests(unittest.TestCase):
         self.run_deploy(deploy, "--build-local")
         self.assertEqual(unit_path.read_text(), unit)
 
-        # Validation rejects unsafe /0 proxy CIDRs, uncovered --tls-sni, and --tls-sni on ACME.
+        # Validation rejects unsafe /0 proxy CIDRs, uncovered --tls-sni, conflicting --allow-any-sni, and --tls-sni/--allow-any-sni on ACME.
         self.run_deploy(deploy, "--build-local", "--trusted-proxies", "0.0.0.0/0", success=False)
         self.run_deploy(deploy, "--build-local", "--tls-sni", "other.example", success=False)
+        self.run_deploy(deploy, "--build-local", "--allow-any-sni", success=False)
         self.run_deploy(deploy, "--build-local", "--acme", "--tls-sni", "vpn.example", success=False)
+        self.run_deploy(deploy, "--build-local", "--acme", "--allow-any-sni", success=False)
+
+        # --tls-sni= + --allow-any-sni works on static certificates and clears cleanly on --acme.
+        self.run_deploy(deploy, "--build-local", "--tls-sni=", "--allow-any-sni")
+        self.assertIn("--allow-any-sni", unit_path.read_text())
+        self.assertNotIn("--tls-sni", unit_path.read_text())
 
         # Clearing options removes flags cleanly.
         self.run_deploy(deploy, "--build-local", "--acme", "--trusted-proxies=", "--no-upstream")
         cleared = unit_path.read_text()
         self.assertNotIn("--tls-sni", cleared)
+        self.assertNotIn("--allow-any-sni", cleared)
         self.assertNotIn("--trusted-proxy", cleared)
         self.assertNotIn("--upstream-backup", cleared)
         self.assertNotIn("--upstream-doh", cleared)
@@ -2571,6 +2579,7 @@ mkdir porta
             "--max-egress-mbps", "300",
             "--public-origin", "https://hk-edge.example.com/",
             "--camouflage-upstream", "https://decoy.example.org/",
+            "--disable-public-portal",
             "--ws-path", "/cdn-assets/live",
             "--dns-resolver",
             "--dns-china-upstreams", "auto,114.114.114.114:53",
@@ -2593,6 +2602,7 @@ mkdir porta
             "--profile-transport", "prefer_h2",
             "--profile-doh", "auto,https://1.1.1.1/dns-query",
             "--profile-manifest-only",
+            "--profile-inline-manifest",
             "--profile-relays", "https://hk.example.com=1.2.3.4:443,104.16.1.2:443",
             "--profile-bypass-china",
             "--profile-exclude-routes", "203.0.113.0/24",
@@ -2618,6 +2628,7 @@ mkdir porta
         self.assertIn("--max-egress-mbps 300", unit)
         self.assertIn("--public-origin https://hk-edge.example.com", unit)
         self.assertIn("--camouflage-upstream https://decoy.example.org", unit)
+        self.assertIn("--disable-public-portal", unit)
         self.assertIn("--ws-path /cdn-assets/live", unit)
         self.assertIn("--dns-resolver --dns-china-upstream auto --dns-china-upstream 114.114.114.114:53", unit)
         self.assertIn("--exclude-route 198.51.100.0/24 --bypass-china", unit)
@@ -2634,6 +2645,7 @@ mkdir porta
         self.assertIn("--profile-transport prefer_h2", unit)
         self.assertIn("--profile-doh auto --profile-doh https://1.1.1.1/dns-query", unit)
         self.assertIn("--profile-manifest-only", unit)
+        self.assertIn("--profile-inline-manifest", unit)
         self.assertIn("--profile-relay https://hk.example.com=1.2.3.4:443", unit)
         self.assertIn("--profile-relay 104.16.1.2:443", unit)
         self.assertIn("--profile-bypass-china", unit)
@@ -2668,6 +2680,7 @@ mkdir porta
             "--max-egress-mbps=",
             "--public-origin=",
             "--camouflage-upstream=",
+            "--disable-public-portal=false",
             "--ws-path=",
             "--dns-china-upstreams=",
             "--dns-resolver=false",
@@ -2689,14 +2702,14 @@ mkdir porta
         self.assertFalse(installed_extra_key.exists())
         self.assertNotIn("PORTA_MANIFEST_SECRET", (self.root / "system/etc/porta/porta.env").read_text())
         for removed in ("--max-tunnels", "--max-monthly-bytes", "--max-egress-mbps",
-                        "--public-origin", "--camouflage-upstream", "--ws-path", "--dns-china-upstream",
+                        "--public-origin", "--camouflage-upstream", "--disable-public-portal", "--ws-path", "--dns-china-upstream",
                         "--exclude-route", "--bypass-china", "--download-base-url",
                         "--federation-primary", "--federation-backup", "--federation-dial",
                         "--federation-proxy-enrollment", "--manifest-signing-key",
                         "--manifest-path", "--manifest-extra-signing-key",
                         "--manifest-gateway", "--profile-backup-server",
                         "--profile-transport", "--profile-doh",
-                        "--profile-manifest-only", "--profile-relay",
+                        "--profile-manifest-only", "--profile-inline-manifest", "--profile-relay",
                         "--profile-bypass-china", "--profile-exclude-route",
                         "--profile-ws-path", "--allow-smtp"):
             self.assertNotIn(removed, cleared_unit)
@@ -2737,6 +2750,7 @@ mkdir porta
             ("--manifest-extra-signing-key", str(extra_manifest_key)),
             ("--manifest-gateways", "https://hk.example.com"),
             ("--profile-manifest-only",),
+            ("--profile-inline-manifest",),
             ("--profile-relays", "bad relay"),
             ("--profile-exclude-routes", "0.0.0.0/0"),
             ("--ws-path", "no-leading-slash"),

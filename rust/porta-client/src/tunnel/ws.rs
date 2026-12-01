@@ -95,6 +95,8 @@ pub(super) async fn connect(config: ClientConfig) -> Result<Connection, ClientEr
             &host,
             port,
             config.dial_address,
+            &config.doh_urls,
+            config.browser,
             config.socket_protector.as_ref(),
             &cancellation,
         )
@@ -524,7 +526,7 @@ fn enqueue_outbound_frame(
                 "invalid outbound operation for WebSocket",
             )));
         }
-        Outbound::Capsule { result, .. } => {
+        Outbound::Capsule { result, .. } | Outbound::CapsuleBatch { result, .. } => {
             let _ = result.send(Err(ClientError::permanent(
                 "invalid outbound operation for WebSocket",
             )));

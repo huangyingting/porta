@@ -29,6 +29,11 @@ final class ProfileTests: XCTestCase {
         XCTAssertEqual(rotated.wsPath, "/api/v2/realtime")
         XCTAssertTrue(rotated.bypassChina)
         XCTAssertEqual(rotated.excludeRoutes, ["198.51.100.0/24", "2001:db8::/32"])
+
+        let inlineSeed = "inline:" + String(repeating: "H4sIAAAAAAAA", count: 80)
+        let inlineProfile = try Profile(setupLink: "porta://profile?v=1&manifest=\(inlineSeed)&manifest_key=\(key)&token=t0ken")
+        XCTAssertEqual(inlineProfile.server, "")
+        XCTAssertEqual(inlineProfile.manifestUrls, [inlineSeed])
     }
 
     func testRejectsMalformedSetupLinks() {
@@ -142,5 +147,37 @@ final class ProfileTests: XCTestCase {
         )
         XCTAssertEqual(TunnelReport.decode(report.encoded()), report)
         XCTAssertNil(TunnelReport.decode(Data("not json".utf8)))
+    }
+
+    func testProactiveDrainMigrationRequiresDrainingActiveAndHealthyAlternative() throws {
+        let decoded = try JSONDecoder().decode(
+            [ResolvedCandidate].self,
+            from: Data("""
+            [
+              {"server":"https://jp1.porta-edge.io","remoteAddress":"198.51.100.20:443","transport":"auto","thumbprint":"","weight":100},
+              {"server":"https://hk1.porta-edge.io","remoteAddress":"198.51.100.10:443","transport":"auto","thumbprint":"","weight":0}
+            ]
+            """.utf8)
+        )
+        XCTAssertEqual(decoded[0].weight, 100)
+        XCTAssertEqual(decoded[1].weight, 0)
+        XCTAssertTrue(
+            ResolvedCandidate.shouldMigrateDrainingGateway(
+                activeServer: "https://HK1.porta-edge.io:443",
+                candidates: decoded
+            )
+        )
+        XCTAssertFalse(
+            ResolvedCandidate.shouldMigrateDrainingGateway(
+                activeServer: "https://jp1.porta-edge.io",
+                candidates: decoded
+            )
+        )
+        XCTAssertFalse(
+            ResolvedCandidate.shouldMigrateDrainingGateway(
+                activeServer: "https://hk1.porta-edge.io",
+                candidates: [decoded[1]]
+            )
+        )
     }
 }

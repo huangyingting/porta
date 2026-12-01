@@ -128,14 +128,23 @@ class ProfileQrTest {
         assertNotNull(ProfileQr.parse(uri(server = longestServer)))
         assertNull(ProfileQr.parse(uri(server = longestServer + "a")))
         fun rawPayload(length: Int): String {
+            val key = "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE" + "A".repeat(86)
             var name = "n".repeat(78)
-            var base = uri(server = longestServer, token = "a".repeat(512), name = name)
-            val backupsNeeded = ((length - base.length - 1024).coerceAtLeast(0) + 519) / 520
-            val backupPart = (1..backupsNeeded).joinToString("") { "&backup=" + encode(longestServer) }
-            base += backupPart
+            var base = uri(server = longestServer, token = "a".repeat(512), name = name) +
+                "&manifest_key=$key"
+            val inlineCap = 8100
+            val inlineNeeded = (length - base.length - 600).coerceAtLeast(16)
+            val fullChunks = inlineNeeded / inlineCap
+            val remChunk = (inlineNeeded % inlineCap).coerceAtLeast(16)
+            val manifestPart = buildString {
+                repeat(fullChunks) { append("&manifest=inline%3A").append("A".repeat(inlineCap)) }
+                append("&manifest=inline%3A").append("A".repeat(remChunk))
+            }
+            base += manifestPart
             if ((length - base.length) % 2 != 0) {
                 name += "n"
-                base = uri(server = longestServer, token = "a".repeat(512), name = name) + backupPart
+                base = uri(server = longestServer, token = "a".repeat(512), name = name) +
+                    "&manifest_key=$key" + manifestPart
             }
             val escapes = (length - base.length) / 2
             assertTrue(escapes in 0..512)
@@ -218,6 +227,22 @@ class ProfileQrTest {
         assertEquals("$key,$key2", rotated.manifestKey)
         assertEquals("/api/v2/realtime", rotated.wsPath)
         assertTrue(rotated.bypassChina)
+
+        val inlineSeed = "inline:" + "H4sIAAAAAAAA".repeat(80)
+        val inlineProfile = ProfileQr.parse(
+            "porta://profile?v=1&token=example-token" +
+                "&manifest=${encode(inlineSeed)}" +
+                "&manifest_key=$key",
+        )!!.newProfile()
+        assertEquals("", inlineProfile.server)
+        assertEquals("Porta", inlineProfile.name)
+        assertEquals("Porta Fleet", inlineProfile.displayServerLabel())
+        assertEquals(listOf(inlineSeed), inlineProfile.manifestUrls)
+        assertNull(
+            ProfileQr.parse(
+                "porta://profile?v=1&token=example-token&manifest=${encode("inline:short")}&manifest_key=$key",
+            ),
+        )
         assertEquals(listOf("198.51.100.0/24", "2001:db8::/32"), rotated.excludeRoutes)
         assertNull(ProfileQr.parse(uri() + "&bypass_china=maybe"))
         assertNull(ProfileQr.parse(uri() + "&ws_path=relative"))

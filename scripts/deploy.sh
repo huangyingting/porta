@@ -17,7 +17,10 @@ Options:
   --key PATH                Matching private key; required with --cert
   --tls-sni NAME[,NAME...]  With --cert/--key, abort TLS/QUIC handshakes whose
                             SNI does not match these DNS names or *.domain
-                            wildcards; --tls-sni= disables SNI filtering
+                            wildcards; --tls-sni= falls back to certificate SANs
+  --allow-any-sni[=BOOL]    With --cert/--key, disable automatic X.509 SAN SNI
+                            rejection so thumbprint-pinned / SNI-cloaked clients
+                            may send decoy SNI hostnames
   --acme                    Forget a saved --cert/--key and use Let's Encrypt
   --acme-email EMAIL        Optional Let's Encrypt account contact
   --port PORT               Direct TCP and UDP port (default: 443)
@@ -102,6 +105,9 @@ Options:
                             node in federated load-balancing telemetry; = clears
   --camouflage-upstream URL Reverse-proxy unauthenticated web/probe requests
                             to this decoy HTTP(S) origin; = clears
+  --disable-public-portal[=BOOL]
+                            Hide public landing, portal, and admin HTML on the
+                            external TLS port while keeping loopback --admin-port
   --ws-path PATH            Custom HTTP/1.1 WebSocket tunnel upgrade path
                             (default: /v1/ws); --ws-path= restores /v1/ws
   --download-base-url URL   Redirect signed-in /download/<artifact> requests to
@@ -191,7 +197,13 @@ Options:
   --profile-manifest-only[=BOOL]
                             Omit this server's static origin from portal
                             porta://profile URIs so clients bootstrap solely
-                            from signed manifests (needs --manifest-signing-key)
+                            from signed manifests (needs --manifest-signing-key
+                            or --federation-primary)
+  --profile-inline-manifest[=BOOL]
+                            Embed a signed inline:<base64url> seed manifest in
+                            portal porta://profile URIs for zero-network first
+                            connects (needs --manifest-signing-key or
+                            --federation-primary)
   --profile-relays R[,R...] Dial relays ([HTTPS_ORIGIN=]IP:PORT) embedded in
                             portal porta://profile setup URIs; = clears them
   --profile-bypass-china[=BOOL]
@@ -245,6 +257,7 @@ dns=1.1.1.1
 mtu=1400
 auto_mtu=true
 tls_sni=
+allow_any_sni=false
 trust_proxy_headers=false
 trusted_proxies=
 forward_proxy=true
@@ -274,6 +287,7 @@ max_monthly_bytes=
 max_egress_mbps=
 public_origin=
 camouflage_upstream=
+disable_public_portal=false
 ws_path=
 download_base_url=
 verify_tpm=false
@@ -307,6 +321,7 @@ profile_backup_servers=
 profile_transport=
 profile_doh=
 profile_manifest_only=false
+profile_inline_manifest=false
 profile_relays=
 profile_bypass_china=false
 profile_exclude_routes=
@@ -323,18 +338,18 @@ generate_ipv6=false
 # validated below exactly like command-line input.
 deploy_config=/etc/porta/deploy.conf
 saved_option_names=(
-  domain certificate private_key tls_sni acme_email port admin_port external_interface
+  domain certificate private_key tls_sni allow_any_sni acme_email port admin_port external_interface
   tun_interface pool dns mtu auto_mtu trust_proxy_headers trusted_proxies forward_proxy upstream
   upstream_ca upstream_interface upstream_transport upstream_dial upstream_tls_sni upstream_ws_path upstream_thumbprint
   upstream_backups upstream_doh upstream_manifest upstream_manifest_key
   client_to_client peer_to_peer client_host_access
-  allow_smtp max_tunnels max_monthly_bytes max_egress_mbps public_origin camouflage_upstream ws_path download_base_url verify_tpm routes
+  allow_smtp max_tunnels max_monthly_bytes max_egress_mbps public_origin camouflage_upstream disable_public_portal ws_path download_base_url verify_tpm routes
   exclude_routes bypass_china
   dns_domains exits local_exit dns_resolver dns_upstreams dns_china_upstreams dns_forwards dns_blocklist oidc_issuer
   min_client_version sso_user_domains sso_max_devices
   oidc_client_id federation_primary federation_backups federation_dials federation_proxy_enrollment
   manifest_signing_key manifest_path manifest_export_path manifest_extra_signing_key manifest_gateways manifest_bootstrap_urls manifest_doh_urls
-  profile_backup_servers profile_transport profile_doh profile_manifest_only profile_relays
+  profile_backup_servers profile_transport profile_doh profile_manifest_only profile_inline_manifest profile_relays
   profile_bypass_china profile_exclude_routes profile_ws_path
   ipv6_pool ipv6_routed
 )
@@ -371,6 +386,8 @@ while [[ $# -gt 0 ]]; do
     --key) require_value "$@"; private_key=$2; shift 2 ;;
     --tls-sni) require_value "$@"; tls_sni=$2; shift 2 ;;
     --tls-sni=*) tls_sni=${1#*=}; shift ;;
+    --allow-any-sni) allow_any_sni=true; shift ;;
+    --allow-any-sni=*) allow_any_sni=$(parse_bool --allow-any-sni "${1#*=}"); shift ;;
     --acme-email) require_value "$@"; acme_email=$2; shift 2 ;;
     --port) require_value "$@"; port=$2; shift 2 ;;
     --admin-port) require_value "$@"; admin_port=$2; shift 2 ;;
@@ -382,7 +399,7 @@ while [[ $# -gt 0 ]]; do
     --mtu) require_value "$@"; mtu=$2; shift 2 ;;
     --auto-mtu|--auto-mtu=true) auto_mtu=true; shift ;;
     --auto-mtu=false) auto_mtu=false; shift ;;
-    --acme) certificate=; private_key=; tls_sni=; shift ;;
+    --acme) certificate=; private_key=; tls_sni=; allow_any_sni=false; shift ;;
     --trust-proxy-headers) trust_proxy_headers=true; shift ;;
     --trust-proxy-headers=*) trust_proxy_headers=$(parse_bool --trust-proxy-headers "${1#*=}"); shift ;;
     --trusted-proxies) require_value "$@"; trusted_proxies=$2; shift 2 ;;
@@ -466,6 +483,8 @@ while [[ $# -gt 0 ]]; do
     --public-origin=*) public_origin=${1#*=}; shift ;;
     --camouflage-upstream) require_value "$@"; camouflage_upstream=$2; shift 2 ;;
     --camouflage-upstream=*) camouflage_upstream=${1#*=}; shift ;;
+    --disable-public-portal) disable_public_portal=true; shift ;;
+    --disable-public-portal=*) disable_public_portal=$(parse_bool --disable-public-portal "${1#*=}"); shift ;;
     --ws-path) require_value "$@"; ws_path=$2; shift 2 ;;
     --ws-path=*) ws_path=${1#*=}; shift ;;
     --download-base-url) require_value "$@"; download_base_url=$2; shift 2 ;;
@@ -479,6 +498,10 @@ while [[ $# -gt 0 ]]; do
         federation_backups=
         federation_dials=
         federation_proxy_enrollment=false
+        if [[ -z $manifest_signing_key ]]; then
+          profile_manifest_only=false
+          profile_inline_manifest=false
+        fi
       fi
       shift
       ;;
@@ -530,7 +553,10 @@ while [[ $# -gt 0 ]]; do
         manifest_gateways=
         manifest_bootstrap_urls=
         manifest_doh_urls=
-        profile_manifest_only=false
+        if [[ -z $federation_primary ]]; then
+          profile_manifest_only=false
+          profile_inline_manifest=false
+        fi
       fi
       shift
       ;;
@@ -564,6 +590,8 @@ while [[ $# -gt 0 ]]; do
     --profile-doh=*) profile_doh=${1#*=}; shift ;;
     --profile-manifest-only) profile_manifest_only=true; shift ;;
     --profile-manifest-only=*) profile_manifest_only=$(parse_bool --profile-manifest-only "${1#*=}"); shift ;;
+    --profile-inline-manifest) profile_inline_manifest=true; shift ;;
+    --profile-inline-manifest=*) profile_inline_manifest=$(parse_bool --profile-inline-manifest "${1#*=}"); shift ;;
     --profile-relays) require_value "$@"; profile_relays=$2; shift 2 ;;
     --profile-relays=*) profile_relays=${1#*=}; shift ;;
     --profile-bypass-china) profile_bypass_china=true; shift ;;
@@ -656,7 +684,7 @@ while [[ $# -gt 0 ]]; do
 done
 
 [[ $EUID -eq 0 ]] || die "run this script with sudo"
-for option in auto_mtu trust_proxy_headers forward_proxy client_to_client peer_to_peer client_host_access allow_smtp verify_tpm local_exit dns_resolver federation_proxy_enrollment ipv6_routed profile_manifest_only bypass_china profile_bypass_china; do
+for option in auto_mtu allow_any_sni trust_proxy_headers forward_proxy client_to_client peer_to_peer client_host_access allow_smtp disable_public_portal verify_tpm local_exit dns_resolver federation_proxy_enrollment ipv6_routed profile_manifest_only profile_inline_manifest bypass_china profile_bypass_china; do
   [[ ${!option} == true || ${!option} == false ]] || die "invalid saved value for $option"
 done
 [[ -n $domain ]] || die "--domain is required on the first deployment"
@@ -674,10 +702,15 @@ if [[ -n $certificate || -n $private_key ]]; then
   [[ $certificate =~ ^/[A-Za-z0-9_./:@+-]+$ && $private_key =~ ^/[A-Za-z0-9_./:@+-]+$ ]] ||
     die "certificate paths contain unsupported characters"
   tls_mode=static
+  if $allow_any_sni && [[ -n $tls_sni ]]; then
+    die "--allow-any-sni cannot be combined with --tls-sni"
+  fi
 else
   tls_mode=acme
   [[ -z $tls_sni ]] ||
     die "--tls-sni requires --cert and --key; ACME already restricts SNI to $domain"
+  ! $allow_any_sni ||
+    die "--allow-any-sni requires --cert and --key; ACME restricts SNI to $domain"
 fi
 tls_sni_list=()
 if [[ -n $tls_sni ]]; then
@@ -1230,6 +1263,9 @@ fi
 if [[ -n $camouflage_upstream ]]; then
   distribution_arguments+=" --camouflage-upstream $camouflage_upstream"
 fi
+if $disable_public_portal; then
+  distribution_arguments+=" --disable-public-portal"
+fi
 if [[ -n $ws_path ]]; then
   [[ ${#ws_path} -ge 2 && ${#ws_path} -le 128 &&
      $ws_path =~ ^/[A-Za-z0-9._~/-]*[A-Za-z0-9._~-]$ &&
@@ -1298,11 +1334,17 @@ if [[ -n $manifest_signing_key ]]; then
       distribution_arguments+=" --manifest-doh-url $doh_url"
     done
   fi
-elif [[ -n $manifest_path || -n $manifest_export_path || -n $manifest_extra_signing_key || -n $manifest_gateways || -n $manifest_bootstrap_urls || -n $manifest_doh_urls || -n $manifest_secret ]] || $profile_manifest_only; then
-  die "--manifest-path, --manifest-export-path, --manifest-extra-signing-key, --manifest-gateways, --manifest-bootstrap-urls, --manifest-doh-urls, --profile-manifest-only and PORTA_MANIFEST_SECRET require --manifest-signing-key"
+elif [[ -n $manifest_path || -n $manifest_export_path || -n $manifest_extra_signing_key || -n $manifest_gateways || -n $manifest_bootstrap_urls || -n $manifest_doh_urls || -n $manifest_secret ]]; then
+  die "--manifest-path, --manifest-export-path, --manifest-extra-signing-key, --manifest-gateways, --manifest-bootstrap-urls, --manifest-doh-urls, and PORTA_MANIFEST_SECRET require --manifest-signing-key"
+fi
+if ($profile_manifest_only || $profile_inline_manifest) && [[ -z $manifest_signing_key && -z $federation_primary ]]; then
+  die "--profile-manifest-only and --profile-inline-manifest require --manifest-signing-key or --federation-primary"
 fi
 if $profile_manifest_only; then
   distribution_arguments+=" --profile-manifest-only"
+fi
+if $profile_inline_manifest; then
+  distribution_arguments+=" --profile-inline-manifest"
 fi
 if [[ -n $profile_relays ]]; then
   IFS=, read -ra profile_relay_list <<<"$profile_relays"
@@ -1671,6 +1713,15 @@ if [[ -n $public_origin ]] && ! grep -q -- '--public-origin' <<<"$server_help"; 
 fi
 if [[ -n $camouflage_upstream ]] && ! grep -q -- '--camouflage-upstream' <<<"$server_help"; then
   die "selected server release does not support --camouflage-upstream"
+fi
+if $disable_public_portal && ! grep -q -- '--disable-public-portal' <<<"$server_help"; then
+  die "selected server release does not support --disable-public-portal"
+fi
+if $allow_any_sni && ! grep -q -- '--allow-any-sni' <<<"$server_help"; then
+  die "selected server release does not support --allow-any-sni"
+fi
+if $profile_inline_manifest && ! grep -q -- '--profile-inline-manifest' <<<"$server_help"; then
+  die "selected server release does not support --profile-inline-manifest"
 fi
 if [[ -n $upstream_tls_sni ]] && ! grep -q -- '--upstream-tls-sni' <<<"$server_help"; then
   die "selected server release does not support --upstream-tls-sni"
@@ -2164,6 +2215,9 @@ if [[ $tls_mode == static ]]; then
   unit_after="After=network-online.target porta-cert-sync.service docker.service"
   unit_wants="Wants=network-online.target porta-cert-sync.service"
   tls_arguments="--tls-cert /etc/porta/tls/server.crt --tls-key /etc/porta/tls/server.key"
+  if $allow_any_sni; then
+    tls_arguments+=" --allow-any-sni"
+  fi
   for sni_entry in "${tls_sni_list[@]}"; do
     tls_arguments+=" --tls-sni $sni_entry"
   done
@@ -2382,17 +2436,33 @@ landing_tls_arguments=()
 if [[ $tls_mode == static ]]; then
   landing_tls_arguments+=(--cacert /etc/porta/tls/server.crt)
 fi
-landing_probe=$(curl --silent --show-error --fail --noproxy '*' --head --output /dev/null \
-  --write-out '%{http_code}|%{content_type}' --connect-timeout 5 --max-time 30 \
-  "${landing_tls_arguments[@]}" \
-  --resolve "$domain:$port:127.0.0.1" "https://$domain:$port/") ||
-  die "gateway admin endpoint is ready but public TLS is unavailable"
-landing_status=${landing_probe%%|*}
-landing_content_type=${landing_probe#*|}
-[[ $landing_status == 200 ]] ||
-  die "public endpoint returned HTTP $landing_status instead of the landing page"
-[[ $landing_content_type == text/html* ]] ||
-  die "public endpoint did not return an HTML landing page"
+if $disable_public_portal || [[ -n $camouflage_upstream ]]; then
+  landing_probe=$(curl --silent --show-error --noproxy '*' --head --output /dev/null \
+    --write-out '%{http_code}|%{content_type}' --connect-timeout 5 --max-time 30 \
+    "${landing_tls_arguments[@]}" \
+    --resolve "$domain:$port:127.0.0.1" "https://$domain:$port/") ||
+    die "gateway admin endpoint is ready but public TLS is unavailable"
+  landing_status=${landing_probe%%|*}
+  if $disable_public_portal && [[ -z $camouflage_upstream ]]; then
+    [[ $landing_status == 404 || $landing_status == 200 ]] ||
+      die "public endpoint returned unexpected HTTP $landing_status with --disable-public-portal"
+  else
+    [[ $landing_status =~ ^[234][0-9][0-9]$ ]] ||
+      die "public camouflage endpoint returned unexpected HTTP $landing_status"
+  fi
+else
+  landing_probe=$(curl --silent --show-error --fail --noproxy '*' --head --output /dev/null \
+    --write-out '%{http_code}|%{content_type}' --connect-timeout 5 --max-time 30 \
+    "${landing_tls_arguments[@]}" \
+    --resolve "$domain:$port:127.0.0.1" "https://$domain:$port/") ||
+    die "gateway admin endpoint is ready but public TLS is unavailable"
+  landing_status=${landing_probe%%|*}
+  landing_content_type=${landing_probe#*|}
+  [[ $landing_status == 200 ]] ||
+    die "public endpoint returned HTTP $landing_status instead of the landing page"
+  [[ $landing_content_type == text/html* ]] ||
+    die "public endpoint did not return an HTML landing page"
+fi
 systemctl is-active --quiet porta.service ||
   die "gateway exited after its readiness check"
 ss -H -ltnp "sport = :$port" | grep -q '"porta-server"' ||

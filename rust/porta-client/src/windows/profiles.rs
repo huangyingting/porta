@@ -91,7 +91,11 @@ impl Profile {
     pub fn display_endpoint(&self) -> &str {
         if !self.server_url.is_empty() {
             &self.server_url
-        } else if let Some(first) = self.manifest_sources.first() {
+        } else if let Some(first) = self
+            .manifest_sources
+            .iter()
+            .find(|s| !s.starts_with(porta_wire::manifest::INLINE_MANIFEST_PREFIX))
+        {
             first.as_str()
         } else {
             "manifest"

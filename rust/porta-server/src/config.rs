@@ -27,6 +27,11 @@ pub struct Config {
     /// mismatched-SNI scans before sending any certificate (repeatable).
     #[arg(long = "tls-sni", value_name = "DOMAIN_OR_WILDCARD")]
     pub tls_sni: Vec<String>,
+    /// Disable automatic X.509 DNS SAN SNI cloaking on `--tls-cert` gateways
+    /// (`PORTA_ALLOW_ANY_SNI=1`) so bare-IP or arbitrary-SNI TLS handshakes
+    /// still receive the certificate.
+    #[arg(long, default_value_t = false, num_args = 0..=1, default_missing_value = "true", action = ArgAction::Set)]
+    pub allow_any_sni: bool,
     #[arg(long, action = ArgAction::SetTrue)]
     pub behind_proxy: bool,
     #[arg(long, action = ArgAction::SetTrue)]
@@ -48,6 +53,13 @@ pub struct Config {
     /// back to static landing templates if unreachable.
     #[arg(long, value_name = "HTTP_OR_HTTPS_URL")]
     pub camouflage_upstream: Option<String>,
+    /// Hide `/join`, `/access`, `/admin/sign-in`, `/portal/*`, `/api/*`, and
+    /// bundled portal assets on the public listener (`PORTA_DISABLE_PUBLIC_PORTAL=1`)
+    /// so edge/replica gateways expose only decoy content, tunnel transports,
+    /// signed manifests, and authenticated federation sync while keeping
+    /// `--admin-listen` active locally.
+    #[arg(long, default_value_t = false, num_args = 0..=1, default_missing_value = "true", action = ArgAction::Set)]
+    pub disable_public_portal: bool,
     /// Custom HTTP/1.1 WebSocket tunnel upgrade path (e.g. `/api/v2/realtime`,
     /// or `PORTA_WS_PATH`) so CDN WAFs and active censors probing `/v1/ws` see
     /// only decoy/camouflage content.
@@ -138,9 +150,15 @@ pub struct Config {
     pub profile_doh: Vec<String>,
     /// Omit a static primary `server` from portal `porta://profile` setup URIs
     /// so clients bootstrap exclusively via signed manifests (requires
-    /// `--manifest-signing-key`).
+    /// `--manifest-signing-key` or `--federation-primary`).
     #[arg(long, default_value_t = false, num_args = 0..=1, default_missing_value = "true", action = ArgAction::Set)]
     pub profile_manifest_only: bool,
+    /// Embed a gzipped, cryptographically signed `inline:<base64url>` seed
+    /// manifest directly inside portal `porta://profile` setup URIs
+    /// (`PORTA_PROFILE_INLINE_MANIFEST=1`) so first-time connections succeed
+    /// with zero bootstrap network dependency when CDN/DNS mirrors are blocked.
+    #[arg(long, default_value_t = false, num_args = 0..=1, default_missing_value = "true", action = ArgAction::Set)]
+    pub profile_inline_manifest: bool,
     /// Dial relay (`HTTPS_ORIGIN=IP:PORT` or `IP:PORT`) embedded in portal
     /// `porta://profile` setup URIs (repeatable).
     #[arg(long = "profile-relay", value_name = "[ORIGIN=]IP:PORT")]
@@ -600,12 +618,14 @@ impl fmt::Debug for Config {
             .field("tls_cert", &self.tls_cert)
             .field("tls_key", &self.tls_key)
             .field("tls_sni", &self.tls_sni)
+            .field("allow_any_sni", &self.allow_any_sni)
             .field("behind_proxy", &self.behind_proxy)
             .field("trust_proxy_headers", &self.trust_proxy_headers)
             .field("trusted_proxies", &self.trusted_proxies)
             .field("landing_page", &self.landing_page)
             .field("landing_template_dir", &self.landing_template_dir)
             .field("camouflage_upstream", &self.camouflage_upstream)
+            .field("disable_public_portal", &self.disable_public_portal)
             .field("ws_path", &self.ws_path)
             .field("disable_forward_proxy", &self.disable_forward_proxy)
             .field("client_downloads", &self.client_downloads)
@@ -631,6 +651,7 @@ impl fmt::Debug for Config {
             .field("profile_transport", &self.profile_transport)
             .field("profile_doh", &self.profile_doh)
             .field("profile_manifest_only", &self.profile_manifest_only)
+            .field("profile_inline_manifest", &self.profile_inline_manifest)
             .field("profile_relays", &self.profile_relays)
             .field("profile_bypass_china", &self.profile_bypass_china)
             .field("profile_exclude_routes", &self.profile_exclude_routes)
@@ -785,6 +806,39 @@ impl Config {
             if let Ok(value) = std::env::var("PORTA_CAMOUFLAGE_UPSTREAM") {
                 if !value.trim().is_empty() {
                     self.camouflage_upstream = Some(value);
+                }
+            }
+        }
+        if !self.disable_public_portal {
+            if let Ok(value) = std::env::var("PORTA_DISABLE_PUBLIC_PORTAL") {
+                let trimmed = value.trim();
+                if matches!(
+                    trimmed.to_ascii_lowercase().as_str(),
+                    "1" | "true" | "yes" | "on"
+                ) {
+                    self.disable_public_portal = true;
+                }
+            }
+        }
+        if !self.allow_any_sni {
+            if let Ok(value) = std::env::var("PORTA_ALLOW_ANY_SNI") {
+                let trimmed = value.trim();
+                if matches!(
+                    trimmed.to_ascii_lowercase().as_str(),
+                    "1" | "true" | "yes" | "on"
+                ) {
+                    self.allow_any_sni = true;
+                }
+            }
+        }
+        if !self.profile_inline_manifest {
+            if let Ok(value) = std::env::var("PORTA_PROFILE_INLINE_MANIFEST") {
+                let trimmed = value.trim();
+                if matches!(
+                    trimmed.to_ascii_lowercase().as_str(),
+                    "1" | "true" | "yes" | "on"
+                ) {
+                    self.profile_inline_manifest = true;
                 }
             }
         }
@@ -1350,8 +1404,21 @@ impl Config {
                 bail!("--profile-doh {doh:?} must be 'auto' or an https:// URL");
             }
         }
-        if self.profile_manifest_only && self.manifest_signing_key.is_none() {
-            bail!("--profile-manifest-only requires --manifest-signing-key");
+        if self.profile_manifest_only
+            && self.manifest_signing_key.is_none()
+            && self.federation_primary.is_none()
+        {
+            bail!(
+                "--profile-manifest-only requires --manifest-signing-key or --federation-primary"
+            );
+        }
+        if self.profile_inline_manifest
+            && self.manifest_signing_key.is_none()
+            && self.federation_primary.is_none()
+        {
+            bail!(
+                "--profile-inline-manifest requires --manifest-signing-key or --federation-primary"
+            );
         }
         let mut normalized_relays = Vec::with_capacity(self.profile_relays.len());
         for relay in &self.profile_relays {

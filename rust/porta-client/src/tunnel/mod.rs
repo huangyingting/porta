@@ -147,6 +147,8 @@ pub struct ClientConfig {
     pub tls_sni: Option<String>,
     /// Optional custom HTTP/1.1 WebSocket tunnel upgrade path (defaults to `/v1/ws`).
     pub ws_path: Option<String>,
+    /// Optional RFC 8484 DNS-over-HTTPS resolver URLs used when `dial_address` is `None`.
+    pub doh_urls: Vec<url::Url>,
     pub timeout: Duration,
     pub dial_address: Option<SocketAddr>,
     pub proof: Arc<dyn ProofProvider>,
@@ -662,6 +664,10 @@ enum Outbound {
     Capsule {
         capsule_type: u64,
         value: Bytes,
+        result: tokio::sync::oneshot::Sender<Result<(), ClientError>>,
+    },
+    CapsuleBatch {
+        encoded: Bytes,
         result: tokio::sync::oneshot::Sender<Result<(), ClientError>>,
     },
 }

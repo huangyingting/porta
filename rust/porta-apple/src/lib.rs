@@ -440,6 +440,7 @@ unsafe fn connect(
         tls,
         tls_sni,
         ws_path,
+        doh_urls: Vec::new(),
         timeout: Duration::from_millis(if config.timeout_ms == 0 {
             15_000
         } else {

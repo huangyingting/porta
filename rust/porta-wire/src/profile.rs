@@ -13,7 +13,7 @@ use std::str::FromStr;
 use thiserror::Error;
 
 pub const PROFILE_URI_PREFIX: &str = "porta://profile?";
-pub const MAX_PROFILE_URI_LEN: usize = 4096;
+pub const MAX_PROFILE_URI_LEN: usize = 12_288;
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct ProfileUri {

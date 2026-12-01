@@ -83,4 +83,33 @@ class GatewayFailoverTest {
             isUsableResolvedEndpoint(java.net.InetAddress.getByName("127.0.0.1"), "localhost"),
         )
     }
+
+    @Test
+    fun `proactive drain migration triggers only when active drains and healthy peer exists`() {
+        val hkActive = portamobile.ResolvedEndpoint(
+            server = "https://hk1.porta-edge.io",
+            remoteAddress = "198.51.100.10:443",
+            weight = 100,
+        )
+        val hkDraining = hkActive.copy(weight = 0)
+        val jpActive = portamobile.ResolvedEndpoint(
+            server = "https://jp1.porta-edge.io",
+            remoteAddress = "198.51.100.20:443",
+            weight = 100,
+        )
+        val jpDraining = jpActive.copy(weight = 0)
+
+        org.junit.Assert.assertFalse(
+            shouldMigrateDrainingGateway("https://HK1.porta-edge.io:443", listOf(hkActive, jpActive)),
+        )
+        org.junit.Assert.assertTrue(
+            shouldMigrateDrainingGateway("https://HK1.porta-edge.io:443", listOf(jpActive, hkDraining)),
+        )
+        org.junit.Assert.assertTrue(
+            shouldMigrateDrainingGateway("https://retired.porta-edge.io", listOf(jpActive)),
+        )
+        org.junit.Assert.assertFalse(
+            shouldMigrateDrainingGateway("https://hk1.porta-edge.io", listOf(hkDraining, jpDraining)),
+        )
+    }
 }

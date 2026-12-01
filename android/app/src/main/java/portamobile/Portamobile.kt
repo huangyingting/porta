@@ -36,6 +36,7 @@ data class ResolvedEndpoint(
     val thumbprint: String = "",
     val sni: String = "",
     val wsPath: String = "",
+    val weight: Int = 100,
 )
 
 class Dialer internal constructor(handle: Long) : AutoCloseable {
@@ -60,6 +61,7 @@ class Dialer internal constructor(handle: Long) : AutoCloseable {
                 thumbprint = obj.optString("thumbprint"),
                 sni = obj.optString("sni"),
                 wsPath = obj.optString("wsPath"),
+                weight = obj.optInt("weight", 100),
             )
         }
     }

@@ -127,10 +127,10 @@ pub(super) async fn connect(config: ClientConfig) -> Result<Connection, ClientEr
             result = timeout_at(
                 deadline,
                 crate::doh::resolve_host_resilient_with_protector(
-                    &[],
+                    &config.doh_urls,
                     &host,
                     port,
-                    Some(&config.tls),
+                    None,
                     config.browser,
                     config.socket_protector.as_ref(),
                     &config.cancellation,
@@ -395,11 +395,12 @@ async fn connect_address(
                 },
             ])
             .map_err(ClientError::permanent)?;
-            send_capsule(
+            let startup_capsules = encode_startup_address_request(&address_request)
+                .map_err(ClientError::permanent)?;
+            send_capsule_batch(
                 &outbound_tx,
                 &failure,
-                CAPSULE_ADDRESS_REQUEST,
-                Bytes::from(address_request),
+                Bytes::from(startup_capsules),
             )
             .await?;
             let assignment = wait_for_address(config.timeout, &mut inbound_rx, &failure).await?;
@@ -866,6 +867,28 @@ async fn send_capsule(
     .await
 }
 
+async fn send_capsule_batch(
+    outbound: &mpsc::Sender<Outbound>,
+    failure: &FailureSignal,
+    encoded: Bytes,
+) -> Result<(), ClientError> {
+    send_outbound(outbound, failure, |result| Outbound::CapsuleBatch {
+        encoded,
+        result,
+    })
+    .await
+}
+
+fn encode_startup_address_request(address_request: &[u8]) -> Result<Vec<u8>, MasqueError> {
+    let mut entropy = [0_u8; masque::STARTUP_GREASE_ENTROPY_LEN];
+    rand::rng().fill(&mut entropy);
+    let mut buffer = Vec::with_capacity(address_request.len() + 336);
+    let mut encoder = masque::Encoder::new(&mut buffer);
+    masque::write_startup_grease_capsules(&mut encoder, &entropy)?;
+    encoder.write(CAPSULE_ADDRESS_REQUEST, address_request)?;
+    Ok(buffer)
+}
+
 struct WriterSignals {
     cancellation: CancellationToken,
     inbound: mpsc::Sender<Inbound>,
@@ -888,6 +911,18 @@ trait WriterTransport: Send {
         capsule_type: u64,
         value: Bytes,
     ) -> impl Future<Output = Result<(), ClientError>> + Send;
+    fn send_capsule_batch(
+        &mut self,
+        encoded: Bytes,
+    ) -> impl Future<Output = Result<(), ClientError>> + Send {
+        async move {
+            let mut buffer = BytesMut::from(encoded.as_ref());
+            while let Some((capsule_type, value)) = take_capsule(&mut buffer)? {
+                self.send_capsule(capsule_type, value).await?;
+            }
+            Ok(())
+        }
+    }
     fn stop(&mut self);
     fn close_reason(&self) -> Option<quinn::ConnectionError> {
         None
@@ -929,6 +964,13 @@ where
 
     async fn send_capsule(&mut self, capsule_type: u64, value: Bytes) -> Result<(), ClientError> {
         send_capsule_data(&mut self.stream, capsule_type, &value).await
+    }
+
+    async fn send_capsule_batch(&mut self, encoded: Bytes) -> Result<(), ClientError> {
+        self.stream
+            .send_data(encoded.into())
+            .await
+            .map_err(ClientError::retryable)
     }
 
     fn stop(&mut self) {
@@ -1258,6 +1300,12 @@ async fn run_writer(
             } => {
                 let sent =
                     bounded_write(&signals, transport.send_capsule(capsule_type, value)).await;
+                let failed = sent.as_ref().err().cloned();
+                let _ = result.send(sent);
+                failed
+            }
+            Outbound::CapsuleBatch { encoded, result } => {
+                let sent = bounded_write(&signals, transport.send_capsule_batch(encoded)).await;
                 let failed = sent.as_ref().err().cloned();
                 let _ = result.send(sent);
                 failed
@@ -2763,6 +2811,46 @@ mod tests {
         assert!(
             distinct.len() > 4,
             "keepalive interval must be randomized across connections to avoid fixed-period UDP beacons"
+        );
+    }
+
+    #[test]
+    fn startup_address_request_batches_rfc9297_grease_capsules_and_varies_wire_length() {
+        let request = masque::encode_address_request(&[
+            Address {
+                request_id: REQUEST_ID,
+                prefix: "0.0.0.0/32".parse().unwrap(),
+            },
+            Address {
+                request_id: REQUEST_ID6,
+                prefix: "::/128".parse().unwrap(),
+            },
+        ])
+        .unwrap();
+        let mut distinct_lengths = std::collections::HashSet::new();
+        for _ in 0..16 {
+            let batch = encode_startup_address_request(&request).unwrap();
+            distinct_lengths.insert(batch.len());
+            let mut buffer = BytesMut::from(batch.as_slice());
+            let mut grease_count = 0_usize;
+            let mut saw_address_request = false;
+            while let Some((kind, value)) = take_capsule(&mut buffer).unwrap() {
+                if masque::is_grease_capsule_type(kind) {
+                    assert!(!saw_address_request);
+                    assert!((16..=96).contains(&value.len()));
+                    grease_count += 1;
+                } else {
+                    assert_eq!(kind, CAPSULE_ADDRESS_REQUEST);
+                    assert_eq!(value.as_ref(), request.as_slice());
+                    saw_address_request = true;
+                }
+            }
+            assert!((1..=3).contains(&grease_count));
+            assert!(saw_address_request);
+        }
+        assert!(
+            distinct_lengths.len() > 2,
+            "startup capsule batch must randomize packet size to defeat fixed-length DPI classifiers"
         );
     }
 }

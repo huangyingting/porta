@@ -91,9 +91,11 @@ pub struct Portal {
     federation_hub: Option<Arc<crate::ops::federation::FederationHub>>,
     download_base_url: Option<String>,
     manifest: Option<Arc<ManifestPublisher>>,
+    mirrored_manifest: Option<(crate::ops::federation::MirroredManifest, String)>,
     metrics: Option<Arc<crate::ops::metrics::Metrics>>,
     profile_options: PortalProfileOptions,
     camouflage: bool,
+    public_portal_disabled: bool,
 }
 
 /// Extra single-profile / GFW-resilience fields embedded into `porta://profile`
@@ -105,6 +107,7 @@ pub struct PortalProfileOptions {
     pub doh_urls: Vec<String>,
     pub relays: Vec<String>,
     pub manifest_only: bool,
+    pub inline_manifest: bool,
     pub bypass_china: bool,
     pub exclude_routes: Vec<String>,
     pub ws_path: Option<String>,
@@ -184,13 +187,13 @@ struct CachedManifestSnapshot {
     gzip_etag: String,
 }
 
-fn manifest_etag(document: &str) -> String {
+pub(crate) fn manifest_etag(document: &str) -> String {
     use sha2::Digest as _;
     let digest = sha2::Sha256::digest(document.as_bytes());
     format!("\"{}\"", hex::encode(&digest[..16]))
 }
 
-fn manifest_gzip_etag(document: &str) -> String {
+pub(crate) fn manifest_gzip_etag(document: &str) -> String {
     use sha2::Digest as _;
     let digest = sha2::Sha256::digest(document.as_bytes());
     format!("\"{}-gzip\"", hex::encode(&digest[..16]))
@@ -263,7 +266,7 @@ fn atomic_export_file(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<(
     res
 }
 
-fn if_none_match_matches(header_value: &str, etag: &str) -> bool {
+pub(crate) fn if_none_match_matches(header_value: &str, etag: &str) -> bool {
     let target = etag.trim().strip_prefix("W/").unwrap_or(etag.trim());
     for candidate in header_value.split(',') {
         let trimmed = candidate.trim();
@@ -413,6 +416,14 @@ impl ManifestPublisher {
 
     pub fn public_key_base64(&self) -> &str {
         &self.public_key_b64
+    }
+
+    pub fn self_origin(&self) -> Option<&str> {
+        self.self_origin.as_deref()
+    }
+
+    pub fn bootstrap_urls(&self) -> &[String] {
+        &self.bootstrap_urls
     }
 
     pub fn render(&self, fallback_origin: Option<&str>, now_unix: u64) -> Result<String, String> {
@@ -646,9 +657,11 @@ impl Portal {
             federation_hub: None,
             download_base_url: None,
             manifest: None,
+            mirrored_manifest: None,
             metrics: None,
             profile_options: PortalProfileOptions::default(),
             camouflage: false,
+            public_portal_disabled: false,
         })
     }
 
@@ -657,6 +670,13 @@ impl Portal {
     /// instead of leaking `401 invalid federation token`.
     pub fn set_camouflage(&mut self, camouflage: bool) {
         self.camouflage = camouflage;
+    }
+
+    /// Disables public `/join`, `/access`, `/admin/sign-in`, `/portal/*`,
+    /// `/api/*`, and `/download/*` HTML/API endpoints on the public listener
+    /// while preserving signed manifest and authenticated federation sync.
+    pub fn set_public_portal_disabled(&mut self, disabled: bool) {
+        self.public_portal_disabled = disabled;
     }
 
     pub fn set_trusted_proxies(&mut self, trusted_proxies: crate::config::TrustedProxies) {
@@ -716,6 +736,22 @@ impl Portal {
     /// embeds manifest discovery metadata in portal setup profiles.
     pub fn set_manifest(&mut self, manifest: Option<Arc<ManifestPublisher>>) {
         self.manifest = manifest;
+    }
+
+    /// Serves a keyless pre-signed/encrypted manifest mirrored from a
+    /// `--federation-primary` gateway on edge replicas.
+    pub fn set_mirrored_manifest(
+        &mut self,
+        mirrored: Option<crate::ops::federation::MirroredManifest>,
+        configured_path: impl Into<String>,
+    ) {
+        let configured_path = configured_path.into();
+        let path = if porta_wire::manifest::valid_ws_path(configured_path.trim()) {
+            configured_path.trim().to_owned()
+        } else {
+            porta_wire::manifest::MANIFEST_PATH.to_owned()
+        };
+        self.mirrored_manifest = mirrored.map(|m| (m, path));
     }
 
     pub fn set_metrics(&mut self, metrics: Option<Arc<crate::ops::metrics::Metrics>>) {
@@ -909,8 +945,75 @@ impl Portal {
         self.admin = admin.with_gateway_status(provider);
     }
 
+    fn serve_mirrored_manifest(
+        &self,
+        request: &RequestContext,
+        snapshot: &crate::ops::federation::FederatedManifestSnapshot,
+    ) -> Response {
+        if !request.is_get_or_head() {
+            let mut response = Response::new(405);
+            response.set_header("Allow", "GET, HEAD");
+            return response;
+        }
+        if let Some(metrics) = &self.metrics {
+            metrics.manifest_served(true);
+        }
+        let accepts_gzip = accept_encoding_allows_gzip(request.header("accept-encoding"));
+        let use_gzip = accepts_gzip
+            && !snapshot.gzip_document.is_empty()
+            && snapshot.gzip_document.len() < snapshot.document.len();
+        let (body, etag) = if use_gzip {
+            (snapshot.gzip_document.clone(), snapshot.gzip_etag.as_str())
+        } else {
+            (
+                snapshot.document.as_bytes().to_vec(),
+                snapshot.etag.as_str(),
+            )
+        };
+        let not_modified = request
+            .header("if-none-match")
+            .is_some_and(|inm| if_none_match_matches(inm, etag));
+        let mut response = if not_modified {
+            Response::new(304)
+        } else {
+            Response::json(200, body)
+        };
+        if !not_modified && use_gzip {
+            response.set_header("Content-Encoding", "gzip");
+        }
+        response.set_header(
+            "Cache-Control",
+            "public, max-age=60, stale-while-revalidate=300",
+        );
+        response.set_header("Vary", "Accept-Encoding");
+        response.set_header("ETag", etag);
+        response.set_header("Access-Control-Allow-Origin", "*");
+        response.set_header("X-Content-Type-Options", "nosniff");
+        response.without_body_for_head(request)
+    }
+
     pub async fn handle(&self, request: &RequestContext) -> Option<Response> {
         let now = unix_time_now();
+        if let Some(publisher) = &self.manifest {
+            if publisher.manifest_path() == request.path {
+                return self.serve_manifest(request, now);
+            }
+        } else if let Some((mirrored, configured_path)) = &self.mirrored_manifest {
+            if let Some(snapshot) = mirrored.get() {
+                if request.path == snapshot.manifest_path || request.path == *configured_path {
+                    return Some(self.serve_mirrored_manifest(request, &snapshot));
+                }
+            }
+        }
+        if request
+            .path
+            .starts_with(crate::ops::federation::FEDERATION_PREFIX)
+        {
+            return self.serve_federation(request).await;
+        }
+        if self.public_portal_disabled {
+            return None;
+        }
         match request.path.as_str() {
             PORTAL_JOIN_SCRIPT_PATH => Some(serve_portal_script(request, PORTAL_JOIN_SCRIPT)),
             PORTAL_CLIENT_SCRIPT_PATH => Some(serve_portal_script(request, PORTAL_CLIENT_SCRIPT)),
@@ -930,16 +1033,6 @@ impl Portal {
             }
             "/access" if request.is_get_or_head() => Some(self.access_page(request, "", 200)),
             "/access" if request.method == "POST" => Some(self.sign_in(request, now)),
-            path if self
-                .manifest
-                .as_ref()
-                .is_some_and(|m| m.manifest_path() == path) =>
-            {
-                self.serve_manifest(request, now)
-            }
-            path if path.starts_with(crate::ops::federation::FEDERATION_PREFIX) => {
-                self.serve_federation(request).await
-            }
             "/admin/sign-in" if request.is_get_or_head() => Some(admin_sign_in_page(
                 request,
                 self.oidc.is_some(),
@@ -1576,38 +1669,57 @@ impl Portal {
                     )
                 }
             };
-            let setup_result = self.build_portal_profile_uri(&session.client_name, &origin, &token);
-            let display_server = if self.profile_options.manifest_only && self.manifest.is_some() {
-                self.manifest
-                    .as_ref()
-                    .and_then(|m| {
-                        m.bootstrap_urls.first().cloned().or_else(|| {
-                            Some(format!(
-                                "{}{}",
-                                origin.trim_end_matches('/'),
-                                m.manifest_path()
-                            ))
-                        })
+            let setup_result =
+                self.build_portal_profile_uri(&session.client_name, &origin, &token, now);
+            let mirrored_snap = self
+                .mirrored_manifest
+                .as_ref()
+                .and_then(|(m, _)| m.get())
+                .filter(|s| !s.public_key_b64.is_empty() && !s.encrypted);
+            let has_manifest_profile = self.manifest.is_some() || mirrored_snap.is_some();
+            let display_server = if self.profile_options.manifest_only && has_manifest_profile {
+                if let Some(m) = &self.manifest {
+                    m.bootstrap_urls.first().cloned().unwrap_or_else(|| {
+                        format!("{}{}", origin.trim_end_matches('/'), m.manifest_path())
                     })
-                    .unwrap_or_else(|| {
-                        format!(
-                            "{}{}",
-                            origin.trim_end_matches('/'),
-                            porta_wire::manifest::MANIFEST_PATH
-                        )
+                } else if let Some(snap) = &mirrored_snap {
+                    snap.bootstrap_urls.first().cloned().unwrap_or_else(|| {
+                        format!("{}{}", origin.trim_end_matches('/'), snap.manifest_path)
                     })
+                } else {
+                    format!(
+                        "{}{}",
+                        origin.trim_end_matches('/'),
+                        porta_wire::manifest::MANIFEST_PATH
+                    )
+                }
             } else {
-                origin
+                origin.clone()
             };
             let mut value = DownloadProfile {
                 server: display_server,
-                token,
+                token: token.clone(),
                 ..DownloadProfile::default()
             };
             match setup_result {
                 Ok(payload) => {
                     value.setup_uri = payload.clone();
-                    match qr_code_data_uri(&payload) {
+                    match qr_code_data_uri(&payload).or_else(|err| {
+                        if self.profile_options.inline_manifest {
+                            let compact = self
+                                .build_portal_profile_uri_inner(
+                                    &session.client_name,
+                                    &origin,
+                                    &token,
+                                    now,
+                                    false,
+                                )
+                                .map_err(|_| ())?;
+                            qr_code_data_uri(&compact)
+                        } else {
+                            Err(err)
+                        }
+                    }) {
                         Ok(image) => value.qr_code = image,
                         Err(_) => value.notice = "QR setup is unavailable for this credential. Use the setup URI or server and token.".into(),
                     }
@@ -1687,16 +1799,41 @@ impl Portal {
         name: &str,
         origin: &str,
         token: &str,
+        now: u64,
     ) -> Result<String, &'static str> {
+        self.build_portal_profile_uri_inner(
+            name,
+            origin,
+            token,
+            now,
+            self.profile_options.inline_manifest,
+        )
+    }
+
+    fn build_portal_profile_uri_inner(
+        &self,
+        name: &str,
+        origin: &str,
+        token: &str,
+        now: u64,
+        include_inline: bool,
+    ) -> Result<String, &'static str> {
+        let mirrored_snap = self
+            .mirrored_manifest
+            .as_ref()
+            .and_then(|(m, _)| m.get())
+            .filter(|s| !s.public_key_b64.is_empty() && !s.encrypted);
         let has_extra = !self.profile_options.backup_servers.is_empty()
             || self.profile_options.transport.is_some()
             || !self.profile_options.doh_urls.is_empty()
             || !self.profile_options.relays.is_empty()
             || self.profile_options.manifest_only
+            || include_inline
             || self.profile_options.bypass_china
             || !self.profile_options.exclude_routes.is_empty()
             || self.profile_options.ws_path.is_some()
-            || self.manifest.is_some();
+            || self.manifest.is_some()
+            || mirrored_snap.is_some();
         if !has_extra {
             return profile_qr_payload(&ProfileQrInput {
                 name: name.to_owned(),
@@ -1713,7 +1850,8 @@ impl Portal {
         let mut manifest_urls = Vec::new();
         let mut manifest_key = String::new();
         let mut manifest_secret = String::new();
-        let manifest_only = self.profile_options.manifest_only && self.manifest.is_some();
+        let has_manifest_profile = self.manifest.is_some() || mirrored_snap.is_some();
+        let manifest_only = self.profile_options.manifest_only && has_manifest_profile;
         if let Some(publisher) = &self.manifest {
             if !publisher.bootstrap_urls.is_empty() {
                 manifest_urls.clone_from(&publisher.bootstrap_urls);
@@ -1724,12 +1862,40 @@ impl Portal {
                     publisher.manifest_path()
                 ));
             }
+            if include_inline {
+                let fallback = (!manifest_only).then_some(origin);
+                if let Ok(doc) = publisher.render(fallback, now) {
+                    if let Ok(inline_src) =
+                        porta_client::manifest::encode_inline_manifest_source(doc.as_bytes())
+                    {
+                        manifest_urls.push(inline_src);
+                    }
+                }
+            }
             manifest_key = publisher.public_key_base64().to_owned();
             if let Some(secret) = &publisher.secret {
                 manifest_secret = secret.as_str().to_owned();
             }
+        } else if let Some(snap) = &mirrored_snap {
+            if !snap.bootstrap_urls.is_empty() {
+                manifest_urls.clone_from(&snap.bootstrap_urls);
+            } else {
+                manifest_urls.push(format!(
+                    "{}{}",
+                    origin.trim_end_matches('/'),
+                    snap.manifest_path
+                ));
+            }
+            if include_inline {
+                if let Ok(inline_src) =
+                    porta_client::manifest::encode_inline_manifest_source(snap.document.as_bytes())
+                {
+                    manifest_urls.push(inline_src);
+                }
+            }
+            manifest_key.clone_from(&snap.public_key_b64);
         }
-        let uri = porta_wire::profile::ProfileUri {
+        let build_uri = |urls: Vec<String>| porta_wire::profile::ProfileUri {
             name: name.to_owned(),
             server: if manifest_only {
                 String::new()
@@ -1746,15 +1912,27 @@ impl Portal {
             token: token.to_owned(),
             transport,
             relays: self.profile_options.relays.clone(),
-            manifest_urls,
-            manifest_key,
-            manifest_secret,
+            manifest_urls: urls,
+            manifest_key: manifest_key.clone(),
+            manifest_secret: manifest_secret.clone(),
             doh_urls: self.profile_options.doh_urls.clone(),
             bypass_china: self.profile_options.bypass_china,
             exclude_routes: self.profile_options.exclude_routes.clone(),
             ws_path: self.profile_options.ws_path.clone().unwrap_or_default(),
         };
-        uri.to_uri().map_err(|_| "Invalid profile URI")
+        match build_uri(manifest_urls.clone()).to_uri() {
+            Ok(uri) => Ok(uri),
+            Err(porta_wire::profile::ProfileUriError::TooLong) if include_inline => {
+                let without_inline: Vec<String> = manifest_urls
+                    .into_iter()
+                    .filter(|u| !u.starts_with(porta_wire::manifest::INLINE_MANIFEST_PREFIX))
+                    .collect();
+                build_uri(without_inline)
+                    .to_uri()
+                    .map_err(|_| "Invalid profile URI")
+            }
+            Err(_) => Err("Invalid profile URI"),
+        }
     }
 
     fn serve_download(&self, request: &RequestContext, now: u64) -> Response {
@@ -3756,6 +3934,7 @@ mod tests {
             doh_urls: vec!["https://223.5.5.5/dns-query".into()],
             relays: Vec::new(),
             manifest_only: false,
+            inline_manifest: false,
             bypass_china: false,
             exclude_routes: Vec::new(),
             ws_path: None,
@@ -3915,6 +4094,7 @@ mod tests {
                 "https://jp1.porta.example=198.51.100.20:443".into(),
             ],
             manifest_only: true,
+            inline_manifest: true,
             bypass_china: true,
             exclude_routes: vec!["36.0.0.0/10".into()],
             ws_path: Some("/api/v2/realtime".into()),
@@ -3980,7 +4160,21 @@ mod tests {
         );
         assert_eq!(parsed.manifest_key, public_b64);
         assert_eq!(parsed.manifest_secret, secret);
-        assert_eq!(parsed.manifest_urls.len(), 3);
+        assert_eq!(parsed.manifest_urls.len(), 4);
+        assert!(parsed.manifest_urls[3].starts_with("inline:"));
+        let (inline_decoded, _) = porta_client::manifest::decode_first_inline_manifest(
+            &parsed.manifest_urls,
+            &public_b64,
+            Some(secret.as_bytes()),
+            None,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(inline_decoded.gateways.len(), 1);
+        assert_eq!(
+            inline_decoded.gateways[0].url,
+            "https://hk1.porta.example:443"
+        );
     }
 
     #[test]

@@ -23,6 +23,54 @@ pub const MTU_TOKEN_SIZE: usize = 16;
 
 const MAX_QUIC_VARINT: u64 = (1_u64 << 62) - 1;
 
+/// Maximum `N` for RFC 9297 §5.4 reserved GREASE capsule types (`0x29 * N + 0x17`).
+pub const GREASE_CAPSULE_MAX_N: u64 = (MAX_QUIC_VARINT - 0x17) / 0x29;
+
+/// Required CSPRNG byte slice length for [`write_startup_grease_capsules`].
+pub const STARTUP_GREASE_ENTROPY_LEN: usize = 320;
+
+/// Computes an RFC 9297 §5.4 reserved GREASE capsule type (`0x29 * N + 0x17`)
+/// bounded within the 62-bit QUIC variable-length integer space.
+pub const fn grease_capsule_type(n: u64) -> u64 {
+    let bounded = n % (GREASE_CAPSULE_MAX_N + 1);
+    0x29 * bounded + 0x17
+}
+
+/// Returns `true` when `capsule_type` is an RFC 9297 §5.4 GREASE capsule type.
+pub const fn is_grease_capsule_type(capsule_type: u64) -> bool {
+    capsule_type >= 0x17
+        && capsule_type <= MAX_QUIC_VARINT
+        && (capsule_type - 0x17).is_multiple_of(0x29)
+}
+
+/// Emits `1..=3` RFC 9297 §5.4 GREASE capsules with randomized 2-byte/4-byte
+/// QUIC variable-length types and `16..=96` bytes of high-entropy CSPRNG payload
+/// to defeat fixed-size startup MASQUE `ADDRESS_REQUEST` / `ADDRESS_ASSIGN`
+/// packet-length DPI classifiers while remaining 100% RFC 9297 / 9484 compliant.
+pub fn write_startup_grease_capsules<W: Write>(
+    encoder: &mut Encoder<W>,
+    entropy: &[u8; STARTUP_GREASE_ENTROPY_LEN],
+) -> Result<usize> {
+    let count = 1 + (usize::from(entropy[0]) % 3);
+    let mut payload_offset = 16_usize;
+    for index in 0..count {
+        let header_offset = 1 + index * 5;
+        let raw_n = u32::from_le_bytes([
+            entropy[header_offset],
+            entropy[header_offset + 1],
+            entropy[header_offset + 2],
+            entropy[header_offset + 3],
+        ]) as u64;
+        // Pick N in [2, 0x00ff_ffff] so GREASE types span 2-byte and 4-byte QUIC varints.
+        let n = 2 + (raw_n % 0x00ff_fffe);
+        let payload_len = 16 + (usize::from(entropy[header_offset + 4]) % 81);
+        let payload = &entropy[payload_offset..payload_offset + payload_len];
+        payload_offset += payload_len;
+        encoder.write(grease_capsule_type(n), payload)?;
+    }
+    Ok(count)
+}
+
 #[derive(Debug, Error)]
 pub enum MasqueError {
     #[error("MASQUE capsule exceeds maximum size")]
@@ -874,6 +922,43 @@ mod tests {
             let mut specialized = Encoder::new(Vec::new());
             specialized.write_ip_packet(&packet).unwrap();
             assert_eq!(generic.into_inner(), specialized.into_inner());
+        }
+    }
+
+    #[test]
+    fn rfc9297_grease_capsule_types_and_startup_batch_round_trip() {
+        assert_eq!(grease_capsule_type(0), 0x17);
+        assert_eq!(grease_capsule_type(1), 0x40);
+        assert!(is_grease_capsule_type(0x17));
+        assert!(is_grease_capsule_type(0x40));
+        assert!(is_grease_capsule_type(grease_capsule_type(
+            GREASE_CAPSULE_MAX_N
+        )));
+        assert!(!is_grease_capsule_type(CAPSULE_DATAGRAM));
+        assert!(!is_grease_capsule_type(CAPSULE_ADDRESS_ASSIGN));
+        assert!(!is_grease_capsule_type(CAPSULE_ADDRESS_REQUEST));
+        assert!(!is_grease_capsule_type(CAPSULE_ROUTE_ADVERTISEMENT));
+        assert!(!is_grease_capsule_type(CAPSULE_MTU_SELECT));
+        assert!(!is_grease_capsule_type(CAPSULE_MTU_SELECTED));
+        assert!(!is_grease_capsule_type(MAX_QUIC_VARINT + 1));
+
+        for first_byte in [0_u8, 1, 2, 253, 254, 255] {
+            let mut entropy = [0x5a_u8; STARTUP_GREASE_ENTROPY_LEN];
+            entropy[0] = first_byte;
+            for (idx, slot) in entropy[1..].iter_mut().enumerate() {
+                *slot = (idx as u8).wrapping_mul(37).wrapping_add(first_byte);
+            }
+            let mut encoded = Vec::new();
+            let count =
+                write_startup_grease_capsules(&mut Encoder::new(&mut encoded), &entropy).unwrap();
+            assert!((1..=3).contains(&count));
+            let mut decoder = Decoder::new(std::io::Cursor::new(&encoded));
+            for _ in 0..count {
+                let capsule = decoder.read().unwrap();
+                assert!(is_grease_capsule_type(capsule.capsule_type));
+                assert!((16..=96).contains(&capsule.value.len()));
+            }
+            assert_eq!(decoder.get_ref().position() as usize, encoded.len());
         }
     }
 }

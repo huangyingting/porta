@@ -87,12 +87,27 @@ pub fn build_sign_in_targets(profile: &SignInProfile<'_>) -> (Vec<ProbeTarget>, 
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs() as i64;
-        if let Ok(manifest) = cache.load_verified_stale_if_error(
-            trimmed_key,
-            secret_bytes,
-            now_unix,
-            crate::manifest::MAX_STALE_MANIFEST_AGE_SECS,
-        ) {
+        if let Ok(manifest) = cache
+            .load_verified_stale_if_error(
+                trimmed_key,
+                secret_bytes,
+                now_unix,
+                crate::manifest::MAX_STALE_MANIFEST_AGE_SECS,
+            )
+            .or_else(|_| {
+                crate::manifest::decode_first_inline_manifest(
+                    profile.manifest_sources,
+                    trimmed_key,
+                    secret_bytes,
+                    None,
+                )
+                .and_then(|opt| {
+                    opt.map(|(m, _)| m).ok_or_else(|| {
+                        crate::manifest::ManifestClientError::Fetch("no inline seed".into())
+                    })
+                })
+            })
+        {
             for gw in &manifest.gateways {
                 let gw_url = gw.url.trim();
                 if gw_url.is_empty() {

@@ -225,12 +225,22 @@ const CHINA_DOMESTIC_CIDR_STRS: &[&str] = &[
     "223.64.0.0/11",
     "223.96.0.0/12",
     "223.112.0.0/14",
-    // Mainland China IPv6 ISP & cloud allocations
-    "2001:da8::/32",
-    "2400:3200::/32",
-    "2408:8000::/20",
-    "2409:8000::/20",
-    "240e::/18",
+    // Mainland China IPv6 ISP, cloud, CDN, and academic backbone allocations
+    "2001:250::/31",  // CERNET / China Education and Research Network
+    "2001:252::/32",  // CERNET2 IPv6 backbone
+    "2001:da8::/32",  // CERNET2 / CNGI
+    "2400:3200::/32", // Alibaba Cloud CN / AliDNS IPv6
+    "2400:da00::/32", // Baidu CN IPv6
+    "2400:dd00::/32", // CSTNET / Chinese Academy of Sciences
+    "2402:4e00::/32", // Tencent Cloud CN / WeChat / QQ / DNSPod IPv6
+    "2403:d400::/32", // JD Cloud CN IPv6
+    "2406:d440::/32", // ByteDance / Volcengine CN IPv6
+    "2407:c080::/32", // Huawei Cloud CN IPv6
+    "2408:8000::/20", // China Unicom IPv6 backbone
+    "2409:8000::/20", // China Mobile IPv6 backbone
+    "240b:4000::/22", // Dr. Peng / Great Wall Broadband CN IPv6
+    "240c::/28",      // BII / CFIEC IPv6
+    "240e::/18",      // China Telecom IPv6 backbone
 ];
 
 /// Curated Mainland China domestic TLD and high-traffic ICP / CDN / video /
@@ -619,6 +629,17 @@ mod tests {
         assert!(contains("119.29.29.29"));
         assert!(contains("39.156.66.10"));
         assert!(contains("202.96.128.86"));
+        assert!(contains("2001:250:200::1"));
+        assert!(contains("2001:252::1"));
+        assert!(contains("2400:3200::1"));
+        assert!(contains("2400:da00:2::29"));
+        assert!(contains("2400:dd00::1"));
+        assert!(contains("2402:4e00::"));
+        assert!(contains("2403:d400::1"));
+        assert!(contains("2406:d440::1"));
+        assert!(contains("2407:c080::1"));
+        assert!(contains("240b:4000::1"));
+        assert!(contains("240c::6666"));
         assert!(contains("240e::1"));
         assert!(contains("2408:8000::1"));
         assert!(contains("2409:8000::1"));
@@ -633,5 +654,7 @@ mod tests {
         assert!(!contains("100.64.0.1"));
         assert!(!contains("10.66.0.1"));
         assert!(!contains("2606:4700:4700::1111"));
+        assert!(!contains("2001:4860:4860::8888"));
+        assert!(!contains("2620:fe::fe"));
     }
 }

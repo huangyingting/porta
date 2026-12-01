@@ -539,7 +539,11 @@ sudo --preserve-env=PORTA_MANIFEST_SECRET ./scripts/deploy.sh \
     the primary so `GET /v1/manifest` dynamically scales down overloaded,
     bandwidth-draining, or unhealthy gateways across the entire global fleet
     (served with `ETag` + `stale-while-revalidate=300` for zero-cost CDN edge
-    offload).
+    offload), and replicas automatically mirror the primary's pre-signed /
+    AES-256-GCM encrypted manifest snapshot over `/federation/v1/manifest`
+    (`ETag` / `304`) so every edge replica can serve `/v1/manifest` (or
+    `--manifest-path`) and `--profile-inline-manifest` URIs with **zero private
+    signing keys** stored on replica VPSes.
   - `--max-egress-mbps MBPS` (`PORTA_MAX_EGRESS_MBPS`) polices aggregate
     node-wide egress bandwidth on budget cloud VPSes before provider port-cap
     suspensions or 95th-percentile overage charges trigger.
@@ -550,25 +554,38 @@ sudo --preserve-env=PORTA_MANIFEST_SECRET ./scripts/deploy.sh \
   - `--dns-china-upstreams auto` (`--dns-china-upstream`) pairs with
     `--dns-resolver` (backed by an ECS-scope-aware `/24` & `/56` bounded
     positive/negative DNS response cache and 30s dead-upstream cooldowns) and
-    `--bypass-china` to route domestic Mainland China domains (`.cn` and major
-    Mainland services) to domestic resolvers with privacy-truncated RFC 7871
-    `/24` & `/56` EDNS0 Client Subnet (ECS) options so Mainland CDNs return
-    nearby domestic edge IPs instead of overseas nodes.
+    `--bypass-china` (covering APNIC Mainland China IPv4 & dual-stack IPv6 ISP,
+    cloud, CDN, and education supernets) to route domestic Mainland China
+    domains (`.cn` and major Mainland services) to domestic resolvers with
+    privacy-truncated RFC 7871 `/24` & `/56` EDNS0 Client Subnet (ECS) options
+    so Mainland CDNs return nearby domestic edge IPs instead of overseas nodes.
   - `--camouflage-upstream URL` (`PORTA_CAMOUFLAGE_UPSTREAM`) reverse-proxies
-    all unauthenticated web and active-probing requests across HTTP/1.1, HTTP/2,
-    and HTTP/3—including unauthenticated `POST /v1/tunnel`, WebSocket upgrades,
-    MASQUE Extended `CONNECT`, `/v1/devices/attest*`, and `/federation/v1/*`—to
-    a live benign website without leaking protocol banners or `Bearer` challenges,
-    `--ws-path PATH` (`--profile-ws-path`, `--upstream-ws-path`, or
-    `+ws_path=PATH` per gateway) and `--manifest-path PATH` relocate `/v1/ws`
-    and `/v1/manifest` behind arbitrary CDN-friendly URI paths so default
-    endpoints fall through to the decoy site, and `--manifest-gateways` /
-    `--upstream-tls-sni` / `+sni=HOST` cloak TLS `ClientHello` SNI hostnames
-    across censored borders while verifying the gateway's true X.509 certificate.
+    all unauthenticated and bogus-`Bearer` web and active-probing requests
+    across HTTP/1.1, HTTP/2, and HTTP/3—including unauthenticated or invalid-token
+    `POST /v1/tunnel`, WebSocket upgrades, MASQUE Extended `CONNECT`,
+    `/v1/devices/attest*`, and `/federation/v1/*`, while rewriting upstream
+    `Location`/`Content-Location` redirects and withholding bundled assets—to
+    a live benign website without leaking protocol banners, `X-Porta-*` headers,
+    or `Bearer` challenges; `--disable-public-portal`
+    (`PORTA_DISABLE_PUBLIC_PORTAL`) hides public landing/portal/admin HTML on
+    port 443 while keeping management on loopback `--admin-port`; static X.509
+    certificates automatically reject mismatched TLS/QUIC SNI probes unless
+    opted out via `--allow-any-sni` (`PORTA_ALLOW_ANY_SNI`) for SNI-cloaked
+    thumbprint-pinned relays; `--ws-path PATH` (`--profile-ws-path`,
+    `--upstream-ws-path`, or `+ws_path=PATH` per gateway) and `--manifest-path
+    PATH` relocate `/v1/ws` and `/v1/manifest` behind arbitrary CDN-friendly URI
+    paths so default endpoints fall through to the decoy site; and
+    `--manifest-gateways` / `--upstream-tls-sni` / `+sni=HOST` cloak TLS
+    `ClientHello` SNI hostnames across censored borders while verifying the
+    gateway's true X.509 certificate.
 - When the federated control-plane primary should not carry client tunnel
   traffic itself, pass `--profile-manifest-only` (`deploy.sh
   --profile-manifest-only`) so portal `porta://profile` links and QR codes omit
-  `server=` and bootstrap exclusively from signed manifests; `--profile-relays
+  `server=` and bootstrap exclusively from signed manifests, and add
+  `--profile-inline-manifest` (`PORTA_PROFILE_INLINE_MANIFEST`) to embed a
+  signed/encrypted `inline:<base64url>` seed manifest directly into setup links
+  so cold-boot clients connect immediately with zero external manifest or DNS
+  fetches even if every bootstrap mirror is blocked on day 1; `--profile-relays
   [ORIGIN=]IP:PORT[,...]` (`--profile-relay`), `--profile-bypass-china`, and
   `--profile-exclude-routes CIDR[,...]` (`--profile-exclude-route`) embed
   clean-IP dial overrides and split-bypass rules directly into generated setup
@@ -577,10 +594,12 @@ sudo --preserve-env=PORTA_MANIFEST_SECRET ./scripts/deploy.sh \
   `--manifest-signing-key=`, `--manifest-path=`, `--manifest-export-path=`,
   `--upstream-manifest=`, `--max-tunnels=`, `--max-monthly-bytes=`,
   `--max-egress-mbps=`, `--public-origin=`, `--camouflage-upstream=`,
-  `--ws-path=`, `--dns-china-upstreams=`, `--profile-backup-servers=`,
+  `--disable-public-portal=false`, `--allow-any-sni=false`, `--ws-path=`,
+  `--dns-china-upstreams=`, `--profile-backup-servers=`,
   `--profile-transport=`, `--profile-doh=`, `--profile-manifest-only=false`,
-  `--profile-relays=`, `--profile-bypass-china=false`,
-  `--profile-exclude-routes=`, and `--profile-ws-path=`. See
+  `--profile-inline-manifest=false`, `--profile-relays=`,
+  `--profile-bypass-china=false`, `--profile-exclude-routes=`, and
+  `--profile-ws-path=`. See
   [Multi-gateway and decentralized profiles](clients.md#multi-gateway-and-decentralized-profiles).
 
 ## Exit selection

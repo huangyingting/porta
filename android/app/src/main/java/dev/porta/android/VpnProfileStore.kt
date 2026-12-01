@@ -60,7 +60,9 @@ internal fun VpnProfile.hasEndpointOrManifest(): Boolean =
 
 internal fun VpnProfile.displayServerLabel(): String = when {
     server.isNotBlank() -> server.removePrefix("https://")
-    manifestUrls.isNotEmpty() -> manifestUrls.first().removePrefix("https://").removePrefix("dns:")
+    manifestUrls.any { !it.startsWith("inline:") } ->
+        manifestUrls.first { !it.startsWith("inline:") }.removePrefix("https://").removePrefix("dns:")
+    manifestUrls.isNotEmpty() -> "Porta Fleet"
     else -> "Porta"
 }
 
