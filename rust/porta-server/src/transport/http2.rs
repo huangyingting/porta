@@ -1589,16 +1589,14 @@ mod tests {
             assert_ne!(size, 0);
             received.extend_from_slice(&buffer[..size]);
         }
-        assert_eq!(
-            take_capsule(&mut received).unwrap().unwrap().0,
-            CAPSULE_ADDRESS_ASSIGN
-        );
+        let (grease_seen, (first_type, _)) = take_non_grease_capsule(&mut received);
+        assert!((1..=3).contains(&grease_seen));
+        assert_eq!(first_type, CAPSULE_ADDRESS_ASSIGN);
         assert_eq!(
             take_capsule(&mut received).unwrap().unwrap().0,
             CAPSULE_ROUTE_ADVERTISEMENT
         );
-        let (grease_seen, (capsule_type, value)) = take_non_grease_capsule(&mut received);
-        assert!((1..=3).contains(&grease_seen));
+        let (capsule_type, value) = take_capsule(&mut received).unwrap().unwrap();
         assert_eq!(capsule_type, CAPSULE_DATAGRAM);
         assert_eq!(&decode_ip_bytes(value).unwrap()[..], &packet);
         assert_eq!(&uploads.lock().unwrap()[0][..], &packet);
@@ -1740,16 +1738,14 @@ mod tests {
             assert_ne!(size, 0);
             received.extend_from_slice(&buffer[..size]);
         }
-        assert_eq!(
-            take_capsule(&mut received).unwrap().unwrap().0,
-            CAPSULE_ADDRESS_ASSIGN
-        );
+        let (grease_seen, (first_type, _)) = take_non_grease_capsule(&mut received);
+        assert!((1..=3).contains(&grease_seen));
+        assert_eq!(first_type, CAPSULE_ADDRESS_ASSIGN);
         assert_eq!(
             take_capsule(&mut received).unwrap().unwrap().0,
             CAPSULE_ROUTE_ADVERTISEMENT
         );
-        let (grease_seen, (capsule_type, value)) = take_non_grease_capsule(&mut received);
-        assert!((1..=3).contains(&grease_seen));
+        let (capsule_type, value) = take_capsule(&mut received).unwrap().unwrap();
         assert_eq!(capsule_type, CAPSULE_DATAGRAM);
         assert_eq!(&decode_ip_bytes(value).unwrap()[..], &packet);
 

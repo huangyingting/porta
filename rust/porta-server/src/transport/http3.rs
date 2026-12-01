@@ -3536,7 +3536,17 @@ mod tests {
             address_response(&lease(), &Default::default(), false, &request).unwrap();
         assert!(assigned);
         let mut buffered = BytesMut::from(control.as_ref());
-        let (first, assignment) = take_capsule(&mut buffered).unwrap().unwrap();
+        let mut grease_capsules = 0_usize;
+        let (first, assignment) = loop {
+            let (kind, payload) = take_capsule(&mut buffered).unwrap().unwrap();
+            if crate::wire::masque::is_grease_capsule_type(kind) {
+                assert!((16..=96).contains(&payload.len()));
+                grease_capsules += 1;
+                continue;
+            }
+            break (kind, payload);
+        };
+        assert!((1..=3).contains(&grease_capsules));
         assert_eq!(first, CAPSULE_ADDRESS_ASSIGN);
         let assigned = decode_address_assign(&assignment).unwrap();
         assert_eq!(assigned[0].request_id, 7);
@@ -3547,13 +3557,7 @@ mod tests {
             decode_route_advertisement(&route).unwrap()[0].end,
             IpAddr::V4(Ipv4Addr::BROADCAST)
         );
-        let mut grease_capsules = 0_usize;
-        while let Some((kind, grease_payload)) = take_capsule(&mut buffered).unwrap() {
-            assert!(crate::wire::masque::is_grease_capsule_type(kind));
-            assert!((16..=96).contains(&grease_payload.len()));
-            grease_capsules += 1;
-        }
-        assert!((1..=3).contains(&grease_capsules));
+        assert!(take_capsule(&mut buffered).unwrap().is_none());
 
         let mut datagram = BytesMut::new();
         append_ip_capsule(&mut datagram, &[0x45; 20]).unwrap();
@@ -3585,10 +3589,16 @@ mod tests {
             },
         ])
         .unwrap();
+        let skip_grease = |buf: &mut BytesMut| loop {
+            let (kind, payload) = take_capsule(buf).unwrap().unwrap();
+            if !crate::wire::masque::is_grease_capsule_type(kind) {
+                return (kind, payload);
+            }
+        };
         let (control, assigned) = address_response(&lease, &routing, false, &request).unwrap();
         assert!(assigned);
         let mut buffered = BytesMut::from(control.as_ref());
-        let (_, assignment) = take_capsule(&mut buffered).unwrap().unwrap();
+        let (_, assignment) = skip_grease(&mut buffered);
         let assignment = decode_address_assign(&assignment).unwrap();
         assert_eq!(
             assignment
@@ -3619,7 +3629,7 @@ mod tests {
         let (control, _) =
             address_response(&super::tests::lease(), &Default::default(), false, &request).unwrap();
         let mut buffered = BytesMut::from(control.as_ref());
-        let (_, assignment) = take_capsule(&mut buffered).unwrap().unwrap();
+        let (_, assignment) = skip_grease(&mut buffered);
         let assignment = decode_address_assign(&assignment).unwrap();
         assert_eq!(
             assignment
