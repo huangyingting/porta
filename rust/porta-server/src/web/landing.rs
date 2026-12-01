@@ -1,13 +1,22 @@
 use super::session::{RequestContext, Response};
+use parking_lot::Mutex;
+use std::collections::VecDeque;
 use std::fs;
 use std::path::Path;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
+use tokio::sync::Semaphore;
 
 pub const ROBOTS_TEXT: &str = "User-agent: *\nDisallow: /\n";
 pub const ROBOTS_DIRECTIVES: &str = "noindex, nofollow, noarchive, nosnippet, noimageindex";
 pub const MAX_LANDING_TEMPLATE_SIZE: u64 = 1 << 20;
 pub const MAX_CAMOUFLAGE_RESPONSE_BYTES: usize = 4 << 20;
+pub const MAX_CAMOUFLAGE_CONCURRENCY: usize = 16;
+const CAMOUFLAGE_SEMAPHORE_TIMEOUT: Duration = Duration::from_millis(750);
+const MAX_CAMOUFLAGE_CACHE_ENTRIES: usize = 32;
+const MAX_CAMOUFLAGE_CACHEABLE_BODY_BYTES: usize = 64 << 10;
+const CAMOUFLAGE_CACHE_TTL: Duration = Duration::from_secs(30);
+const CDN_LOOP_TOKEN: &str = "porta";
 pub const WEB_FONT_PATH: &str = "/assets/mona-sans.woff2";
 pub const PORTA_MARK_PATH: &str = "/assets/porta-mark.svg";
 pub const FAVICON_PATH: &str = "/favicon.ico";
@@ -72,6 +81,26 @@ impl LandingTemplateSet {
     }
 }
 
+#[derive(Clone)]
+struct CachedCamouflageEntry {
+    key: String,
+    expires_at: Instant,
+    status: u16,
+    headers: std::collections::BTreeMap<String, String>,
+    body: Vec<u8>,
+}
+
+impl CachedCamouflageEntry {
+    fn to_response(&self) -> Response {
+        Response {
+            status: self.status,
+            headers: self.headers.clone(),
+            body: self.body.clone(),
+            file: None,
+        }
+    }
+}
+
 /// Live HTTP(S) reverse-proxy decoy (`--camouflage-upstream`) that makes
 /// unauthenticated HTTP/1.1, HTTP/2, and HTTP/3 active probes (GFW, Censys,
 /// Shodan) receive authentic content, status codes, and assets from a real
@@ -81,6 +110,8 @@ pub struct CamouflageProxy {
     base_origin: String,
     upstream_bare_host: String,
     client: reqwest::Client,
+    concurrency: Arc<Semaphore>,
+    cache: Arc<Mutex<VecDeque<CachedCamouflageEntry>>>,
 }
 
 fn normalize_bare_host(host: &str) -> String {
@@ -160,10 +191,53 @@ impl CamouflageProxy {
             base_origin: trimmed,
             upstream_bare_host,
             client,
+            concurrency: Arc::new(Semaphore::new(MAX_CAMOUFLAGE_CONCURRENCY)),
+            cache: Arc::new(Mutex::new(VecDeque::with_capacity(
+                MAX_CAMOUFLAGE_CACHE_ENTRIES,
+            ))),
         })
     }
 
+    #[cfg(test)]
+    fn with_concurrency_limit(mut self, max_in_flight: usize) -> Self {
+        self.concurrency = Arc::new(Semaphore::new(max_in_flight));
+        self
+    }
+
+    fn lookup_cached(&self, key: &str, request: &RequestContext) -> Option<Response> {
+        let now = Instant::now();
+        let mut cache = self.cache.lock();
+        cache.retain(|entry| entry.expires_at > now);
+        cache
+            .iter()
+            .find(|entry| entry.key == key)
+            .map(|entry| entry.to_response().without_body_for_head(request))
+    }
+
+    fn insert_cached(&self, key: String, response: &Response) {
+        let now = Instant::now();
+        let mut cache = self.cache.lock();
+        cache.retain(|entry| entry.expires_at > now && entry.key != key);
+        if cache.len() >= MAX_CAMOUFLAGE_CACHE_ENTRIES {
+            cache.pop_front();
+        }
+        cache.push_back(CachedCamouflageEntry {
+            key,
+            expires_at: now + CAMOUFLAGE_CACHE_TTL,
+            status: response.status,
+            headers: response.headers.clone(),
+            body: response.body.clone(),
+        });
+    }
+
     async fn forward(&self, request: &RequestContext) -> Option<Response> {
+        if has_cdn_loop_token(request.header("cdn-loop"), CDN_LOOP_TOKEN) {
+            tracing::warn!(
+                upstream = %self.base_origin,
+                "detected CDN-Loop recursion on --camouflage-upstream; falling back to local template"
+            );
+            return None;
+        }
         let method = match request.method.as_str() {
             "GET" => reqwest::Method::GET,
             "HEAD" => reqwest::Method::HEAD,
@@ -175,13 +249,44 @@ impl CamouflageProxy {
         } else {
             "/"
         };
-        let mut target = format!("{}{}", self.base_origin, clean_path);
+        let mut cache_key = clean_path.to_owned();
         if !request.query.is_empty() {
-            target.push('?');
-            target.push_str(&request.query);
+            cache_key.push('?');
+            cache_key.push_str(&request.query);
         }
+        let request_is_cacheable = matches!(request.method.as_str(), "GET" | "HEAD")
+            && request.header("cookie").is_none()
+            && request.header("authorization").is_none()
+            && request.header("range").is_none()
+            && request.header("if-none-match").is_none()
+            && request.header("if-modified-since").is_none();
+        if request_is_cacheable {
+            if let Some(hit) = self.lookup_cached(&cache_key, request) {
+                return Some(hit);
+            }
+        }
+
+        let Ok(Ok(_permit)) =
+            tokio::time::timeout(CAMOUFLAGE_SEMAPHORE_TIMEOUT, self.concurrency.acquire()).await
+        else {
+            tracing::debug!(
+                upstream = %self.base_origin,
+                "camouflage proxy concurrency limit reached; falling back to local template"
+            );
+            return None;
+        };
+
+        let target = format!("{}{}", self.base_origin, cache_key);
+        let outbound_cdn_loop = match request.header("cdn-loop") {
+            Some(existing) if !existing.trim().is_empty() => {
+                format!("{}, {CDN_LOOP_TOKEN}", existing.trim())
+            }
+            _ => CDN_LOOP_TOKEN.to_owned(),
+        };
         let mut builder = self.client.request(method, &target);
-        builder = builder.header(reqwest::header::ACCEPT_ENCODING, "identity");
+        builder = builder
+            .header(reqwest::header::ACCEPT_ENCODING, "identity")
+            .header("cdn-loop", outbound_cdn_loop);
         for forwarded_header in [
             "accept",
             "accept-language",
@@ -202,6 +307,15 @@ impl CamouflageProxy {
             }
         };
         let status = upstream.status().as_u16();
+        let upstream_has_set_cookie = upstream.headers().contains_key(reqwest::header::SET_COOKIE);
+        let upstream_disallows_cache = upstream
+            .headers()
+            .get(reqwest::header::CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|cc| {
+                let lc = cc.to_ascii_lowercase();
+                lc.contains("no-store") || lc.contains("no-cache") || lc.contains("private")
+            });
         let mut body = Vec::new();
         if request.method != "HEAD" {
             while let Ok(Some(chunk)) = upstream.chunk().await {
@@ -249,9 +363,26 @@ impl CamouflageProxy {
         } else {
             response.set_header("Content-Length", body.len().to_string());
             response.body = body;
+            if request_is_cacheable
+                && !upstream_has_set_cookie
+                && !upstream_disallows_cache
+                && matches!(status, 200 | 301 | 302 | 307 | 308 | 404)
+                && response.body.len() <= MAX_CAMOUFLAGE_CACHEABLE_BODY_BYTES
+            {
+                self.insert_cached(cache_key, &response);
+            }
         }
         Some(response)
     }
+}
+
+fn has_cdn_loop_token(raw: Option<&str>, needle: &str) -> bool {
+    let Some(raw) = raw else {
+        return false;
+    };
+    raw.split([',', ';'])
+        .flat_map(|part| part.split_whitespace())
+        .any(|tok| tok.eq_ignore_ascii_case(needle))
 }
 
 pub fn bundled_landing_templates() -> LandingTemplateSet {
@@ -758,5 +889,95 @@ mod tests {
             ),
             "https://cdn.other-domain.net/file.zip"
         );
+    }
+
+    #[tokio::test]
+    async fn camouflage_proxy_microcaches_probes_guards_cdn_loop_and_caps_concurrency() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let upstream_hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = upstream_hits.clone();
+        let saw_cdn_loop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let saw_loop_srv = saw_cdn_loop.clone();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let decoy_addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let hits = hits_srv.clone();
+                let saw_loop = saw_loop_srv.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0_u8; 2048];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                    if req.to_ascii_lowercase().contains("cdn-loop: porta") {
+                        saw_loop.store(true, Ordering::SeqCst);
+                    }
+                    if req.starts_with("GET /slow ") {
+                        tokio::time::sleep(Duration::from_millis(1200)).await;
+                    }
+                    let count = hits.fetch_add(1, Ordering::SeqCst) + 1;
+                    let body = format!("public-decoy-hit-{count}");
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nCache-Control: public, max-age=60\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let proxy = CamouflageProxy::new(format!("http://{decoy_addr}"))
+            .unwrap()
+            .with_concurrency_limit(1);
+        let site = Arc::new(LandingSite::new(true).with_camouflage(Some(proxy)));
+
+        // 1) First GET populates the 30s micro-cache and injects CDN-Loop: porta upstream.
+        let r1 = site
+            .handle_async(&RequestContext::new("GET", "/about"))
+            .await
+            .unwrap();
+        assert_eq!(r1.body, b"public-decoy-hit-1");
+        assert!(saw_cdn_loop.load(Ordering::SeqCst));
+        assert_eq!(upstream_hits.load(Ordering::SeqCst), 1);
+
+        // 2) Subsequent GET and HEAD hit the in-memory micro-cache with zero extra upstream requests!
+        let r2 = site
+            .handle_async(&RequestContext::new("GET", "/about"))
+            .await
+            .unwrap();
+        assert_eq!(r2.body, b"public-decoy-hit-1");
+        let head = site
+            .handle_async(&RequestContext::new("HEAD", "/about"))
+            .await
+            .unwrap();
+        assert_eq!(head.status, 200);
+        assert!(head.body.is_empty());
+        assert_eq!(head.header("Content-Length"), Some("18"));
+        assert_eq!(upstream_hits.load(Ordering::SeqCst), 1);
+
+        // 3) CDN-Loop: porta on an incoming request prevents self-recursion and serves local template!
+        let mut looped = RequestContext::new("GET", "/about");
+        looped
+            .headers
+            .insert("cdn-loop".to_owned(), "cloudflare, porta".to_owned());
+        let loop_res = site.handle_async(&looped).await.unwrap();
+        assert!(String::from_utf8_lossy(&loop_res.body).contains("<title>Porta"));
+
+        // 4) Saturated concurrency semaphore sheds excess active probes cleanly to local template!
+        let site_bg = site.clone();
+        let slow_task = tokio::spawn(async move {
+            site_bg
+                .handle_async(&RequestContext::new("GET", "/slow"))
+                .await
+        });
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let shed = site
+            .handle_async(&RequestContext::new("GET", "/uncached-flood"))
+            .await
+            .unwrap();
+        assert_eq!(shed.status, 200);
+        assert!(String::from_utf8_lossy(&shed.body).contains("<title>Porta"));
+        let _ = slow_task.await;
     }
 }

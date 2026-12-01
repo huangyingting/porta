@@ -73,6 +73,9 @@ pub struct Profile {
     /// Custom HTTP/1.1 WebSocket tunnel upgrade path (empty uses `/v1/ws`).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub ws_path: String,
+    /// Benign TLS ClientHello SNI hostname override imported from `porta://profile`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub tls_sni: String,
     /// The browser whose handshakes connections copy; empty for the default.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub browser: String,
@@ -128,6 +131,7 @@ impl Profile {
             bypass_china: false,
             exclude_routes: Vec::new(),
             ws_path: String::new(),
+            tls_sni: String::new(),
             browser: String::new(),
             created_at: String::new(),
             updated_at: String::new(),

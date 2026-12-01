@@ -541,13 +541,16 @@ sudo --preserve-env=PORTA_MANIFEST_SECRET ./scripts/deploy.sh \
     (served with `ETag` + `stale-while-revalidate=300` for zero-cost CDN edge
     offload), and replicas automatically mirror the primary's pre-signed /
     AES-256-GCM encrypted manifest snapshot over `/federation/v1/manifest`
-    (`ETag` / `304`) so every edge replica can serve `/v1/manifest` (or
-    `--manifest-path`) and `--profile-inline-manifest` URIs with **zero private
-    signing keys** stored on replica VPSes.
+    (`ETag` / `304`) and atomically persist a cryptographically re-verified
+    `mirrored-manifest.json` sidecar across cold restarts so every edge replica
+    can serve `/v1/manifest` (or `--manifest-path`), `--manifest-export-path`,
+    and `--profile-inline-manifest` URIs with **zero private signing keys**
+    stored on replica VPSes even if the primary is temporarily unreachable.
   - `--max-egress-mbps MBPS` (`PORTA_MAX_EGRESS_MBPS`) polices aggregate
     node-wide egress bandwidth on budget cloud VPSes before provider port-cap
     suspensions or 95th-percentile overage charges trigger.
-  - `--manifest-export-path PATH` (`PORTA_MANIFEST_EXPORT_PATH`) atomically
+  - `--manifest-export-path PATH` (`PORTA_MANIFEST_EXPORT_PATH`, supported on
+    both signing primaries and keyless `--federation-primary` replicas) atomically
     exports `0644` raw `.json` and pre-compressed `.json.gz` manifest snapshots
     on startup and every refresh for zero-egress sync (`rclone` / `aws s3 cp`)
     to Cloudflare R2, S3, Backblaze B2, or a static CDN root.
@@ -564,7 +567,9 @@ sudo --preserve-env=PORTA_MANIFEST_SECRET ./scripts/deploy.sh \
     across HTTP/1.1, HTTP/2, and HTTP/3—including unauthenticated or invalid-token
     `POST /v1/tunnel`, WebSocket upgrades, MASQUE Extended `CONNECT`,
     `/v1/devices/attest*`, and `/federation/v1/*`, while rewriting upstream
-    `Location`/`Content-Location` redirects and withholding bundled assets—to
+    `Location`/`Content-Location` redirects, guarding `CDN-Loop` self-recursion,
+    micro-caching public decoy responses for 30s, bounding concurrent upstream
+    probes to 16, and withholding bundled assets—to
     a live benign website without leaking protocol banners, `X-Porta-*` headers,
     or `Bearer` challenges; `--disable-public-portal`
     (`PORTA_DISABLE_PUBLIC_PORTAL`) hides public landing/portal/admin HTML on
@@ -586,9 +591,11 @@ sudo --preserve-env=PORTA_MANIFEST_SECRET ./scripts/deploy.sh \
   signed/encrypted `inline:<base64url>` seed manifest directly into setup links
   so cold-boot clients connect immediately with zero external manifest or DNS
   fetches even if every bootstrap mirror is blocked on day 1; `--profile-relays
-  [ORIGIN=]IP:PORT[,...]` (`--profile-relay`), `--profile-bypass-china`, and
+  [ORIGIN=]IP:PORT[,...]` (`--profile-relay`), `--profile-tls-sni HOST`,
+  `--profile-thumbprint SHA256_HEX`, `--profile-bypass-china`, and
   `--profile-exclude-routes CIDR[,...]` (`--profile-exclude-route`) embed
-  clean-IP dial overrides and split-bypass rules directly into generated setup
+  clean-IP dial overrides, TLS `ClientHello` SNI cloaking, leaf-certificate
+  SHA-256 pinning, and split-bypass rules directly into generated setup
   links.
 - Clear saved manifest or profile settings on later upgrades with
   `--manifest-signing-key=`, `--manifest-path=`, `--manifest-export-path=`,
@@ -598,8 +605,8 @@ sudo --preserve-env=PORTA_MANIFEST_SECRET ./scripts/deploy.sh \
   `--dns-china-upstreams=`, `--profile-backup-servers=`,
   `--profile-transport=`, `--profile-doh=`, `--profile-manifest-only=false`,
   `--profile-inline-manifest=false`, `--profile-relays=`,
-  `--profile-bypass-china=false`, `--profile-exclude-routes=`, and
-  `--profile-ws-path=`. See
+  `--profile-bypass-china=false`, `--profile-exclude-routes=`,
+  `--profile-ws-path=`, `--profile-tls-sni=`, and `--profile-thumbprint=`. See
   [Multi-gateway and decentralized profiles](clients.md#multi-gateway-and-decentralized-profiles).
 
 ## Exit selection

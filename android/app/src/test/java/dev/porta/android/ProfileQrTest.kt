@@ -243,6 +243,18 @@ class ProfileQrTest {
                 "porta://profile?v=1&token=example-token&manifest=${encode("inline:short")}&manifest_key=$key",
             ),
         )
+
+        val colonFp = "SHA256:" + List(32) { "AB" }.joinToString(":")
+        val cloaked = ProfileQr.parse(
+            "porta://profile?v=1&server=${encode("https://203.0.113.10:8443")}" +
+                "&token=example-token&sni=${encode("CDN.Example.COM.")}" +
+                "&thumbprint=${encode(colonFp)}",
+        )!!.newProfile()
+        assertEquals("cdn.example.com", cloaked.tlsSni)
+        assertEquals("ab".repeat(32), cloaked.thumbprint)
+        assertNull(ProfileQr.parse(uri() + "&sni=203.0.113.10"))
+        assertNull(ProfileQr.parse(uri() + "&sni=-bad.example.com"))
+        assertNull(ProfileQr.parse(uri() + "&thumbprint=not-hex"))
         assertEquals(listOf("198.51.100.0/24", "2001:db8::/32"), rotated.excludeRoutes)
         assertNull(ProfileQr.parse(uri() + "&bypass_china=maybe"))
         assertNull(ProfileQr.parse(uri() + "&ws_path=relative"))
@@ -273,6 +285,38 @@ class ProfileQrTest {
         assertNull(qrProfileDraft(false, null))
         assertNull(qrProfileDraft(true, null))
         assertNull(qrProfileDraft(true, "https://example.com"))
+    }
+
+    @Test
+    fun activeGatewayGossipInsertsBeforeInlineSeedAndDeduplicates() {
+        val sources = listOf(
+            "https://cdn.example.com/m.json",
+            "inline:eyJzZXF1ZW5jZSI6MX0",
+        )
+        val updated = manifestSourcesWithActiveGatewayGossip(
+            sources,
+            "https://hk1.porta-edge.io:8443/",
+        )
+        assertEquals(
+            listOf(
+                "https://cdn.example.com/m.json",
+                "https://hk1.porta-edge.io:8443/v1/manifest",
+                "inline:eyJzZXF1ZW5jZSI6MX0",
+            ),
+            updated,
+        )
+        assertEquals(
+            updated,
+            manifestSourcesWithActiveGatewayGossip(updated, "https://HK1.porta-edge.io:8443"),
+        )
+        assertEquals(
+            listOf(
+                "https://cdn.example.com/m.json",
+                "https://sg1.porta-edge.io/v1/manifest",
+                "inline:eyJzZXF1ZW5jZSI6MX0",
+            ),
+            manifestSourcesWithActiveGatewayGossip(sources, "https://sg1.porta-edge.io:443/"),
+        )
     }
 
     private fun uri(

@@ -14,7 +14,7 @@ use tokio_util::sync::CancellationToken;
 use url::Url;
 
 use crate::fingerprint::Browser;
-use crate::tunnel::{SocketProtector, Transport};
+use crate::tunnel::{ClientError, SocketProtector, Transport};
 
 /// How long a latency probe waits for one endpoint.
 pub const PROBE_TIMEOUT: Duration = Duration::from_millis(1500);
@@ -98,11 +98,24 @@ pub fn clear_runtime_endpoint_state() {
     }
 }
 
+#[cfg(test)]
+pub(crate) fn clear_lkg_endpoints() {
+    if let Ok(mut map) = LAST_KNOWN_GOOD.lock() {
+        map.clear();
+    }
+    if let Ok(mut guard) = LKG_CACHE_PATH.lock() {
+        *guard = None;
+    }
+}
+
 /// Configures the directory where cryptographically verified Last-Known-Good
 /// gateway `SocketAddr`s are persisted (`porta-lkg-endpoints.json`) and merges
 /// any unexpired entries from disk into memory.
 pub fn set_lkg_cache_dir(dir: Option<&std::path::Path>) {
     let Some(dir) = dir.filter(|p| !p.as_os_str().is_empty()) else {
+        if let Ok(mut guard) = LKG_CACHE_PATH.lock() {
+            *guard = None;
+        }
         return;
     };
     let file_path = dir.join(LKG_CACHE_FILENAME);
@@ -156,6 +169,36 @@ pub fn set_lkg_cache_dir(dir: Option<&std::path::Path>) {
     }
 }
 
+#[cfg(test)]
+static ALLOW_LOOPBACK_LKG_FOR_TEST: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(test)]
+pub(crate) struct AllowLoopbackLkgGuard;
+
+#[cfg(test)]
+impl AllowLoopbackLkgGuard {
+    pub(crate) fn enable() -> Self {
+        ALLOW_LOOPBACK_LKG_FOR_TEST.store(true, std::sync::atomic::Ordering::SeqCst);
+        Self
+    }
+}
+
+#[cfg(test)]
+impl Drop for AllowLoopbackLkgGuard {
+    fn drop(&mut self) {
+        ALLOW_LOOPBACK_LKG_FOR_TEST.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+fn is_lkg_eligible_ip(ip: std::net::IpAddr, host: &str) -> bool {
+    #[cfg(test)]
+    if ALLOW_LOOPBACK_LKG_FOR_TEST.load(std::sync::atomic::Ordering::SeqCst) && ip.is_loopback() {
+        return true;
+    }
+    crate::doh::is_usable_resolved_ip(ip, host)
+}
+
 /// Records a gateway `(origin_url, address)` pair after TLS verification and
 /// authenticated session establishment succeed so future cold boots survive
 /// simultaneous DoH + UDP/53 blackouts.
@@ -177,7 +220,7 @@ pub fn record_verified_endpoint(origin_url: &str, address: SocketAddr) {
     if host.is_empty()
         || host == "localhost"
         || host.parse::<std::net::IpAddr>().is_ok()
-        || !crate::doh::is_usable_resolved_ip(address.ip(), &host)
+        || !is_lkg_eligible_ip(address.ip(), &host)
     {
         return;
     }
@@ -266,7 +309,7 @@ pub fn lookup_lkg_addresses_for_host(host: &str, port: u16) -> Vec<SocketAddr> {
             .addresses
             .iter()
             .copied()
-            .filter(|addr| crate::doh::is_usable_resolved_ip(addr.ip(), &clean))
+            .filter(|addr| is_lkg_eligible_ip(addr.ip(), &clean))
             .collect(),
         Some(_) => {
             map.remove(&key);
@@ -665,6 +708,89 @@ pub fn should_migrate_draining_gateway(
     })
 }
 
+/// Returns `true` when `doh_urls` is empty and at least one non-pinned gateway
+/// uses a public DNS hostname whose UDP/53 resolution could have been poisoned
+/// with forged global unicast IPs by an on-path censor (e.g. GFW).
+pub fn gateways_eligible_for_doh_rescue(
+    gateways: &[Url],
+    mapped_relays: &[Vec<SocketAddr>],
+    doh_urls: &[Url],
+) -> bool {
+    if !doh_urls.is_empty() {
+        return false;
+    }
+    gateways.iter().enumerate().any(|(idx, gw)| {
+        if mapped_relays
+            .get(idx)
+            .is_some_and(|pinned| !pinned.is_empty())
+        {
+            return false;
+        }
+        let host = gw.host_str().unwrap_or_default().trim_matches(['[', ']']);
+        !host.is_empty()
+            && host.parse::<std::net::IpAddr>().is_err()
+            && !crate::doh::is_local_or_reserved_domain(host)
+    })
+}
+
+/// Re-resolves non-pinned public gateway domains over encrypted DoH after
+/// every UDP/53-derived candidate failed TLS probing (defeating GFW forged
+/// global unicast `A`/`AAAA` injection without adding probe latency on clean networks).
+pub async fn rescue_gateways_via_doh(
+    gateways: &[Url],
+    mapped_relays: &[Vec<SocketAddr>],
+    doh_urls: &[Url],
+    doh_tls: Option<&Arc<rustls::ClientConfig>>,
+    browser: Browser,
+    protector: Option<&Arc<dyn SocketProtector>>,
+    cancellation: &CancellationToken,
+) -> Vec<Candidate> {
+    let semaphore = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_RESOLVES));
+    let per_gateway =
+        futures_util::future::join_all(gateways.iter().enumerate().map(|(idx, gw)| {
+            let semaphore = Arc::clone(&semaphore);
+            let pinned = mapped_relays.get(idx).cloned().unwrap_or_default();
+            async move {
+                if !pinned.is_empty() {
+                    return Ok::<Vec<SocketAddr>, ClientError>(pinned);
+                }
+                let host = gw.host_str().unwrap_or_default().trim_matches(['[', ']']);
+                let port = gw.port_or_known_default().unwrap_or(443);
+                if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+                    return Ok(vec![SocketAddr::new(ip, port)]);
+                }
+                let _permit = tokio::select! {
+                    _ = cancellation.cancelled() => return Err(ClientError::Closed),
+                    permit = semaphore.acquire_owned() => permit.map_err(|_| ClientError::Closed)?,
+                };
+                crate::doh::rescue_host_via_doh_with_protector(
+                    doh_urls,
+                    doh_tls,
+                    host,
+                    port,
+                    browser,
+                    protector,
+                    cancellation,
+                )
+                .await
+            }
+        }))
+        .await;
+
+    let mut rescued = Vec::new();
+    for (idx, res) in per_gateway.into_iter().enumerate() {
+        if let Ok(addrs) = res {
+            for address in addrs {
+                rescued.push(Candidate {
+                    gateway: idx,
+                    address,
+                });
+            }
+        }
+    }
+    rescued
+}
+
 /// Ordered endpoint emitted for mobile/FFI packet tunnel providers (Apple
 /// NetworkExtension and Android `VpnService`) after manifest bootstrap, DoH
 /// resolution, concurrent browser-impersonated probing, and weighted sampling.
@@ -927,7 +1053,7 @@ pub async fn resolve_profile_candidates(
         if input.skip_probes {
             order_unprobed_weighted(&gateways, &candidates, &weights)
         } else {
-            let latencies = probe_with_options_and_sni(
+            let mut latencies = probe_with_options_and_sni(
                 &gateways,
                 &candidates,
                 &default_tls,
@@ -940,6 +1066,40 @@ pub async fn resolve_profile_candidates(
                 cancellation,
             )
             .await;
+            if latencies.iter().all(Option::is_none)
+                && gateways_eligible_for_doh_rescue(&gateways, &mapped_relays, &doh_urls)
+            {
+                let rescued = rescue_gateways_via_doh(
+                    &gateways,
+                    &mapped_relays,
+                    &[],
+                    None,
+                    input.browser,
+                    protector,
+                    cancellation,
+                )
+                .await;
+                if !rescued.is_empty() && rescued != candidates {
+                    candidates = rescued;
+                    latencies = if candidates.len() > 1 {
+                        probe_with_options_and_sni(
+                            &gateways,
+                            &candidates,
+                            &default_tls,
+                            &gateway_tls,
+                            default_sni,
+                            &gateway_snis,
+                            input.browser,
+                            protector,
+                            PROBE_TIMEOUT,
+                            cancellation,
+                        )
+                        .await
+                    } else {
+                        vec![None]
+                    };
+                }
+            }
             let penalized = penalize_latencies(&gateways, &candidates, &latencies);
             order_weighted(&candidates, &penalized, &weights)
         }

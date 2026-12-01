@@ -524,6 +524,7 @@ pub unsafe extern "C" fn porta_session_info(
         },
         "dnsDomains": connection.routing.dns_domains,
         "fullTunnel": connection.routing.is_full_tunnel(),
+        "remoteAddress": connection.remote_address.ip().to_string(),
         "account": {
             "expiresAt": account.expires_at,
             "quotaBytes": account.quota_bytes,

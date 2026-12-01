@@ -250,6 +250,7 @@ async fn run() -> Result<Stop> {
             FederationEndpointOptions {
                 backups: config.federation_backups.clone(),
                 dial_overrides: config.parsed_federation_dials.clone(),
+                manifest_export_path: config.manifest_export_path.clone(),
             },
         )?),
         _ => None,
@@ -677,6 +678,8 @@ async fn run() -> Result<Stop> {
         ws_path: config.profile_ws_path.clone().or_else(|| {
             (config.ws_path != porta_wire::ws::WS_TUNNEL_PATH).then(|| config.ws_path.clone())
         }),
+        tls_sni: config.profile_tls_sni.clone(),
+        thumbprint: config.profile_thumbprint.clone(),
     });
     if let Some(key_path) = &config.manifest_signing_key {
         let raw_key = std::fs::read_to_string(key_path)

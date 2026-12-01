@@ -158,6 +158,63 @@ pub fn encode_manifest_document_with_extra_keys(
 /// Decodes, optionally decrypts, verifies the ECDSA P-256 signature against
 /// `trusted_public_key_b64`, and validates freshness and anti-rollback
 /// `min_sequence` of a manifest JSON document.
+/// Returns `sources` augmented with `<active_gateway>/v1/manifest` as an
+/// authenticated in-tunnel gossip fallback (inserted immediately before any
+/// `inline:` cold-boot seeds so live P-256-signed updates and `weight = 0`
+/// drain signals are discovered even on `inline:`-only profiles or when all
+/// external CDN manifest mirrors are unreachable).
+pub fn manifest_sources_with_active_gateway_gossip(
+    sources: &[String],
+    active_gateway_url: Option<&str>,
+) -> Vec<String> {
+    let gossip_url = active_gateway_url
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|raw| Url::parse(raw).ok())
+        .and_then(|parsed| {
+            if !parsed.scheme().eq_ignore_ascii_case("https") {
+                return None;
+            }
+            let host = parsed.host_str()?;
+            let port_suffix = parsed
+                .port()
+                .filter(|&p| p != 443)
+                .map(|p| format!(":{p}"))
+                .unwrap_or_default();
+            Some(format!("https://{host}{port_suffix}/v1/manifest"))
+        });
+
+    let Some(gossip) = gossip_url else {
+        return sources.to_vec();
+    };
+    if sources
+        .iter()
+        .any(|existing| existing.trim().eq_ignore_ascii_case(&gossip))
+    {
+        return sources.to_vec();
+    }
+
+    let mut out = Vec::with_capacity(sources.len() + 1);
+    let mut inserted = false;
+    for src in sources {
+        let is_inline = src
+            .trim()
+            .get(..porta_wire::manifest::INLINE_MANIFEST_PREFIX.len())
+            .is_some_and(|prefix| {
+                prefix.eq_ignore_ascii_case(porta_wire::manifest::INLINE_MANIFEST_PREFIX)
+            });
+        if !inserted && is_inline {
+            out.push(gossip.clone());
+            inserted = true;
+        }
+        out.push(src.clone());
+    }
+    if !inserted {
+        out.push(gossip);
+    }
+    out
+}
+
 pub fn decode_manifest_document(
     raw: &[u8],
     trusted_public_key_b64: &str,
@@ -867,9 +924,10 @@ pub async fn resolve_manifest_with_protector(
             )
             .await?
             {
-                HttpsManifestOutcome::NotModified => {
+                HttpsManifestOutcome::NotModified { dialed_addr } => {
                     if let Some(c) = cache_opt.as_ref() {
                         if let Ok(cached) = c.load_verified(&key, sec.as_deref(), now_unix) {
+                            crate::failover::record_verified_endpoint(trimmed_source, dialed_addr);
                             return Ok(SourceRaceOutcome::NotModified { manifest: cached });
                         }
                     }
@@ -877,7 +935,11 @@ pub async fn resolve_manifest_with_protector(
                         "manifest returned 304 without valid cache".to_owned(),
                     ))
                 }
-                HttpsManifestOutcome::Modified { raw, etag } => {
+                HttpsManifestOutcome::Modified {
+                    raw,
+                    etag,
+                    dialed_addr,
+                } => {
                     let manifest = decode_manifest_document(
                         raw.as_bytes(),
                         &key,
@@ -885,6 +947,7 @@ pub async fn resolve_manifest_with_protector(
                         now_unix,
                         min_sequence,
                     )?;
+                    crate::failover::record_verified_endpoint(trimmed_source, dialed_addr);
                     let etag_meta = etag.map(|tag| (tag, trimmed_source.to_owned()));
                     Ok(SourceRaceOutcome::Fresh {
                         manifest,
@@ -1030,8 +1093,14 @@ async fn fetch_dns_manifests(
 }
 
 enum HttpsManifestOutcome {
-    NotModified,
-    Modified { raw: String, etag: Option<String> },
+    NotModified {
+        dialed_addr: std::net::SocketAddr,
+    },
+    Modified {
+        raw: String,
+        etag: Option<String>,
+        dialed_addr: std::net::SocketAddr,
+    },
 }
 
 async fn fetch_https_manifest(
@@ -1060,8 +1129,8 @@ async fn fetch_https_manifest(
         .map_err(|_| ManifestClientError::Fetch("invalid manifest TLS host".to_owned()))?;
 
     let exchange = async {
-        let addresses = if let Ok(ip) = host.parse::<std::net::IpAddr>() {
-            vec![std::net::SocketAddr::new(ip, port)]
+        let resolved_res = if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+            Ok(vec![std::net::SocketAddr::new(ip, port)])
         } else if !doh_urls.is_empty() {
             doh::resolve_host_resilient_with_protector(
                 doh_urls,
@@ -1073,7 +1142,7 @@ async fn fetch_https_manifest(
                 cancellation,
             )
             .await
-            .map_err(|err| ManifestClientError::Fetch(err.to_string()))?
+            .map_err(|err| ManifestClientError::Fetch(err.to_string()))
         } else if !doh::is_local_or_reserved_domain(&host) {
             let builtin = doh::builtin_doh_urls();
             let platform_tls = doh::default_doh_tls().ok();
@@ -1087,7 +1156,7 @@ async fn fetch_https_manifest(
                 cancellation,
             )
             .await
-            .map_err(|err| ManifestClientError::Fetch(err.to_string()))?
+            .map_err(|err| ManifestClientError::Fetch(err.to_string()))
         } else {
             doh::resolve_host_resilient_with_protector(
                 &[],
@@ -1099,21 +1168,52 @@ async fn fetch_https_manifest(
                 cancellation,
             )
             .await
-            .map_err(|err| ManifestClientError::Fetch(err.to_string()))?
+            .map_err(|err| ManifestClientError::Fetch(err.to_string()))
         };
-        if addresses.is_empty() {
-            return Err(ManifestClientError::Fetch(format!(
-                "manifest host {host} resolved to no addresses"
-            )));
+        let mut addresses = match resolved_res {
+            Ok(addrs) if !addrs.is_empty() => addrs,
+            Ok(_) | Err(_) => {
+                let lkg = crate::failover::lookup_lkg_addresses_for_host(&host, port);
+                if !lkg.is_empty() {
+                    lkg
+                } else if let Err(err) = resolved_res {
+                    return Err(err);
+                } else {
+                    return Err(ManifestClientError::Fetch(format!(
+                        "manifest host {host} resolved to no addresses"
+                    )));
+                }
+            }
+        };
+        // Also append any previously verified LKG edge IPs at the tail so if all
+        // freshly resolved Anycast IPs reset during TLS ClientHello, the known-good
+        // IP is still tried within the multi-IP TLS retry loop.
+        for lkg_addr in crate::failover::lookup_lkg_addresses_for_host(&host, port) {
+            if !addresses.contains(&lkg_addr) {
+                addresses.push(lkg_addr);
+            }
         }
-        let (tcp, _) = doh::connect_tcp_with_nat64_fallback(&addresses, protector, cancellation)
-            .await
-            .map_err(|err| ManifestClientError::Fetch(err.to_string()))?;
-        let tls_cfg = browser.tls(tls, false);
-        let tls_stream = TlsConnector::from(Arc::new(tls_cfg))
-            .connect(server_name, tcp)
-            .await
-            .map_err(|err| ManifestClientError::Fetch(err.to_string()))?;
+        let mut remaining = doh::interleave_address_families(&addresses);
+        let tls_cfg = Arc::new(browser.tls(tls, false));
+        let connector = TlsConnector::from(tls_cfg);
+        let mut tls_attempt = 0usize;
+        let (tls_stream, dialed_addr) = loop {
+            let (tcp, connected_addr) =
+                doh::connect_tcp_with_nat64_fallback(&remaining, protector, cancellation)
+                    .await
+                    .map_err(|err| ManifestClientError::Fetch(err.to_string()))?;
+            match connector.connect(server_name.clone(), tcp).await {
+                Ok(stream) => break (stream, connected_addr),
+                Err(tls_err) => {
+                    tls_attempt += 1;
+                    remaining
+                        .retain(|cand| *cand != connected_addr && cand.ip() != connected_addr.ip());
+                    if remaining.is_empty() || tls_attempt >= 4 {
+                        return Err(ManifestClientError::Fetch(tls_err.to_string()));
+                    }
+                }
+            }
+        };
 
         let (raw_bytes, etag) = if tls_stream.get_ref().1.alpn_protocol() == Some(b"h2") {
             let (requests, connection) = browser
@@ -1148,7 +1248,7 @@ async fn fetch_https_manifest(
                 .await
                 .map_err(|err| ManifestClientError::Fetch(err.to_string()))?;
             if resp.status() == StatusCode::NOT_MODIFIED && if_none_match.is_some() {
-                return Ok(HttpsManifestOutcome::NotModified);
+                return Ok(HttpsManifestOutcome::NotModified { dialed_addr });
             }
             if resp.status() != StatusCode::OK {
                 return Err(ManifestClientError::Fetch(format!(
@@ -1189,7 +1289,7 @@ async fn fetch_https_manifest(
             (decoded, etag)
         } else {
             match fetch_https_http1(tls_stream, &url, &host, if_none_match, browser).await? {
-                None => return Ok(HttpsManifestOutcome::NotModified),
+                None => return Ok(HttpsManifestOutcome::NotModified { dialed_addr }),
                 Some(pair) => pair,
             }
         };
@@ -1206,7 +1306,11 @@ async fn fetch_https_manifest(
         } else {
             trimmed.to_owned()
         };
-        Ok(HttpsManifestOutcome::Modified { raw, etag })
+        Ok(HttpsManifestOutcome::Modified {
+            raw,
+            etag,
+            dialed_addr,
+        })
     };
 
     tokio::select! {
@@ -1934,5 +2038,158 @@ mod tests {
             .await,
             Err(ManifestClientError::Decrypt)
         ));
+    }
+
+    #[tokio::test]
+    async fn https_manifest_retries_tls_rst_on_first_ip_and_populates_lkg_for_dns_blackout() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let _guard = crate::test_global_state_lock().lock().await;
+        let dir = tempfile::tempdir().unwrap();
+        crate::failover::set_lkg_cache_dir(Some(dir.path()));
+        crate::failover::clear_lkg_endpoints();
+        crate::doh::clear_dns_ip_cache();
+
+        let host = "manifest-cdn.porta-edge.test";
+        let signing = SigningKey::from_bytes((&[0x61_u8; 32]).into()).unwrap();
+        let pub_b64 = encode_verifying_key(signing.verifying_key()).unwrap();
+        let certified =
+            rcgen::generate_simple_self_signed(vec![host.to_owned()]).expect("self-signed cert");
+        let cert_der = rustls::pki_types::CertificateDer::from(certified.cert.der().to_vec());
+        let key_der =
+            rustls::pki_types::PrivateKeyDer::try_from(certified.signing_key.serialize_der())
+                .expect("key");
+        let server_tls = rustls::ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert_der.clone()], key_der)
+            .unwrap();
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server_tls));
+
+        // Bind a healthy HTTPS listener on 127.0.0.2:<port> and a TLS-RST listener on 127.0.0.1:<port>
+        // (or fall back to LKG verification on 127.0.0.1 if 127.0.0.2 is unavailable on non-Linux).
+        let healthy = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = healthy.local_addr().unwrap().port();
+        let healthy_addr = healthy.local_addr().unwrap();
+        let rst_listener = tokio::net::TcpListener::bind(("127.0.0.2", port))
+            .await
+            .ok();
+
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        let mut m = sample_manifest(44);
+        m.issued_at = now - 10;
+        m.expires_at = now + 3600;
+        let doc = encode_manifest_document(&m, &signing, None).unwrap();
+
+        if let Some(rst) = rst_listener.as_ref() {
+            let rst_ip = rst.local_addr().unwrap().ip();
+            crate::doh::seed_system_dns_cache_for_test(host, &[rst_ip, healthy_addr.ip()]);
+        } else {
+            crate::doh::seed_system_dns_cache_for_test(host, &[healthy_addr.ip()]);
+        }
+        if let Some(rst) = rst_listener {
+            tokio::spawn(async move {
+                while let Ok((tcp, _)) = rst.accept().await {
+                    // Immediate drop before TLS ServerHello simulates GFW TCP RST after ClientHello!
+                    drop(tcp);
+                }
+            });
+        }
+        tokio::spawn(async move {
+            for _ in 0..2 {
+                let Ok((tcp, _)) = healthy.accept().await else {
+                    break;
+                };
+                let Ok(mut tls_stream) = acceptor.accept(tcp).await else {
+                    break;
+                };
+                let mut req_buf = [0_u8; 1024];
+                let _ = tls_stream.read(&mut req_buf).await;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    doc.len(),
+                    doc
+                );
+                let _ = tls_stream.write_all(resp.as_bytes()).await;
+                let _ = tls_stream.shutdown().await;
+            }
+        });
+
+        let mut root_store = rustls::RootCertStore::empty();
+        root_store.add(cert_der).unwrap();
+        let client_tls = Arc::new(
+            rustls::ClientConfig::builder()
+                .with_root_certificates(root_store)
+                .with_no_client_auth(),
+        );
+        let dead_doh = vec![Url::parse("https://127.0.0.1:1/dns-query").unwrap()];
+        let source = format!("https://{host}:{port}/v1/manifest");
+        let _allow_loopback_lkg = crate::failover::AllowLoopbackLkgGuard::enable();
+
+        // First fetch: 127.0.0.2 resets TLS, client immediately retries 127.0.0.1, verifies P-256 signature, and records LKG!
+        let resolved1 = resolve_manifest(
+            std::slice::from_ref(&source),
+            &pub_b64,
+            None,
+            None,
+            &dead_doh,
+            &client_tls,
+            Browser::platform_default(),
+            &CancellationToken::new(),
+        )
+        .await
+        .expect("multi-IP TLS retry should succeed on healthy secondary Anycast IP");
+        assert_eq!(resolved1.sequence, 44);
+        assert_eq!(
+            crate::failover::lookup_lkg_addresses_for_host(host, port),
+            vec![healthy_addr]
+        );
+
+        // Total DNS + DoH blackout: clear DNS cache completely while DoH points to dead port 1;
+        // empty-cache cold-ish manifest refresh still succeeds via persisted LKG IP!
+        crate::doh::clear_dns_ip_cache();
+        let resolved2 = resolve_manifest(
+            std::slice::from_ref(&source),
+            &pub_b64,
+            None,
+            None,
+            &dead_doh,
+            &client_tls,
+            Browser::platform_default(),
+            &CancellationToken::new(),
+        )
+        .await
+        .expect("verified LKG endpoint should rescue manifest fetch during total DNS/DoH blackout");
+        assert_eq!(resolved2.sequence, 44);
+
+        crate::failover::clear_lkg_endpoints();
+        crate::failover::set_lkg_cache_dir(None);
+        crate::doh::clear_dns_ip_cache();
+    }
+
+    #[test]
+    fn active_gateway_gossip_source_inserts_before_inline_and_deduplicates() {
+        let inline = "inline:eyJzZXF1ZW5jZSI6MX0".to_owned();
+        let cdn = "https://cdn.example.com/manifest.json".to_owned();
+        let merged = manifest_sources_with_active_gateway_gossip(
+            &[cdn.clone(), inline.clone()],
+            Some("https://hk1.porta-edge.io:8443/"),
+        );
+        assert_eq!(
+            merged,
+            vec![
+                cdn,
+                "https://hk1.porta-edge.io:8443/v1/manifest".to_owned(),
+                inline,
+            ]
+        );
+        // Duplicate active gateway is not re-inserted.
+        let dedup = manifest_sources_with_active_gateway_gossip(
+            &merged,
+            Some("https://HK1.porta-edge.io:8443"),
+        );
+        assert_eq!(dedup, merged);
     }
 }

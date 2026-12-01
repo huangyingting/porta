@@ -6,8 +6,8 @@
 //! `manifest_key`, optional `manifest_secret`, and DoH resolvers.
 
 use crate::manifest::{
-    parse_verifying_keys, valid_bootstrap_source, valid_https_origin, valid_https_url,
-    valid_ws_path, ManifestTransport,
+    normalize_sha256_thumbprint, parse_verifying_keys, valid_bootstrap_source, valid_https_origin,
+    valid_https_url, valid_tls_sni_host, valid_ws_path, ManifestTransport,
 };
 use std::str::FromStr;
 use thiserror::Error;
@@ -40,6 +40,10 @@ pub struct ProfileUri {
     pub exclude_routes: Vec<String>,
     /// Optional custom WebSocket upgrade path (e.g. `/api/v2/realtime`).
     pub ws_path: String,
+    /// Optional benign TLS ClientHello SNI hostname while still verifying X.509 against `server`.
+    pub sni: String,
+    /// Optional 64-hex SHA-256 certificate thumbprint pin for zero-domain / private-CA gateways.
+    pub thumbprint: String,
 }
 
 #[derive(Clone, Debug, Error, Eq, PartialEq)]
@@ -70,6 +74,10 @@ pub enum ProfileUriError {
     InvalidExcludeRoute,
     #[error("invalid WebSocket path in profile URI")]
     InvalidWsPath,
+    #[error("invalid TLS SNI hostname in profile URI")]
+    InvalidSni,
+    #[error("invalid certificate SHA-256 thumbprint in profile URI")]
+    InvalidThumbprint,
     #[error("malformed percent-encoding in profile URI")]
     InvalidEncoding,
 }
@@ -152,6 +160,12 @@ impl ProfileUri {
         if !self.ws_path.is_empty() && !valid_ws_path(&self.ws_path) {
             return Err(ProfileUriError::InvalidWsPath);
         }
+        if !self.sni.is_empty() && !valid_tls_sni_host(&self.sni) {
+            return Err(ProfileUriError::InvalidSni);
+        }
+        if !self.thumbprint.is_empty() && normalize_sha256_thumbprint(&self.thumbprint).is_none() {
+            return Err(ProfileUriError::InvalidThumbprint);
+        }
         Ok(())
     }
 
@@ -197,6 +211,14 @@ impl ProfileUri {
         }
         if !self.ws_path.is_empty() {
             params.push(format!("ws_path={}", urlencode(&self.ws_path)));
+        }
+        if !self.sni.is_empty() {
+            params.push(format!("sni={}", urlencode(&self.sni)));
+        }
+        if !self.thumbprint.is_empty() {
+            let norm = normalize_sha256_thumbprint(&self.thumbprint)
+                .ok_or(ProfileUriError::InvalidThumbprint)?;
+            params.push(format!("thumbprint={}", urlencode(&norm)));
         }
         params.push("v=1".to_owned());
         let uri = format!("{PROFILE_URI_PREFIX}{}", params.join("&"));
@@ -284,6 +306,22 @@ impl ProfileUri {
                     }
                 }
                 "ws_path" => profile.ws_path = value,
+                "sni" => {
+                    let trimmed_sni = value.trim().trim_end_matches('.').to_ascii_lowercase();
+                    if !trimmed_sni.is_empty() {
+                        if !valid_tls_sni_host(&trimmed_sni) {
+                            return Err(ProfileUriError::InvalidSni);
+                        }
+                        profile.sni = trimmed_sni;
+                    }
+                }
+                "thumbprint" => {
+                    let trimmed_tp = value.trim();
+                    if !trimmed_tp.is_empty() {
+                        profile.thumbprint = normalize_sha256_thumbprint(trimmed_tp)
+                            .ok_or(ProfileUriError::InvalidThumbprint)?;
+                    }
+                }
                 _ => {}
             }
         }
@@ -421,9 +459,18 @@ mod tests {
             bypass_china: true,
             exclude_routes: vec!["36.0.0.0/10".into(), "240e::/18".into()],
             ws_path: "/api/v2/realtime".into(),
+            sni: "cdn.cloudflare.com".into(),
+            thumbprint: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".into(),
         };
         let uri = decentralized.to_uri().unwrap();
         assert_eq!(ProfileUri::parse(&uri).unwrap(), decentralized);
+        let colon_tp_uri = "porta://profile?server=https%3A%2F%2F203.0.113.10&token=0123456789abcdef0123456789abcdef&sni=CDN.Cloudflare.com.&thumbprint=SHA256%3A01%3A23%3A45%3A67%3A89%3AAB%3ACD%3AEF%3A01%3A23%3A45%3A67%3A89%3AAB%3ACD%3AEF%3A01%3A23%3A45%3A67%3A89%3AAB%3ACD%3AEF%3A01%3A23%3A45%3A67%3A89%3AAB%3ACD%3AEF&v=1";
+        let parsed_colon = ProfileUri::parse(colon_tp_uri).unwrap();
+        assert_eq!(parsed_colon.sni, "cdn.cloudflare.com");
+        assert_eq!(
+            parsed_colon.thumbprint,
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        );
 
         let rotated_key = SigningKey::from_bytes((&[0x22_u8; 32]).into()).unwrap();
         let rotated_pub = encode_verifying_key(rotated_key.verifying_key()).unwrap();

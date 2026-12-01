@@ -868,8 +868,12 @@ async fn refresh_windows_manifest_in_tunnel(
         }
         next_delay = MANIFEST_REFRESH_INTERVAL;
 
-        let Ok(manifest) = crate::manifest::resolve_manifest(
+        let refresh_sources = crate::manifest::manifest_sources_with_active_gateway_gossip(
             &config.manifest_sources,
+            Some(active_gateway.as_str()),
+        );
+        let Ok(manifest) = crate::manifest::resolve_manifest(
+            &refresh_sources,
             &raw_key,
             secret_bytes.as_deref(),
             Some(&cache),
@@ -1214,7 +1218,7 @@ async fn ordered_candidates(
             gateway_weights,
         ));
     }
-    let latencies = failover::probe_with_options_and_sni(
+    let mut latencies = failover::probe_with_options_and_sni(
         gateways,
         &candidates,
         &config.tls,
@@ -1227,6 +1231,39 @@ async fn ordered_candidates(
         cancellation,
     )
     .await;
+    if latencies.iter().all(Option::is_none)
+        && failover::gateways_eligible_for_doh_rescue(gateways, &mapped_relays, doh_urls)
+    {
+        let rescued = failover::rescue_gateways_via_doh(
+            gateways,
+            &mapped_relays,
+            &[],
+            None,
+            config.browser,
+            None,
+            cancellation,
+        )
+        .await;
+        if !rescued.is_empty() && rescued != candidates {
+            candidates = rescued;
+            if candidates.len() == 1 {
+                return Ok(candidates);
+            }
+            latencies = failover::probe_with_options_and_sni(
+                gateways,
+                &candidates,
+                &config.tls,
+                gateway_tls,
+                config.tls_sni.as_deref(),
+                gateway_snis,
+                config.browser,
+                None,
+                failover::PROBE_TIMEOUT,
+                cancellation,
+            )
+            .await;
+        }
+    }
     let penalized = failover::penalize_latencies(gateways, &candidates, &latencies);
     Ok(failover::order_weighted(
         &candidates,

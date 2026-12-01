@@ -199,6 +199,8 @@ open class PortaPacketTunnelProvider: NEPacketTunnelProvider {
         let manifestKey: String
         let manifestSecret: String?
         let dohUrls: [String]
+        let thumbprint: String?
+        let tlsSni: String?
         let wsPath: String?
         let transport: String
         let cachePath: String?
@@ -211,11 +213,47 @@ open class PortaPacketTunnelProvider: NEPacketTunnelProvider {
         let manifestRefresh: ManifestRefreshSpec?
     }
 
+    static func manifestSourcesWithActiveGatewayGossip(
+        _ sources: [String],
+        activeServer: String
+    ) -> [String] {
+        guard Profile.isHTTPSOrigin(activeServer) else { return sources }
+        let trimmed = activeServer.trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: "/+$", with: "", options: .regularExpression)
+        let gossip = "\(trimmed)/v1/manifest"
+        if sources.contains(where: {
+            $0.trimmingCharacters(in: .whitespacesAndNewlines)
+                .caseInsensitiveCompare(gossip) == .orderedSame
+        }) {
+            return sources
+        }
+        var out: [String] = []
+        out.reserveCapacity(sources.count + 1)
+        var inserted = false
+        for src in sources {
+            if !inserted && src.trimmingCharacters(in: .whitespacesAndNewlines)
+                .lowercased().hasPrefix("inline:")
+            {
+                out.append(gossip)
+                inserted = true
+            }
+            out.append(src)
+        }
+        if !inserted {
+            out.append(gossip)
+        }
+        return out
+    }
+
     private static func startManifestRefresher(
         _ spec: ManifestRefreshSpec,
         provider: PortaPacketTunnelProvider
     ) -> Task<Void, Never> {
-        Task.detached(priority: .utility) { [weak provider] in
+        let effectiveSources = manifestSourcesWithActiveGatewayGossip(
+            spec.manifestSources,
+            activeServer: spec.activeServer
+        )
+        return Task.detached(priority: .utility) { [weak provider] in
             var firstPass = true
             while !Task.isCancelled {
                 let delaySeconds: UInt64 = (firstPass && spec.warmStart) ? 15 : 30 * 60
@@ -225,10 +263,12 @@ open class PortaPacketTunnelProvider: NEPacketTunnelProvider {
                 guard let refreshed = try? TunnelSession.resolveCandidates(
                     serverUrls: spec.serverUrls,
                     relays: spec.relays,
-                    manifestSources: spec.manifestSources,
+                    manifestSources: effectiveSources,
                     manifestKey: spec.manifestKey,
                     manifestSecret: spec.manifestSecret,
                     dohUrls: spec.dohUrls,
+                    thumbprint: spec.thumbprint,
+                    tlsSni: spec.tlsSni,
                     wsPath: spec.wsPath,
                     transport: spec.transport,
                     cacheDir: spec.cachePath,
@@ -283,148 +323,103 @@ open class PortaPacketTunnelProvider: NEPacketTunnelProvider {
         let rawTransport = (options["transport"] as? String) ?? "auto"
         let transport = TunnelTransport.from(code: rawTransport)
         let profileWsPath = (options["wsPath"] as? String).flatMap { Profile.isWsPath($0) ? $0 : nil }
+        let profileTlsSni = (options["tlsSni"] as? String).flatMap(Profile.normalizeTlsSni)
+        let profileThumbprint = (options["thumbprint"] as? String).flatMap(Profile.normalizeThumbprint)
         let singleRelay = (options["relayAddress"] as? String) ?? ""
         let bypassChina = (options["bypassChina"] as? Bool) ?? false
         let excludeRoutes = (options["excludeRoutes"] as? [String] ?? []).filter(Profile.isExcludedPrefix)
 
-        if singleRelay.isEmpty || !manifestUrls.isEmpty || !dohUrls.isEmpty || !originRelays.isEmpty {
-            let initialServers: [String] = (server.isEmpty ? [] : [server]) + backups
-            var combinedRelays = originRelays
-            if !singleRelay.isEmpty, initialServers.count == 1 {
-                combinedRelays.insert("\(initialServers[0])=\(singleRelay)", at: 0)
-            }
-            let fm = FileManager.default
-            let legacyCacheDir = fm
-                .urls(for: .cachesDirectory, in: .userDomainMask)
-                .first?
-                .appendingPathComponent("porta-manifests", isDirectory: true)
-            let cacheDir = (fm.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
-                ?? fm.urls(for: .cachesDirectory, in: .userDomainMask).first)?
-                .appendingPathComponent("porta-manifests", isDirectory: true)
-            if let cacheDir {
-                try? fm.createDirectory(at: cacheDir, withIntermediateDirectories: true)
-                if let legacyCacheDir, legacyCacheDir.path != cacheDir.path {
-                    let existing = (try? fm.contentsOfDirectory(atPath: cacheDir.path)) ?? []
-                    if existing.isEmpty, let legacyFiles = try? fm.contentsOfDirectory(atPath: legacyCacheDir.path) {
-                        for file in legacyFiles {
-                            try? fm.copyItem(
-                                at: legacyCacheDir.appendingPathComponent(file),
-                                to: cacheDir.appendingPathComponent(file)
-                            )
-                        }
+        let initialServers: [String] = (server.isEmpty ? [] : [server]) + backups
+        var combinedRelays = originRelays
+        if !singleRelay.isEmpty, initialServers.count == 1 {
+            combinedRelays.insert("\(initialServers[0])=\(singleRelay)", at: 0)
+        }
+        let fm = FileManager.default
+        let legacyCacheDir = fm
+            .urls(for: .cachesDirectory, in: .userDomainMask)
+            .first?
+            .appendingPathComponent("porta-manifests", isDirectory: true)
+        let cacheDir = (fm.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? fm.urls(for: .cachesDirectory, in: .userDomainMask).first)?
+            .appendingPathComponent("porta-manifests", isDirectory: true)
+        if let cacheDir {
+            try? fm.createDirectory(at: cacheDir, withIntermediateDirectories: true)
+            if let legacyCacheDir, legacyCacheDir.path != cacheDir.path {
+                let existing = (try? fm.contentsOfDirectory(atPath: cacheDir.path)) ?? []
+                if existing.isEmpty, let legacyFiles = try? fm.contentsOfDirectory(atPath: legacyCacheDir.path) {
+                    for file in legacyFiles {
+                        try? fm.copyItem(
+                            at: legacyCacheDir.appendingPathComponent(file),
+                            to: cacheDir.appendingPathComponent(file)
+                        )
                     }
                 }
             }
-            let cacheWasEmpty = cacheDir.map {
-                ((try? FileManager.default.contentsOfDirectory(atPath: $0.path)) ?? []).isEmpty
-            } ?? false
-            let hasManifestRefresh = !manifestUrls.isEmpty && !(manifestPublicKey ?? "").isEmpty
-            let candidates = try TunnelSession.resolveCandidates(
-                serverUrls: initialServers,
-                relays: combinedRelays,
-                manifestSources: manifestUrls,
-                manifestKey: manifestPublicKey,
-                manifestSecret: manifestSecret,
-                dohUrls: dohUrls,
-                wsPath: profileWsPath,
-                transport: rawTransport,
-                cacheDir: cacheDir?.path
-            )
-            var lastError: Error = PortaError.retryable("no gateway answered")
-            for candidate in candidates {
-                let candidateTransport = candidate.transport.isEmpty
-                    ? transport
-                    : TunnelTransport.from(code: candidate.transport)
-                let candidateThumbprint = candidate.thumbprint.isEmpty ? nil : candidate.thumbprint
-                let candidateSni = candidate.sni.isEmpty ? nil : candidate.sni
-                let candidateWsPath = candidate.wsPath.isEmpty ? profileWsPath : candidate.wsPath
-                record("Connecting to \(candidate.server) (\(candidate.remoteAddress))")
-                do {
-                    let session = try TunnelSession.connect(
-                        server: candidate.server,
-                        token: token,
-                        identity: identity,
-                        remoteAddress: candidate.remoteAddress,
-                        thumbprint: candidateThumbprint,
-                        tlsSni: candidateSni,
-                        wsPath: candidateWsPath,
-                        excludeRoutes: excludeRoutes,
-                        bypassChina: bypassChina,
-                        transport: candidateTransport
-                    )
-                    recordConnected(session)
-                    let refreshSpec: ManifestRefreshSpec? = hasManifestRefresh
-                        ? ManifestRefreshSpec(
-                            activeServer: candidate.server,
-                            serverUrls: initialServers,
-                            relays: combinedRelays,
-                            manifestSources: manifestUrls,
-                            manifestKey: manifestPublicKey ?? "",
-                            manifestSecret: manifestSecret,
-                            dohUrls: dohUrls,
-                            wsPath: profileWsPath,
-                            transport: rawTransport,
-                            cachePath: cacheDir?.path,
-                            warmStart: cacheWasEmpty
-                        )
-                        : nil
-                    return Connected(
-                        session: session,
-                        remoteAddress: Self.relayHost(candidate.remoteAddress),
-                        manifestRefresh: refreshSpec
-                    )
-                } catch let error as PortaError {
-                    record("\(candidate.server): \(error)")
-                    lastError = error
-                    if case .retryable = error { continue }
-                    throw error
-                }
-            }
-            throw lastError
         }
-
-        // A relay forwards TCP and UDP to the only gateway; every attempt
-        // dials it, and the gateway's name and certificate are still checked.
-        if !singleRelay.isEmpty {
-            record("Connecting to \(server) through the relay \(singleRelay)")
-            let session = try TunnelSession.connect(
-                server: server,
-                token: token,
-                identity: identity,
-                remoteAddress: singleRelay,
-                wsPath: profileWsPath,
-                excludeRoutes: excludeRoutes,
-                bypassChina: bypassChina,
-                transport: transport
-            )
-            recordConnected(session)
-            return Connected(session: session, remoteAddress: Self.relayHost(singleRelay), manifestRefresh: nil)
-        }
+        let cacheWasEmpty = cacheDir.map {
+            ((try? FileManager.default.contentsOfDirectory(atPath: $0.path)) ?? []).isEmpty
+        } ?? false
+        let hasManifestRefresh = !manifestUrls.isEmpty && !(manifestPublicKey ?? "").isEmpty
+        let candidates = try TunnelSession.resolveCandidates(
+            serverUrls: initialServers,
+            relays: combinedRelays,
+            manifestSources: manifestUrls,
+            manifestKey: manifestPublicKey,
+            manifestSecret: manifestSecret,
+            dohUrls: dohUrls,
+            thumbprint: profileThumbprint,
+            tlsSni: profileTlsSni,
+            wsPath: profileWsPath,
+            transport: rawTransport,
+            cacheDir: cacheDir?.path
+        )
         var lastError: Error = PortaError.retryable("no gateway answered")
-        for gateway in [server] + backups {
-            guard let host = URLComponents(string: gateway)?.host,
-                  let address = Self.resolve(host: host)
-            else {
-                lastError = PortaError.retryable("cannot resolve \(gateway)")
-                record("Cannot resolve \(gateway)")
-                continue
-            }
-            record("Connecting to \(gateway) (\(address))")
+        for candidate in candidates {
+            let candidateTransport = candidate.transport.isEmpty
+                ? transport
+                : TunnelTransport.from(code: candidate.transport)
+            let candidateThumbprint = candidate.thumbprint.isEmpty ? profileThumbprint : candidate.thumbprint
+            let candidateSni = candidate.sni.isEmpty ? profileTlsSni : candidate.sni
+            let candidateWsPath = candidate.wsPath.isEmpty ? profileWsPath : candidate.wsPath
+            record("Connecting to \(candidate.server) (\(candidate.remoteAddress))")
             do {
                 let session = try TunnelSession.connect(
-                    server: gateway,
+                    server: candidate.server,
                     token: token,
                     identity: identity,
-                    remoteAddress: address,
-                    wsPath: profileWsPath,
+                    remoteAddress: candidate.remoteAddress,
+                    thumbprint: candidateThumbprint,
+                    tlsSni: candidateSni,
+                    wsPath: candidateWsPath,
                     excludeRoutes: excludeRoutes,
                     bypassChina: bypassChina,
-                    transport: transport
+                    transport: candidateTransport
                 )
                 recordConnected(session)
-                return Connected(session: session, remoteAddress: address, manifestRefresh: nil)
+                let refreshSpec: ManifestRefreshSpec? = hasManifestRefresh
+                    ? ManifestRefreshSpec(
+                        activeServer: candidate.server,
+                        serverUrls: initialServers,
+                        relays: combinedRelays,
+                        manifestSources: manifestUrls,
+                        manifestKey: manifestPublicKey ?? "",
+                        manifestSecret: manifestSecret,
+                        dohUrls: dohUrls,
+                        thumbprint: profileThumbprint,
+                        tlsSni: profileTlsSni,
+                        wsPath: profileWsPath,
+                        transport: rawTransport,
+                        cachePath: cacheDir?.path,
+                        warmStart: cacheWasEmpty
+                    )
+                    : nil
+                return Connected(
+                    session: session,
+                    remoteAddress: session.info.remoteAddress ?? Self.relayHost(candidate.remoteAddress),
+                    manifestRefresh: refreshSpec
+                )
             } catch let error as PortaError {
-                record("\(gateway): \(error)")
+                record("\(candidate.server): \(error)")
                 lastError = error
                 if case .retryable = error { continue }
                 throw error

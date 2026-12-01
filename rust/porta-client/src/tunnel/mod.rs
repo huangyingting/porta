@@ -1039,6 +1039,94 @@ pub async fn connect(config: ClientConfig) -> Result<Connection, ClientError> {
     }
     let origin_url = config.url.clone();
     let dial_address = config.dial_address;
+    let rescue_template = config.clone();
+
+    let mut result = connect_transport_cascade(config).await;
+    if let Err(ref first_err) = result {
+        if !rescue_template.cancellation.is_cancelled()
+            && rescue_template.doh_urls.is_empty()
+            && (first_err.is_transport_unavailable() || first_err.is_intercepted())
+        {
+            if let Ok(parsed_url) = url::Url::parse(&origin_url) {
+                let host = parsed_url
+                    .host_str()
+                    .unwrap_or_default()
+                    .trim_matches(['[', ']']);
+                let port = parsed_url.port_or_known_default().unwrap_or(443);
+                if !host.is_empty()
+                    && host.parse::<IpAddr>().is_err()
+                    && !crate::doh::is_local_or_reserved_domain(host)
+                    && dial_address
+                        .is_none_or(|addr| crate::doh::was_resolved_by_system_dns(host, addr.ip()))
+                {
+                    if let Ok(rescued_addrs) = crate::doh::rescue_host_via_doh_with_protector(
+                        &[],
+                        None,
+                        host,
+                        port,
+                        rescue_template.browser,
+                        rescue_template.socket_protector.as_ref(),
+                        &rescue_template.cancellation,
+                    )
+                    .await
+                    {
+                        let builtin_doh = crate::doh::builtin_doh_urls();
+                        for candidate_addr in rescued_addrs
+                            .into_iter()
+                            .filter(|addr| Some(*addr) != dial_address)
+                            .take(2)
+                        {
+                            let mut retry_cfg = rescue_template.clone();
+                            retry_cfg.dial_address = Some(candidate_addr);
+                            retry_cfg.doh_urls = builtin_doh.clone();
+                            match connect_transport_cascade(retry_cfg).await {
+                                Ok(conn) => {
+                                    result = Ok(conn);
+                                    break;
+                                }
+                                Err(ClientError::Closed) => {
+                                    result = Err(ClientError::Closed);
+                                    break;
+                                }
+                                Err(retry_err) => {
+                                    let permanent = retry_err.is_permanent();
+                                    result = Err(retry_err);
+                                    if permanent {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    match result {
+        Ok(connection) => {
+            crate::failover::record_verified_endpoint(&origin_url, connection.remote_address);
+            connection.inner.failure.arm_health_tracker(
+                origin_url,
+                connection.remote_address,
+                connection.transport,
+            );
+            Ok(connection)
+        }
+        Err(error) => {
+            if !error.is_permanent()
+                && !matches!(error, ClientError::Closed | ClientError::Intercepted(_))
+            {
+                crate::failover::record_endpoint_failure(&origin_url, dial_address);
+            }
+            Err(error)
+        }
+    }
+}
+
+async fn connect_transport_cascade(mut config: ClientConfig) -> Result<Connection, ClientError> {
+    let origin_url = config.url.clone();
+    let dial_address = config.dial_address;
     let total_timeout = config.timeout;
     let effective_transport = if config.transport == Transport::Auto
         && crate::failover::is_quic_demoted(&origin_url, dial_address)
@@ -1048,7 +1136,7 @@ pub async fn connect(config: ClientConfig) -> Result<Connection, ClientError> {
         config.transport
     };
 
-    let result = match effective_transport {
+    match effective_transport {
         Transport::Http3 => h3::connect(config).await,
         Transport::Http2 => h2::connect(config).await,
         Transport::WebSocket => ws::connect(config).await,
@@ -1095,26 +1183,6 @@ pub async fn connect(config: ClientConfig) -> Result<Connection, ClientError> {
                 }
                 Err(h2_err) => Err(h2_err),
             }
-        }
-    };
-
-    match result {
-        Ok(connection) => {
-            crate::failover::record_verified_endpoint(&origin_url, connection.remote_address);
-            connection.inner.failure.arm_health_tracker(
-                origin_url,
-                connection.remote_address,
-                connection.transport,
-            );
-            Ok(connection)
-        }
-        Err(error) => {
-            if !error.is_permanent()
-                && !matches!(error, ClientError::Closed | ClientError::Intercepted(_))
-            {
-                crate::failover::record_endpoint_failure(&origin_url, dial_address);
-            }
-            Err(error)
         }
     }
 }

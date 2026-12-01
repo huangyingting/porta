@@ -109,6 +109,8 @@ final class ProfileStore: ObservableObject {
             dohUrls: options["dohUrls"] as? [String] ?? [],
             transport: options["transport"] as? String ?? "auto",
             wsPath: options["wsPath"] as? String ?? "",
+            tlsSni: options["tlsSni"] as? String ?? "",
+            thumbprint: options["thumbprint"] as? String ?? "",
             bypassChina: options["bypassChina"] as? Bool ?? false,
             excludeRoutes: options["excludeRoutes"] as? [String] ?? [],
             allowLocalNetwork: protocolConfiguration.excludeLocalNetworks,
@@ -149,6 +151,12 @@ final class ProfileStore: ObservableObject {
         if !draft.manifestPublicKey.isEmpty { options["manifestPublicKey"] = draft.manifestPublicKey }
         if !draft.dohUrls.isEmpty { options["dohUrls"] = draft.dohUrls }
         if Profile.isWsPath(draft.wsPath) { options["wsPath"] = draft.wsPath }
+        if let sni = Profile.normalizeTlsSni(draft.tlsSni.trimmingCharacters(in: .whitespacesAndNewlines)) {
+            options["tlsSni"] = sni
+        }
+        if let tp = Profile.normalizeThumbprint(draft.thumbprint.trimmingCharacters(in: .whitespacesAndNewlines)) {
+            options["thumbprint"] = tp
+        }
         if draft.bypassChina { options["bypassChina"] = true }
         if !draft.excludeRoutes.isEmpty { options["excludeRoutes"] = draft.excludeRoutes }
         if !draft.manifestSecret.isEmpty {

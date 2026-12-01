@@ -20,6 +20,8 @@ internal class ProfileQr private constructor(
     val dohUrls: List<String> = emptyList(),
     val transport: String = "auto",
     val wsPath: String = "",
+    val tlsSni: String = "",
+    val thumbprint: String = "",
     val bypassChina: Boolean = false,
     val excludeRoutes: List<String> = emptyList(),
 ) {
@@ -38,6 +40,8 @@ internal class ProfileQr private constructor(
         manifestSecret = manifestSecret.orEmpty(),
         dohUrls = dohUrls,
         wsPath = wsPath,
+        tlsSni = tlsSni,
+        thumbprint = thumbprint,
         bypassChina = bypassChina,
         excludeRoutes = excludeRoutes,
     )
@@ -46,7 +50,8 @@ internal class ProfileQr private constructor(
         const val MAX_RAW_LENGTH = 12288
 
         private val SINGLE_KEYS = setOf(
-            "v", "server", "token", "name", "manifest_secret", "transport", "ws_path", "bypass_china",
+            "v", "server", "token", "name", "manifest_secret", "transport",
+            "ws_path", "sni", "thumbprint", "bypass_china",
         )
         private val REPEATABLE_KEYS = setOf("backup", "manifest", "manifest_key", "doh", "relay", "exclude")
 
@@ -172,6 +177,16 @@ internal class ProfileQr private constructor(
                 else -> return null
             }
             val wsPath = parameters["ws_path"]?.also { if (!isWsPath(it)) return null }.orEmpty()
+            val tlsSni = if ("sni" in parameters) {
+                normalizeTlsSni(parameters.getValue("sni")) ?: return null
+            } else {
+                ""
+            }
+            val thumbprint = if ("thumbprint" in parameters) {
+                normalizeThumbprint(parameters.getValue("thumbprint")) ?: return null
+            } else {
+                ""
+            }
             val bypassChina = when (parameters["bypass_china"]) {
                 null, "0", "false" -> false
                 "1", "true" -> true
@@ -203,6 +218,8 @@ internal class ProfileQr private constructor(
                 dohUrls = dohs,
                 transport = transport,
                 wsPath = wsPath,
+                tlsSni = tlsSni,
+                thumbprint = thumbprint,
                 bypassChina = bypassChina,
                 excludeRoutes = excludeRoutes,
             )

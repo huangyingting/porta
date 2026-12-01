@@ -378,6 +378,8 @@ impl Controller {
             profile.bypass_china = parsed.bypass_china;
             profile.exclude_routes = parsed.exclude_routes;
             profile.ws_path = parsed.ws_path;
+            profile.tls_sni = parsed.sni;
+            profile.thumbprint = parsed.thumbprint;
             profile
         } else {
             let has_saved_manifest = existing
@@ -680,7 +682,7 @@ impl Controller {
                     servers,
                     token,
                     tls,
-                    tls_sni: None,
+                    tls_sni: (!profile.tls_sni.is_empty()).then(|| profile.tls_sni.clone()),
                     ws_path: (!profile.ws_path.is_empty()).then(|| profile.ws_path.clone()),
                     transport: profile.transport,
                     browser: profile.browser(),

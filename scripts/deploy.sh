@@ -213,6 +213,11 @@ Options:
                             (--profile-exclude-route C appends; = clears)
   --profile-ws-path PATH    Custom WebSocket upgrade path embedded in portal
                             porta://profile setup URIs; = clears
+  --profile-tls-sni HOST    Benign TLS ClientHello SNI hostname embedded in
+                            portal porta://profile setup URIs; = clears
+  --profile-thumbprint HEX  64-hex SHA-256 certificate thumbprint embedded in
+                            portal porta://profile setup URIs for zero-domain
+                            or private-CA gateways; = clears
   --release VERSION         GitHub release to deploy (default: latest)
   --build-local             Build the server from the current checkout instead
   --help                    Show this help
@@ -326,6 +331,8 @@ profile_relays=
 profile_bypass_china=false
 profile_exclude_routes=
 profile_ws_path=
+profile_tls_sni=
+profile_thumbprint=
 dns_upstreams=
 dns_china_upstreams=
 dns_forwards=
@@ -350,7 +357,7 @@ saved_option_names=(
   oidc_client_id federation_primary federation_backups federation_dials federation_proxy_enrollment
   manifest_signing_key manifest_path manifest_export_path manifest_extra_signing_key manifest_gateways manifest_bootstrap_urls manifest_doh_urls
   profile_backup_servers profile_transport profile_doh profile_manifest_only profile_inline_manifest profile_relays
-  profile_bypass_china profile_exclude_routes profile_ws_path
+  profile_bypass_china profile_exclude_routes profile_ws_path profile_tls_sni profile_thumbprint
   ipv6_pool ipv6_routed
 )
 declare -A saved_options=()
@@ -499,6 +506,8 @@ while [[ $# -gt 0 ]]; do
         federation_dials=
         federation_proxy_enrollment=false
         if [[ -z $manifest_signing_key ]]; then
+          manifest_path=
+          manifest_export_path=
           profile_manifest_only=false
           profile_inline_manifest=false
         fi
@@ -547,13 +556,13 @@ while [[ $# -gt 0 ]]; do
       if [[ -z $manifest_signing_key ]]; then
         generate_manifest_key=false
         encrypt_manifest=false
-        manifest_path=
-        manifest_export_path=
         manifest_extra_signing_key=
         manifest_gateways=
         manifest_bootstrap_urls=
         manifest_doh_urls=
         if [[ -z $federation_primary ]]; then
+          manifest_path=
+          manifest_export_path=
           profile_manifest_only=false
           profile_inline_manifest=false
         fi
@@ -613,6 +622,10 @@ while [[ $# -gt 0 ]]; do
       ;;
     --profile-ws-path) require_value "$@"; profile_ws_path=$2; shift 2 ;;
     --profile-ws-path=*) profile_ws_path=${1#*=}; shift ;;
+    --profile-tls-sni) require_value "$@"; profile_tls_sni=$2; shift 2 ;;
+    --profile-tls-sni=*) profile_tls_sni=${1#*=}; shift ;;
+    --profile-thumbprint) require_value "$@"; profile_thumbprint=$2; shift 2 ;;
+    --profile-thumbprint=*) profile_thumbprint=${1#*=}; shift ;;
     --oidc-issuer) require_value "$@"; oidc_issuer=$2; shift 2 ;;
     --min-client-version) require_value "$@"; min_client_version=$2; shift 2 ;;
     --min-client-version=*) min_client_version=${1#*=}; shift ;;
@@ -1283,27 +1296,6 @@ if [[ -n $manifest_signing_key ]]; then
       die "--manifest-signing-key must name an existing absolute path"
   fi
   distribution_arguments+=" --manifest-signing-key /etc/porta/manifest-signing.key"
-  if [[ -n $manifest_path ]]; then
-    [[ ${#manifest_path} -ge 2 && ${#manifest_path} -le 128 &&
-       $manifest_path =~ ^/[A-Za-z0-9._~/-]*[A-Za-z0-9._~-]$ &&
-       $manifest_path != *//* && $manifest_path != *..* ]] ||
-      die "--manifest-path must start with '/' and contain URL-safe path segments"
-    distribution_arguments+=" --manifest-path $manifest_path"
-  fi
-  if [[ -n $manifest_export_path ]]; then
-    [[ $manifest_export_path == /* &&
-       $manifest_export_path =~ ^/[A-Za-z0-9_./:@+-]+$ &&
-       $manifest_export_path != *//* &&
-       $manifest_export_path != *..* &&
-       $manifest_export_path != */ ]] ||
-      die "--manifest-export-path must be a normalized absolute file path"
-    case "$manifest_export_path" in
-      /etc/porta/*|/tmp/*|/var/tmp/*)
-        die "--manifest-export-path must not reside inside /etc/porta or a temporary directory"
-        ;;
-    esac
-    distribution_arguments+=" --manifest-export-path $manifest_export_path"
-  fi
   if [[ -n $manifest_extra_signing_key ]]; then
     [[ $manifest_extra_signing_key == /* && -f $manifest_extra_signing_key && $manifest_extra_signing_key =~ ^/[A-Za-z0-9_./:@+-]+$ ]] ||
       die "--manifest-extra-signing-key must name an existing absolute path"
@@ -1334,8 +1326,32 @@ if [[ -n $manifest_signing_key ]]; then
       distribution_arguments+=" --manifest-doh-url $doh_url"
     done
   fi
-elif [[ -n $manifest_path || -n $manifest_export_path || -n $manifest_extra_signing_key || -n $manifest_gateways || -n $manifest_bootstrap_urls || -n $manifest_doh_urls || -n $manifest_secret ]]; then
-  die "--manifest-path, --manifest-export-path, --manifest-extra-signing-key, --manifest-gateways, --manifest-bootstrap-urls, --manifest-doh-urls, and PORTA_MANIFEST_SECRET require --manifest-signing-key"
+elif [[ -n $manifest_extra_signing_key || -n $manifest_gateways || -n $manifest_bootstrap_urls || -n $manifest_doh_urls || -n $manifest_secret ]]; then
+  die "--manifest-extra-signing-key, --manifest-gateways, --manifest-bootstrap-urls, --manifest-doh-urls, and PORTA_MANIFEST_SECRET require --manifest-signing-key"
+fi
+if [[ -n $manifest_path || -n $manifest_export_path ]] && [[ -z $manifest_signing_key && -z $federation_primary ]]; then
+  die "--manifest-path and --manifest-export-path require --manifest-signing-key or --federation-primary"
+fi
+if [[ -n $manifest_path ]]; then
+  [[ ${#manifest_path} -ge 2 && ${#manifest_path} -le 128 &&
+     $manifest_path =~ ^/[A-Za-z0-9._~/-]*[A-Za-z0-9._~-]$ &&
+     $manifest_path != *//* && $manifest_path != *..* ]] ||
+    die "--manifest-path must start with '/' and contain URL-safe path segments"
+  distribution_arguments+=" --manifest-path $manifest_path"
+fi
+if [[ -n $manifest_export_path ]]; then
+  [[ $manifest_export_path == /* &&
+     $manifest_export_path =~ ^/[A-Za-z0-9_./:@+-]+$ &&
+     $manifest_export_path != *//* &&
+     $manifest_export_path != *..* &&
+     $manifest_export_path != */ ]] ||
+    die "--manifest-export-path must be a normalized absolute file path"
+  case "$manifest_export_path" in
+    /etc/porta/*|/tmp/*|/var/tmp/*)
+      die "--manifest-export-path must not reside inside /etc/porta or a temporary directory"
+      ;;
+  esac
+  distribution_arguments+=" --manifest-export-path $manifest_export_path"
 fi
 if ($profile_manifest_only || $profile_inline_manifest) && [[ -z $manifest_signing_key && -z $federation_primary ]]; then
   die "--profile-manifest-only and --profile-inline-manifest require --manifest-signing-key or --federation-primary"
@@ -1389,6 +1405,24 @@ if [[ -n $profile_ws_path ]]; then
      $profile_ws_path != *//* && $profile_ws_path != *..* ]] ||
     die "--profile-ws-path must start with '/' and contain URL-safe path segments"
   distribution_arguments+=" --profile-ws-path $profile_ws_path"
+fi
+if [[ -n $profile_tls_sni ]]; then
+  profile_tls_sni=${profile_tls_sni%.}
+  profile_tls_sni=${profile_tls_sni,,}
+  [[ ${#profile_tls_sni} -le 253 &&
+     ! $profile_tls_sni =~ ^[0-9.]+$ &&
+     $profile_tls_sni =~ ^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$ ]] ||
+    die "--profile-tls-sni must be a DNS hostname"
+  distribution_arguments+=" --profile-tls-sni $profile_tls_sni"
+fi
+if [[ -n $profile_thumbprint ]]; then
+  profile_thumbprint=${profile_thumbprint#sha256:}
+  profile_thumbprint=${profile_thumbprint#SHA256:}
+  profile_thumbprint=${profile_thumbprint//:/}
+  profile_thumbprint=${profile_thumbprint,,}
+  [[ $profile_thumbprint =~ ^[0-9a-f]{64}$ ]] ||
+    die "--profile-thumbprint must be a 64-character hexadecimal SHA-256 digest"
+  distribution_arguments+=" --profile-thumbprint $profile_thumbprint"
 fi
 if [[ -n $profile_exclude_routes ]]; then
   profile_exclude_routes=$(python3 - "$profile_exclude_routes" <<'PY'
@@ -1749,6 +1783,12 @@ if [[ -n $manifest_export_path ]] && ! grep -q -- '--manifest-export-path' <<<"$
 fi
 if [[ -n $profile_ws_path ]] && ! grep -q -- '--profile-ws-path' <<<"$server_help"; then
   die "selected server release does not support --profile-ws-path"
+fi
+if [[ -n $profile_tls_sni ]] && ! grep -q -- '--profile-tls-sni' <<<"$server_help"; then
+  die "selected server release does not support --profile-tls-sni"
+fi
+if [[ -n $profile_thumbprint ]] && ! grep -q -- '--profile-thumbprint' <<<"$server_help"; then
+  die "selected server release does not support --profile-thumbprint"
 fi
 
 lease_state=/var/lib/porta/leases.json

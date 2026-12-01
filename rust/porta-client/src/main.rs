@@ -278,7 +278,11 @@ mod linux {
             arguments.manifest_secret_file.as_deref(),
             "PORTA_MANIFEST_SECRET",
         )?;
-        let thumbprint = arguments.thumbprint;
+        let mut thumbprint = arguments.thumbprint;
+        let mut tls_sni = arguments
+            .tls_sni
+            .map(|s| s.trim().trim_end_matches('.').to_ascii_lowercase())
+            .filter(|s| !s.is_empty());
         let mut transport: Transport = arguments.transport.into();
         let mut token = super::token(arguments.token_file.as_deref())?;
         let mut bypass_china = arguments.bypass_china;
@@ -327,6 +331,12 @@ mod linux {
             if ws_path.is_none() && !p.ws_path.is_empty() {
                 ws_path = Some(p.ws_path);
             }
+            if tls_sni.is_none() && !p.sni.is_empty() {
+                tls_sni = Some(p.sni);
+            }
+            if thumbprint.is_none() && !p.thumbprint.is_empty() {
+                thumbprint = Some(p.thumbprint);
+            }
             bypass_china |= p.bypass_china;
             profile_excludes = p.exclude_routes;
         }
@@ -350,10 +360,7 @@ mod linux {
             identity_path: arguments.identity,
             ca_path: arguments.ca,
             thumbprint,
-            tls_sni: arguments
-                .tls_sni
-                .map(|s| s.trim().to_ascii_lowercase())
-                .filter(|s| !s.is_empty()),
+            tls_sni,
             ws_path,
             insecure: arguments.insecure,
             reconnect: arguments.reconnect,
@@ -442,11 +449,24 @@ mod linux {
             let profile_path = dir.path().join("profile.uri");
             std::fs::write(
                 &profile_path,
-                "porta://profile?v=1&server=https%3A%2F%2Fjp1.example.com&backup=https%3A%2F%2Fsg1.example.com&token=tok-secret-123456&transport=prefer-h2&doh=auto&bypass_china=1&exclude=198.51.100.0%2F24\n",
+                "porta://profile?v=1&server=https%3A%2F%2Fjp1.example.com&backup=https%3A%2F%2Fsg1.example.com&token=tok-secret-123456&transport=prefer-h2&doh=auto&bypass_china=1&exclude=198.51.100.0%2F24&sni=edge.example.org&thumbprint=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n",
             )
             .unwrap();
             std::fs::set_permissions(&profile_path, std::fs::Permissions::from_mode(0o600))
                 .unwrap();
+
+            let arguments = Arguments::try_parse_from([
+                "porta-client",
+                "--profile-file",
+                profile_path.to_str().unwrap(),
+            ])
+            .unwrap();
+            let cfg_from_uri = build_linux_config(arguments).unwrap();
+            assert_eq!(cfg_from_uri.tls_sni.as_deref(), Some("edge.example.org"));
+            assert_eq!(
+                cfg_from_uri.thumbprint.as_deref(),
+                Some("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+            );
 
             let arguments = Arguments::try_parse_from([
                 "porta-client",
@@ -692,6 +712,11 @@ mod windows {
         .map_err(client::RunError::Invalid)?;
         let mut bypass_china = arguments.bypass_china;
         let mut profile_excludes: Vec<String> = Vec::new();
+        let mut thumbprint = arguments.thumbprint;
+        let mut tls_sni = arguments
+            .tls_sni
+            .map(|s| s.trim().trim_end_matches('.').to_ascii_lowercase())
+            .filter(|s| !s.is_empty());
         let mut ws_path = arguments
             .ws_path
             .map(|p| p.trim().to_owned())
@@ -740,6 +765,12 @@ mod windows {
             if ws_path.is_none() && !p.ws_path.is_empty() {
                 ws_path = Some(p.ws_path);
             }
+            if tls_sni.is_none() && !p.sni.is_empty() {
+                tls_sni = Some(p.sni);
+            }
+            if thumbprint.is_none() && !p.thumbprint.is_empty() {
+                thumbprint = Some(p.thumbprint);
+            }
             bypass_china |= p.bypass_china;
             profile_excludes = p.exclude_routes;
         }
@@ -760,7 +791,7 @@ mod windows {
         let ca_path = arguments.ca.map(absolute).transpose()?;
         let tls = tls::config(
             ca_path.as_deref(),
-            arguments.thumbprint.as_deref(),
+            thumbprint.as_deref(),
             arguments.insecure,
         )
         .map_err(|error| client::RunError::Invalid(error.to_string()))?;
@@ -786,10 +817,7 @@ mod windows {
                 servers,
                 token,
                 tls,
-                tls_sni: arguments
-                    .tls_sni
-                    .map(|s| s.trim().to_ascii_lowercase())
-                    .filter(|s| !s.is_empty()),
+                tls_sni,
                 ws_path,
                 transport,
                 browser: arguments.browser,

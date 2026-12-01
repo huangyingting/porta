@@ -27,6 +27,8 @@ public struct SessionInfo: Codable, Equatable {
     public var excludeRoutes6: [String]
     public var dnsDomains: [String]
     public var fullTunnel: Bool
+    /// Verified outer gateway IP dialed by the connected session.
+    public var remoteAddress: String?
     public var account: Account
 
     public init(
@@ -42,6 +44,7 @@ public struct SessionInfo: Codable, Equatable {
         excludeRoutes6: [String] = [],
         dnsDomains: [String],
         fullTunnel: Bool,
+        remoteAddress: String? = nil,
         account: Account
     ) {
         self.address = address
@@ -56,12 +59,13 @@ public struct SessionInfo: Codable, Equatable {
         self.excludeRoutes6 = excludeRoutes6
         self.dnsDomains = dnsDomains
         self.fullTunnel = fullTunnel
+        self.remoteAddress = remoteAddress
         self.account = account
     }
 
     private enum CodingKeys: String, CodingKey {
         case address, gateway, address6, dns, mtu, transport, routes, routes6
-        case excludeRoutes, excludeRoutes6, dnsDomains, fullTunnel, account
+        case excludeRoutes, excludeRoutes6, dnsDomains, fullTunnel, remoteAddress, account
     }
 
     public init(from decoder: Decoder) throws {
@@ -78,6 +82,7 @@ public struct SessionInfo: Codable, Equatable {
         excludeRoutes6 = try container.decodeIfPresent([String].self, forKey: .excludeRoutes6) ?? []
         dnsDomains = try container.decode([String].self, forKey: .dnsDomains)
         fullTunnel = try container.decode(Bool.self, forKey: .fullTunnel)
+        remoteAddress = try container.decodeIfPresent(String.self, forKey: .remoteAddress)
         account = try container.decode(Account.self, forKey: .account)
     }
 }

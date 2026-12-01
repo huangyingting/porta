@@ -49,6 +49,10 @@ internal data class VpnProfile(
     val dohUrls: List<String> = emptyList(),
     /** Optional custom HTTP/1.1 WebSocket tunnel upgrade path (defaults to `/v1/ws`). */
     val wsPath: String = "",
+    /** Optional TLS ClientHello SNI override for domain fronting / IP-literal cloaking. */
+    val tlsSni: String = "",
+    /** Optional 64-hex SHA-256 leaf certificate pin for self-signed / raw-IP gateways. */
+    val thumbprint: String = "",
     /** Bypass Mainland China domestic IPv4/IPv6 supernets outside a full tunnel. */
     val bypassChina: Boolean = false,
     /** Explicit IPv4/IPv6 CIDRs bypassed outside a full tunnel. */
@@ -196,6 +200,8 @@ internal class VpnProfileStore(private val context: Context) {
             .put(KEY_MANIFEST_KEY, profile.manifestKey)
             .put(KEY_DOH_URLS, org.json.JSONArray(profile.dohUrls))
             .put(KEY_WS_PATH, profile.wsPath)
+            .put(KEY_TLS_SNI, profile.tlsSni)
+            .put(KEY_THUMBPRINT, profile.thumbprint)
             .put(KEY_BYPASS_CHINA, profile.bypassChina)
             .put(KEY_EXCLUDE_ROUTES, org.json.JSONArray(profile.excludeRoutes))
             .put(KEY_IV, Base64.encodeToString(cipher.iv, Base64.NO_WRAP))
@@ -239,7 +245,9 @@ internal class VpnProfileStore(private val context: Context) {
                 }.orEmpty().take(16),
                 manifestUrls = entry.optJSONArray(KEY_MANIFEST_URLS)?.let { array ->
                     (0 until array.length()).map { array.getString(it).trim() }
-                        .filter { it.startsWith("https://") || it.startsWith("dns:") }
+                        .filter {
+                            it.startsWith("https://") || it.startsWith("dns:") || it.startsWith("inline:")
+                        }
                 }.orEmpty().take(16),
                 manifestKey = entry.optString(KEY_MANIFEST_KEY).trim(),
                 dohUrls = entry.optJSONArray(KEY_DOH_URLS)?.let { array ->
@@ -247,6 +255,8 @@ internal class VpnProfileStore(private val context: Context) {
                         .filter { it == "auto" || it.startsWith("https://") }
                 }.orEmpty().take(8),
                 wsPath = entry.optString(KEY_WS_PATH).trim().takeIf(::isWsPath).orEmpty(),
+                tlsSni = normalizeTlsSni(entry.optString(KEY_TLS_SNI).trim()).orEmpty(),
+                thumbprint = normalizeThumbprint(entry.optString(KEY_THUMBPRINT).trim()).orEmpty(),
                 bypassChina = entry.optBoolean(KEY_BYPASS_CHINA, false),
                 excludeRoutes = entry.optJSONArray(KEY_EXCLUDE_ROUTES)?.let { array ->
                     (0 until array.length()).map { array.getString(it).trim() }
@@ -341,6 +351,8 @@ internal class VpnProfileStore(private val context: Context) {
         private const val KEY_MANIFEST_SECRET_IV = "manifestSecretIv"
         private const val KEY_DOH_URLS = "dohUrls"
         private const val KEY_WS_PATH = "wsPath"
+        private const val KEY_TLS_SNI = "tlsSni"
+        private const val KEY_THUMBPRINT = "thumbprint"
         private const val KEY_BYPASS_CHINA = "bypassChina"
         private const val KEY_EXCLUDE_ROUTES = "excludeRoutes"
         private const val KEY_TRANSPORT = "transport"
@@ -393,6 +405,40 @@ internal fun isWsPath(value: String): Boolean {
         }
     }
     return true
+}
+
+internal fun normalizeTlsSni(value: String): String? {
+    if (value.isEmpty() || value != value.trim()) return null
+    val clean = value.removeSuffix(".").lowercase()
+    if (clean.toByteArray(Charsets.UTF_8).size !in 1..253) return null
+    if (parseIPv4Address(clean) != null || parseIPv6Address(clean) != null) return null
+    val labels = clean.split('.')
+    if (labels.isEmpty()) return null
+    for (label in labels) {
+        if (label.length !in 1..63 || label.startsWith('-') || label.endsWith('-')) return null
+        if (!label.all { it in '0'..'9' || it in 'a'..'z' || it == '-' }) return null
+    }
+    return clean
+}
+
+internal fun normalizeThumbprint(value: String): String? {
+    if (value.isEmpty() || value != value.trim()) return null
+    val stripped = if (value.startsWith("sha256:", ignoreCase = true)) {
+        value.substring(7)
+    } else {
+        value
+    }
+    val out = StringBuilder(64)
+    for (ch in stripped) {
+        if (ch == ':') continue
+        when (ch) {
+            in '0'..'9', in 'a'..'f' -> out.append(ch)
+            in 'A'..'F' -> out.append(ch.lowercaseChar())
+            else -> return null
+        }
+        if (out.length > 64) return null
+    }
+    return if (out.length == 64) out.toString() else null
 }
 
 internal fun isExcludedPrefix(value: String): Boolean {

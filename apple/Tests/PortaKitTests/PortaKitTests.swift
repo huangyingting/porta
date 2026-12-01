@@ -34,6 +34,14 @@ final class ProfileTests: XCTestCase {
         let inlineProfile = try Profile(setupLink: "porta://profile?v=1&manifest=\(inlineSeed)&manifest_key=\(key)&token=t0ken")
         XCTAssertEqual(inlineProfile.server, "")
         XCTAssertEqual(inlineProfile.manifestUrls, [inlineSeed])
+
+        let colonFp = "SHA256:" + Array(repeating: "AB", count: 32).joined(separator: ":")
+        let expectedFp = String(repeating: "ab", count: 32)
+        let cloaked = try Profile(
+            setupLink: "porta://profile?v=1&server=https%3A%2F%2F203.0.113.10%3A8443&sni=CDN.Example.COM.&thumbprint=\(colonFp.replacingOccurrences(of: ":", with: "%3A"))&token=t0ken"
+        )
+        XCTAssertEqual(cloaked.tlsSni, "cdn.example.com")
+        XCTAssertEqual(cloaked.thumbprint, expectedFp)
     }
 
     func testRejectsMalformedSetupLinks() {
@@ -48,6 +56,9 @@ final class ProfileTests: XCTestCase {
             "porta://profile?v=1&server=https%3A%2F%2Fa.example&token=t&bypass_china=maybe",
             "porta://profile?v=1&server=https%3A%2F%2Fa.example&token=t&ws_path=relative",
             "porta://profile?v=1&server=https%3A%2F%2Fa.example&token=t&ws_path=%2Fv1%2F..%2Fws",
+            "porta://profile?v=1&server=https%3A%2F%2Fa.example&token=t&sni=203.0.113.10",
+            "porta://profile?v=1&server=https%3A%2F%2Fa.example&token=t&sni=-bad.example.com",
+            "porta://profile?v=1&server=https%3A%2F%2Fa.example&token=t&thumbprint=not-hex",
             "porta://profile?v=1&server=https%3A%2F%2Fa.example&token=t&exclude=0.0.0.0%2F0",
             " porta://profile?v=1&server=https%3A%2F%2Fa.example&token=t",
             "https://profile?v=1&server=https%3A%2F%2Fa.example&token=t",
@@ -178,6 +189,19 @@ final class ProfileTests: XCTestCase {
                 activeServer: "https://hk1.porta-edge.io",
                 candidates: [decoded[1]]
             )
+        )
+
+        let gossipSources = PortaPacketTunnelProvider.manifestSourcesWithActiveGatewayGossip(
+            ["https://cdn.example.com/m.json", "inline:eyJzZXF1ZW5jZSI6MX0"],
+            activeServer: "https://hk1.porta-edge.io/"
+        )
+        XCTAssertEqual(
+            gossipSources,
+            [
+                "https://cdn.example.com/m.json",
+                "https://hk1.porta-edge.io/v1/manifest",
+                "inline:eyJzZXF1ZW5jZSI6MX0",
+            ]
         )
     }
 }

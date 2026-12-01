@@ -619,11 +619,12 @@ pub(super) async fn post_signed(
             &config.cancellation,
         )
         .await?;
+        let prefer_http1 = matches!(config.transport, super::Transport::WebSocket);
         let (tls, wire_sni) = super::prepare_tls_and_sni(
             &config.tls,
             config.browser,
             false,
-            false,
+            prefer_http1,
             &host,
             config.tls_sni.as_deref(),
         )?;
@@ -633,54 +634,58 @@ pub(super) async fn post_signed(
             .connect(server_name, tcp)
             .await
             .map_err(classify_tls_error)?;
-        let (requests, connection) = config
-            .browser
-            .h2_client()
-            .handshake(stream)
-            .await
-            .map_err(classify_h2_startup)?;
-        let _driver = AbortOnDropHandle::new(tokio::spawn(connection));
-        let mut requests = requests.ready().await.map_err(classify_h2_startup)?;
-        let mut request = Request::builder()
-            .method(Method::POST)
-            .uri(endpoint.as_str())
-            .header(http::header::CONTENT_TYPE, "application/json")
-            .header(
-                http::header::AUTHORIZATION,
-                format!("Bearer {}", config.token),
-            )
-            .header(super::HEADER_CLIENT_VERSION, crate::VERSION.trim_ascii())
-            .body(())
-            .map_err(ClientError::permanent)?;
-        insert_proof(
-            request.headers_mut(),
-            config.proof.proof(Method::POST.as_str(), path)?,
-        )?;
-        config.browser.h2_headers(&mut request);
-        let (response, mut sender) = requests
-            .send_request(request, false)
-            .map_err(ClientError::retryable)?;
-        sender
-            .send_data(Bytes::from(body), true)
-            .map_err(ClientError::retryable)?;
-        let response = response.await.map_err(ClientError::retryable)?;
-        let status = response.status();
-        let reason = response
-            .headers()
-            .get(crate::tunnel::REASON_HEADER)
-            .and_then(|value| value.to_str().ok())
-            .map(str::to_owned);
-        let mut stream = response.into_body();
-        let mut received = BytesMut::new();
-        while let Some(chunk) = stream.data().await {
-            let chunk = chunk.map_err(ClientError::retryable)?;
-            let _ = stream.flow_control().release_capacity(chunk.len());
-            if received.len() + chunk.len() > MAX_RESPONSE_BODY {
-                return Err(ClientError::permanent("the gateway's answer is too large"));
+        let (status, reason, received) = if stream.get_ref().1.alpn_protocol() == Some(b"h2") {
+            let (requests, connection) = config
+                .browser
+                .h2_client()
+                .handshake(stream)
+                .await
+                .map_err(classify_h2_startup)?;
+            let _driver = AbortOnDropHandle::new(tokio::spawn(connection));
+            let mut requests = requests.ready().await.map_err(classify_h2_startup)?;
+            let mut request = Request::builder()
+                .method(Method::POST)
+                .uri(endpoint.as_str())
+                .header(http::header::CONTENT_TYPE, "application/json")
+                .header(
+                    http::header::AUTHORIZATION,
+                    format!("Bearer {}", config.token),
+                )
+                .header(super::HEADER_CLIENT_VERSION, crate::VERSION.trim_ascii())
+                .body(())
+                .map_err(ClientError::permanent)?;
+            insert_proof(
+                request.headers_mut(),
+                config.proof.proof(Method::POST.as_str(), path)?,
+            )?;
+            config.browser.h2_headers(&mut request);
+            let (response, mut sender) = requests
+                .send_request(request, false)
+                .map_err(ClientError::retryable)?;
+            sender
+                .send_data(Bytes::from(body), true)
+                .map_err(ClientError::retryable)?;
+            let response = response.await.map_err(ClientError::retryable)?;
+            let status = response.status();
+            let reason = response
+                .headers()
+                .get(crate::tunnel::REASON_HEADER)
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_owned);
+            let mut stream = response.into_body();
+            let mut received = BytesMut::new();
+            while let Some(chunk) = stream.data().await {
+                let chunk = chunk.map_err(ClientError::retryable)?;
+                let _ = stream.flow_control().release_capacity(chunk.len());
+                if received.len() + chunk.len() > MAX_RESPONSE_BODY {
+                    return Err(ClientError::permanent("the gateway's answer is too large"));
+                }
+                received.extend_from_slice(&chunk);
             }
-            received.extend_from_slice(&chunk);
-        }
-        let received = received.freeze();
+            (status, reason, received.freeze())
+        } else {
+            post_signed_http1(stream, &endpoint, &host, port, path, config, &body).await?
+        };
         if status == StatusCode::OK {
             return Ok(received);
         }
@@ -703,6 +708,237 @@ pub(super) async fn post_signed(
         _ = config.cancellation.cancelled() => Err(ClientError::Closed),
         result = timeout(config.timeout, exchange) => result
             .unwrap_or_else(|_| Err(ClientError::unavailable("the gateway did not answer in time"))),
+    }
+}
+
+/// HTTP/1.1 fallback for [`post_signed`] when the gateway sits behind a
+/// WebSocket-only CDN edge or HTTP/1.1 reverse proxy whose TLS ALPN negotiates
+/// `http/1.1` instead of `h2`.
+async fn post_signed_http1<S>(
+    mut stream: S,
+    endpoint: &Url,
+    host: &str,
+    port: u16,
+    proof_path: &str,
+    config: &ClientConfig,
+    body: &[u8],
+) -> Result<(StatusCode, Option<String>, Bytes), ClientError>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    let auth_value = HeaderValue::from_str(&format!("Bearer {}", config.token))
+        .map_err(|_| ClientError::permanent("account token contains an invalid HTTP header"))?;
+    let mut proof_headers = HeaderMap::new();
+    insert_proof(
+        &mut proof_headers,
+        config.proof.proof(Method::POST.as_str(), proof_path)?,
+    )?;
+
+    let host_bracketed = if host.contains(':') {
+        format!("[{host}]")
+    } else {
+        host.to_owned()
+    };
+    let host_header = if port == 443 {
+        host_bracketed
+    } else {
+        format!("{host_bracketed}:{port}")
+    };
+    let mut target = endpoint.path().to_owned();
+    if target.is_empty() {
+        target.push('/');
+    }
+    if let Some(q) = endpoint.query() {
+        target.push('?');
+        target.push_str(q);
+    }
+
+    let mut wire = Vec::with_capacity(512 + body.len());
+    wire.extend_from_slice(
+        format!(
+            "POST {target} HTTP/1.1\r\nHost: {host_header}\r\nUser-Agent: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nAuthorization: {}\r\n{}: {}\r\n",
+            config.browser.user_agent(),
+            body.len(),
+            auth_value.to_str().unwrap_or_default(),
+            super::HEADER_CLIENT_VERSION,
+            crate::VERSION.trim_ascii(),
+        )
+        .as_bytes(),
+    );
+    for (name, value) in &proof_headers {
+        if let Ok(val_str) = value.to_str() {
+            wire.extend_from_slice(name.as_str().as_bytes());
+            wire.extend_from_slice(b": ");
+            wire.extend_from_slice(val_str.as_bytes());
+            wire.extend_from_slice(b"\r\n");
+        }
+    }
+    wire.extend_from_slice(b"Connection: close\r\n\r\n");
+    wire.extend_from_slice(body);
+
+    stream
+        .write_all(&wire)
+        .await
+        .map_err(ClientError::retryable)?;
+    stream.flush().await.map_err(ClientError::retryable)?;
+
+    const MAX_HTTP1_HEADER_BYTES: usize = 16 << 10;
+    let mut raw = Vec::with_capacity(4096);
+    let mut scratch = [0_u8; 4096];
+    let header_end = loop {
+        if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos;
+        }
+        if raw.len() > MAX_HTTP1_HEADER_BYTES {
+            return Err(ClientError::permanent(
+                "the gateway returned oversized HTTP/1.1 headers",
+            ));
+        }
+        let n = stream
+            .read(&mut scratch)
+            .await
+            .map_err(ClientError::retryable)?;
+        if n == 0 {
+            return Err(ClientError::retryable(
+                "the gateway closed the HTTP/1.1 connection before responding",
+            ));
+        }
+        raw.extend_from_slice(&scratch[..n]);
+    };
+
+    let header_text = std::str::from_utf8(&raw[..header_end])
+        .map_err(|_| ClientError::permanent("the gateway returned non-UTF-8 HTTP/1.1 headers"))?;
+    let mut lines = header_text.split("\r\n");
+    let status_line = lines
+        .next()
+        .ok_or_else(|| ClientError::permanent("missing HTTP/1.1 status line"))?;
+    let status_code = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|code| code.parse::<u16>().ok())
+        .and_then(|code| StatusCode::from_u16(code).ok())
+        .ok_or_else(|| ClientError::permanent("invalid HTTP/1.1 status line"))?;
+
+    let mut reason = None;
+    let mut content_length: Option<usize> = None;
+    let mut chunked = false;
+    for line in lines {
+        let Some((name, val)) = line.split_once(':') else {
+            continue;
+        };
+        let name_lc = name.trim().to_ascii_lowercase();
+        let val_trimmed = val.trim();
+        if name_lc == crate::tunnel::REASON_HEADER {
+            reason = Some(val_trimmed.to_owned());
+        } else if name_lc == "content-length" {
+            content_length = val_trimmed.parse::<usize>().ok();
+        } else if name_lc == "transfer-encoding"
+            && val_trimmed
+                .split(',')
+                .any(|tok| tok.trim().eq_ignore_ascii_case("chunked"))
+        {
+            chunked = true;
+        }
+    }
+
+    if let Some(len) = content_length {
+        if len > MAX_RESPONSE_BODY {
+            return Err(ClientError::permanent("the gateway's answer is too large"));
+        }
+    }
+
+    let mut remainder = raw.split_off(header_end + 4);
+    let body_bytes = if chunked {
+        loop {
+            match try_decode_http1_chunked(&remainder)? {
+                Some(decoded) => break Bytes::from(decoded),
+                None => {
+                    if remainder.len() > MAX_RESPONSE_BODY + 4096 {
+                        return Err(ClientError::permanent("the gateway's answer is too large"));
+                    }
+                    let n = stream
+                        .read(&mut scratch)
+                        .await
+                        .map_err(ClientError::retryable)?;
+                    if n == 0 {
+                        return Err(ClientError::retryable(
+                            "truncated HTTP/1.1 chunked response from gateway",
+                        ));
+                    }
+                    remainder.extend_from_slice(&scratch[..n]);
+                }
+            }
+        }
+    } else if let Some(expected) = content_length {
+        while remainder.len() < expected {
+            let n = stream
+                .read(&mut scratch)
+                .await
+                .map_err(ClientError::retryable)?;
+            if n == 0 {
+                return Err(ClientError::retryable(
+                    "truncated HTTP/1.1 response body from gateway",
+                ));
+            }
+            if remainder.len() + n > MAX_RESPONSE_BODY {
+                return Err(ClientError::permanent("the gateway's answer is too large"));
+            }
+            remainder.extend_from_slice(&scratch[..n]);
+        }
+        remainder.truncate(expected);
+        Bytes::from(remainder)
+    } else {
+        loop {
+            let n = stream
+                .read(&mut scratch)
+                .await
+                .map_err(ClientError::retryable)?;
+            if n == 0 {
+                break;
+            }
+            if remainder.len() + n > MAX_RESPONSE_BODY {
+                return Err(ClientError::permanent("the gateway's answer is too large"));
+            }
+            remainder.extend_from_slice(&scratch[..n]);
+        }
+        Bytes::from(remainder)
+    };
+
+    Ok((status_code, reason, body_bytes))
+}
+
+fn try_decode_http1_chunked(buf: &[u8]) -> Result<Option<Vec<u8>>, ClientError> {
+    let mut pos = 0usize;
+    let mut out = Vec::new();
+    loop {
+        let Some(rel_end) = buf[pos..].windows(2).position(|w| w == b"\r\n") else {
+            return Ok(None);
+        };
+        let line = std::str::from_utf8(&buf[pos..pos + rel_end])
+            .map_err(|_| ClientError::permanent("invalid HTTP/1.1 chunk header"))?;
+        let hex_part = line.split(';').next().unwrap_or_default().trim();
+        let size = usize::from_str_radix(hex_part, 16)
+            .map_err(|_| ClientError::permanent("invalid HTTP/1.1 chunk size"))?;
+        pos += rel_end + 2;
+        if size == 0 {
+            if buf.len() < pos + 2 {
+                return Ok(None);
+            }
+            return Ok(Some(out));
+        }
+        if out.len().saturating_add(size) > MAX_RESPONSE_BODY {
+            return Err(ClientError::permanent("the gateway's answer is too large"));
+        }
+        if buf.len() < pos + size + 2 {
+            return Ok(None);
+        }
+        if &buf[pos + size..pos + size + 2] != b"\r\n" {
+            return Err(ClientError::permanent("corrupt HTTP/1.1 chunk terminator"));
+        }
+        out.extend_from_slice(&buf[pos..pos + size]);
+        pos += size + 2;
     }
 }
 
@@ -1752,5 +1988,110 @@ mod tests {
         for lane in [&group.lanes[0], &group.lanes[2], &group.lanes[3]] {
             assert_eq!(lane.upload.queued_bytes_at(Instant::now()), 0);
         }
+    }
+
+    #[tokio::test]
+    async fn post_signed_falls_back_to_http1_for_websocket_and_http1_only_edges() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let certified =
+            rcgen::generate_simple_self_signed(vec!["ws-edge.porta.test".to_owned()]).unwrap();
+        let cert_der = rustls::pki_types::CertificateDer::from(certified.cert.der().to_vec());
+        let key_der =
+            rustls::pki_types::PrivateKeyDer::try_from(certified.signing_key.serialize_der())
+                .unwrap();
+        let mut server_tls = rustls::ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert_der.clone()], key_der)
+            .unwrap();
+        // Advertise ONLY http/1.1 (simulating a WebSocket/HTTP1.1-only reverse proxy or CDN edge).
+        server_tls.alpn_protocols = vec![b"http/1.1".to_vec()];
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server_tls));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        tokio::spawn(async move {
+            for idx in 0..2 {
+                let Ok((tcp, _)) = listener.accept().await else {
+                    break;
+                };
+                let Ok(mut tls_stream) = acceptor.accept(tcp).await else {
+                    break;
+                };
+                let mut buf = vec![0_u8; 4096];
+                let n = tls_stream.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                assert!(req.starts_with("POST /v1/attest HTTP/1.1\r\n"));
+                assert!(req
+                    .to_ascii_lowercase()
+                    .contains("authorization: bearer tok-ws-123"));
+                assert!(req
+                    .to_ascii_lowercase()
+                    .contains("x-porta-client-id: d-test123"));
+                let resp = if idx == 0 {
+                    let payload = r#"{"attested":true,"mode":"http1-cl"}"#;
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                        payload.len(),
+                    )
+                } else {
+                    let payload = r#"{"attested":true,"mode":"http1-chunked"}"#;
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{:x}\r\n{payload}\r\n0\r\n\r\n",
+                        payload.len(),
+                    )
+                };
+                let _ = tls_stream.write_all(resp.as_bytes()).await;
+                let _ = tls_stream.shutdown().await;
+            }
+        });
+
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(cert_der).unwrap();
+        let client_tls = Arc::new(
+            rustls::ClientConfig::builder()
+                .with_root_certificates(roots)
+                .with_no_client_auth(),
+        );
+        let mk_proof = || {
+            Ok(porta_wire::device_auth::Proof {
+                device_id: "d-test123".to_owned(),
+                name: "TestPhone".to_owned(),
+                public_key: "pk-test".to_owned(),
+                timestamp: "1700000000".to_owned(),
+                nonce: "nonce-1".to_owned(),
+                signature: "sig-1".to_owned(),
+            })
+        };
+
+        // 1) Explicit Transport::WebSocket offers http/1.1 ALPN immediately and succeeds.
+        let ws_cfg = ClientConfig {
+            url: format!("https://ws-edge.porta.test:{}", addr.port()),
+            token: "tok-ws-123".to_owned(),
+            transport: Transport::WebSocket,
+            tls: client_tls.clone(),
+            tls_sni: None,
+            ws_path: Some("/ws-custom".to_owned()),
+            doh_urls: Vec::new(),
+            timeout: Duration::from_secs(5),
+            dial_address: Some(addr),
+            proof: Arc::new(move |_: &str, _: &str| mk_proof()),
+            socket_protector: None,
+            cancellation: CancellationToken::new(),
+            browser: crate::fingerprint::Browser::Chrome,
+        };
+        let out1 = post_signed(&ws_cfg, "/v1/attest", br#"{"hello":1}"#.to_vec())
+            .await
+            .expect("WebSocket transport attestation should succeed over HTTP/1.1");
+        assert_eq!(&out1[..], br#"{"attested":true,"mode":"http1-cl"}"#);
+
+        // 2) Transport::Auto against an http/1.1-only edge also falls back cleanly (chunked body).
+        let mut auto_cfg = ws_cfg;
+        auto_cfg.transport = Transport::Auto;
+        let out2 = post_signed(&auto_cfg, "/v1/attest", br#"{"hello":2}"#.to_vec())
+            .await
+            .expect("Auto transport should fall back to HTTP/1.1 when edge ALPN selects http/1.1");
+        assert_eq!(&out2[..], br#"{"attested":true,"mode":"http1-chunked"}"#);
     }
 }

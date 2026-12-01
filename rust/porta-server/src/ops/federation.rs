@@ -135,11 +135,23 @@ pub struct FederationAttestationResponse {
     pub registry: Option<RegistryFile>,
 }
 
-/// Backup origin and static dial configuration for [`FederationClient`].
+/// Backup origin, static dial, and mirrored-manifest static export configuration
+/// for [`FederationClient`].
 #[derive(Clone, Debug, Default)]
 pub struct FederationEndpointOptions {
     pub backups: Vec<String>,
     pub dial_overrides: Vec<(String, SocketAddr)>,
+    pub manifest_export_path: Option<PathBuf>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+struct PersistedMirroredManifest {
+    document: String,
+    manifest_path: String,
+    #[serde(default)]
+    public_key_b64: String,
+    #[serde(default)]
+    bootstrap_urls: Vec<String>,
 }
 
 /// Pre-signed (and optionally pre-encrypted) manifest snapshot mirrored from a
@@ -191,6 +203,8 @@ struct FederationClientInner {
     usage: Option<Arc<usage::Store>>,
     telemetry: Mutex<Option<ReplicaTelemetryProvider>>,
     mirrored_manifest: MirroredManifest,
+    mirrored_manifest_cache_path: Option<PathBuf>,
+    manifest_export_path: Option<PathBuf>,
 }
 
 impl FederationClient {
@@ -246,6 +260,23 @@ impl FederationClient {
             }
         }
         let replica_id = load_or_create_replica_id(registry.path());
+        let mirrored_manifest_cache_path = registry
+            .path()
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(|parent| parent.join("mirrored-manifest.json"));
+        let manifest_export_path = options
+            .manifest_export_path
+            .filter(|p| !p.as_os_str().is_empty());
+        let mirrored_manifest = MirroredManifest::default();
+        if let Some(cache_path) = &mirrored_manifest_cache_path {
+            if let Some(restored) = load_persisted_mirrored_manifest(cache_path) {
+                if let Some(export_path) = &manifest_export_path {
+                    export_mirrored_manifest_files(export_path, &restored);
+                }
+                mirrored_manifest.store(restored);
+            }
+        }
         Ok(Self {
             inner: Arc::new(FederationClientInner {
                 endpoints,
@@ -256,7 +287,9 @@ impl FederationClient {
                 registry,
                 usage,
                 telemetry: Mutex::new(None),
-                mirrored_manifest: MirroredManifest::default(),
+                mirrored_manifest,
+                mirrored_manifest_cache_path,
+                manifest_export_path,
             }),
         })
     }
@@ -471,47 +504,19 @@ impl FederationClient {
         }
         let document = String::from_utf8(body.to_vec())
             .map_err(|_| "primary manifest is not valid UTF-8".to_owned())?;
-        let (encrypted, bootstrap_urls) = if let Ok(env) =
-            serde_json::from_str::<porta_wire::manifest::EncryptedManifest>(&document)
-        {
-            if env.v != porta_wire::manifest::MANIFEST_VERSION
-                || env.nonce.is_empty()
-                || env.ciphertext.is_empty()
-            {
-                return Err("invalid encrypted manifest envelope from primary".into());
-            }
-            (true, header_bootstraps)
-        } else if let Ok(signed) =
-            serde_json::from_str::<porta_wire::manifest::SignedManifest>(&document)
-        {
-            if !public_key_b64.is_empty() {
-                let payload = porta_wire::manifest::verify_signed_payload(&signed, &public_key_b64)
-                    .map_err(|err| format!("primary manifest signature invalid: {err}"))?;
-                let parsed: porta_wire::manifest::Manifest = serde_json::from_slice(&payload)
-                    .map_err(|err| format!("primary manifest payload invalid: {err}"))?;
-                (false, parsed.bootstrap_urls)
-            } else {
-                (false, header_bootstraps)
-            }
-        } else {
-            return Err("unrecognized manifest JSON from primary".into());
-        };
-        let etag = crate::web::portal::manifest_etag(&document);
-        let gzip_etag = crate::web::portal::manifest_gzip_etag(&document);
-        let gzip_document =
-            porta_client::manifest::gzip_compress_manifest(document.as_bytes()).unwrap_or_default();
-        self.inner
-            .mirrored_manifest
-            .store(FederatedManifestSnapshot {
-                document,
-                gzip_document,
-                etag,
-                gzip_etag,
-                manifest_path,
-                public_key_b64,
-                bootstrap_urls,
-                encrypted,
-            });
+        let snapshot = build_validated_mirrored_snapshot(
+            document,
+            manifest_path,
+            public_key_b64,
+            header_bootstraps,
+        )?;
+        if let Some(cache_path) = &self.inner.mirrored_manifest_cache_path {
+            persist_mirrored_manifest(cache_path, &snapshot);
+        }
+        if let Some(export_path) = &self.inner.manifest_export_path {
+            export_mirrored_manifest_files(export_path, &snapshot);
+        }
+        self.inner.mirrored_manifest.store(snapshot);
         Ok(())
     }
 
@@ -1184,6 +1189,126 @@ impl FederationSync {
     }
 }
 
+fn build_validated_mirrored_snapshot(
+    document: String,
+    manifest_path: String,
+    public_key_b64: String,
+    fallback_bootstraps: Vec<String>,
+) -> Result<FederatedManifestSnapshot, String> {
+    if document.is_empty() || document.len() > porta_wire::manifest::MAX_MANIFEST_BYTES * 2 {
+        return Err("mirrored manifest exceeds size bounds".into());
+    }
+    let clean_path = {
+        let trimmed = manifest_path.trim();
+        if !trimmed.is_empty() && porta_wire::manifest::valid_ws_path(trimmed) {
+            trimmed.to_owned()
+        } else {
+            porta_wire::manifest::MANIFEST_PATH.to_owned()
+        }
+    };
+    let clean_key = {
+        let trimmed = public_key_b64.trim();
+        if !trimmed.is_empty() && porta_wire::manifest::parse_verifying_keys(trimmed).is_ok() {
+            trimmed.to_owned()
+        } else {
+            String::new()
+        }
+    };
+    let clean_bootstraps: Vec<String> = fallback_bootstraps
+        .into_iter()
+        .filter(|u| porta_wire::manifest::valid_bootstrap_source(u))
+        .collect();
+    let (encrypted, bootstrap_urls) = if let Ok(env) =
+        serde_json::from_str::<porta_wire::manifest::EncryptedManifest>(&document)
+    {
+        if env.v != porta_wire::manifest::MANIFEST_VERSION
+            || env.nonce.is_empty()
+            || env.ciphertext.is_empty()
+        {
+            return Err("invalid encrypted manifest envelope from primary".into());
+        }
+        (true, clean_bootstraps)
+    } else if let Ok(signed) =
+        serde_json::from_str::<porta_wire::manifest::SignedManifest>(&document)
+    {
+        if !clean_key.is_empty() {
+            let payload = porta_wire::manifest::verify_signed_payload(&signed, &clean_key)
+                .map_err(|err| format!("primary manifest signature invalid: {err}"))?;
+            let parsed: porta_wire::manifest::Manifest = serde_json::from_slice(&payload)
+                .map_err(|err| format!("primary manifest payload invalid: {err}"))?;
+            (false, parsed.bootstrap_urls)
+        } else {
+            (false, clean_bootstraps)
+        }
+    } else {
+        return Err("unrecognized manifest JSON from primary".into());
+    };
+    let etag = crate::web::portal::manifest_etag(&document);
+    let gzip_etag = crate::web::portal::manifest_gzip_etag(&document);
+    let gzip_document =
+        porta_client::manifest::gzip_compress_manifest(document.as_bytes()).unwrap_or_default();
+    Ok(FederatedManifestSnapshot {
+        document,
+        gzip_document,
+        etag,
+        gzip_etag,
+        manifest_path: clean_path,
+        public_key_b64: clean_key,
+        bootstrap_urls,
+        encrypted,
+    })
+}
+
+fn persist_mirrored_manifest(cache_path: &Path, snapshot: &FederatedManifestSnapshot) {
+    let record = PersistedMirroredManifest {
+        document: snapshot.document.clone(),
+        manifest_path: snapshot.manifest_path.clone(),
+        public_key_b64: snapshot.public_key_b64.clone(),
+        bootstrap_urls: snapshot.bootstrap_urls.clone(),
+    };
+    if let Ok(encoded) = serde_json::to_vec(&record) {
+        if let Err(error) = write_atomic_private(cache_path, &encoded) {
+            tracing::warn!(
+                path = %cache_path.display(),
+                %error,
+                "could not persist mirrored manifest snapshot"
+            );
+        }
+    }
+}
+
+fn load_persisted_mirrored_manifest(cache_path: &Path) -> Option<FederatedManifestSnapshot> {
+    let bytes = std::fs::read(cache_path).ok()?;
+    if bytes.is_empty() || bytes.len() > porta_wire::manifest::MAX_MANIFEST_BYTES * 3 {
+        return None;
+    }
+    let parsed: PersistedMirroredManifest = serde_json::from_slice(&bytes).ok()?;
+    build_validated_mirrored_snapshot(
+        parsed.document,
+        parsed.manifest_path,
+        parsed.public_key_b64,
+        parsed.bootstrap_urls,
+    )
+    .ok()
+}
+
+fn export_mirrored_manifest_files(export_path: &Path, snapshot: &FederatedManifestSnapshot) {
+    if let Err(error) =
+        crate::web::portal::atomic_export_file(export_path, snapshot.document.as_bytes())
+    {
+        tracing::warn!(
+            path = %export_path.display(),
+            %error,
+            "could not export mirrored manifest file"
+        );
+        return;
+    }
+    if !snapshot.gzip_document.is_empty() {
+        let gz_path = PathBuf::from(format!("{}.gz", export_path.display()));
+        let _ = crate::web::portal::atomic_export_file(&gz_path, &snapshot.gzip_document);
+    }
+}
+
 fn load_or_create_replica_id(registry_path: &Path) -> String {
     let sidecar = registry_path
         .parent()
@@ -1472,7 +1597,7 @@ mod tests {
         let fed_status = Arc::new(Mutex::new(FederationStatus::default()));
         let fed_sync = FederationSync::with_options(
             "https://127.0.0.1:1",
-            fed_token,
+            fed_token.clone(),
             Some(&cert_path),
             replica_registry.clone(),
             Some(replica_usage.clone()),
@@ -1480,6 +1605,7 @@ mod tests {
             FederationEndpointOptions {
                 backups: vec!["https://localhost".to_owned()],
                 dial_overrides: vec![("localhost".to_owned(), primary_addr)],
+                ..Default::default()
             },
         )
         .unwrap();
@@ -1550,6 +1676,31 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(not_mod.status, 304);
+
+        // Cold-restart resilience + replica static export: even when the primary is
+        // completely unreachable on reboot, a restarted replica reloads the verified
+        // mirrored-manifest.json sidecar from disk and writes --manifest-export-path + .gz!
+        let replica_export_path = replica_dir.join("static-cdn").join("manifest.json");
+        let offline_client = FederationClient::with_options(
+            "https://127.0.0.1:1",
+            fed_token,
+            Some(&cert_path),
+            replica_registry.clone(),
+            Some(replica_usage.clone()),
+            FederationEndpointOptions {
+                backups: Vec::new(),
+                dial_overrides: Vec::new(),
+                manifest_export_path: Some(replica_export_path.clone()),
+            },
+        )
+        .unwrap();
+        let restored_snap = offline_client
+            .mirrored_manifest()
+            .get()
+            .expect("rebooted replica must restore verified mirrored manifest from disk while primary is down");
+        assert_eq!(restored_snap.etag, mirrored_snap.etag);
+        assert!(replica_export_path.exists());
+        assert!(PathBuf::from(format!("{}.gz", replica_export_path.display())).exists());
 
         let replica_auth = NativeAuthenticator::with_federation_proxy(
             replica_registry.clone(),

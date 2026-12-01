@@ -644,9 +644,27 @@ pub fn valid_bootstrap_source(value: &str) -> bool {
     valid_https_url(value)
 }
 
+pub fn normalize_sha256_thumbprint(value: &str) -> Option<String> {
+    let trimmed = value.trim();
+    let without_prefix = trimmed
+        .strip_prefix("sha256:")
+        .or_else(|| trimmed.strip_prefix("SHA256:"))
+        .unwrap_or(trimmed);
+    let mut normalized = String::with_capacity(64);
+    for ch in without_prefix.chars() {
+        if ch == ':' {
+            continue;
+        }
+        if !ch.is_ascii_hexdigit() {
+            return None;
+        }
+        normalized.push(ch.to_ascii_lowercase());
+    }
+    (normalized.len() == 64).then_some(normalized)
+}
+
 fn valid_sha256_hex(value: &str) -> bool {
-    let clean: String = value.chars().filter(|c| *c != ':').collect();
-    clean.len() == 64 && clean.bytes().all(|b| b.is_ascii_hexdigit())
+    normalize_sha256_thumbprint(value).is_some()
 }
 
 const DNS_TXT_PART_CHUNK_LEN: usize = 220;

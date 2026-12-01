@@ -773,8 +773,12 @@ async fn refresh_manifest_pool_in_tunnel(
         }
         next_delay = MANIFEST_REFRESH_INTERVAL;
 
-        let Ok(manifest) = crate::manifest::resolve_manifest(
+        let refresh_sources = crate::manifest::manifest_sources_with_active_gateway_gossip(
             &config.manifest_sources,
+            Some(active_gateway.as_str()),
+        );
+        let Ok(manifest) = crate::manifest::resolve_manifest(
+            &refresh_sources,
             &raw_key,
             secret_bytes.as_deref(),
             Some(&cache),
@@ -982,11 +986,11 @@ async fn run_loop(
                 )
                 .await
                 {
-                    Ok(resolved) => {
+                    Ok(mut resolved) => {
                         // Before protection is active, every gateway can be
                         // measured; fail over in that order afterwards.
                         *candidates = if resolved.len() > 1 && !runtime.network_started {
-                            let latencies = failover::probe_with_options_and_sni(
+                            let mut latencies = failover::probe_with_options_and_sni(
                                 gateways,
                                 &resolved,
                                 &base_tunnel_config.tls,
@@ -999,6 +1003,45 @@ async fn run_loop(
                                 cancellation,
                             )
                             .await;
+                            if latencies.iter().all(Option::is_none)
+                                && failover::gateways_eligible_for_doh_rescue(
+                                    gateways,
+                                    mapped_relays,
+                                    doh_urls,
+                                )
+                            {
+                                let rescued = failover::rescue_gateways_via_doh(
+                                    gateways,
+                                    mapped_relays,
+                                    &[],
+                                    None,
+                                    base_tunnel_config.browser,
+                                    None,
+                                    cancellation,
+                                )
+                                .await;
+                                if !rescued.is_empty() && rescued != resolved {
+                                    *doh_urls = crate::doh::builtin_doh_urls();
+                                    resolved = rescued;
+                                    latencies = if resolved.len() > 1 {
+                                        failover::probe_with_options_and_sni(
+                                            gateways,
+                                            &resolved,
+                                            &base_tunnel_config.tls,
+                                            gateway_tls,
+                                            base_tunnel_config.tls_sni.as_deref(),
+                                            gateway_snis,
+                                            base_tunnel_config.browser,
+                                            None,
+                                            failover::PROBE_TIMEOUT,
+                                            cancellation,
+                                        )
+                                        .await
+                                    } else {
+                                        vec![None]
+                                    };
+                                }
+                            }
                             let penalized =
                                 failover::penalize_latencies(gateways, &resolved, &latencies);
                             let ordered =

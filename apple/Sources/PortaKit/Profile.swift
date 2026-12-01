@@ -15,6 +15,8 @@ public struct Profile: Equatable {
     public var dohUrls: [String]
     public var transport: String?
     public var wsPath: String?
+    public var tlsSni: String?
+    public var thumbprint: String?
     public var bypassChina: Bool
     public var excludeRoutes: [String]
 
@@ -31,6 +33,8 @@ public struct Profile: Equatable {
         dohUrls: [String] = [],
         transport: String? = nil,
         wsPath: String? = nil,
+        tlsSni: String? = nil,
+        thumbprint: String? = nil,
         bypassChina: Bool = false,
         excludeRoutes: [String] = []
     ) {
@@ -46,6 +50,8 @@ public struct Profile: Equatable {
         self.dohUrls = dohUrls
         self.transport = transport
         self.wsPath = wsPath
+        self.tlsSni = tlsSni
+        self.thumbprint = thumbprint
         self.bypassChina = bypassChina
         self.excludeRoutes = excludeRoutes
     }
@@ -61,7 +67,10 @@ public struct Profile: Equatable {
         else { throw invalid("surrounding whitespace or control characters") }
         let prefix = "porta://profile?"
         guard setupLink.hasPrefix(prefix) else { throw invalid("not a Porta profile") }
-        let singleFields: Set<String> = ["v", "server", "token", "name", "manifest_secret", "transport", "ws_path", "bypass_china"]
+        let singleFields: Set<String> = [
+            "v", "server", "token", "name", "manifest_secret", "transport",
+            "ws_path", "sni", "thumbprint", "bypass_china",
+        ]
         let repeatableFields: Set<String> = ["backup", "manifest", "manifest_key", "doh", "relay", "exclude"]
         var fields: [String: String] = [:]
         var backups: [String] = []
@@ -178,6 +187,24 @@ public struct Profile: Equatable {
         if let wsPath = fields["ws_path"], !Profile.isWsPath(wsPath) {
             throw invalid("invalid ws_path \(wsPath)")
         }
+        let normalizedSni: String?
+        if let rawSni = fields["sni"] {
+            guard let cleanSni = Profile.normalizeTlsSni(rawSni) else {
+                throw invalid("invalid sni \(rawSni)")
+            }
+            normalizedSni = cleanSni
+        } else {
+            normalizedSni = nil
+        }
+        let normalizedThumbprint: String?
+        if let rawThumbprint = fields["thumbprint"] {
+            guard let cleanThumbprint = Profile.normalizeThumbprint(rawThumbprint) else {
+                throw invalid("invalid thumbprint \(rawThumbprint)")
+            }
+            normalizedThumbprint = cleanThumbprint
+        } else {
+            normalizedThumbprint = nil
+        }
         let bypassChina: Bool
         if let rawBypass = fields["bypass_china"] {
             switch rawBypass {
@@ -217,9 +244,56 @@ public struct Profile: Equatable {
             dohUrls: dohs,
             transport: normalizedTransport,
             wsPath: fields["ws_path"],
+            tlsSni: normalizedSni,
+            thumbprint: normalizedThumbprint,
             bypassChina: bypassChina,
             excludeRoutes: normalizedExcludes
         )
+    }
+
+    public static func normalizeTlsSni(_ value: String) -> String? {
+        guard value == value.trimmingCharacters(in: .whitespacesAndNewlines) else { return nil }
+        let clean = value.hasSuffix(".") ? String(value.dropLast()).lowercased() : value.lowercased()
+        guard (1 ... 253).contains(clean.utf8.count) else { return nil }
+        var v4 = in_addr()
+        if clean.withCString({ inet_pton(AF_INET, $0, &v4) }) == 1 { return nil }
+        var v6 = in6_addr()
+        if clean.withCString({ inet_pton(AF_INET6, $0, &v6) }) == 1 { return nil }
+        let labels = clean.split(separator: ".", omittingEmptySubsequences: false)
+        guard !labels.isEmpty else { return nil }
+        for label in labels {
+            guard (1 ... 63).contains(label.utf8.count),
+                  !label.hasPrefix("-"), !label.hasSuffix("-"),
+                  label.unicodeScalars.allSatisfy({
+                      ("0" ... "9").contains($0) || ("a" ... "z").contains($0) || $0 == "-"
+                  })
+            else { return nil }
+        }
+        return clean
+    }
+
+    public static func normalizeThumbprint(_ value: String) -> String? {
+        guard value == value.trimmingCharacters(in: .whitespacesAndNewlines) else { return nil }
+        let stripped: Substring
+        if value.lowercased().hasPrefix("sha256:") {
+            stripped = value.dropFirst(7)
+        } else {
+            stripped = value[...]
+        }
+        var out = ""
+        out.reserveCapacity(64)
+        for scalar in stripped.unicodeScalars {
+            if scalar == ":" { continue }
+            if ("0" ... "9").contains(scalar) || ("a" ... "f").contains(scalar) {
+                out.unicodeScalars.append(scalar)
+            } else if ("A" ... "F").contains(scalar) {
+                out.append(String(scalar).lowercased())
+            } else {
+                return nil
+            }
+            if out.utf8.count > 64 { return nil }
+        }
+        return out.utf8.count == 64 ? out : nil
     }
 
     public static func isWsPath(_ value: String) -> Bool {

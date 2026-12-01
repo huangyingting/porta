@@ -16,6 +16,8 @@ struct VPNProfile: Identifiable, Equatable {
     var dohUrls: [String] = []
     var transport: String = "auto"
     var wsPath: String = ""
+    var tlsSni: String = ""
+    var thumbprint: String = ""
     var bypassChina: Bool = false
     var excludeRoutes: [String] = []
     var allowLocalNetwork: Bool
@@ -60,6 +62,8 @@ struct ProfileDraft: Identifiable, Equatable {
     var dohUrls: [String] = []
     var transport = "auto"
     var wsPath = ""
+    var tlsSni = ""
+    var thumbprint = ""
     var bypassChina = false
     var excludeRoutes: [String] = []
     var token = ""
@@ -82,6 +86,8 @@ struct ProfileDraft: Identifiable, Equatable {
         dohUrls = profile.dohUrls
         transport = profile.transport
         wsPath = profile.wsPath
+        tlsSni = profile.tlsSni
+        thumbprint = profile.thumbprint
         bypassChina = profile.bypassChina
         excludeRoutes = profile.excludeRoutes
         allowLocalNetwork = profile.allowLocalNetwork
@@ -116,6 +122,8 @@ struct ProfileDraft: Identifiable, Equatable {
         dohUrls = setup.dohUrls
         transport = setup.transport ?? "auto"
         wsPath = setup.wsPath ?? ""
+        tlsSni = setup.tlsSni ?? ""
+        thumbprint = setup.thumbprint ?? ""
         bypassChina = setup.bypassChina
         excludeRoutes = setup.excludeRoutes
         token = setup.token

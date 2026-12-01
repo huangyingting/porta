@@ -440,6 +440,8 @@ struct AndroidResolveConfig {
     #[serde(default)]
     doh_urls: Vec<String>,
     #[serde(default)]
+    thumbprint: String,
+    #[serde(default)]
     tls_sni: String,
     #[serde(default)]
     ws_path: String,
@@ -574,7 +576,7 @@ pub extern "system" fn Java_portamobile_Portamobile_nativeResolveCandidates(
                 .then_some(parsed.manifest_secret),
             doh_urls: parsed.doh_urls,
             ca_path: None,
-            thumbprint: None,
+            thumbprint: (!parsed.thumbprint.trim().is_empty()).then_some(parsed.thumbprint),
             tls_sni: (!parsed.tls_sni.trim().is_empty()).then_some(parsed.tls_sni),
             ws_path: (!parsed.ws_path.trim().is_empty()).then_some(parsed.ws_path),
             transport,

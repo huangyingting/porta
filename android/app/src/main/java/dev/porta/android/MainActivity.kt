@@ -818,6 +818,11 @@ class MainActivity : Activity() {
                     manifestKey = initial?.manifestKey.orEmpty(),
                     manifestSecret = initial?.manifestSecret.orEmpty(),
                     dohUrls = initial?.dohUrls.orEmpty(),
+                    wsPath = initial?.wsPath.orEmpty(),
+                    tlsSni = initial?.tlsSni.orEmpty(),
+                    thumbprint = initial?.thumbprint.orEmpty(),
+                    bypassChina = initial?.bypassChina ?: false,
+                    excludeRoutes = initial?.excludeRoutes.orEmpty(),
                     backupServers = parseBackupServers(backups.text.toString()) ?: run {
                         backups.error = getString(R.string.https_required)
                         return@setOnClickListener

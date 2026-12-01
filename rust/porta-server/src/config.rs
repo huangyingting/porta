@@ -177,6 +177,18 @@ pub struct Config {
     /// is customized).
     #[arg(long = "profile-ws-path", value_name = "PATH")]
     pub profile_ws_path: Option<String>,
+    /// Benign TLS ClientHello SNI hostname (`sni=HOST`, or
+    /// `PORTA_PROFILE_TLS_SNI`) embedded in portal `porta://profile` setup
+    /// URIs so clients send an unblocked SNI while still verifying X.509
+    /// against the gateway origin.
+    #[arg(long = "profile-tls-sni", value_name = "HOSTNAME")]
+    pub profile_tls_sni: Option<String>,
+    /// Certificate SHA-256 thumbprint (`thumbprint=HEX`, or
+    /// `PORTA_PROFILE_THUMBPRINT`) embedded in portal `porta://profile` setup
+    /// URIs so zero-domain bare-IP or private-CA gateways connect from a
+    /// single setup URI / QR code.
+    #[arg(long = "profile-thumbprint", value_name = "HEX64")]
+    pub profile_thumbprint: Option<String>,
     #[arg(long, default_value = "127.0.0.1:9090")]
     pub admin_listen: Option<String>,
     #[arg(long, default_value = "clients.json")]
@@ -656,6 +668,8 @@ impl fmt::Debug for Config {
             .field("profile_bypass_china", &self.profile_bypass_china)
             .field("profile_exclude_routes", &self.profile_exclude_routes)
             .field("profile_ws_path", &self.profile_ws_path)
+            .field("profile_tls_sni", &self.profile_tls_sni)
+            .field("profile_thumbprint", &self.profile_thumbprint)
             .field("admin_listen", &self.admin_listen)
             .field("client_registry", &self.client_registry)
             .field("usage_state", &self.usage_state)
@@ -883,6 +897,28 @@ impl Config {
             if let Ok(value) = std::env::var("PORTA_UPSTREAM_WS_PATH") {
                 if !value.trim().is_empty() {
                     self.upstream_ws_path = Some(value);
+                }
+            }
+        }
+        if self
+            .profile_tls_sni
+            .as_deref()
+            .is_none_or(|v| v.trim().is_empty())
+        {
+            if let Ok(value) = std::env::var("PORTA_PROFILE_TLS_SNI") {
+                if !value.trim().is_empty() {
+                    self.profile_tls_sni = Some(value);
+                }
+            }
+        }
+        if self
+            .profile_thumbprint
+            .as_deref()
+            .is_none_or(|v| v.trim().is_empty())
+        {
+            if let Ok(value) = std::env::var("PORTA_PROFILE_THUMBPRINT") {
+                if !value.trim().is_empty() {
+                    self.profile_thumbprint = Some(value);
                 }
             }
         }
@@ -1337,9 +1373,9 @@ impl Config {
                 || !self.manifest_bootstrap_urls.is_empty()
                 || !self.manifest_doh_urls.is_empty()
                 || !self.manifest_secret.is_empty()
-                || self.manifest_export_path.is_some())
+                || (self.manifest_export_path.is_some() && self.federation_primary.is_none()))
         {
-            bail!("--manifest-extra-signing-key, --manifest-gateway, --manifest-bootstrap-url, --manifest-doh-url, --manifest-export-path, and manifest secrets require --manifest-signing-key");
+            bail!("--manifest-extra-signing-key, --manifest-gateway, --manifest-bootstrap-url, --manifest-doh-url, and manifest secrets require --manifest-signing-key (--manifest-export-path requires --manifest-signing-key or --federation-primary)");
         }
         if let Some(key_path) = &self.manifest_signing_key {
             let raw = std::fs::read_to_string(key_path)
@@ -1478,6 +1514,29 @@ impl Config {
                     );
                 }
                 self.profile_ws_path = Some(trimmed.to_owned());
+            }
+        }
+        if let Some(raw_sni) = self.profile_tls_sni.take() {
+            let normalized = raw_sni.trim().trim_end_matches('.').to_ascii_lowercase();
+            if !normalized.is_empty() {
+                if !porta_wire::manifest::valid_tls_sni_host(&normalized) {
+                    bail!(
+                        "--profile-tls-sni {raw_sni:?} must be a valid DNS hostname (not an IP address)"
+                    );
+                }
+                self.profile_tls_sni = Some(normalized);
+            }
+        }
+        if let Some(raw_tp) = self.profile_thumbprint.take() {
+            let trimmed = raw_tp.trim();
+            if !trimmed.is_empty() {
+                let normalized = porta_wire::manifest::normalize_sha256_thumbprint(trimmed)
+                    .ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "--profile-thumbprint {raw_tp:?} must be a 64-character hexadecimal SHA-256 certificate digest"
+                        )
+                    })?;
+                self.profile_thumbprint = Some(normalized);
             }
         }
         Ok(())

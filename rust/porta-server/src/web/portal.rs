@@ -111,6 +111,8 @@ pub struct PortalProfileOptions {
     pub bypass_china: bool,
     pub exclude_routes: Vec<String>,
     pub ws_path: Option<String>,
+    pub tls_sni: Option<String>,
+    pub thumbprint: Option<String>,
 }
 
 /// Live capacity, monthly transfer budget, and cascade-relay health snapshot
@@ -230,7 +232,7 @@ fn accept_encoding_allows_gzip(header_value: Option<&str>) -> bool {
     false
 }
 
-fn atomic_export_file(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+pub(crate) fn atomic_export_file(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent)?;
     }
@@ -1832,6 +1834,8 @@ impl Portal {
             || self.profile_options.bypass_china
             || !self.profile_options.exclude_routes.is_empty()
             || self.profile_options.ws_path.is_some()
+            || self.profile_options.tls_sni.is_some()
+            || self.profile_options.thumbprint.is_some()
             || self.manifest.is_some()
             || mirrored_snap.is_some();
         if !has_extra {
@@ -1919,6 +1923,8 @@ impl Portal {
             bypass_china: self.profile_options.bypass_china,
             exclude_routes: self.profile_options.exclude_routes.clone(),
             ws_path: self.profile_options.ws_path.clone().unwrap_or_default(),
+            sni: self.profile_options.tls_sni.clone().unwrap_or_default(),
+            thumbprint: self.profile_options.thumbprint.clone().unwrap_or_default(),
         };
         match build_uri(manifest_urls.clone()).to_uri() {
             Ok(uri) => Ok(uri),
@@ -3938,6 +3944,8 @@ mod tests {
             bypass_china: false,
             exclude_routes: Vec::new(),
             ws_path: None,
+            tls_sni: None,
+            thumbprint: None,
         });
 
         // 1. GET /v1/manifest serves encrypted + signed manifest verifiable with public_b64 & secret,
@@ -4098,6 +4106,10 @@ mod tests {
             bypass_china: true,
             exclude_routes: vec!["36.0.0.0/10".into()],
             ws_path: Some("/api/v2/realtime".into()),
+            tls_sni: Some("cdn.cloudflare.com".into()),
+            thumbprint: Some(
+                "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".into(),
+            ),
         });
 
         let sign_in = RequestContext::new("POST", "/access")

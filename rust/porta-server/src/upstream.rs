@@ -745,6 +745,7 @@ impl Upstream {
 
     async fn refresh_manifest_fleet(
         &self,
+        active_upstream: Option<&str>,
         cancellation: &CancellationToken,
     ) -> std::result::Result<bool, ManifestClientError> {
         let Some(key) = self.config.manifest_key.as_deref() else {
@@ -753,16 +754,20 @@ impl Upstream {
         if self.config.manifest_urls.is_empty() {
             return Ok(false);
         }
+        let refresh_urls = porta_client::manifest::manifest_sources_with_active_gateway_gossip(
+            &self.config.manifest_urls,
+            active_upstream,
+        );
         let current_manifest_doh = self.manifest_doh_urls.lock().clone();
         let doh_urls = effective_doh_urls_for_manifest_sources(
             &self.config.doh_urls,
             &current_manifest_doh,
             &self.builtin_doh_urls,
-            &self.config.manifest_urls,
+            &refresh_urls,
         );
         let secret = self.config.manifest_secret.as_ref().map(|s| s.as_slice());
         let manifest = porta_client::manifest::resolve_manifest(
-            &self.config.manifest_urls,
+            &refresh_urls,
             key,
             secret,
             self.manifest_cache.as_ref(),
@@ -800,7 +805,7 @@ impl Upstream {
         let mut force_primary = false;
         loop {
             if !self.config.manifest_urls.is_empty() {
-                match self.refresh_manifest_fleet(&cancellation).await {
+                match self.refresh_manifest_fleet(None, &cancellation).await {
                     Ok(true) => {
                         let old_keys: Vec<TargetKey> =
                             targets.iter().map(PreparedTarget::key).collect();
@@ -1296,7 +1301,12 @@ impl Upstream {
                 if !sleep_or_cancel(MANIFEST_REFRESH_INTERVAL, &pumps).await {
                     return std::future::pending::<()>().await;
                 }
-                if self.refresh_manifest_fleet(&pumps).await.ok() != Some(true) {
+                if self
+                    .refresh_manifest_fleet(Some(current_target.url.as_str()), &pumps)
+                    .await
+                    .ok()
+                    != Some(true)
+                {
                     continue;
                 }
                 let refreshed = self.current_targets();

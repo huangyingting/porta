@@ -1355,6 +1355,7 @@ class AutomationTests(unittest.TestCase):
         deploy = self.prepare_deploy(timer=False)
         cert, key = self.certificate_pair("source", "new")
         self.env["PORTA_UPSTREAM_TOKEN"] = "relay-account-token-0123456789"
+        colon_fp = "SHA256:" + ":".join(["AB"] * 32)
         self.run_deploy(
             deploy,
             "--build-local",
@@ -1365,6 +1366,8 @@ class AutomationTests(unittest.TestCase):
             "--upstream", "https://exit1.example",
             "--upstream-backups", "https://exit2.example+transport=ws+dial=198.51.100.8:443",
             "--upstream-doh", "auto,https://1.1.1.1/dns-query",
+            "--profile-tls-sni", "CDN.Example.COM.",
+            "--profile-thumbprint", colon_fp,
         )
         del self.env["PORTA_UPSTREAM_TOKEN"]
         unit_path = self.root / "system/etc/systemd/system/porta.service"
@@ -1373,15 +1376,19 @@ class AutomationTests(unittest.TestCase):
         self.assertIn("--trusted-proxy cloudflare --trusted-proxy 10.10.0.0/16", unit)
         self.assertIn("--upstream-backup https://exit2.example+transport=ws+dial=198.51.100.8:443", unit)
         self.assertIn("--upstream-doh auto --upstream-doh https://1.1.1.1/dns-query", unit)
+        self.assertIn("--profile-tls-sni cdn.example.com", unit)
+        self.assertIn("--profile-thumbprint " + ("ab" * 32), unit)
 
         # Persisted in deploy.conf including wildcard *.edge.example and survives upgrade.
         self.run_deploy(deploy, "--build-local")
         self.assertEqual(unit_path.read_text(), unit)
 
-        # Validation rejects unsafe /0 proxy CIDRs, uncovered --tls-sni, conflicting --allow-any-sni, and --tls-sni/--allow-any-sni on ACME.
+        # Validation rejects unsafe /0 proxy CIDRs, uncovered --tls-sni, conflicting --allow-any-sni, invalid profile SNI/thumbprint, and --tls-sni/--allow-any-sni on ACME.
         self.run_deploy(deploy, "--build-local", "--trusted-proxies", "0.0.0.0/0", success=False)
         self.run_deploy(deploy, "--build-local", "--tls-sni", "other.example", success=False)
         self.run_deploy(deploy, "--build-local", "--allow-any-sni", success=False)
+        self.run_deploy(deploy, "--build-local", "--profile-tls-sni", "203.0.113.10", success=False)
+        self.run_deploy(deploy, "--build-local", "--profile-thumbprint", "not-a-sha256", success=False)
         self.run_deploy(deploy, "--build-local", "--acme", "--tls-sni", "vpn.example", success=False)
         self.run_deploy(deploy, "--build-local", "--acme", "--allow-any-sni", success=False)
 
@@ -1391,13 +1398,18 @@ class AutomationTests(unittest.TestCase):
         self.assertNotIn("--tls-sni", unit_path.read_text())
 
         # Clearing options removes flags cleanly.
-        self.run_deploy(deploy, "--build-local", "--acme", "--trusted-proxies=", "--no-upstream")
+        self.run_deploy(
+            deploy, "--build-local", "--acme", "--trusted-proxies=", "--no-upstream",
+            "--profile-tls-sni=", "--profile-thumbprint=",
+        )
         cleared = unit_path.read_text()
         self.assertNotIn("--tls-sni", cleared)
         self.assertNotIn("--allow-any-sni", cleared)
         self.assertNotIn("--trusted-proxy", cleared)
         self.assertNotIn("--upstream-backup", cleared)
         self.assertNotIn("--upstream-doh", cleared)
+        self.assertNotIn("--profile-tls-sni", cleared)
+        self.assertNotIn("--profile-thumbprint", cleared)
 
     def test_deploy_rejects_invalid_saved_configuration_before_stopping_service(self):
         deploy = self.prepare_deploy(timer=False)
@@ -2735,6 +2747,25 @@ mkdir porta
         self.assertIn(f"ReadWritePaths=/run/porta {export_dir}", unit_with_export)
         self.run_deploy(deploy, "--build-local", "--manifest-signing-key=")
         self.assertNotIn("--manifest-export-path", unit_path.read_text())
+
+        # Keyless federation replicas can also export mirrored manifests and serve custom manifest paths.
+        replica_export = self.root / "replica-r2/manifest.json"
+        self.run_deploy(
+            deploy,
+            "--build-local",
+            "--federation-primary", "https://primary.example",
+            "--manifest-path", "/cdn-config/manifest.v1.json",
+            "--manifest-export-path", replica_export,
+        )
+        replica_unit = unit_path.read_text()
+        self.assertIn("--federation-primary https://primary.example", replica_unit)
+        self.assertNotIn("--manifest-signing-key", replica_unit)
+        self.assertIn("--manifest-path /cdn-config/manifest.v1.json", replica_unit)
+        self.assertIn(f"--manifest-export-path {replica_export}", replica_unit)
+        self.assertIn(f"ReadWritePaths=/run/porta {replica_export.parent}", replica_unit)
+        self.run_deploy(deploy, "--build-local", "--federation-primary=")
+        self.assertNotIn("--manifest-export-path", unit_path.read_text())
+        self.assertNotIn("--manifest-path", unit_path.read_text())
 
         for invalid in (
             ("--federation-proxy-enrollment",),

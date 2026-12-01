@@ -86,6 +86,10 @@ struct StoredProfile {
     exclude_routes: Vec<String>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     ws_path: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    tls_sni: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    thumbprint: String,
     /// The browser whose handshakes connections copy; empty for the default.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     browser: String,
@@ -520,6 +524,8 @@ impl Daemon {
             bypass_china,
             exclude_routes,
             ws_path,
+            tls_sni,
+            thumbprint,
             uri_transport,
             uri_token,
         ) = if raw_server_url.starts_with("porta://") {
@@ -550,6 +556,8 @@ impl Daemon {
                 parsed.bypass_china,
                 parsed.exclude_routes,
                 parsed.ws_path,
+                parsed.sni,
+                parsed.thumbprint,
                 Some(parsed.transport.as_str().to_owned()),
                 Some(parsed.token),
             )
@@ -605,6 +613,12 @@ impl Daemon {
                 existing_profile
                     .as_ref()
                     .map_or_else(String::new, |p| p.ws_path.clone()),
+                existing_profile
+                    .as_ref()
+                    .map_or_else(String::new, |p| p.tls_sni.clone()),
+                existing_profile
+                    .as_ref()
+                    .map_or_else(String::new, |p| p.thumbprint.clone()),
                 None,
                 None,
             )
@@ -680,6 +694,8 @@ impl Daemon {
             bypass_china,
             exclude_routes,
             ws_path,
+            tls_sni,
+            thumbprint,
             browser,
         };
         let previous_profiles = store.profiles.clone();
@@ -837,8 +853,10 @@ impl Daemon {
                 interface_name: self.config.interface_name.clone(),
                 identity_path: self.config.identity_path.clone(),
                 ca_path: self.config.ca_path.clone(),
-                thumbprint: self.config.thumbprint.clone(),
-                tls_sni: None,
+                thumbprint: self.config.thumbprint.clone().or_else(|| {
+                    (!profile.thumbprint.is_empty()).then(|| profile.thumbprint.clone())
+                }),
+                tls_sni: (!profile.tls_sni.is_empty()).then(|| profile.tls_sni.clone()),
                 ws_path: (!profile.ws_path.is_empty()).then(|| profile.ws_path.clone()),
                 insecure: false,
                 reconnect: true,

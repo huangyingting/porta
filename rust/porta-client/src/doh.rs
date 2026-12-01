@@ -216,8 +216,97 @@ fn store_cached_ips(doh_urls: &[Url], host: &str, ips: &[IpAddr], min_ttl_secs: 
     );
 }
 
+/// Returns `true` when `ip` is currently recorded in the unauthenticated
+/// system UDP/53 (`"system"`) cache for `host`.
+///
+/// GFW DNS injectors return real foreign global unicast IPs (e.g. Facebook
+/// `31.13.x.x` or Twitter `199.59.x.x`) that pass bogon checks; when a TLS
+/// handshake to such an IP fails certificate verification or TCP/QUIC dial,
+/// callers check this predicate to confirm the address came from system DNS
+/// (rather than an explicit `--relay`) before rescuing over encrypted DoH.
+pub fn was_resolved_by_system_dns(host: &str, ip: IpAddr) -> bool {
+    let clean = host
+        .trim()
+        .trim_end_matches('.')
+        .trim_matches(['[', ']'])
+        .to_ascii_lowercase();
+    let Ok(guard) = dns_ip_cache().lock() else {
+        return false;
+    };
+    guard
+        .get(&(cache_resolver_key(&[]), clean))
+        .is_some_and(|entry| entry.ips.contains(&ip))
+}
+
+/// Purges any cached system UDP/53 (`""`) resolution for `host` so
+/// forged unicast answers cannot be reused or resurrected by stale-if-error.
+pub fn evict_system_dns_cache(host: &str) {
+    let clean = host
+        .trim()
+        .trim_end_matches('.')
+        .trim_matches(['[', ']'])
+        .to_ascii_lowercase();
+    if let Ok(mut guard) = dns_ip_cache().lock() {
+        guard.remove(&(cache_resolver_key(&[]), clean));
+    }
+}
+
 #[cfg(test)]
-fn clear_dns_ip_cache() {
+pub(crate) fn seed_system_dns_cache_for_test(host: &str, ips: &[IpAddr]) {
+    store_cached_ips(&[], host, ips, Some(60));
+}
+
+/// Evicts any poisoned system UDP/53 cache entry for `host` and resolves
+/// `host:port` strictly over encrypted DoH (`doh_urls`, or [`builtin_doh_urls`]
+/// when empty) without falling back to unauthenticated `lookup_host`.
+pub async fn rescue_host_via_doh_with_protector(
+    doh_urls: &[Url],
+    doh_tls: Option<&Arc<rustls::ClientConfig>>,
+    host: &str,
+    port: u16,
+    browser: Browser,
+    protector: Option<&Arc<dyn SocketProtector>>,
+    cancellation: &CancellationToken,
+) -> Result<Vec<SocketAddr>, ClientError> {
+    let host = host.trim().trim_end_matches('.').trim_matches(['[', ']']);
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        return Ok(vec![SocketAddr::new(ip, port)]);
+    }
+    evict_system_dns_cache(host);
+    let builtin;
+    let effective_urls: &[Url] = if doh_urls.is_empty() {
+        if is_local_or_reserved_domain(host) {
+            return Err(ClientError::unavailable(format!(
+                "local/reserved host {host} is not eligible for public DoH rescue"
+            )));
+        }
+        builtin = builtin_doh_urls();
+        &builtin
+    } else {
+        doh_urls
+    };
+    let fallback_tls;
+    let tls = match doh_tls {
+        Some(cfg) => cfg,
+        None => {
+            fallback_tls = default_doh_tls()?;
+            &fallback_tls
+        }
+    };
+    resolve_ips_with_protector(
+        effective_urls,
+        host,
+        port,
+        tls,
+        browser,
+        protector,
+        cancellation,
+    )
+    .await
+}
+
+#[cfg(test)]
+pub(crate) fn clear_dns_ip_cache() {
     if let Ok(mut guard) = dns_ip_cache().lock() {
         guard.clear();
     }
@@ -2397,6 +2486,43 @@ mod tests {
             "cancelled in-flight peer must not be penalized with a 90s cooldown"
         );
         drop(guard);
+        clear_dns_ip_cache();
+    }
+
+    #[tokio::test]
+    async fn fake_unicast_system_dns_is_evicted_and_never_resurrected_by_stale_cache() {
+        let _guard = crate::test_global_state_lock().lock().await;
+        clear_dns_ip_cache();
+
+        let host = "poisoned-gw.porta-edge.io";
+        let forged_facebook_ip: IpAddr = "31.13.73.1".parse().unwrap();
+        let explicit_relay_ip: IpAddr = "203.0.113.55".parse().unwrap();
+
+        seed_system_dns_cache_for_test(host, &[forged_facebook_ip]);
+        assert!(was_resolved_by_system_dns(host, forged_facebook_ip));
+        assert!(!was_resolved_by_system_dns(host, explicit_relay_ip));
+
+        // Simulate DoH rescue against an unreachable local port: rescue must evict the
+        // poisoned system-DNS entry FIRST so stale-if-error cannot resurrect 31.13.73.1!
+        let dead_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dead_addr = dead_listener.local_addr().unwrap();
+        drop(dead_listener);
+        let dead_doh = vec![Url::parse(&format!("https://{dead_addr}/dns-query")).unwrap()];
+        let cancel = CancellationToken::new();
+
+        let res = rescue_host_via_doh_with_protector(
+            &dead_doh,
+            None,
+            host,
+            443,
+            Browser::Chrome,
+            None,
+            &cancel,
+        )
+        .await;
+        assert!(res.is_err());
+        assert!(!was_resolved_by_system_dns(host, forged_facebook_ip));
+        assert!(lookup_stale_cached_ips(&dead_doh, host).is_none());
         clear_dns_ip_cache();
     }
 }

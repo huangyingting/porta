@@ -105,11 +105,13 @@ repeatable `--server`, `--transport` (`auto`, `prefer-h2`, `h3`, `h2`, `ws`),
 including `1.0.0.1`, `9.9.9.9`, `223.5.5.5`, `119.29.29.29`, and `1.1.1.1` with
 `250ms` Happy-Eyeballs delay, multiplexes `A` + `AAAA` over HTTP/2, cools down
 unreachable/poisoned resolvers for 90s without penalizing slower peers, and filters sinkholed/bogon responses,
-including NAT64-embedded bogons), repeatable `--relay ORIGIN=IP:PORT` mappings,
+including NAT64-embedded bogons), `--tls-sni HOST` (`PORTA_TLS_SNI`),
+`--thumbprint SHA256_HEX` (`PORTA_THUMBPRINT`), repeatable `--relay ORIGIN=IP:PORT` mappings,
 repeatable `--exclude-route CIDR`, and `--bypass-china` (to bypass Mainland
 China domestic prefixes locally in full-tunnel mode while keeping DNS protected
 inside the tunnel). Linux and Windows desktop apps, Android, and Apple clients
-support the same fields in saved profiles and `porta://profile` setup links.
+support the same fields in saved profiles and `porta://profile` setup links
+(`sni=HOST` and `thumbprint=SHA256_HEX`).
 
 Before connecting, clients resolve hostnames via DoH when configured (caching
 positive answers in memory, serving 24-hour RFC 8767 `stale-if-error` DNS records
@@ -117,7 +119,8 @@ and a persistent 7-day Last-Known-Good (`porta-lkg-endpoints.json`) verified
 endpoint cache during total DNS/DoH blackouts, rejecting private, CGNAT,
 `198.18.0.0/15` fake-IP, ULA, NAT64-embedded bogons, and other sinkhole answers
 for public hosts, automatically rescuing over built-in encrypted DoH resolvers
-whenever local UDP/53 DNS is either dropped or poisoned, racing dual-stack TCP
+whenever local UDP/53 DNS is dropped, returns bogons, or returns GFW-forged
+routable unicast IPs whose TLS certificate or TCP handshake fails, racing dual-stack TCP
 targets via RFC 8305 Happy Eyeballs v2 (`250ms` family-interleaved stagger) while
 synthesizing RFC 7050 / RFC 6052 NAT64 IPv6 targets on IPv6-only mobile networks
 such as China Mobile/Unicom/Telecom 5G when a gateway or `dial=` IP is IPv4-only,
@@ -131,9 +134,12 @@ bounded concurrent DoH lookups + jittered TLS latency probes avoid burst
 fingerprints across large fleets, and congestion-cushioned RTT scoring smoothly
 steers new sessions away from heavily loaded nodes before `503` shedding).
 Manifest entries and `porta://profile` imports are forward-compatible with newer
-gateway releases and support per-gateway `tls_sni` (`sni=HOST`) and `ws_path`
+gateway releases and support per-gateway and profile-level `tls_sni` (`sni=HOST`),
+`thumbprint` (`thumbprint=SHA256_HEX`), and `ws_path`
 (`ws_path=/custom/path`), `bypass_china`, and `exclude_routes` across Linux,
-Windows, macOS, iOS, and Android. In `auto` and `prefer-h2` modes, QUIC
+Windows, macOS, iOS, and Android, while TPM / Android Keystore hardware
+attestation automatically falls back to HTTP/1.1 when behind WebSocket-only CDN
+edges. In `auto` and `prefer-h2` modes, QUIC
 handshakes cap at 2.5 seconds and CDN/reverse-proxy HTTP/2 body-streaming or
 ALPN rejections (`RST_STREAM`, `411`/`415`, or TLS `no_application_protocol`)
 automatically rescue to HTTP/1.1 WebSocket (`ws`); if a QUIC session establishes
@@ -146,13 +152,16 @@ endpoints that reject or rapidly drop sessions (<15s) enter an automatic
 cooldown penalty so a low-RTT broken CDN edge or post-handshake GFW reset never
 traps reconnects on one gateway. If the original manifest URLs are later blocked
 after a cached manifest expires, clients race up to 4 HTTPS/`dns:` manifest
-mirrors in staggered parallel (`600ms` delay, negotiating `Accept-Encoding: gzip`),
+mirrors in staggered parallel (`350ms` delay, retrying alternate Anycast/IPv6
+IPs on TLS `ClientHello` resets, falling back to verified LKG manifest IPs during
+DNS blackouts, and negotiating `Accept-Encoding: gzip`),
 fall back to a verified 7-day `stale-if-error` cached manifest if every live
 mirror is blackholed (never downgrading to unverified plaintext endpoints), use
 verified manifest gateways (including SNI-cloaked targets over built-in DoH)
 during captive-portal sign-in recovery even on manifest-only profiles, and once
 connected on Linux, Windows, Android, or Apple they periodically refresh and
-weight-order the manifest inside the encrypted tunnel with zero external TLS
+weight-order the manifest inside the encrypted tunnel—including authenticated
+`<active-gateway>/v1/manifest` gossip fallback—with zero external TLS
 probing (`skip_probes`) so rotated gateways, clean IPs, `weight=0` drains, and
 pins take effect silently before the next reconnect. Bidirectional
 jittered keepalive frames (`9..=15s` on QUIC BBR, plus HTTP/2 & WebSocket), OS TCP keepalive + `TCP_USER_TIMEOUT`, high-BDP
