@@ -575,8 +575,11 @@ impl Daemon {
                 .filter(|server| !server.is_empty())
                 .map(|server| parse_origin(server).map(|_| server.to_owned()))
                 .collect::<Result<Vec<_>, _>>()?;
-            if backup_servers.len() > 7 {
-                return Err("a profile lists at most 7 backup gateways".to_owned());
+            if backup_servers.len() > porta_wire::profile::MAX_PROFILE_BACKUPS {
+                return Err(format!(
+                    "a profile lists at most {} backup gateways",
+                    porta_wire::profile::MAX_PROFILE_BACKUPS
+                ));
             }
             let relay = input.relay.trim().to_owned();
             let gateways = std::iter::once(raw_server_url.as_str())
@@ -1102,11 +1105,11 @@ impl Daemon {
             .find(|profile| profile.id == id)
             .cloned();
         let Some(profile) = profile else { return };
-        let tls = match crate::tls::config(
-            self.config.ca_path.as_deref(),
-            self.config.thumbprint.as_deref(),
-            false,
-        ) {
+        let thumbprint =
+            self.config.thumbprint.as_deref().or_else(|| {
+                (!profile.thumbprint.is_empty()).then_some(profile.thumbprint.as_str())
+            });
+        let tls = match crate::tls::config(self.config.ca_path.as_deref(), thumbprint, false) {
             Ok(tls) => tls,
             Err(error) => {
                 self.log(&format!("Could not pause for network sign-in: {error}"));
@@ -1132,11 +1135,13 @@ impl Daemon {
         }
         let daemon = Arc::clone(self);
         tokio::spawn(async move {
+            let tls_sni = (!profile.tls_sni.is_empty()).then_some(profile.tls_sni.as_str());
             let (targets, doh_urls) = captive::build_sign_in_targets(&captive::SignInProfile {
                 server_url: &profile.server_url,
                 backup_servers: &profile.backup_servers,
                 default_tls: &tls,
                 ca_path: daemon.config.ca_path.as_deref(),
+                tls_sni,
                 doh_urls: &profile.doh_urls,
                 manifest_sources: &profile.manifest_sources,
                 manifest_key: &profile.manifest_key,

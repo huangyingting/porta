@@ -26,7 +26,7 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const CLEANUP_TIMEOUT: Duration = Duration::from_secs(20);
 const STABLE_CONNECTION: Duration = Duration::from_secs(30);
 const PACKET_QUEUE: usize = 256;
-const MAX_GATEWAYS: usize = 8;
+const MAX_GATEWAYS: usize = porta_wire::manifest::MAX_MANIFEST_GATEWAYS;
 
 #[derive(Clone, Debug)]
 pub struct Config {
@@ -484,6 +484,38 @@ pub async fn run(
                         effective_relays.push(format!("{}={dial}", gw.url));
                     }
                 }
+                let has_bare_relay = config
+                    .relay
+                    .as_deref()
+                    .is_some_and(|r| !r.trim().is_empty())
+                    || effective_relays.iter().any(|r| !r.contains('='));
+                if !has_bare_relay {
+                    for (idx, fallback) in config.server_urls.iter().enumerate() {
+                        if effective_server_urls.len()
+                            >= porta_wire::manifest::MAX_MANIFEST_GATEWAYS
+                        {
+                            break;
+                        }
+                        let Ok(fallback_url) = parse_origin(fallback) else {
+                            continue;
+                        };
+                        let already_present = effective_server_urls.iter().any(|existing| {
+                            parse_origin(existing)
+                                .map(|parsed| failover::same_gateway_origin(&parsed, &fallback_url))
+                                .unwrap_or_else(|_| existing == fallback)
+                        });
+                        if !already_present {
+                            effective_server_urls.push(fallback.clone());
+                            gateway_weights.push(0);
+                            gateway_transports
+                                .push(config.gateway_transports.get(idx).copied().flatten());
+                            gateway_snis.push(config.gateway_snis.get(idx).cloned().flatten());
+                            gateway_ws_paths
+                                .push(config.gateway_ws_paths.get(idx).cloned().flatten());
+                            gateway_tls.push(None);
+                        }
+                    }
+                }
                 if doh_urls.is_empty() && !manifest.doh_urls.is_empty() {
                     doh_urls = crate::doh::parse_doh_urls(&manifest.doh_urls)
                         .map_err(RunError::Invalid)?;
@@ -844,6 +876,32 @@ async fn refresh_manifest_pool_in_tunnel(
                 Some(ws.to_owned())
             });
             next_tls.push(gw_tls);
+        }
+        let has_bare_relay = config
+            .relay
+            .as_deref()
+            .is_some_and(|r| !r.trim().is_empty())
+            || next_relays.iter().any(|r| !r.contains('='));
+        if !has_bare_relay {
+            for (idx, fallback) in config.server_urls.iter().enumerate() {
+                if next_gateways.len() >= porta_wire::manifest::MAX_MANIFEST_GATEWAYS {
+                    break;
+                }
+                let Ok(fallback_url) = parse_origin(fallback) else {
+                    continue;
+                };
+                if !next_gateways
+                    .iter()
+                    .any(|existing| failover::same_gateway_origin(existing, &fallback_url))
+                {
+                    next_gateways.push(fallback_url);
+                    next_weights.push(0);
+                    next_transports.push(config.gateway_transports.get(idx).copied().flatten());
+                    next_snis.push(config.gateway_snis.get(idx).cloned().flatten());
+                    next_ws_paths.push(config.gateway_ws_paths.get(idx).cloned().flatten());
+                    next_tls.push(None);
+                }
+            }
         }
         if next_gateways.is_empty() {
             continue;

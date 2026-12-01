@@ -141,7 +141,7 @@ internal class ProfileQr private constructor(
             } else {
                 return null
             }
-            if (backups.size > 7 || backups.any { it.toByteArray(Charsets.UTF_8).size > 512 || !isHttpsOrigin(it) }) {
+            if (backups.size > 16 || backups.any { it.toByteArray(Charsets.UTF_8).size > 512 || !isHttpsOrigin(it) }) {
                 return null
             }
             if (backups.isNotEmpty() && server.isEmpty() && manifests.isEmpty()) {

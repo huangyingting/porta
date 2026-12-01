@@ -242,8 +242,14 @@ impl CamouflageProxy {
             "GET" => reqwest::Method::GET,
             "HEAD" => reqwest::Method::HEAD,
             "OPTIONS" => reqwest::Method::OPTIONS,
+            "POST" => reqwest::Method::POST,
+            "PUT" => reqwest::Method::PUT,
+            "DELETE" => reqwest::Method::DELETE,
+            "PATCH" => reqwest::Method::PATCH,
             _ => return None,
         };
+        let has_empty_probe_body =
+            matches!(request.method.as_str(), "POST" | "PUT" | "DELETE" | "PATCH");
         let clean_path = if request.path.starts_with('/') && !request.path.starts_with("//") {
             request.path.as_str()
         } else {
@@ -287,6 +293,11 @@ impl CamouflageProxy {
         builder = builder
             .header(reqwest::header::ACCEPT_ENCODING, "identity")
             .header("cdn-loop", outbound_cdn_loop);
+        if has_empty_probe_body {
+            builder = builder
+                .header(reqwest::header::CONTENT_LENGTH, "0")
+                .body(Vec::<u8>::new());
+        }
         for forwarded_header in [
             "accept",
             "accept-language",
@@ -521,12 +532,8 @@ impl LandingSite {
         }
         if self.enabled {
             if let Some(proxy) = &self.camouflage {
-                let tunnel_post = request.path == crate::transport::session::TUNNEL_PATH
-                    && !request.is_get_or_head();
-                if !tunnel_post {
-                    if let Some(response) = proxy.forward(request).await {
-                        return Some(response);
-                    }
+                if let Some(response) = proxy.forward(request).await {
+                    return Some(response);
                 }
             }
         }
@@ -824,11 +831,27 @@ mod tests {
         assert_eq!(redirect.status, 302);
         assert_eq!(redirect.header("location"), Some("/welcome"));
 
-        // Native HTTP/2 POST /v1/tunnel is never hijacked by the camouflage proxy.
+        // Unauthenticated POST/PUT/DELETE/PATCH probes (including /v1/tunnel) forward an empty body
+        // to the decoy upstream so active probers see the decoy's exact status/headers, while CONNECT is ignored.
+        for (method, path) in [
+            ("POST", crate::transport::session::TUNNEL_PATH),
+            ("PUT", "/api/v1/resource"),
+            ("DELETE", "/v1/tunnel"),
+            ("PATCH", "/settings"),
+        ] {
+            let probe = RequestContext::new(method, path).with_body(b"untrusted-payload".to_vec());
+            let res = site.handle_async(&probe).await.unwrap();
+            assert_eq!(res.status, 200);
+            assert!(
+                String::from_utf8_lossy(&res.body).starts_with(&format!("decoy:{method} {path} ")),
+                "unexpected body for {method} {path}: {:?}",
+                String::from_utf8_lossy(&res.body)
+            );
+        }
         assert!(site
             .handle_async(&RequestContext::new(
-                "POST",
-                crate::transport::session::TUNNEL_PATH
+                "CONNECT",
+                "/.well-known/masque/ip/*/*/"
             ))
             .await
             .is_none());

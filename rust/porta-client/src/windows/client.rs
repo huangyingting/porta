@@ -319,14 +319,26 @@ pub async fn run(
                     });
                     m_tls.push(gw_tls);
                 }
-                for (idx, fallback) in servers.into_iter().enumerate() {
-                    if !m_servers.iter().any(|existing| existing == &fallback) {
-                        m_servers.push(fallback);
-                        m_weights.push(gateway_weights.get(idx).copied().unwrap_or(100));
-                        m_transports.push(gateway_transports.get(idx).copied().flatten());
-                        m_snis.push(gateway_snis.get(idx).and_then(|s| s.clone()));
-                        m_ws_paths.push(gateway_ws_paths.get(idx).and_then(|p| p.clone()));
-                        m_tls.push(None);
+                let has_bare_relay = config
+                    .relay
+                    .as_deref()
+                    .is_some_and(|r| !r.trim().is_empty())
+                    || relay_mappings.iter().any(|r| !r.contains('='));
+                if !has_bare_relay {
+                    for (idx, fallback) in servers.into_iter().enumerate() {
+                        if m_servers.len() >= porta_wire::manifest::MAX_MANIFEST_GATEWAYS {
+                            break;
+                        }
+                        if !m_servers.iter().any(|existing| {
+                            crate::failover::same_gateway_origin(existing, &fallback)
+                        }) {
+                            m_servers.push(fallback);
+                            m_weights.push(0);
+                            m_transports.push(gateway_transports.get(idx).copied().flatten());
+                            m_snis.push(gateway_snis.get(idx).and_then(|s| s.clone()));
+                            m_ws_paths.push(gateway_ws_paths.get(idx).and_then(|p| p.clone()));
+                            m_tls.push(None);
+                        }
                     }
                 }
                 servers = m_servers;
@@ -938,6 +950,29 @@ async fn refresh_windows_manifest_in_tunnel(
                 Some(ws.to_owned())
             });
             next_tls.push(gw_tls);
+        }
+        let has_bare_relay = config
+            .relay
+            .as_deref()
+            .is_some_and(|r| !r.trim().is_empty())
+            || next_relays.iter().any(|r| !r.contains('='));
+        if !has_bare_relay {
+            for (idx, fallback) in config.servers.iter().enumerate() {
+                if next_servers.len() >= porta_wire::manifest::MAX_MANIFEST_GATEWAYS {
+                    break;
+                }
+                if !next_servers
+                    .iter()
+                    .any(|existing| crate::failover::same_gateway_origin(existing, fallback))
+                {
+                    next_servers.push(fallback.clone());
+                    next_weights.push(0);
+                    next_transports.push(config.gateway_transports.get(idx).copied().flatten());
+                    next_snis.push(config.gateway_snis.get(idx).and_then(|s| s.clone()));
+                    next_ws_paths.push(config.gateway_ws_paths.get(idx).and_then(|p| p.clone()));
+                    next_tls.push(None);
+                }
+            }
         }
         if next_servers.is_empty() {
             continue;

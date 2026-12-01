@@ -1042,11 +1042,13 @@ impl Controller {
         let app = app.clone();
         tauri::async_runtime::spawn(async move {
             let ca_path = (!profile.ca_path.is_empty()).then(|| Path::new(&profile.ca_path));
+            let tls_sni = (!profile.tls_sni.is_empty()).then_some(profile.tls_sni.as_str());
             let (targets, doh_urls) = captive::build_sign_in_targets(&captive::SignInProfile {
                 server_url: &profile.server_url,
                 backup_servers: &profile.backup_servers,
                 default_tls: &tls,
                 ca_path,
+                tls_sni,
                 doh_urls: &profile.doh_urls,
                 manifest_sources: &profile.manifest_sources,
                 manifest_key: &profile.manifest_key,

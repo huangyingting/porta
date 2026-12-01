@@ -262,6 +262,11 @@ class ProfileQrTest {
         assertNull(ProfileQr.parse(uri() + "&ws_path=${encode("/")}"))
         assertNull(ProfileQr.parse(uri() + "&exclude=${encode("0.0.0.0/0")}"))
         assertNull(ProfileQr.parse(uri() + "&exclude=${encode("127.0.0.0/8")}"))
+
+        val sixteenBackups = (1..16).joinToString("") { "&backup=${encode("https://gw$it.example.com")}" }
+        assertEquals(16, ProfileQr.parse(uri() + sixteenBackups)!!.backupServers.size)
+        val seventeenBackups = sixteenBackups + "&backup=${encode("https://gw17.example.com")}"
+        assertNull(ProfileQr.parse(uri() + seventeenBackups))
     }
 
     @Test

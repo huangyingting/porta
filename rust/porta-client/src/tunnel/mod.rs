@@ -508,6 +508,13 @@ fn fallback_step_timeout(total: Duration, divisor: u32) -> Duration {
     (total / divisor).max(floor).min(total)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PeerCloseKind {
+    Unexpected,
+    Restarting,
+    ShuttingDown,
+}
+
 #[derive(Default)]
 struct FailureSignal {
     failed: AtomicBool,
@@ -555,18 +562,25 @@ impl FailureSignal {
     }
 
     fn set(&self, error: ClientError) -> bool {
-        self.set_inner(error, false)
+        self.set_with_close(error, PeerCloseKind::Unexpected)
     }
 
-    /// Records a graceful peer-initiated drain (e.g. QUIC `APPLICATION_CLOSE(0)`
-    /// / `H3_NO_ERROR` during `SIGHUP` in-place restart or WebSocket `1001 Going Away`),
-    /// waking the session reconnect loop without falsely penalizing the
-    /// gateway's circuit breaker or demoting HTTP/3 as a UDP blackhole.
+    /// Records an in-place `SIGHUP` gateway restart (`QUIC APPLICATION_CLOSE(0)`
+    /// `"gateway restarting"`), waking the session reconnect loop without
+    /// penalizing the gateway's circuit breaker or demoting HTTP/3.
     pub(crate) fn set_peer_drain(&self, error: ClientError) -> bool {
-        self.set_inner(error, true)
+        self.set_with_close(error, PeerCloseKind::Restarting)
     }
 
-    fn set_inner(&self, error: ClientError, peer_drain: bool) -> bool {
+    /// Records a graceful gateway shutdown (`SIGTERM` `"server shutting down"`
+    /// or WebSocket `1000`/`1001` Going Away): keeps HTTP/3 healthy (not a UDP
+    /// blackhole), while penalizing this endpoint so multi-gateway clients
+    /// fail over immediately to a live peer instead of re-dialing the stopping node.
+    pub(crate) fn set_peer_shutdown(&self, error: ClientError) -> bool {
+        self.set_with_close(error, PeerCloseKind::ShuttingDown)
+    }
+
+    fn set_with_close(&self, error: ClientError, close: PeerCloseKind) -> bool {
         let mut current = self.error.lock().expect("tunnel failure lock poisoned");
         if current.is_some() {
             return false;
@@ -574,8 +588,9 @@ impl FailureSignal {
         if !matches!(error, ClientError::Closed) {
             if let Some(tracker) = self.health.get() {
                 let age = tracker.connected_at.elapsed();
+                let graceful_close = !matches!(close, PeerCloseKind::Unexpected);
                 if tracker.transport == Transport::Http3 {
-                    if !peer_drain && age < crate::failover::QUIC_BLACKHOLE_SESSION_WINDOW {
+                    if !graceful_close && age < crate::failover::QUIC_BLACKHOLE_SESSION_WINDOW {
                         crate::failover::record_quic_blackhole(
                             &tracker.origin_url,
                             Some(tracker.remote_address),
@@ -587,7 +602,9 @@ impl FailureSignal {
                         );
                     }
                 }
-                if !peer_drain && age < STABLE_SESSION_WINDOW {
+                if matches!(close, PeerCloseKind::ShuttingDown)
+                    || (!graceful_close && age < STABLE_SESSION_WINDOW)
+                {
                     crate::failover::record_endpoint_failure(
                         &tracker.origin_url,
                         Some(tracker.remote_address),
@@ -953,7 +970,7 @@ pub async fn measure_with_sni(
     .await
 }
 
-pub(super) fn prepare_tls_and_sni(
+pub(crate) fn prepare_tls_and_sni(
     base_tls: &RustlsClientConfig,
     browser: crate::fingerprint::Browser,
     quic: bool,
@@ -1249,6 +1266,23 @@ mod tests {
         assert_eq!(
             crate::failover::endpoint_penalty(origin, remote),
             Duration::ZERO
+        );
+
+        let shutdown_origin = "https://sigterm-shutdown-test.example.net:443";
+        let shutdown_remote: SocketAddr = "198.51.100.78:443".parse().unwrap();
+        let shutdown_signal = FailureSignal::default();
+        shutdown_signal.arm_health_tracker(
+            shutdown_origin.to_owned(),
+            shutdown_remote,
+            Transport::Http3,
+        );
+        assert!(shutdown_signal.set_peer_shutdown(ClientError::retryable("server shutting down")));
+        assert!(!crate::failover::is_quic_demoted(
+            shutdown_origin,
+            Some(shutdown_remote)
+        ));
+        assert!(
+            crate::failover::endpoint_penalty(shutdown_origin, shutdown_remote) > Duration::ZERO
         );
 
         assert_eq!(

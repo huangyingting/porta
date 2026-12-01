@@ -513,12 +513,15 @@ async fn wait_for_peer_settings(
     duration: Duration,
 ) -> Result<(), ClientError> {
     timeout(duration, async {
+        let mut backoff_ms = 1_u64;
         while !state.settings_received() {
             tokio::select! {
                 _ = cancellation.cancelled() => {
                     return Err(ClientError::Closed);
                 }
-                _ = tokio::time::sleep(Duration::from_millis(1)) => {}
+                _ = tokio::time::sleep(Duration::from_millis(backoff_ms)) => {
+                    backoff_ms = (backoff_ms * 2).min(16);
+                }
             }
         }
         Ok(())
@@ -1611,12 +1614,10 @@ fn report_quic_failure(
     close_reason: Option<quinn::ConnectionError>,
     error: ClientError,
 ) {
-    let graceful =
-        matches!(error, ClientError::Retryable(_)) && is_graceful_quic_close(close_reason.as_ref());
-    let recorded = if graceful {
-        failure.set_peer_drain(error.clone())
-    } else {
-        failure.set(error.clone())
+    let recorded = match classify_peer_quic_close(&error, close_reason.as_ref()) {
+        super::PeerCloseKind::Restarting => failure.set_peer_drain(error.clone()),
+        super::PeerCloseKind::ShuttingDown => failure.set_peer_shutdown(error.clone()),
+        super::PeerCloseKind::Unexpected => failure.set(error.clone()),
     };
     if recorded {
         let _ = inbound.try_send(Inbound::Failure(error));
@@ -1624,12 +1625,27 @@ fn report_quic_failure(
     cancellation.cancel();
 }
 
-fn is_graceful_quic_close(reason: Option<&quinn::ConnectionError>) -> bool {
-    matches!(
-        reason,
+fn classify_peer_quic_close(
+    error: &ClientError,
+    reason: Option<&quinn::ConnectionError>,
+) -> super::PeerCloseKind {
+    if !matches!(error, ClientError::Retryable(_)) {
+        return super::PeerCloseKind::Unexpected;
+    }
+    match reason {
         Some(quinn::ConnectionError::ApplicationClosed(close))
-            if matches!(u64::from(close.error_code), 0 | 0x100)
-    )
+            if u64::from(close.error_code) == 0
+                && close.reason.as_ref() == b"gateway restarting" =>
+        {
+            super::PeerCloseKind::Restarting
+        }
+        Some(quinn::ConnectionError::ApplicationClosed(close))
+            if matches!(u64::from(close.error_code), 0 | 0x100) =>
+        {
+            super::PeerCloseKind::ShuttingDown
+        }
+        _ => super::PeerCloseKind::Unexpected,
+    }
 }
 
 fn header<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
@@ -2754,36 +2770,53 @@ mod tests {
     }
 
     #[test]
-    fn graceful_quic_application_close_is_retryable_not_permanent() {
+    fn graceful_quic_application_close_distinguishes_restart_from_shutdown() {
         let restart_close = quinn::ConnectionError::ApplicationClosed(quinn::ApplicationClose {
             error_code: 0_u32.into(),
             reason: Bytes::from_static(b"gateway restarting"),
         });
-        assert!(is_graceful_quic_close(Some(&restart_close)));
-        assert!(matches!(
-            classify_quic_connection(restart_close),
-            ClientError::Retryable(_)
-        ));
+        let restart_err = classify_quic_connection(restart_close.clone());
+        assert!(matches!(restart_err, ClientError::Retryable(_)));
+        assert_eq!(
+            classify_peer_quic_close(&restart_err, Some(&restart_close)),
+            super::super::PeerCloseKind::Restarting
+        );
+
+        let shutdown_close = quinn::ConnectionError::ApplicationClosed(quinn::ApplicationClose {
+            error_code: 0_u32.into(),
+            reason: Bytes::from_static(b"server shutting down"),
+        });
+        let shutdown_err = classify_quic_connection(shutdown_close.clone());
+        assert!(matches!(shutdown_err, ClientError::Retryable(_)));
+        assert_eq!(
+            classify_peer_quic_close(&shutdown_err, Some(&shutdown_close)),
+            super::super::PeerCloseKind::ShuttingDown
+        );
 
         let h3_no_error = quinn::ConnectionError::ApplicationClosed(quinn::ApplicationClose {
             error_code: 0x100_u32.into(),
             reason: Bytes::new(),
         });
-        assert!(is_graceful_quic_close(Some(&h3_no_error)));
-        assert!(matches!(
-            classify_quic_connection(h3_no_error),
-            ClientError::Retryable(_)
-        ));
+        let h3_err = classify_quic_connection(h3_no_error.clone());
+        assert!(matches!(h3_err, ClientError::Retryable(_)));
+        assert_eq!(
+            classify_peer_quic_close(&h3_err, Some(&h3_no_error)),
+            super::super::PeerCloseKind::ShuttingDown
+        );
 
         let overloaded = quinn::ConnectionError::ApplicationClosed(quinn::ApplicationClose {
             error_code: 0x107_u32.into(),
             reason: Bytes::from_static(b"excessive load"),
         });
-        assert!(!is_graceful_quic_close(Some(&overloaded)));
+        let overloaded_err = classify_quic_connection(overloaded.clone());
         assert!(matches!(
-            classify_quic_connection(overloaded),
+            overloaded_err,
             ClientError::TransportUnavailable(_)
         ));
+        assert_eq!(
+            classify_peer_quic_close(&overloaded_err, Some(&overloaded)),
+            super::super::PeerCloseKind::Unexpected
+        );
     }
 
     #[test]

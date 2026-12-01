@@ -144,10 +144,18 @@ impl PublicHttpHandler {
                             .headers()
                             .contains_key(porta_wire::frame::HEADER_VERSION))))
         {
+            let fallback_ctx = camouflage_active
+                .then(|| request_context(&request, peer.ip(), client_ip, Bytes::new()));
             request
                 .extensions_mut()
                 .insert(EffectiveClientAddress(client_ip));
-            return self.transport.clone().call(request, peer).await;
+            let response = self.transport.clone().call(request, peer).await?;
+            if let Some(ctx) = fallback_ctx.filter(|_| response.status() == StatusCode::NOT_FOUND) {
+                if let Some(decoy) = self.landing.handle_async(&ctx).await {
+                    return web_response(decoy).await;
+                }
+            }
+            return Ok(response);
         }
 
         if request.uri().path() == TUNNEL_PATH {
@@ -158,18 +166,26 @@ impl PublicHttpHandler {
                         .headers()
                         .contains_key(porta_wire::frame::HEADER_VERSION));
             if eligible_tunnel_post {
-                let context = request_context(&request, peer.ip(), client_ip, Bytes::new());
-                if let Some(response) = self.portal.handle(&context).await {
-                    return web_response(response).await;
-                }
-                if let Some(response) = self.landing.handle_async(&context).await {
-                    return web_response(response).await;
-                }
+                let fallback_ctx = camouflage_active
+                    .then(|| request_context(&request, peer.ip(), client_ip, Bytes::new()));
                 request
                     .extensions_mut()
                     .insert(EffectiveClientAddress(client_ip));
-                return self.transport.clone().call(request, peer).await;
+                let response = self.transport.clone().call(request, peer).await?;
+                if let Some(ctx) =
+                    fallback_ctx.filter(|_| response.status() == StatusCode::NOT_FOUND)
+                {
+                    if let Some(decoy) = self.landing.handle_async(&ctx).await {
+                        return web_response(decoy).await;
+                    }
+                }
+                return Ok(response);
             }
+            let context = request_context(&request, peer.ip(), client_ip, Bytes::new());
+            if let Some(response) = self.landing.handle_async(&context).await {
+                return web_response(response).await;
+            }
+            return Ok(plain_response(StatusCode::NOT_FOUND, "not found\n"));
         }
 
         let context = match collect_request(request, peer.ip(), client_ip).await {
@@ -1645,37 +1661,87 @@ mod tests {
             );
         }
 
-        // 2. Unauthenticated AND bogus-Bearer POST / CONNECT / WS-upgrade probes return generic 404 without leaking Porta fingerprints.
-        for probe_req in [
-            "POST /v1/tunnel HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_owned(),
-            "POST /v1/tunnel HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer bogus-probe-token\r\nX-Porta-Version: 2\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_owned(),
-            "POST /v1/devices/attest HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}".to_owned(),
-            "POST /v1/devices/attest HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer bogus-probe-token\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}".to_owned(),
-            "CONNECT /.well-known/masque/ip/%2A/%2A/ HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n".to_owned(),
-            "CONNECT /.well-known/masque/ip/%2A/%2A/ HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer bogus-probe-token\r\nConnection: close\r\n\r\n".to_owned(),
-            "GET /v1/ws HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer bogus-probe-token\r\nX-Porta-Version: 2\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n".to_owned(),
+        // 2. Unauthenticated AND bogus-Bearer POST / PUT / DELETE / WS-upgrade probes also see the live decoy upstream
+        //    with zero differential against non-Porta paths, while HTTP CONNECT proxy probes return generic 404.
+        for (expected_method, probe_req) in [
+            (
+                "POST",
+                "POST /v1/tunnel HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_owned(),
+            ),
+            (
+                "POST",
+                "POST /v1/tunnel HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer bogus-probe-token\r\nX-Porta-Version: 2\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_owned(),
+            ),
+            (
+                "POST",
+                "POST /v1/devices/attest HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}".to_owned(),
+            ),
+            (
+                "POST",
+                "POST /v1/devices/attest HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer bogus-probe-token\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}".to_owned(),
+            ),
+            (
+                "PUT",
+                "PUT /v1/tunnel HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_owned(),
+            ),
+            (
+                "DELETE",
+                "DELETE /v1/devices/attest HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n".to_owned(),
+            ),
+            (
+                "GET",
+                "GET /v1/ws HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer bogus-probe-token\r\nX-Porta-Version: 2\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n".to_owned(),
+            ),
         ] {
             let resp = raw_probe(probe_req.clone()).await;
             assert_zero_porta_leak(&probe_req, &resp);
+            assert!(
+                resp.contains(&format!("decoy-upstream:{expected_method} ")),
+                "expected decoy {expected_method} body for:\n{probe_req}\ngot:\n{resp}"
+            );
+        }
+        for connect_probe in [
+            "CONNECT /.well-known/masque/ip/%2A/%2A/ HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n".to_owned(),
+            "CONNECT /.well-known/masque/ip/%2A/%2A/ HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer bogus-probe-token\r\nConnection: close\r\n\r\n".to_owned(),
+        ] {
+            let resp = raw_probe(connect_probe.clone()).await;
+            assert_zero_porta_leak(&connect_probe, &resp);
             assert!(resp.starts_with("HTTP/1.1 404 "), "{resp}");
         }
 
-        // 3. TLS ALPN h2 unauthenticated and bogus-Bearer POST /v1/tunnel also return 404 without X-Porta-Version / WWW-Authenticate.
+        // 3. TLS ALPN h2 unauthenticated and bogus-Bearer POST /v1/tunnel (with and without X-Porta-Version)
+        //    also receive the live decoy upstream response without X-Porta-Version / WWW-Authenticate.
         let h2_probe = reqwest::Client::builder()
             .add_root_certificate(
                 reqwest::Certificate::from_pem(cert.cert.pem().as_bytes()).unwrap(),
             )
             .build()
             .unwrap();
-        for bearer in [None, Some("Bearer bogus-h2-probe-token")] {
+        for (bearer, with_version) in [
+            (None, false),
+            (Some("Bearer bogus-h2-probe-token"), false),
+            (Some("Bearer bogus-h2-probe-token"), true),
+        ] {
             let mut req = h2_probe.post(format!("https://localhost:{}/v1/tunnel", addr.port()));
             if let Some(auth) = bearer {
                 req = req.header("authorization", auth);
             }
+            if with_version {
+                req = req
+                    .header(
+                        porta_wire::frame::HEADER_VERSION,
+                        crate::transport::session::PROTOCOL_VERSION,
+                    )
+                    .header(
+                        reqwest::header::CONTENT_TYPE,
+                        porta_wire::frame::CONTENT_TYPE,
+                    );
+            }
             let h2_resp = req.send().await.unwrap();
-            assert_eq!(h2_resp.status(), reqwest::StatusCode::NOT_FOUND);
             assert!(!h2_resp.headers().contains_key("www-authenticate"));
             assert!(!h2_resp.headers().contains_key("x-porta-version"));
+            let h2_body = h2_resp.text().await.unwrap();
+            assert!(h2_body.contains("decoy-upstream:POST "), "{h2_body}");
         }
 
         // 4. Legitimate replica with valid federation token STILL syncs `/federation/v1/registry`!

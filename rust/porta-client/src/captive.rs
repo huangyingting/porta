@@ -39,6 +39,7 @@ pub struct SignInProfile<'a> {
     pub backup_servers: &'a [String],
     pub default_tls: &'a Arc<RustlsClientConfig>,
     pub ca_path: Option<&'a Path>,
+    pub tls_sni: Option<&'a str>,
     pub doh_urls: &'a [String],
     pub manifest_sources: &'a [String],
     pub manifest_key: &'a str,
@@ -51,6 +52,11 @@ pub struct SignInProfile<'a> {
 /// per-gateway TLS certificate thumbprints, TLS SNI cloaking, and active-first
 /// gateway ordering (`weight > 0` ahead of `weight == 0` draining gateways).
 pub fn build_sign_in_targets(profile: &SignInProfile<'_>) -> (Vec<ProbeTarget>, Vec<Url>) {
+    let default_tls_sni = profile
+        .tls_sni
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_ascii_lowercase());
     let mut static_urls: Vec<String> = std::iter::once(profile.server_url)
         .chain(profile.backup_servers.iter().map(String::as_str))
         .map(str::trim)
@@ -121,7 +127,11 @@ pub fn build_sign_in_targets(profile: &SignInProfile<'_>) -> (Vec<ProbeTarget>, 
                         .unwrap_or_else(|_| Arc::clone(profile.default_tls))
                 };
                 let sni = gw.sni.trim();
-                let tls_sni = (!sni.is_empty()).then(|| sni.to_ascii_lowercase());
+                let tls_sni = if sni.is_empty() {
+                    default_tls_sni.clone()
+                } else {
+                    Some(sni.to_ascii_lowercase())
+                };
                 let target = ProbeTarget {
                     url: gw_url.to_owned(),
                     tls: gw_tls,
@@ -146,7 +156,7 @@ pub fn build_sign_in_targets(profile: &SignInProfile<'_>) -> (Vec<ProbeTarget>, 
             ProbeTarget {
                 url,
                 tls: Arc::clone(profile.default_tls),
-                tls_sni: None,
+                tls_sni: default_tls_sni.clone(),
             },
         );
     }
@@ -491,6 +501,7 @@ mod tests {
             backup_servers: &[],
             default_tls: &trusted,
             ca_path: None,
+            tls_sni: None,
             doh_urls: &[],
             manifest_sources: &manifest_sources,
             manifest_key: &public_key,

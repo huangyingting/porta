@@ -337,10 +337,11 @@ fn validate(profile: &Profile) -> Result<(), ProfileError> {
     if profile.server_url.is_empty() && !has_manifest {
         return Err(ProfileError::Invalid("server URL is required".to_owned()));
     }
-    if profile.backup_servers.len() > 7 {
-        return Err(ProfileError::Invalid(
-            "a profile lists at most 7 backup gateways".to_owned(),
-        ));
+    if profile.backup_servers.len() > porta_wire::profile::MAX_PROFILE_BACKUPS {
+        return Err(ProfileError::Invalid(format!(
+            "a profile lists at most {} backup gateways",
+            porta_wire::profile::MAX_PROFILE_BACKUPS
+        )));
     }
     Ok(())
 }

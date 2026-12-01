@@ -1311,10 +1311,20 @@ impl Upstream {
             if self.config.manifest_urls.is_empty() {
                 return std::future::pending::<()>().await;
             }
+            let mut next_refresh_delay = if !current_target.from_manifest
+                || self.config.manifest_urls.iter().any(|u| {
+                    u.trim()
+                        .starts_with(porta_wire::manifest::INLINE_MANIFEST_PREFIX)
+                }) {
+                Duration::from_secs(15)
+            } else {
+                MANIFEST_REFRESH_INTERVAL
+            };
             loop {
-                if !sleep_or_cancel(MANIFEST_REFRESH_INTERVAL, &pumps).await {
+                if !sleep_or_cancel(next_refresh_delay, &pumps).await {
                     return std::future::pending::<()>().await;
                 }
+                next_refresh_delay = MANIFEST_REFRESH_INTERVAL;
                 if self
                     .refresh_manifest_fleet(Some(current_target.url.as_str()), &pumps)
                     .await

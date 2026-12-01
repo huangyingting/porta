@@ -604,7 +604,7 @@ async fn run_ws_reader<R>(
                                 let err = ClientError::retryable(
                                     "gateway closed WebSocket tunnel (going away)",
                                 );
-                                if failure.set_peer_drain(err.clone()) {
+                                if failure.set_peer_shutdown(err.clone()) {
                                     let _ = inbound.try_send(Inbound::Failure(err));
                                 }
                                 cancellation.cancel();

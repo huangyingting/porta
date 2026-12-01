@@ -65,28 +65,37 @@ internal fun parseTunnelRouting(value: String): TunnelRouting? {
  */
 internal fun routesExcluding(ipv6: Boolean, excluded: List<RoutePrefix>): List<RoutePrefix> {
     val bits = if (ipv6) 128 else 32
+    data class Hole(
+        val start: java.math.BigInteger,
+        val end: java.math.BigInteger,
+        val prefixLength: Int,
+    )
     val holes = excluded.filter { it.isIPv6 == ipv6 }.mapNotNull { prefix ->
         val address = addressBytes(prefix.address) ?: return@mapNotNull null
-        java.math.BigInteger(1, address) to prefix.prefixLength
+        if (prefix.prefixLength !in 0..bits) return@mapNotNull null
+        val raw = java.math.BigInteger(1, address)
+        val hostBits = bits - prefix.prefixLength
+        val alignedStart = if (hostBits == 0) raw else raw.shiftRight(hostBits).shiftLeft(hostBits)
+        val holeEnd = alignedStart + java.math.BigInteger.ONE.shiftLeft(hostBits)
+        Hole(alignedStart, holeEnd, prefix.prefixLength)
     }
     val routes = mutableListOf<RoutePrefix>()
-    fun cover(start: java.math.BigInteger, length: Int) {
+    fun cover(start: java.math.BigInteger, length: Int, candidates: List<Hole>) {
         val size = java.math.BigInteger.ONE.shiftLeft(bits - length)
         val end = start + size
-        val overlapping = holes.filter { (hole, holeLength) ->
-            val holeEnd = hole + java.math.BigInteger.ONE.shiftLeft(bits - holeLength)
-            hole < end && start < holeEnd
-        }
+        val overlapping = candidates.filter { hole -> hole.start < end && start < hole.end }
         when {
             overlapping.isEmpty() -> routes += RoutePrefix(formatAddress(start, bits), length)
-            overlapping.any { (hole, holeLength) -> holeLength <= length && start >= hole } -> Unit
+            overlapping.any { hole -> hole.prefixLength <= length && start >= hole.start } -> Unit
+            length >= bits -> Unit
             else -> {
-                cover(start, length + 1)
-                cover(start + size.shiftRight(1), length + 1)
+                val half = start + size.shiftRight(1)
+                cover(start, length + 1, overlapping)
+                cover(half, length + 1, overlapping)
             }
         }
     }
-    cover(java.math.BigInteger.ZERO, 0)
+    cover(java.math.BigInteger.ZERO, 0, holes)
     return routes
 }
 

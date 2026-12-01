@@ -26,6 +26,7 @@ open class PortaPacketTunnelProvider: NEPacketTunnelProvider {
     private var session: TunnelSession?
     private var manifestRefreshTask: Task<Void, Never>?
     private var pathObservation: NSKeyValueObservation?
+    private var lastNetworkPath: NetworkExtension.NWPath?
     private var lastNetworkSignature: String?
     private var running = false
     private var stopped = false
@@ -37,10 +38,12 @@ open class PortaPacketTunnelProvider: NEPacketTunnelProvider {
     private let connectQueue = DispatchQueue(label: "dev.porta.tunnel.connect")
 
     open override func startTunnel(options: [String: NSObject]?, completionHandler: @escaping (Error?) -> Void) {
+        let initialPath = defaultPath
         lock.withLock {
             stopped = false
             reconnecting = false
-            lastNetworkSignature = Self.networkSignature(defaultPath)
+            lastNetworkPath = initialPath
+            lastNetworkSignature = Self.networkSignature(initialPath)
         }
         startObservingNetworkPath()
         connectQueue.async {
@@ -133,9 +136,17 @@ open class PortaPacketTunnelProvider: NEPacketTunnelProvider {
             let path = provider.defaultPath
             let nextSignature = Self.networkSignature(path)
             let sessionToCancel: TunnelSession? = self.lock.withLock {
-                let previous = self.lastNetworkSignature
+                let previousPath = self.lastNetworkPath
+                let previousSignature = self.lastNetworkSignature
+                self.lastNetworkPath = path
                 self.lastNetworkSignature = nextSignature
-                guard self.running, !self.stopped, previous != nextSignature else {
+                let pathChanged: Bool
+                if let previousPath, let path {
+                    pathChanged = !path.isEqual(to: previousPath) || previousSignature != nextSignature
+                } else {
+                    pathChanged = previousSignature != nextSignature
+                }
+                guard self.running, !self.stopped, pathChanged else {
                     return nil
                 }
                 guard path?.status == .satisfied else {
@@ -213,20 +224,35 @@ open class PortaPacketTunnelProvider: NEPacketTunnelProvider {
         let manifestRefresh: ManifestRefreshSpec?
     }
 
+    static func normalizedHTTPSOrigin(_ raw: String) -> String? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let components = URLComponents(string: trimmed),
+              components.scheme?.lowercased() == "https",
+              let host = components.host?.lowercased(), !host.isEmpty
+        else {
+            return nil
+        }
+        let formattedHost = host.contains(":") && !host.hasPrefix("[") ? "[\(host)]" : host
+        let portSuffix: String
+        if let port = components.port, port > 0, port != 443 {
+            portSuffix = ":\(port)"
+        } else {
+            portSuffix = ""
+        }
+        return "https://\(formattedHost)\(portSuffix)"
+    }
+
     static func manifestSourcesWithActiveGatewayGossip(
         _ sources: [String],
         activeServer: String
     ) -> [String] {
-        guard Profile.isHTTPSOrigin(activeServer) else { return sources }
-        let trimmed = activeServer.trimmingCharacters(in: .whitespacesAndNewlines)
-            .replacingOccurrences(of: "/+$", with: "", options: .regularExpression)
-        let gossip = "\(trimmed)/v1/manifest"
-        if sources.contains(where: {
-            $0.trimmingCharacters(in: .whitespacesAndNewlines)
-                .caseInsensitiveCompare(gossip) == .orderedSame
-        }) {
+        guard Profile.isHTTPSOrigin(activeServer),
+              let activeOrigin = normalizedHTTPSOrigin(activeServer)
+        else { return sources }
+        if sources.contains(where: { normalizedHTTPSOrigin($0) == activeOrigin }) {
             return sources
         }
+        let gossip = "\(activeOrigin)/v1/manifest"
         var out: [String] = []
         out.reserveCapacity(sources.count + 1)
         var inserted = false

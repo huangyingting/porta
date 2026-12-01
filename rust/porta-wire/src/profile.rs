@@ -14,6 +14,8 @@ use thiserror::Error;
 
 pub const PROFILE_URI_PREFIX: &str = "porta://profile?";
 pub const MAX_PROFILE_URI_LEN: usize = 12_288;
+pub const MAX_PROFILE_BACKUPS: usize = 16;
+pub const MAX_PROFILE_EXCLUDES: usize = 64;
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct ProfileUri {
@@ -105,7 +107,7 @@ impl ProfileUri {
         if has_server && !valid_https_origin(&self.server) {
             return Err(ProfileUriError::InvalidServer);
         }
-        if self.backup_servers.len() > 16
+        if self.backup_servers.len() > MAX_PROFILE_BACKUPS
             || self
                 .backup_servers
                 .iter()
@@ -149,7 +151,7 @@ impl ProfileUri {
         {
             return Err(ProfileUriError::InvalidDohUrl);
         }
-        if self.exclude_routes.len() > 32
+        if self.exclude_routes.len() > MAX_PROFILE_EXCLUDES
             || self
                 .exclude_routes
                 .iter()
@@ -487,6 +489,25 @@ mod tests {
         assert_eq!(
             manifest_only.validate(),
             Err(ProfileUriError::InvalidManifest)
+        );
+
+        let mut max_fleet = classic.clone();
+        max_fleet.backup_servers = (0..MAX_PROFILE_BACKUPS)
+            .map(|i| format!("https://gw{i}.example.com"))
+            .collect();
+        max_fleet.exclude_routes = (0..MAX_PROFILE_EXCLUDES)
+            .map(|i| format!("198.18.{i}.0/24"))
+            .collect();
+        assert!(max_fleet.validate().is_ok());
+        max_fleet
+            .backup_servers
+            .push("https://extra.example.com".into());
+        assert_eq!(max_fleet.validate(), Err(ProfileUriError::InvalidServer));
+        max_fleet.backup_servers.pop();
+        max_fleet.exclude_routes.push("198.19.0.0/24".into());
+        assert_eq!(
+            max_fleet.validate(),
+            Err(ProfileUriError::InvalidExcludeRoute)
         );
     }
 }

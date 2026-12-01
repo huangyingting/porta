@@ -310,11 +310,13 @@ Deploy from the exit backwards:
    flaps, `--upstream-doh URL_OR_AUTO[,...]` to resolve next-hop hostnames over
    encrypted RFC 8484 DNS-over-HTTPS (enabled automatically with built-in `"auto"`
    resolvers for internet exit domains), or `--upstream-manifest SOURCE[,...]
-   --upstream-manifest-key BASE64URL_SPKI` (plus optional
-   `PORTA_UPSTREAM_MANIFEST_SECRET`) so entry relays dynamically discover,
-   deterministically shard across, and proactively drain off `weight=0` exit
-   gateways from a signed exit-fleet manifest—even without a static `--upstream`
-   origin. Upgrades reuse the saved options and secrets from `/etc/porta/porta.env`.
+   --upstream-manifest-key BASE64URL_SPKI` (accepting HTTPS URLs, `dns:DOMAIN`
+   TXT records, and `inline:<base64url>` cold-boot seeds, plus optional
+   `--upstream-manifest-secret-file PATH` or `PORTA_UPSTREAM_MANIFEST_SECRET`)
+   so entry relays dynamically discover, deterministically shard across, and
+   proactively drain off `weight=0` exit gateways from a signed exit-fleet
+   manifest—even without a static `--upstream` origin. Upgrades reuse the saved
+   options and secrets from `/etc/porta/porta.env`.
 4. Repeat for each earlier hop, pointing it at the next one.
 
 Clients connect to the first relay exactly as they would to any gateway. Every
@@ -527,13 +529,14 @@ sudo --preserve-env=PORTA_MANIFEST_SECRET ./scripts/deploy.sh \
     --manifest-dns-txt _porta.example.com
   ```
 - For GFW/censorship resilience, cost control, and cross-border throughput:
-  - `deploy.sh` raises QUIC UDP socket buffer ceilings to 16 MiB
-    (`/etc/sysctl.d/99-porta-quic.conf`), enables Linux TCP BBR + `fq` pacing
-    (`/etc/sysctl.d/99-porta-bbr.conf`), enables RFC 4821 blackhole PMTU probing
-    and disables TCP slow-start-after-idle (`/etc/sysctl.d/99-porta-tcp.conf`),
-    and clamps forwarded IPv4/IPv6 TCP SYN MSS in both `nftables` (`server-up.sh`)
-    and user-space H3/H2/WS packet paths so sub-1500 tunnel MTUs never stall TLS
-    downloads behind ICMP-blocking middleboxes.
+  - `deploy.sh` raises QUIC UDP and high-BDP TCP socket buffer ceilings to
+    16 MiB, enables Linux TCP BBR + `fq` pacing, disables TCP
+    slow-start-after-idle, and enables RFC 4821 blackhole PMTU probing
+    (`/etc/sysctl.d/99-porta-quic.conf`, `/etc/sysctl.d/99-porta-bbr.conf`, and
+    `/etc/sysctl.d/99-porta-tcp.conf`), and clamps forwarded IPv4/IPv6 TCP SYN
+    MSS in both `nftables` (`server-up.sh`) and user-space H3/H2/WS packet paths
+    so sub-1500 tunnel MTUs never stall TLS downloads behind ICMP-blocking
+    middleboxes.
   - Federated replicas sync `/federation/v1/state` with conditional SHA-256
     `ETag` (`304 Not Modified`) and bounded `gzip` compression—eliminating idle
     control-plane transfer costs and cutting active registry sync egress by over

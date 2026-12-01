@@ -42,6 +42,19 @@ final class ProfileTests: XCTestCase {
         )
         XCTAssertEqual(cloaked.tlsSni, "cdn.example.com")
         XCTAssertEqual(cloaked.thumbprint, expectedFp)
+
+        let sixteenBackups = (1...16)
+            .map { "backup=https%3A%2F%2Fgw\($0).example.com" }
+            .joined(separator: "&")
+        let maxBackupsProfile = try Profile(
+            setupLink: "porta://profile?v=1&server=https%3A%2F%2Fmain.example.com&token=t0ken&\(sixteenBackups)"
+        )
+        XCTAssertEqual(maxBackupsProfile.backupServers.count, 16)
+        XCTAssertThrowsError(
+            try Profile(
+                setupLink: "porta://profile?v=1&server=https%3A%2F%2Fmain.example.com&token=t0ken&\(sixteenBackups)&backup=https%3A%2F%2Fgw17.example.com"
+            )
+        )
     }
 
     func testRejectsMalformedSetupLinks() {

@@ -1743,21 +1743,25 @@ internal fun isAssignedIPv4Packet(packet: ByteArray, length: Int, sourceAddress:
  * P-256-signed updates and `weight = 0` drain signals directly from the
  * connected gateway even when external CDN mirrors are unreachable.
  */
+private fun normalizedHttpsOrigin(raw: String): String? {
+    val trimmed = raw.trim()
+    if (!trimmed.startsWith("https://", ignoreCase = true)) return null
+    val parsedUri = runCatching { URI(trimmed) }.getOrNull() ?: return null
+    if (!parsedUri.scheme.equals("https", ignoreCase = true)) return null
+    val host = parsedUri.host?.lowercase()?.takeIf { it.isNotBlank() } ?: return null
+    val portSuffix = if (parsedUri.port > 0 && parsedUri.port != 443) ":${parsedUri.port}" else ""
+    return "https://$host$portSuffix"
+}
+
 internal fun manifestSourcesWithActiveGatewayGossip(
     sources: List<String>,
     activeServer: String,
 ): List<String> {
-    val trimmedActive = activeServer.trim().trimEnd('/')
-    if (!trimmedActive.startsWith("https://", ignoreCase = true)) {
+    val activeOrigin = normalizedHttpsOrigin(activeServer) ?: return sources
+    if (sources.any { normalizedHttpsOrigin(it) == activeOrigin }) {
         return sources
     }
-    val parsedUri = runCatching { URI(trimmedActive) }.getOrNull() ?: return sources
-    val host = parsedUri.host?.takeIf { it.isNotBlank() } ?: return sources
-    val portSuffix = if (parsedUri.port > 0 && parsedUri.port != 443) ":${parsedUri.port}" else ""
-    val gossip = "https://$host$portSuffix/v1/manifest"
-    if (sources.any { it.trim().equals(gossip, ignoreCase = true) }) {
-        return sources
-    }
+    val gossip = "$activeOrigin/v1/manifest"
     val merged = ArrayList<String>(sources.size + 1)
     var inserted = false
     for (src in sources) {

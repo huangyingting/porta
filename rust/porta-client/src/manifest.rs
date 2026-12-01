@@ -158,6 +158,54 @@ pub fn encode_manifest_document_with_extra_keys(
 /// Decodes, optionally decrypts, verifies the ECDSA P-256 signature against
 /// `trusted_public_key_b64`, and validates freshness and anti-rollback
 /// `min_sequence` of a manifest JSON document.
+pub(crate) fn normalized_https_origin(raw: &str) -> Option<String> {
+    let parsed = Url::parse(raw.trim()).ok()?;
+    if !parsed.scheme().eq_ignore_ascii_case("https") {
+        return None;
+    }
+    let host = parsed.host_str()?.to_ascii_lowercase();
+    let port_suffix = parsed
+        .port()
+        .filter(|&p| p != 443)
+        .map(|p| format!(":{p}"))
+        .unwrap_or_default();
+    Some(format!("https://{host}{port_suffix}"))
+}
+
+#[derive(Clone, Debug, Default)]
+struct GatewayOriginHint {
+    dial: Vec<std::net::SocketAddr>,
+    sni: Option<String>,
+    thumbprint: Option<String>,
+}
+
+fn collect_gateway_origin_hints(
+    manifest: &Manifest,
+    out: &mut std::collections::HashMap<String, GatewayOriginHint>,
+) {
+    for gw in &manifest.gateways {
+        let Some(origin) = normalized_https_origin(&gw.url) else {
+            continue;
+        };
+        if out.contains_key(&origin) {
+            continue;
+        }
+        let sni = gw.sni.trim();
+        let tp = gw.thumbprint.trim();
+        if gw.dial.is_empty() && sni.is_empty() && tp.is_empty() {
+            continue;
+        }
+        out.insert(
+            origin,
+            GatewayOriginHint {
+                dial: gw.dial.clone(),
+                sni: (!sni.is_empty()).then(|| sni.to_ascii_lowercase()),
+                thumbprint: (!tp.is_empty()).then(|| tp.to_owned()),
+            },
+        );
+    }
+}
+
 /// Returns `sources` augmented with `<active_gateway>/v1/manifest` as an
 /// authenticated in-tunnel gossip fallback (inserted immediately before any
 /// `inline:` cold-boot seeds so live P-256-signed updates and `weight = 0`
@@ -167,32 +215,15 @@ pub fn manifest_sources_with_active_gateway_gossip(
     sources: &[String],
     active_gateway_url: Option<&str>,
 ) -> Vec<String> {
-    let gossip_url = active_gateway_url
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .and_then(|raw| Url::parse(raw).ok())
-        .and_then(|parsed| {
-            if !parsed.scheme().eq_ignore_ascii_case("https") {
-                return None;
-            }
-            let host = parsed.host_str()?;
-            let port_suffix = parsed
-                .port()
-                .filter(|&p| p != 443)
-                .map(|p| format!(":{p}"))
-                .unwrap_or_default();
-            Some(format!("https://{host}{port_suffix}/v1/manifest"))
-        });
-
-    let Some(gossip) = gossip_url else {
+    let Some(active_origin) = active_gateway_url.and_then(normalized_https_origin) else {
         return sources.to_vec();
     };
-    if sources
-        .iter()
-        .any(|existing| existing.trim().eq_ignore_ascii_case(&gossip))
-    {
+    if sources.iter().any(|existing| {
+        normalized_https_origin(existing).as_deref() == Some(active_origin.as_str())
+    }) {
         return sources.to_vec();
     }
+    let gossip = format!("{active_origin}/v1/manifest");
 
     let mut out = Vec::with_capacity(sources.len() + 1);
     let mut inserted = false;
@@ -607,20 +638,25 @@ impl ManifestCache {
         trusted_public_key_b64: &str,
         secret: Option<&[u8]>,
     ) -> Vec<String> {
-        let Ok(bytes) = fs::read(&self.path) else {
-            return Vec::new();
-        };
-        let Ok(parsed) = serde_json::from_slice::<CachedManifestState>(&bytes) else {
-            return Vec::new();
-        };
+        self.load_verified_ignoring_expiry(trusted_public_key_b64, secret)
+            .map(|manifest| manifest.bootstrap_urls)
+            .unwrap_or_default()
+    }
+
+    fn load_verified_ignoring_expiry(
+        &self,
+        trusted_public_key_b64: &str,
+        secret: Option<&[u8]>,
+    ) -> Option<Manifest> {
+        let bytes = fs::read(&self.path).ok()?;
+        let parsed: CachedManifestState = serde_json::from_slice(&bytes).ok()?;
         decode_manifest_ignoring_expiry(
             parsed.raw_document.as_bytes(),
             trusted_public_key_b64,
             secret,
             Some(parsed.highest_sequence),
         )
-        .map(|manifest| manifest.bootstrap_urls)
-        .unwrap_or_default()
+        .ok()
     }
 
     /// Returns the cached HTTP `ETag` for `source_url` when the locally cached
@@ -768,6 +804,8 @@ pub async fn resolve_manifest_with_protector(
         .filter(|s| !s.is_empty() && !s.starts_with(INLINE_MANIFEST_PREFIX))
         .map(ToOwned::to_owned)
         .collect();
+    let mut origin_hints: std::collections::HashMap<String, GatewayOriginHint> =
+        std::collections::HashMap::new();
     let inline_seed =
         match decode_first_inline_manifest(sources, trusted_public_key_b64, secret, min_sequence) {
             Ok(Some((seed_manifest, seed_raw))) => {
@@ -786,15 +824,23 @@ pub async fn resolve_manifest_with_protector(
             Err(err) => Err(err),
         };
     if let Some(cache) = cache {
-        for learned in cache.learned_bootstrap_urls(trusted_public_key_b64, secret) {
-            let trimmed = learned.trim();
-            if !trimmed.is_empty()
-                && !trimmed.starts_with(INLINE_MANIFEST_PREFIX)
-                && !effective_sources.iter().any(|s| s == trimmed)
-            {
-                effective_sources.push(trimmed.to_owned());
+        if let Some(cached_manifest) =
+            cache.load_verified_ignoring_expiry(trusted_public_key_b64, secret)
+        {
+            collect_gateway_origin_hints(&cached_manifest, &mut origin_hints);
+            for learned in cached_manifest.bootstrap_urls {
+                let trimmed = learned.trim();
+                if !trimmed.is_empty()
+                    && !trimmed.starts_with(INLINE_MANIFEST_PREFIX)
+                    && !effective_sources.iter().any(|s| s == trimmed)
+                {
+                    effective_sources.push(trimmed.to_owned());
+                }
             }
         }
+    }
+    if let Ok(Some((ref seed_manifest, _))) = inline_seed {
+        collect_gateway_origin_hints(seed_manifest, &mut origin_hints);
     }
     if effective_sources.is_empty() {
         if let Some(cache) = cache {
@@ -863,6 +909,7 @@ pub async fn resolve_manifest_with_protector(
     let secret_owned: Option<Arc<[u8]>> = secret.map(Arc::from);
     let cache_cloned = cache.cloned();
     let doh_owned: Arc<[Url]> = Arc::from(doh_urls.to_vec());
+    let hints_owned = Arc::new(origin_hints);
     let protector_cloned = protector.cloned();
     let race_cancel = cancellation.child_token();
 
@@ -873,6 +920,7 @@ pub async fn resolve_manifest_with_protector(
         let sec = secret_owned.clone();
         let cache_opt = cache_cloned.clone();
         let doh = doh_owned.clone();
+        let hints = hints_owned.clone();
         let tls_cfg = tls.clone();
         let prot = protector_cloned.clone();
         let task_cancel = race_cancel.child_token();
@@ -925,9 +973,12 @@ pub async fn resolve_manifest_with_protector(
             let if_none_match = cache_opt.as_ref().and_then(|c| {
                 c.conditional_etag_for(trimmed_source, &key, sec.as_deref(), now_unix)
             });
+            let origin_hint =
+                normalized_https_origin(trimmed_source).and_then(|orig| hints.get(&orig));
             match fetch_https_manifest(
                 trimmed_source,
                 if_none_match.as_deref(),
+                origin_hint,
                 &doh,
                 &tls_cfg,
                 browser,
@@ -1115,9 +1166,11 @@ enum HttpsManifestOutcome {
     },
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn fetch_https_manifest(
     source_url: &str,
     if_none_match: Option<&str>,
+    origin_hint: Option<&GatewayOriginHint>,
     doh_urls: &[Url],
     tls: &Arc<rustls::ClientConfig>,
     browser: Browser,
@@ -1137,11 +1190,30 @@ async fn fetch_https_manifest(
         .trim_matches(['[', ']'])
         .to_owned();
     let port = url.port_or_known_default().unwrap_or(443);
-    let server_name = ServerName::try_from(host.clone())
+    let effective_base_tls = match origin_hint.and_then(|h| h.thumbprint.as_deref()) {
+        Some(tp) => crate::tls::config(None, Some(tp), false)
+            .map_err(|err| ManifestClientError::Fetch(err.to_string()))?,
+        None => Arc::clone(tls),
+    };
+    let (prepared_tls, wire_sni) = crate::tunnel::prepare_tls_and_sni(
+        &effective_base_tls,
+        browser,
+        false,
+        false,
+        &host,
+        origin_hint.and_then(|h| h.sni.as_deref()),
+    )
+    .map_err(|err| ManifestClientError::Fetch(err.to_string()))?;
+    let server_name = ServerName::try_from(wire_sni)
         .map_err(|_| ManifestClientError::Fetch("invalid manifest TLS host".to_owned()))?;
 
     let exchange = async {
-        let resolved_res = if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        let resolved_res = if let Some(hint_dials) = origin_hint
+            .map(|h| h.dial.as_slice())
+            .filter(|d| !d.is_empty())
+        {
+            Ok(hint_dials.to_vec())
+        } else if let Ok(ip) = host.parse::<std::net::IpAddr>() {
             Ok(vec![std::net::SocketAddr::new(ip, port)])
         } else if !doh_urls.is_empty() {
             doh::resolve_host_resilient_with_protector(
@@ -1206,8 +1278,7 @@ async fn fetch_https_manifest(
             }
         }
         let mut remaining = doh::interleave_address_families(&addresses);
-        let tls_cfg = Arc::new(browser.tls(tls, false));
-        let connector = TlsConnector::from(tls_cfg);
+        let connector = TlsConnector::from(Arc::new(prepared_tls));
         let mut tls_attempt = 0usize;
         let (tls_stream, dialed_addr) = loop {
             let (tcp, connected_addr) =
@@ -2194,14 +2265,143 @@ mod tests {
             vec![
                 cdn,
                 "https://hk1.porta-edge.io:8443/v1/manifest".to_owned(),
-                inline,
+                inline.clone(),
             ]
         );
-        // Duplicate active gateway is not re-inserted.
+        // Duplicate active gateway or custom --manifest-path on same origin is not re-inserted.
         let dedup = manifest_sources_with_active_gateway_gossip(
             &merged,
             Some("https://HK1.porta-edge.io:8443"),
         );
         assert_eq!(dedup, merged);
+        let custom_path = vec![
+            "https://hk1.porta-edge.io:8443/static/fleet.json".to_owned(),
+            inline,
+        ];
+        assert_eq!(
+            manifest_sources_with_active_gateway_gossip(
+                &custom_path,
+                Some("https://hk1.porta-edge.io:8443")
+            ),
+            custom_path
+        );
+    }
+
+    #[tokio::test]
+    async fn active_gateway_gossip_honors_verified_dial_sni_and_thumbprint_hints() {
+        use sha2::{Digest as _, Sha256};
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let signing = SigningKey::from_bytes((&[0x77_u8; 32]).into()).unwrap();
+        let pub_b64 = encode_verifying_key(signing.verifying_key()).unwrap();
+
+        let origin_host = "cloaked-gw.porta.invalid";
+        let decoy_sni = "cdn.decoy.example";
+        let certified =
+            rcgen::generate_simple_self_signed(vec![origin_host.to_owned()]).expect("cert");
+        let cert_der_bytes = certified.cert.der().to_vec();
+        let thumbprint_hex: String = Sha256::digest(&cert_der_bytes)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        let cert_der = rustls::pki_types::CertificateDer::from(cert_der_bytes);
+        let key_der =
+            rustls::pki_types::PrivateKeyDer::try_from(certified.signing_key.serialize_der())
+                .expect("key");
+        let server_tls = rustls::ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert_der], key_der)
+            .unwrap();
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server_tls));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let local_addr = listener.local_addr().unwrap();
+        let port = local_addr.port();
+        let origin_url = format!("https://{origin_host}:{port}");
+
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        let gw_entry = ManifestGateway {
+            url: origin_url.clone(),
+            region: "hk".to_owned(),
+            weight: 100,
+            dial: vec![local_addr],
+            transport: ManifestTransport::Auto,
+            thumbprint: thumbprint_hex,
+            sni: decoy_sni.to_owned(),
+            ws_path: String::new(),
+        };
+        let seed_manifest = Manifest {
+            version: 1,
+            sequence: 1,
+            issued_at: now - 7200,
+            expires_at: now - 3600,
+            gateways: vec![gw_entry.clone()],
+            bootstrap_urls: Vec::new(),
+            doh_urls: Vec::new(),
+        };
+        let seed_doc = encode_manifest_document(&seed_manifest, &signing, None).unwrap();
+        let inline_seed = encode_inline_manifest_source(seed_doc.as_bytes()).unwrap();
+
+        let live_manifest = Manifest {
+            version: 1,
+            sequence: 2,
+            issued_at: now - 10,
+            expires_at: now + 3600,
+            gateways: vec![gw_entry],
+            bootstrap_urls: Vec::new(),
+            doh_urls: Vec::new(),
+        };
+        let live_doc = encode_manifest_document(&live_manifest, &signing, None).unwrap();
+
+        let observed_sni = Arc::new(std::sync::Mutex::new(None::<String>));
+        let observed_sni_srv = observed_sni.clone();
+        tokio::spawn(async move {
+            if let Ok((tcp, _)) = listener.accept().await {
+                if let Ok(mut tls_stream) = acceptor.accept(tcp).await {
+                    *observed_sni_srv.lock().unwrap() =
+                        tls_stream.get_ref().1.server_name().map(ToOwned::to_owned);
+                    let mut req_buf = [0_u8; 1024];
+                    let _ = tls_stream.read(&mut req_buf).await;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        live_doc.len(),
+                        live_doc
+                    );
+                    let _ = tls_stream.write_all(resp.as_bytes()).await;
+                    let _ = tls_stream.shutdown().await;
+                }
+            }
+        });
+
+        // Empty root store proves thumbprint pinning + SNI override + dial hint all engaged!
+        let empty_webpki_tls = Arc::new(
+            rustls::ClientConfig::builder()
+                .with_root_certificates(rustls::RootCertStore::empty())
+                .with_no_client_auth(),
+        );
+        let gossip_sources = manifest_sources_with_active_gateway_gossip(
+            std::slice::from_ref(&inline_seed),
+            Some(origin_url.as_str()),
+        );
+        let refreshed = resolve_manifest(
+            &gossip_sources,
+            &pub_b64,
+            None,
+            None,
+            &[],
+            &empty_webpki_tls,
+            Browser::platform_default(),
+            &CancellationToken::new(),
+        )
+        .await
+        .expect(
+            "verified gateway dial/sni/thumbprint hints should allow in-tunnel manifest gossip",
+        );
+        assert_eq!(refreshed.sequence, 2);
+        assert_eq!(observed_sni.lock().unwrap().as_deref(), Some(decoy_sni));
     }
 }

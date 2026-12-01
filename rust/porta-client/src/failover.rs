@@ -677,7 +677,7 @@ pub fn jittered_drain_migration_delay() -> Duration {
     Duration::from_millis(rand::rng().random_range(min_ms..=max_ms))
 }
 
-fn same_gateway_origin(left: &Url, right: &Url) -> bool {
+pub(crate) fn same_gateway_origin(left: &Url, right: &Url) -> bool {
     left.scheme().eq_ignore_ascii_case(right.scheme())
         && left
             .host_str()
@@ -919,7 +919,8 @@ pub async fn resolve_profile_candidates(
         .await
         {
             Ok(manifest) => {
-                effective_urls.clear();
+                let static_fallbacks = std::mem::take(&mut effective_urls);
+                let has_bare_relay = relays.iter().any(|entry| !entry.contains('='));
                 weights.clear();
                 transports.clear();
                 thumbprints.clear();
@@ -955,6 +956,29 @@ pub async fn resolve_profile_candidates(
                     });
                     for dial in &gw.dial {
                         relays.push(format!("{}={dial}", gw.url));
+                    }
+                }
+                if !has_bare_relay {
+                    for fallback in static_fallbacks {
+                        if effective_urls.len() >= porta_wire::manifest::MAX_MANIFEST_GATEWAYS {
+                            break;
+                        }
+                        let Ok(fallback_url) = Url::parse(&fallback) else {
+                            continue;
+                        };
+                        let already_present = effective_urls.iter().any(|existing| {
+                            Url::parse(existing)
+                                .map(|parsed| same_gateway_origin(&parsed, &fallback_url))
+                                .unwrap_or_else(|_| existing == &fallback)
+                        });
+                        if !already_present {
+                            effective_urls.push(fallback);
+                            weights.push(0);
+                            transports.push(None);
+                            thumbprints.push(None);
+                            gateway_snis.push(None);
+                            gateway_ws_paths.push(None);
+                        }
                     }
                 }
                 if input.doh_urls.is_empty() && !manifest.doh_urls.is_empty() {

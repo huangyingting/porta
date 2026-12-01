@@ -545,8 +545,10 @@ where
     }
     let peer_datagrams = if server.config.enable_datagrams {
         if tokio::time::timeout(Duration::from_secs(2), async {
+            let mut backoff_ms = 1_u64;
             while !stream.settings_received() {
-                tokio::time::sleep(Duration::from_millis(1)).await;
+                tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+                backoff_ms = (backoff_ms * 2).min(16);
             }
         })
         .await

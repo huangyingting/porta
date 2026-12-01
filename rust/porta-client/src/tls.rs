@@ -54,17 +54,18 @@ pub fn config(
     });
     let verifier: Arc<dyn ServerCertVerifier> = if insecure {
         Arc::new(CertificateVerifier::new(provider.clone(), None, None))
+    } else if let Some(thumbprint) = thumbprint {
+        let inner = match ca_path {
+            Some(_) => Some(platform_verifier(ca_path, provider.clone())?),
+            None => None,
+        };
+        Arc::new(CertificateVerifier::new(
+            provider.clone(),
+            inner,
+            Some(thumbprint),
+        ))
     } else {
-        let platform: Arc<dyn ServerCertVerifier> = platform_verifier(ca_path, provider.clone())?;
-        if let Some(thumbprint) = thumbprint {
-            Arc::new(CertificateVerifier::new(
-                provider.clone(),
-                Some(platform),
-                Some(thumbprint),
-            ))
-        } else {
-            platform
-        }
+        platform_verifier(ca_path, provider.clone())?
     };
     let config = ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()?
@@ -331,5 +332,54 @@ mod tests {
         );
         assert!(parse_thumbprint("bad").is_err());
         assert_eq!(parse_thumbprint("").unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn thumbprint_pinning_verifies_self_signed_leaf_and_rejects_mismatch() {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let certified =
+            rcgen::generate_simple_self_signed(vec!["203.0.113.10".to_owned()]).unwrap();
+        let cert_der = CertificateDer::from(certified.cert.der().to_vec());
+        let expected_hex = hex::encode(Sha256::digest(cert_der.as_ref()));
+        let key_der =
+            rustls::pki_types::PrivateKeyDer::try_from(certified.signing_key.serialize_der())
+                .unwrap();
+        let server_cfg = rustls::ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert_der], key_der)
+            .unwrap();
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server_cfg));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            for _ in 0..2 {
+                if let Ok((tcp, _)) = listener.accept().await {
+                    let _ = acceptor.accept(tcp).await;
+                }
+            }
+        });
+
+        let pinned_ok = config(None, Some(&expected_hex), false).unwrap();
+        let connector_ok = tokio_rustls::TlsConnector::from(pinned_ok);
+        let tcp_ok = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let sni = ServerName::try_from("203.0.113.10".to_owned()).unwrap();
+        connector_ok
+            .connect(sni.clone(), tcp_ok)
+            .await
+            .expect("matching SHA-256 leaf thumbprint should succeed without external CA");
+
+        let wrong_hex = "00".repeat(32);
+        let pinned_bad = config(None, Some(&wrong_hex), false).unwrap();
+        let connector_bad = tokio_rustls::TlsConnector::from(pinned_bad);
+        let tcp_bad = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let err = connector_bad
+            .connect(sni, tcp_bad)
+            .await
+            .expect_err("mismatched SHA-256 leaf thumbprint must abort TLS handshake");
+        assert!(
+            err.to_string().contains("thumbprint mismatch"),
+            "unexpected TLS error: {err}"
+        );
     }
 }

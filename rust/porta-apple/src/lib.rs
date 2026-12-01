@@ -128,7 +128,18 @@ fn runtime() -> Result<&'static Runtime, String> {
     static RUNTIME: OnceLock<Result<Runtime, String>> = OnceLock::new();
     RUNTIME
         .get_or_init(|| {
+            let worker_threads = if cfg!(target_os = "ios") {
+                2
+            } else {
+                std::thread::available_parallelism()
+                    .map(|n| n.get().clamp(2, 4))
+                    .unwrap_or(2)
+            };
+            let max_blocking = if cfg!(target_os = "ios") { 4 } else { 8 };
             tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(worker_threads)
+                .max_blocking_threads(max_blocking)
+                .thread_stack_size(512 * 1024)
                 .enable_all()
                 .thread_name("porta")
                 .build()

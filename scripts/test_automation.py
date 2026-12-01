@@ -2884,16 +2884,19 @@ mkdir porta
                         "--upstream-thumbprint", "--exit "):
             self.assertNotIn(removed, cleared)
 
-        # Manifest-driven cascade entry relay without a static --upstream origin.
+        # Manifest-driven cascade entry relay without a static --upstream origin (including inline: seed + secret file).
         upstream_pub_key = "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE" + ("A" * 55)
         upstream_manifest_secret = "exit-manifest-secret-0123456789"
+        inline_seed = "inline:" + ("H4sIAAAAAAAA" * 4)
+        secret_file = self.root / "upstream-manifest.secret"
+        secret_file.write_text(upstream_manifest_secret + "\n")
         self.env["PORTA_UPSTREAM_TOKEN"] = "manifest-relay-token-0123456789"
-        self.env["PORTA_UPSTREAM_MANIFEST_SECRET"] = upstream_manifest_secret
         manifest_relay = self.run_deploy(
             deploy,
             "--build-local",
-            "--upstream-manifest", "https://r2.example.com/exit-manifest.json,dns:exits.example.com",
+            "--upstream-manifest", f"https://r2.example.com/exit-manifest.json,dns:exits.example.com,{inline_seed}",
             "--upstream-manifest-key", upstream_pub_key,
+            "--upstream-manifest-secret-file", str(secret_file),
             "--upstream-transport", "prefer-h2",
             "--upstream-doh", "auto",
             "--local-exit",
@@ -2901,19 +2904,20 @@ mkdir porta
         manifest_relay_unit = unit_path.read_text()
         self.assertIn("--upstream-manifest https://r2.example.com/exit-manifest.json", manifest_relay_unit)
         self.assertIn("--upstream-manifest dns:exits.example.com", manifest_relay_unit)
+        self.assertIn(f"--upstream-manifest {inline_seed}", manifest_relay_unit)
         self.assertIn(f"--upstream-manifest-key {upstream_pub_key}", manifest_relay_unit)
         self.assertIn("--upstream-interface porta-up0", manifest_relay_unit)
         self.assertIn("--upstream-identity ", manifest_relay_unit)
         self.assertIn("--upstream-transport prefer-h2", manifest_relay_unit)
         self.assertIn("--upstream-doh auto", manifest_relay_unit)
         self.assertIn("--local-exit", manifest_relay_unit)
-        self.assertIn("relayed through manifest https://r2.example.com/exit-manifest.json,dns:exits.example.com via porta-up0", manifest_relay.stdout)
+        self.assertIn(f"relayed through manifest https://r2.example.com/exit-manifest.json,dns:exits.example.com,{inline_seed} via porta-up0", manifest_relay.stdout)
         env_text = (self.root / "system/etc/porta/porta.env").read_text()
         self.assertIn(f"PORTA_UPSTREAM_MANIFEST_SECRET={upstream_manifest_secret}\n", env_text)
         self.assertNotIn(upstream_manifest_secret, manifest_relay_unit + manifest_relay.stdout + manifest_relay.stderr)
 
         del self.env["PORTA_UPSTREAM_TOKEN"]
-        del self.env["PORTA_UPSTREAM_MANIFEST_SECRET"]
+        self.env.pop("PORTA_UPSTREAM_MANIFEST_SECRET", None)
         self.run_deploy(deploy, "--build-local")
         self.assertEqual(unit_path.read_text(), manifest_relay_unit)
         self.assertIn(

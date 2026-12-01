@@ -70,11 +70,16 @@ Options:
                             --upstream-backup S appends; = clears)
   --upstream-doh U[,U...]   Encrypted DNS-over-HTTPS resolvers (auto or https://
                             URLs) for next-hop hostnames; = clears
-  --upstream-manifest S[,S] HTTPS manifest URLs or dns:DOMAIN TXT sources
-                            dynamically advertising next-hop exit gateways; = clears
+  --upstream-manifest S[,S] HTTPS manifest URLs, dns:DOMAIN TXT sources, or
+                            inline:<base64url> seeds dynamically advertising
+                            next-hop exit gateways; = clears
   --upstream-manifest-key K Base64URL P-256 SPKI public key verifying
                             --upstream-manifest (optional $PORTA_UPSTREAM_MANIFEST_SECRET
-                            decrypts AES-256-GCM manifests)
+                            or --upstream-manifest-secret-file decrypts AES-256-GCM manifests)
+  --upstream-manifest-secret-file F
+                            File holding the AES-256-GCM decryption secret for
+                            an encrypted --upstream-manifest; defaults to
+                            $PORTA_UPSTREAM_MANIFEST_SECRET or the saved secret
   --no-upstream             Stop relaying and exit traffic from this host again
   --exits NAME=URL[,...]    Named next-hop gateways that access policies can
                             select as an account's exit (supports optional
@@ -283,6 +288,7 @@ upstream_backups=
 upstream_doh=
 upstream_manifest=
 upstream_manifest_key=
+upstream_manifest_secret_file=
 client_to_client=false
 peer_to_peer=false
 client_host_access=false
@@ -471,7 +477,9 @@ while [[ $# -gt 0 ]]; do
       ;;
     --upstream-manifest-key) require_value "$@"; upstream_manifest_key=$2; shift 2 ;;
     --upstream-manifest-key=*) upstream_manifest_key=${1#*=}; shift ;;
-    --no-upstream) upstream=; upstream_ca=; upstream_transport=; upstream_dial=; upstream_tls_sni=; upstream_ws_path=; upstream_thumbprint=; upstream_backups=; upstream_doh=; upstream_manifest=; upstream_manifest_key=; shift ;;
+    --upstream-manifest-secret-file) require_value "$@"; upstream_manifest_secret_file=$2; shift 2 ;;
+    --upstream-manifest-secret-file=*) upstream_manifest_secret_file=${1#*=}; shift ;;
+    --no-upstream) upstream=; upstream_ca=; upstream_transport=; upstream_dial=; upstream_tls_sni=; upstream_ws_path=; upstream_thumbprint=; upstream_backups=; upstream_doh=; upstream_manifest=; upstream_manifest_key=; upstream_manifest_secret_file=; shift ;;
     --client-to-client) client_to_client=true; shift ;;
     --client-to-client=*) client_to_client=$(parse_bool --client-to-client "${1#*=}"); shift ;;
     --peer-to-peer) peer_to_peer=true; shift ;;
@@ -842,7 +850,8 @@ if [[ -n $upstream_manifest ]]; then
   for um_source in "${raw_upstream_manifests[@]}"; do
     [[ -n $um_source ]] || continue
     [[ $um_source =~ ^https://[A-Za-z0-9.-]+(:[0-9]{1,5})?(/[A-Za-z0-9._~:/?#@!$&()*+=-]*)?$ ||
-       $um_source =~ ^dns:[A-Za-z0-9_.-]+$ ]] ||
+       $um_source =~ ^dns:[A-Za-z0-9_.-]+$ ||
+       $um_source =~ ^inline:[A-Za-z0-9_-]{32,12288}$ ]] ||
       die "invalid --upstream-manifest entry: $um_source"
     upstream_manifest_list+=("$um_source")
   done
@@ -1119,6 +1128,11 @@ fi
 if $local_exit && ! $has_upstream; then
   die "--local-exit requires --upstream or --upstream-manifest; without it traffic already exits from this host"
 fi
+if [[ -n $upstream_manifest_secret_file ]]; then
+  [[ -n $upstream_manifest ]] || die "--upstream-manifest-secret-file requires --upstream-manifest"
+  [[ -f $upstream_manifest_secret_file && -r $upstream_manifest_secret_file ]] ||
+    die "--upstream-manifest-secret-file must name a readable file"
+fi
 if ! $has_upstream; then
   [[ -z $upstream_token_file ]] || die "--upstream-token-file requires --upstream or --upstream-manifest"
   [[ -z $upstream_dial ]] || die "--upstream-dial requires --upstream"
@@ -1217,6 +1231,10 @@ if $has_upstream; then
   upstream_token=${upstream_token//[$'\r\n\t ']/}
   [[ ${#upstream_token} -ge 16 && $upstream_token =~ ^[[:graph:]]+$ ]] ||
     die "--upstream / --upstream-manifest requires a client token issued by the next hop: set PORTA_UPSTREAM_TOKEN or use --upstream-token-file"
+  if [[ -n $upstream_manifest_secret_file ]]; then
+    upstream_manifest_secret=$(<"$upstream_manifest_secret_file")
+    upstream_manifest_secret=${upstream_manifest_secret//[$'\r\n\t ']/}
+  fi
   if [[ -z $upstream_manifest_secret && -n $upstream_manifest && -f /etc/porta/porta.env ]]; then
     upstream_manifest_secret=$(sed -n 's/^PORTA_UPSTREAM_MANIFEST_SECRET=//p' /etc/porta/porta.env | tail -n 1)
   fi

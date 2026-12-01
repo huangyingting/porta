@@ -151,6 +151,9 @@ public struct Profile: Equatable {
         } else {
             throw invalid("server or manifest is required")
         }
+        guard backups.count <= 16 else {
+            throw invalid("a profile lists at most 16 backup gateways")
+        }
         for backup in backups {
             guard backup.utf8.count <= 512, Profile.isHTTPSOrigin(backup) else {
                 throw invalid("backup servers must be HTTPS origins")
