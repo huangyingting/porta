@@ -680,6 +680,7 @@ impl Upstream {
         if static_targets.is_empty() && config.manifest_urls.is_empty() {
             anyhow::bail!("either --upstream or --upstream-manifest must be configured");
         }
+        porta_client::failover::set_lkg_cache_dir(config.identity_path.parent());
         let manifest_cache = config
             .manifest_key
             .as_deref()
@@ -1015,7 +1016,10 @@ impl Upstream {
         let mut last_error = None;
         for addr in addrs.into_iter().take(4) {
             match tunnel::connect(self.client_config_for(target, Some(addr), cancellation)).await {
-                Ok(conn) => return Ok(conn),
+                Ok(conn) => {
+                    porta_client::failover::record_verified_endpoint(&target.url, addr);
+                    return Ok(conn);
+                }
                 Err(err) => {
                     if !err.is_retryable() || cancellation.is_cancelled() {
                         return Err(err);
@@ -1117,11 +1121,21 @@ impl Upstream {
     ) -> ClientConfig {
         let identity = self.identity.clone();
         let token = self.config.token.clone();
-        let doh_urls = if !self.config.doh_urls.is_empty() {
-            self.config.doh_urls.clone()
-        } else {
-            self.manifest_doh_urls.lock().clone()
-        };
+        let manifest_doh = self.manifest_doh_urls.lock().clone();
+        let target_host = reqwest::Url::parse(&target.url)
+            .ok()
+            .and_then(|u| u.host_str().map(ToOwned::to_owned))
+            .unwrap_or_default();
+        let clean_host = target_host
+            .strip_prefix('[')
+            .and_then(|s| s.strip_suffix(']'))
+            .unwrap_or(&target_host);
+        let doh_urls = effective_doh_urls_for_host(
+            &self.config.doh_urls,
+            &manifest_doh,
+            &self.builtin_doh_urls,
+            clean_host,
+        );
         ClientConfig {
             url: target.url.clone(),
             token: self.config.token.to_string(),

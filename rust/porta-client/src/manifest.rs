@@ -331,14 +331,26 @@ pub fn gzip_compress_manifest(raw: &[u8]) -> Result<Vec<u8>, ManifestClientError
 /// `MAX_MANIFEST_BYTES * 2` ceiling against decompression bombs.
 pub fn gunzip_manifest_bounded(compressed: &[u8]) -> Result<Vec<u8>, ManifestClientError> {
     let max_bytes = MAX_MANIFEST_BYTES * 2;
+    gunzip_bounded(compressed, max_bytes).map_err(|err| {
+        if err == "decompressed payload exceeds size limit" {
+            ManifestClientError::Wire(ManifestError::TooLarge)
+        } else {
+            ManifestClientError::Fetch(err)
+        }
+    })
+}
+
+/// Safely decompresses a gzip-encoded payload while enforcing `max_bytes`
+/// incrementally so decompression bombs cannot exhaust memory.
+pub fn gunzip_bounded(compressed: &[u8], max_bytes: usize) -> Result<Vec<u8>, String> {
     let decoder = GzDecoder::new(compressed);
     let mut limited = decoder.take((max_bytes + 1) as u64);
     let mut out = Vec::new();
     limited
         .read_to_end(&mut out)
-        .map_err(|err| ManifestClientError::Fetch(format!("invalid gzip manifest body: {err}")))?;
+        .map_err(|err| format!("invalid gzip manifest body: {err}"))?;
     if out.len() > max_bytes {
-        return Err(ManifestClientError::Wire(ManifestError::TooLarge));
+        return Err("decompressed payload exceeds size limit".to_owned());
     }
     Ok(out)
 }

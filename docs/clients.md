@@ -103,13 +103,15 @@ repeatable `--server`, `--transport` (`auto`, `prefer-h2`, `h3`, `h2`, `ws`),
 `--manifest-key`, `--manifest-secret-file` (`PORTA_MANIFEST_SECRET`), repeatable
 `--doh` (`auto` races staggered multi-ASN IPv4 and IPv6 numeric-IP resolvers
 including `1.0.0.1`, `9.9.9.9`, `223.5.5.5`, `119.29.29.29`, and `1.1.1.1` with
-`250ms` Happy-Eyeballs delay, multiplexes `A` + `AAAA` over HTTP/2, cools down
+`250ms` Happy-Eyeballs delay, pools and multiplexes `A` + `AAAA` queries over
+shared HTTP/2 sessions across lookups, retries alternate IPs on TLS resets, cools down
 unreachable/poisoned resolvers for 90s without penalizing slower peers, and filters sinkholed/bogon responses,
 including NAT64-embedded bogons), `--tls-sni HOST` (`PORTA_TLS_SNI`),
 `--thumbprint SHA256_HEX` (`PORTA_THUMBPRINT`), repeatable `--relay ORIGIN=IP:PORT` mappings,
 repeatable `--exclude-route CIDR`, and `--bypass-china` (to bypass Mainland
 China domestic prefixes locally in full-tunnel mode while keeping DNS protected
-inside the tunnel). Linux and Windows desktop apps, Android, and Apple clients
+inside the tunnel—including IPv6 leak-shielding on IPv4-only gateways across
+macOS and iOS). Linux and Windows desktop apps, Android, and Apple clients
 support the same fields in saved profiles and `porta://profile` setup links
 (`sni=HOST` and `thumbprint=SHA256_HEX`).
 

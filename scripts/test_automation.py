@@ -2925,6 +2925,21 @@ mkdir porta
         self.assertNotIn("--upstream-manifest", unit_path.read_text())
         self.assertNotIn("PORTA_UPSTREAM_MANIFEST_SECRET", (self.root / "system/etc/porta/porta.env").read_text())
 
+    def test_apple_and_mobile_parity_invariants(self):
+        apple_settings = (ROOT / "apple/Sources/PortaKit/TunnelSettings.swift").read_text()
+        self.assertIn("fd00::ffff:ffff:ffff:ffff", apple_settings)
+        self.assertIn("ipv6ExcludedRoutes", apple_settings)
+
+        apple_store = (ROOT / "apple/App/Shared/ProfileStore.swift").read_text()
+        self.assertIn("fullTunnel && !hasBypassRoutes", apple_store)
+
+        apple_header = (ROOT / "rust/porta-apple/include/porta.h").read_text()
+        self.assertIn("const char *doh_urls;", apple_header)
+
+        portal_rs = (ROOT / "rust/porta-server/src/web/portal.rs").read_text()
+        self.assertIn("CDN-Cache-Control", portal_rs)
+        self.assertIn("negotiated_registry_response", portal_rs)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -201,6 +201,42 @@ pub(crate) fn manifest_gzip_etag(document: &str) -> String {
     format!("\"{}-gzip\"", hex::encode(&digest[..16]))
 }
 
+pub(crate) fn negotiated_registry_response(
+    request: &RequestContext,
+    raw_json: Vec<u8>,
+) -> Response {
+    use sha2::Digest as _;
+    let digest = sha2::Sha256::digest(&raw_json);
+    let digest_hex = hex::encode(&digest[..16]);
+    let accepts_gzip = accept_encoding_allows_gzip(request.header("accept-encoding"));
+    let compressed = if accepts_gzip && raw_json.len() >= 256 {
+        porta_client::manifest::gzip_compress_manifest(&raw_json)
+            .ok()
+            .filter(|gz| !gz.is_empty() && gz.len() < raw_json.len())
+    } else {
+        None
+    };
+    let (body, etag, is_gzip) = match compressed {
+        Some(gz) => (gz, format!("\"{digest_hex}-gzip\""), true),
+        None => (raw_json, format!("\"{digest_hex}\""), false),
+    };
+    let not_modified = request
+        .header("if-none-match")
+        .is_some_and(|inm| if_none_match_matches(inm, &etag));
+    let mut response = if not_modified {
+        Response::new(304)
+    } else {
+        Response::json(200, body)
+    };
+    if !not_modified && is_gzip {
+        response.set_header("Content-Encoding", "gzip");
+    }
+    response.set_header("Cache-Control", "no-store");
+    response.set_header("Vary", "Accept-Encoding");
+    response.set_header("ETag", etag);
+    response
+}
+
 fn accept_encoding_allows_gzip(header_value: Option<&str>) -> bool {
     let Some(raw) = header_value else {
         return false;
@@ -828,9 +864,7 @@ impl Portal {
         }
         if request.method == "GET" && request.path == crate::ops::federation::REGISTRY_PATH {
             if let Some(federation) = &self.federation {
-                let mut response = Response::json(200, (federation.export)());
-                response.set_header("Cache-Control", "no-store");
-                return Some(response);
+                return Some(negotiated_registry_response(request, (federation.export)()));
             }
         }
         (!self.camouflage).then(Response::not_found)
@@ -868,6 +902,14 @@ impl Portal {
                 response.set_header(
                     "Cache-Control",
                     "public, max-age=60, stale-while-revalidate=300",
+                );
+                response.set_header(
+                    "CDN-Cache-Control",
+                    "public, max-age=120, stale-while-revalidate=600, stale-if-error=86400",
+                );
+                response.set_header(
+                    "Surrogate-Control",
+                    "max-age=120, stale-while-revalidate=600, stale-if-error=86400",
                 );
                 response.set_header("Vary", "Accept-Encoding");
                 response.set_header("ETag", etag);
@@ -986,6 +1028,14 @@ impl Portal {
         response.set_header(
             "Cache-Control",
             "public, max-age=60, stale-while-revalidate=300",
+        );
+        response.set_header(
+            "CDN-Cache-Control",
+            "public, max-age=120, stale-while-revalidate=600, stale-if-error=86400",
+        );
+        response.set_header(
+            "Surrogate-Control",
+            "max-age=120, stale-while-revalidate=600, stale-if-error=86400",
         );
         response.set_header("Vary", "Accept-Encoding");
         response.set_header("ETag", etag);

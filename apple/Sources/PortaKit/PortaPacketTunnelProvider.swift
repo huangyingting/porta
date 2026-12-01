@@ -392,6 +392,7 @@ open class PortaPacketTunnelProvider: NEPacketTunnelProvider {
                     tlsSni: candidateSni,
                     wsPath: candidateWsPath,
                     excludeRoutes: excludeRoutes,
+                    dohUrls: dohUrls,
                     bypassChina: bypassChina,
                     transport: candidateTransport
                 )

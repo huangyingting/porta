@@ -71,6 +71,20 @@ struct CachedDnsIps {
 
 type DnsCacheMap = HashMap<(String, String), CachedDnsIps>;
 type DohCooldownMap = HashMap<String, Instant>;
+type DohH2PoolKey = (String, usize, u8);
+type DohH2PoolMap = HashMap<DohH2PoolKey, PooledDohH2>;
+
+const MAX_DOH_H2_POOL_ENTRIES: usize = 16;
+const DOH_H2_IDLE_TTL: Duration = Duration::from_secs(45);
+
+#[derive(Clone)]
+struct PooledDohH2 {
+    requests: h2::client::SendRequest<Bytes>,
+    _driver: Arc<AbortOnDropHandle<Result<(), h2::Error>>>,
+    tls_weak: std::sync::Weak<rustls::ClientConfig>,
+    dialed_addr: SocketAddr,
+    last_used: Instant,
+}
 
 fn dns_ip_cache() -> &'static Mutex<DnsCacheMap> {
     static CACHE: OnceLock<Mutex<DnsCacheMap>> = OnceLock::new();
@@ -80,6 +94,79 @@ fn dns_ip_cache() -> &'static Mutex<DnsCacheMap> {
 fn doh_cooldowns() -> &'static Mutex<DohCooldownMap> {
     static COOLDOWNS: OnceLock<Mutex<DohCooldownMap>> = OnceLock::new();
     COOLDOWNS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn doh_h2_pool() -> &'static Mutex<DohH2PoolMap> {
+    static POOL: OnceLock<Mutex<DohH2PoolMap>> = OnceLock::new();
+    POOL.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn browser_pool_tag(browser: Browser) -> u8 {
+    match browser {
+        Browser::Chrome => 1,
+        Browser::Edge => 2,
+        Browser::Firefox => 3,
+    }
+}
+
+fn doh_pool_key(
+    resolver: &Url,
+    host: &str,
+    port: u16,
+    tls: &Arc<rustls::ClientConfig>,
+    browser: Browser,
+) -> DohH2PoolKey {
+    (
+        format!(
+            "{}://{}:{}",
+            resolver.scheme(),
+            host.to_ascii_lowercase(),
+            port
+        ),
+        Arc::as_ptr(tls) as usize,
+        browser_pool_tag(browser),
+    )
+}
+
+fn get_pooled_doh_h2(key: &DohH2PoolKey, tls: &Arc<rustls::ClientConfig>) -> Option<PooledDohH2> {
+    let now = Instant::now();
+    let mut guard = doh_h2_pool().lock().ok()?;
+    guard.retain(|_, entry| now.saturating_duration_since(entry.last_used) < DOH_H2_IDLE_TTL);
+    let entry = guard.get_mut(key)?;
+    if !entry
+        .tls_weak
+        .upgrade()
+        .is_some_and(|cached| Arc::ptr_eq(&cached, tls))
+    {
+        guard.remove(key);
+        return None;
+    }
+    entry.last_used = now;
+    Some(entry.clone())
+}
+
+fn evict_pooled_doh_h2(key: &DohH2PoolKey) {
+    if let Ok(mut guard) = doh_h2_pool().lock() {
+        guard.remove(key);
+    }
+}
+
+fn store_pooled_doh_h2(key: DohH2PoolKey, entry: PooledDohH2) {
+    let now = Instant::now();
+    let Ok(mut guard) = doh_h2_pool().lock() else {
+        return;
+    };
+    guard.retain(|_, item| now.saturating_duration_since(item.last_used) < DOH_H2_IDLE_TTL);
+    if guard.len() >= MAX_DOH_H2_POOL_ENTRIES && !guard.contains_key(&key) {
+        if let Some(oldest_key) = guard
+            .iter()
+            .min_by_key(|(_, item)| item.last_used)
+            .map(|(k, _)| k.clone())
+        {
+            guard.remove(&oldest_key);
+        }
+    }
+    guard.insert(key, entry);
 }
 
 fn note_doh_failure(resolver: &Url) {
@@ -135,6 +222,9 @@ pub fn clear_doh_runtime_state() {
     }
     if let Ok(mut guard) = nat64_prefix_cache().lock() {
         *guard = None;
+    }
+    if let Ok(mut guard) = doh_h2_pool().lock() {
+        guard.clear();
     }
 }
 
@@ -1363,16 +1453,38 @@ async fn resolve_doh_endpoint_addrs(
         }
     }
     let addresses = if !bootstrapped.is_empty() {
+        let mut seen: HashSet<SocketAddr> = bootstrapped.iter().copied().collect();
+        for addr in crate::failover::lookup_lkg_addresses_for_host(host, port) {
+            if is_usable_resolved_ip(addr.ip(), host) && seen.insert(addr) {
+                bootstrapped.push(addr);
+            }
+        }
         bootstrapped
     } else {
         let mut seen = HashSet::new();
-        let mut sys = tokio::net::lookup_host((host, port))
-            .await
-            .map_err(ClientError::unavailable)?
-            .filter(|addr| is_usable_resolved_ip(addr.ip(), host))
-            .filter(|addr| seen.insert(*addr))
-            .collect::<Vec<_>>();
+        let mut sys = match tokio::net::lookup_host((host, port)).await {
+            Ok(iter) => iter
+                .filter(|addr| is_usable_resolved_ip(addr.ip(), host))
+                .filter(|addr| seen.insert(*addr))
+                .collect::<Vec<_>>(),
+            Err(err) => {
+                let lkg = crate::failover::lookup_lkg_addresses_for_host(host, port)
+                    .into_iter()
+                    .filter(|addr| is_usable_resolved_ip(addr.ip(), host))
+                    .filter(|addr| seen.insert(*addr))
+                    .collect::<Vec<_>>();
+                if lkg.is_empty() {
+                    return Err(ClientError::unavailable(err));
+                }
+                lkg
+            }
+        };
         sys.sort_by_key(|addr| if addr.is_ipv4() { 0 } else { 1 });
+        for addr in crate::failover::lookup_lkg_addresses_for_host(host, port) {
+            if is_usable_resolved_ip(addr.ip(), host) && seen.insert(addr) {
+                sys.push(addr);
+            }
+        }
         sys
     };
     if addresses.is_empty() {
@@ -1390,13 +1502,34 @@ async fn connect_doh_tls_stream(
     browser: Browser,
     protector: Option<&Arc<dyn SocketProtector>>,
     cancellation: &CancellationToken,
-) -> Result<tokio_rustls::client::TlsStream<tokio::net::TcpStream>, ClientError> {
-    let (tcp, _) = connect_tcp_with_nat64_fallback(addresses, protector, cancellation).await?;
-    let tls_cfg = browser.tls(tls, false);
-    TlsConnector::from(Arc::new(tls_cfg))
-        .connect(server_name, tcp)
-        .await
-        .map_err(ClientError::unavailable)
+) -> Result<
+    (
+        tokio_rustls::client::TlsStream<tokio::net::TcpStream>,
+        SocketAddr,
+    ),
+    ClientError,
+> {
+    let connector = TlsConnector::from(Arc::new(browser.tls(tls, false)));
+    let mut remaining: Vec<SocketAddr> = addresses.to_vec();
+    let mut last_err: Option<ClientError> = None;
+    for _ in 0..4 {
+        if remaining.is_empty() {
+            break;
+        }
+        let (tcp, dialed) =
+            match connect_tcp_with_nat64_fallback(&remaining, protector, cancellation).await {
+                Ok(pair) => pair,
+                Err(err) => return Err(err),
+            };
+        match connector.connect(server_name.clone(), tcp).await {
+            Ok(stream) => return Ok((stream, dialed)),
+            Err(err) => {
+                last_err = Some(ClientError::unavailable(err));
+                remaining.retain(|candidate| *candidate != dialed);
+            }
+        }
+    }
+    Err(last_err.unwrap_or_else(|| ClientError::unavailable("DoH TLS handshake failed")))
 }
 
 async fn send_doh_h2_stream(
@@ -1469,7 +1602,28 @@ async fn query_doh_pair(
         );
     };
 
+    let pool_key = protector
+        .is_none()
+        .then(|| doh_pool_key(resolver, &host, port, tls, browser));
+
     let exchange = async {
+        if let Some(ref key) = pool_key {
+            if let Some(pooled) = get_pooled_doh_h2(key, tls) {
+                let (ra, raaaa) = tokio::join!(
+                    send_doh_h2_stream(pooled.requests.clone(), resolver, query_a, browser),
+                    send_doh_h2_stream(pooled.requests, resolver, query_aaaa, browser),
+                );
+                if ra.is_ok() || raaaa.is_ok() {
+                    crate::failover::record_verified_endpoint(
+                        resolver.as_str(),
+                        pooled.dialed_addr,
+                    );
+                    return (ra, raaaa);
+                }
+                evict_pooled_doh_h2(key);
+            }
+        }
+
         let addresses =
             match resolve_doh_endpoint_addrs(&host, port, browser, protector, cancellation).await {
                 Ok(addrs) => addrs,
@@ -1478,7 +1632,7 @@ async fn query_doh_pair(
                     return (Err(err), Err(ClientError::unavailable(msg)));
                 }
             };
-        let stream = match connect_doh_tls_stream(
+        let (stream, dialed_addr) = match connect_doh_tls_stream(
             &addresses,
             server_name.clone(),
             tls,
@@ -1495,7 +1649,7 @@ async fn query_doh_pair(
             }
         };
 
-        if stream.get_ref().1.alpn_protocol() == Some(b"h2") {
+        let (ra, raaaa) = if stream.get_ref().1.alpn_protocol() == Some(b"h2") {
             let (requests, connection) = match browser.h2_client().handshake(stream).await {
                 Ok(pair) => pair,
                 Err(err) => {
@@ -1506,14 +1660,32 @@ async fn query_doh_pair(
                     );
                 }
             };
-            let _driver = AbortOnDropHandle::new(tokio::spawn(connection));
-            tokio::join!(
+            let driver = Arc::new(AbortOnDropHandle::new(tokio::spawn(connection)));
+            if let Some(ref key) = pool_key {
+                store_pooled_doh_h2(
+                    key.clone(),
+                    PooledDohH2 {
+                        requests: requests.clone(),
+                        _driver: Arc::clone(&driver),
+                        tls_weak: Arc::downgrade(tls),
+                        dialed_addr,
+                        last_used: Instant::now(),
+                    },
+                );
+            }
+            let out = tokio::join!(
                 send_doh_h2_stream(requests.clone(), resolver, query_a, browser),
                 send_doh_h2_stream(requests, resolver, query_aaaa, browser),
-            )
+            );
+            if out.0.is_err() && out.1.is_err() {
+                if let Some(ref key) = pool_key {
+                    evict_pooled_doh_h2(key);
+                }
+            }
+            out
         } else {
             let second_aaaa = async {
-                let stream2 = connect_doh_tls_stream(
+                let (stream2, _) = connect_doh_tls_stream(
                     &addresses,
                     server_name,
                     tls,
@@ -1528,7 +1700,11 @@ async fn query_doh_pair(
                 query_doh_http1(stream, resolver, &host, query_a, browser),
                 second_aaaa,
             )
+        };
+        if ra.is_ok() || raaaa.is_ok() {
+            crate::failover::record_verified_endpoint(resolver.as_str(), dialed_addr);
         }
+        (ra, raaaa)
     };
 
     tokio::select! {
@@ -1557,10 +1733,29 @@ async fn query_doh(
     let server_name = ServerName::try_from(host.clone())
         .map_err(|_| ClientError::permanent("DoH host is invalid for TLS"))?;
 
+    let pool_key = protector
+        .is_none()
+        .then(|| doh_pool_key(resolver, &host, port, tls, browser));
+
     let exchange = async {
+        if let Some(ref key) = pool_key {
+            if let Some(pooled) = get_pooled_doh_h2(key, tls) {
+                if let Ok(answer) =
+                    send_doh_h2_stream(pooled.requests, resolver, dns_query, browser).await
+                {
+                    crate::failover::record_verified_endpoint(
+                        resolver.as_str(),
+                        pooled.dialed_addr,
+                    );
+                    return Ok(answer);
+                }
+                evict_pooled_doh_h2(key);
+            }
+        }
+
         let addresses =
             resolve_doh_endpoint_addrs(&host, port, browser, protector, cancellation).await?;
-        let stream = connect_doh_tls_stream(
+        let (stream, dialed_addr) = connect_doh_tls_stream(
             &addresses,
             server_name,
             tls,
@@ -1570,17 +1765,39 @@ async fn query_doh(
         )
         .await?;
 
-        if stream.get_ref().1.alpn_protocol() == Some(b"h2") {
+        let result = if stream.get_ref().1.alpn_protocol() == Some(b"h2") {
             let (requests, connection) = browser
                 .h2_client()
                 .handshake(stream)
                 .await
                 .map_err(ClientError::unavailable)?;
-            let _driver = AbortOnDropHandle::new(tokio::spawn(connection));
-            send_doh_h2_stream(requests, resolver, dns_query, browser).await
+            let driver = Arc::new(AbortOnDropHandle::new(tokio::spawn(connection)));
+            if let Some(ref key) = pool_key {
+                store_pooled_doh_h2(
+                    key.clone(),
+                    PooledDohH2 {
+                        requests: requests.clone(),
+                        _driver: Arc::clone(&driver),
+                        tls_weak: Arc::downgrade(tls),
+                        dialed_addr,
+                        last_used: Instant::now(),
+                    },
+                );
+            }
+            let out = send_doh_h2_stream(requests, resolver, dns_query, browser).await;
+            if out.is_err() {
+                if let Some(ref key) = pool_key {
+                    evict_pooled_doh_h2(key);
+                }
+            }
+            out
         } else {
             query_doh_http1(stream, resolver, &host, dns_query, browser).await
+        };
+        if result.is_ok() {
+            crate::failover::record_verified_endpoint(resolver.as_str(), dialed_addr);
         }
+        result
     };
 
     tokio::select! {
@@ -2102,6 +2319,7 @@ mod tests {
 
         let _guard = crate::test_global_state_lock().lock().await;
         clear_dns_ip_cache();
+        clear_doh_runtime_state();
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 
         // Generate a self-signed cert with IP SAN 127.0.0.1.
@@ -2231,7 +2449,8 @@ mod tests {
         assert_eq!(good_accepts.load(Ordering::SeqCst), 1);
         assert_eq!(good_streams.load(Ordering::SeqCst), 2);
 
-        // Second lookup for a DIFFERENT hostname skips dead_addr completely due to cooldown!
+        // Second lookup for a DIFFERENT hostname skips dead_addr completely due to cooldown
+        // AND reuses the pooled HTTP/2 DoH session to good_addr (0 extra TCP/TLS handshakes)!
         let resolved2 = resolve_ips(
             &doh_urls,
             "gw2.porta-edge.io",
@@ -2244,9 +2463,42 @@ mod tests {
         .unwrap();
         assert_eq!(resolved2.len(), 2);
         assert_eq!(dead_accepts.load(Ordering::SeqCst), 1);
-        assert_eq!(good_accepts.load(Ordering::SeqCst), 2);
+        assert_eq!(good_accepts.load(Ordering::SeqCst), 1);
         assert_eq!(good_streams.load(Ordering::SeqCst), 4);
+
+        // Network-roam reset evicts the pooled H2 session and opens a fresh connection.
+        clear_doh_runtime_state();
+        let resolved3 = resolve_ips(
+            &doh_urls[1..],
+            "gw3.porta-edge.io",
+            443,
+            &client_tls,
+            Browser::Chrome,
+            &cancel,
+        )
+        .await
+        .unwrap();
+        assert_eq!(resolved3.len(), 2);
+        assert_eq!(good_accepts.load(Ordering::SeqCst), 2);
+        assert_eq!(good_streams.load(Ordering::SeqCst), 6);
+
+        // Multi-IP TLS retry: when candidate IP #1 accepts TCP and resets during TLS ClientHello,
+        // connect_doh_tls_stream transparently retries candidate IP #2!
+        let (tls_stream, dialed) = connect_doh_tls_stream(
+            &[dead_addr, good_addr],
+            ServerName::try_from("127.0.0.1".to_owned()).unwrap(),
+            &client_tls,
+            Browser::Chrome,
+            None,
+            &cancel,
+        )
+        .await
+        .unwrap();
+        assert_eq!(dialed, good_addr);
+        drop(tls_stream);
+
         clear_dns_ip_cache();
+        clear_doh_runtime_state();
     }
 
     #[tokio::test]

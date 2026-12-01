@@ -76,6 +76,8 @@ pub struct PortaConfig {
     pub ws_path: *const c_char,
     /// Optional comma-separated IPv4/IPv6 CIDRs bypassed outside a full tunnel.
     pub exclude_routes: *const c_char,
+    /// Optional comma-separated HTTPS DoH resolver URLs or `auto`.
+    pub doh_urls: *const c_char,
     /// Non-zero to bypass Mainland China domestic IPv4/IPv6 supernets.
     pub bypass_china: u32,
     /// One of the `PORTA_TRANSPORT_` values.
@@ -389,6 +391,19 @@ unsafe fn connect(
     let ws_path = optional_string(config.ws_path, "WebSocket path").map_err(permanent)?;
     let raw_exclude_csv =
         optional_string(config.exclude_routes, "excluded routes").map_err(permanent)?;
+    let raw_doh_csv = optional_string(config.doh_urls, "DoH URLs").map_err(permanent)?;
+    let doh_specs: Vec<String> = raw_doh_csv
+        .as_deref()
+        .map(|csv| {
+            csv.split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+    let doh_urls = porta_client::doh::parse_doh_urls(&doh_specs)
+        .map_err(|error| permanent(error.to_string()))?;
     let bypass_china = config.bypass_china != 0;
     let raw_excludes: Vec<String> = raw_exclude_csv
         .as_deref()
@@ -440,7 +455,7 @@ unsafe fn connect(
         tls,
         tls_sni,
         ws_path,
-        doh_urls: Vec::new(),
+        doh_urls,
         timeout: Duration::from_millis(if config.timeout_ms == 0 {
             15_000
         } else {

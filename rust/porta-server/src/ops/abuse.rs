@@ -174,7 +174,35 @@ impl AbuseGuard {
                 );
                 false
             } else {
-                true
+                // Before spilling into the shared overflow bucket, try evicting the
+                // oldest unthrottled (idle) entry in this shard so legitimate clients
+                // do not collide while actively rate-limited attackers remain pinned.
+                let evict_key = shard
+                    .entries
+                    .iter_mut()
+                    .filter_map(|(entry_key, bucket)| {
+                        let entry_policy = self.policies[entry_key.0 as usize];
+                        refill(bucket, entry_policy, now);
+                        (bucket.tokens >= f64::from(entry_policy.burst) * 0.5)
+                            .then_some((*entry_key, bucket.last_seen))
+                    })
+                    .min_by_key(|(_, seen)| *seen)
+                    .map(|(k, _)| k);
+                if let Some(victim) = evict_key {
+                    shard.entries.remove(&victim);
+                    let policy = self.policies[surface as usize];
+                    shard.entries.insert(
+                        key,
+                        Bucket {
+                            tokens: f64::from(policy.burst),
+                            updated: now,
+                            last_seen: now,
+                        },
+                    );
+                    false
+                } else {
+                    true
+                }
             }
         };
         let bucket = if overflow {
@@ -241,10 +269,19 @@ fn refill(bucket: &mut Bucket, policy: Policy, now: Instant) {
 
 fn normalize_address(address: IpAddr) -> IpAddr {
     match address {
-        IpAddr::V6(address) => address
-            .to_ipv4_mapped()
-            .map(IpAddr::V4)
-            .unwrap_or(IpAddr::V6(address)),
+        IpAddr::V6(address) => {
+            if let Some(mapped) = address.to_ipv4_mapped() {
+                IpAddr::V4(mapped)
+            } else if address.is_loopback() || address.is_unspecified() {
+                IpAddr::V6(address)
+            } else {
+                // Bucket non-loopback IPv6 clients by their `/64` allocation prefix so
+                // rotating `2^64` interface IDs within a single `/64` VPS/ISP subnet
+                // cannot bypass authentication rate limits or exhaust shard capacity.
+                let s = address.segments();
+                IpAddr::V6(std::net::Ipv6Addr::new(s[0], s[1], s[2], s[3], 0, 0, 0, 0))
+            }
+        }
         address => address,
     }
 }
@@ -294,5 +331,53 @@ mod tests {
         let reservation = guard.reserve(Surface::Native, other).unwrap();
         reservation.refund();
         assert!(guard.reserve(Surface::Native, other).is_some());
+    }
+
+    #[test]
+    fn ipv6_64_prefix_bucketing_and_idle_lru_eviction_protect_legitimate_clients() {
+        let metrics = Arc::new(Metrics::default());
+        let guard = AbuseGuard::new(
+            [Policy {
+                burst: 2,
+                refill_interval: Duration::from_secs(60),
+            }; SURFACES],
+            // Force tight global slot limit so shard LRU eviction is exercised.
+            SHARDS,
+            Duration::from_secs(60),
+            metrics,
+        );
+
+        // Rotating 64-bit interface IDs inside the same `/64` subnet shares one bucket!
+        let v6_a: IpAddr = "2001:db8:abcd:1234::1".parse().unwrap();
+        let v6_b: IpAddr = "2001:db8:abcd:1234:dead:beef:cafe:9999".parse().unwrap();
+        let v6_other_subnet: IpAddr = "2001:db8:abcd:5678::1".parse().unwrap();
+
+        assert!(guard.reserve(Surface::Portal, v6_a).is_some());
+        assert!(guard.reserve(Surface::Portal, v6_b).is_some());
+        // Third attempt from yet another IID in the same /64 is rate-limited!
+        let v6_c: IpAddr = "2001:db8:abcd:1234:1111:2222:3333:4444".parse().unwrap();
+        assert!(guard.reserve(Surface::Portal, v6_c).is_none());
+        // Distinct /64 subnet remains unaffected.
+        assert!(guard.reserve(Surface::Portal, v6_other_subnet).is_some());
+
+        // Fill remaining global slots with refunded (idle/healthy) client IPs, then verify
+        // a brand-new legitimate client evicts an idle slot rather than failing AND does NOT
+        // un-throttle the rate-limited `2001:db8:abcd:1234::/64` attacker!
+        for idx in 0..(SHARDS * 3) {
+            let ip = IpAddr::V4(Ipv4Addr::new(
+                198,
+                51,
+                ((idx >> 8) & 0xff) as u8,
+                (idx & 0xff) as u8,
+            ));
+            let res = guard
+                .reserve(Surface::Portal, ip)
+                .expect("legitimate client should acquire idle-evicted slot");
+            res.refund();
+        }
+        assert!(
+            guard.reserve(Surface::Portal, v6_c).is_none(),
+            "throttled /64 attacker bucket must never be evicted by idle LRU churn"
+        );
     }
 }

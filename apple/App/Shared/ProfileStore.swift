@@ -171,9 +171,11 @@ final class ProfileStore: ObservableObject {
             options["manifestSecretReference"] = existingSecretRef
         }
         configuration.providerConfiguration = options
-        // A full tunnel fails closed: nothing leaves outside it, even while
-        // it reconnects. Split tunnels route only the gateway's networks.
-        configuration.includeAllNetworks = fullTunnel
+        // A pure full tunnel fails closed: nothing leaves outside it, even while
+        // it reconnects. When China bypass or custom excluded routes are active,
+        // disable socket-level `includeAllNetworks` so Darwin honors `excludedRoutes`.
+        let hasBypassRoutes = draft.bypassChina || !draft.excludeRoutes.isEmpty
+        configuration.includeAllNetworks = fullTunnel && !hasBypassRoutes
         configuration.excludeLocalNetworks = draft.allowLocalNetwork
         manager.protocolConfiguration = configuration
         manager.localizedDescription = draft.trimmedName
@@ -327,20 +329,22 @@ final class ProfileStore: ObservableObject {
         samples.append(TrafficSample(id: sampleIndex, download: downloadRate, upload: uploadRate))
         if samples.count > 60 { samples.removeFirst(samples.count - 60) }
         if let info = report.info {
-            adjustRouting(profileID: profileID, fullTunnel: info.fullTunnel)
+            let hasBypassRoutes = !info.excludeRoutes.isEmpty || !info.excludeRoutes6.isEmpty
+            adjustRouting(profileID: profileID, fullTunnel: info.fullTunnel, hasBypassRoutes: hasBypassRoutes)
         }
     }
 
     /// A configuration that includes all networks sends everything into the
-    /// tunnel, which a split-tunnel gateway does not route; the system only
-    /// reads the setting when the tunnel starts, so it reconnects once.
-    private func adjustRouting(profileID: String, fullTunnel: Bool) {
+    /// tunnel, which a split-tunnel or route-excluding gateway does not want;
+    /// the system only reads the setting when the tunnel starts, so it reconnects once.
+    private func adjustRouting(profileID: String, fullTunnel: Bool, hasBypassRoutes: Bool) {
+        let shouldIncludeAll = fullTunnel && !hasBypassRoutes
         guard let manager = managers[profileID],
               let configuration = manager.protocolConfiguration as? NETunnelProviderProtocol,
-              configuration.includeAllNetworks != fullTunnel,
+              configuration.includeAllNetworks != shouldIncludeAll,
               restartAfterStop == nil
         else { return }
-        configuration.includeAllNetworks = fullTunnel
+        configuration.includeAllNetworks = shouldIncludeAll
         var options = configuration.providerConfiguration ?? [:]
         options["fullTunnel"] = fullTunnel
         configuration.providerConfiguration = options

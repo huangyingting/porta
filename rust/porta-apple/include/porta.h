@@ -60,6 +60,8 @@ typedef struct PortaConfig {
   const char *ws_path;
   /* Optional comma-separated IPv4/IPv6 CIDRs bypassed outside a full tunnel. */
   const char *exclude_routes;
+  /* Optional comma-separated HTTPS DoH resolver URLs or "auto". */
+  const char *doh_urls;
   /* Non-zero to bypass Mainland China domestic IPv4/IPv6 supernets. */
   uint32_t bypass_china;
   /* One of the PORTA_TRANSPORT_ values. */

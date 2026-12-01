@@ -466,6 +466,7 @@ fn dial_with_transport(
     ws_path: Option<&str>,
     bypass_china: bool,
     exclude_routes_csv: Option<&str>,
+    doh_urls_csv: Option<&str>,
     proof_provider: JObject<'_>,
     protector: JObject<'_>,
 ) -> Result<jlong, BridgeError> {
@@ -492,6 +493,16 @@ fn dial_with_transport(
     let client_excludes =
         porta_client::tunnel::expand_client_exclude_routes(&raw_excludes, bypass_china)
             .map_err(BridgeError::Message)?;
+    let doh_specs: Vec<String> = doh_urls_csv
+        .map(|csv| {
+            csv.split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+    let doh_urls = porta_client::doh::parse_doh_urls(&doh_specs).map_err(BridgeError::Message)?;
     let vm = Arc::new(env.get_java_vm()?);
     let proof_provider: Arc<dyn ProofProvider> = Arc::new(AndroidProofProvider {
         vm: Arc::clone(&vm),
@@ -521,7 +532,7 @@ fn dial_with_transport(
         tls: tls_config,
         tls_sni,
         ws_path,
-        doh_urls: Vec::new(),
+        doh_urls,
         timeout: Duration::from_secs(15),
         dial_address: Some(remote),
         proof: proof_provider,
@@ -624,6 +635,7 @@ pub extern "system" fn Java_portamobile_Portamobile_nativeDial(
             None,
             false,
             None,
+            None,
             proof_provider,
             protector,
         )
@@ -657,6 +669,7 @@ pub extern "system" fn Java_portamobile_Portamobile_nativeDialWithTransport(
             None,
             None,
             false,
+            None,
             None,
             proof_provider,
             protector,
@@ -695,6 +708,7 @@ pub extern "system" fn Java_portamobile_Portamobile_nativeDialWithOptions(
             None,
             false,
             None,
+            None,
             proof_provider,
             protector,
         )
@@ -717,6 +731,7 @@ pub extern "system" fn Java_portamobile_Portamobile_nativeDialWithFullOptions(
     ws_path: JString<'_>,
     bypass_china: jni::sys::jboolean,
     exclude_routes_csv: JString<'_>,
+    doh_urls_csv: JString<'_>,
     proof_provider: JObject<'_>,
     protector: JObject<'_>,
 ) -> jlong {
@@ -727,6 +742,7 @@ pub extern "system" fn Java_portamobile_Portamobile_nativeDialWithFullOptions(
         let raw_sni = tls_sni.try_to_string(env)?;
         let raw_ws_path = ws_path.try_to_string(env)?;
         let raw_excludes = exclude_routes_csv.try_to_string(env)?;
+        let raw_doh = doh_urls_csv.try_to_string(env)?;
         dial_with_transport(
             env,
             dialer_id,
@@ -739,6 +755,7 @@ pub extern "system" fn Java_portamobile_Portamobile_nativeDialWithFullOptions(
             Some(&raw_ws_path),
             bypass_china,
             Some(&raw_excludes),
+            Some(&raw_doh),
             proof_provider,
             protector,
         )
@@ -808,6 +825,7 @@ fn attest_with_options(
     certificates: &JString<'_>,
     tls_sni: Option<&str>,
     thumbprint: Option<&str>,
+    doh_urls_csv: Option<&str>,
     proof_provider: JObject<'_>,
     protector: JObject<'_>,
 ) -> Result<jstring, BridgeError> {
@@ -845,6 +863,16 @@ fn attest_with_options(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(ToOwned::to_owned);
+    let doh_specs: Vec<String> = doh_urls_csv
+        .map(|csv| {
+            csv.split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+    let doh_urls = porta_client::doh::parse_doh_urls(&doh_specs).map_err(BridgeError::Message)?;
     let config = ClientConfig {
         url: server,
         token,
@@ -852,7 +880,7 @@ fn attest_with_options(
         tls: tls_config,
         tls_sni,
         ws_path: None,
-        doh_urls: Vec::new(),
+        doh_urls,
         timeout: Duration::from_secs(15),
         dial_address: Some(remote),
         proof: proof_provider,
@@ -892,6 +920,7 @@ pub extern "system" fn Java_portamobile_Portamobile_nativeAttest(
             &certificates,
             None,
             None,
+            None,
             proof_provider,
             protector,
         )
@@ -911,12 +940,14 @@ pub extern "system" fn Java_portamobile_Portamobile_nativeAttestWithOptions(
     certificates: JString<'_>,
     tls_sni: JString<'_>,
     thumbprint: JString<'_>,
+    doh_urls_csv: JString<'_>,
     proof_provider: JObject<'_>,
     protector: JObject<'_>,
 ) -> jstring {
     env.with_env(|env| -> Result<jstring, BridgeError> {
         let raw_sni = tls_sni.try_to_string(env)?;
         let raw_thumbprint = thumbprint.try_to_string(env)?;
+        let raw_doh = doh_urls_csv.try_to_string(env)?;
         attest_with_options(
             env,
             dialer_id,
@@ -926,6 +957,7 @@ pub extern "system" fn Java_portamobile_Portamobile_nativeAttestWithOptions(
             &certificates,
             Some(&raw_sni),
             Some(&raw_thumbprint),
+            Some(&raw_doh),
             proof_provider,
             protector,
         )

@@ -534,12 +534,16 @@ sudo --preserve-env=PORTA_MANIFEST_SECRET ./scripts/deploy.sh \
     and clamps forwarded IPv4/IPv6 TCP SYN MSS in both `nftables` (`server-up.sh`)
     and user-space H3/H2/WS packet paths so sub-1500 tunnel MTUs never stall TLS
     downloads behind ICMP-blocking middleboxes.
-  - Federated replicas report their live tunnel capacity, monthly transfer
-    ratios, and health (`--public-origin` or inferred from TLS certificates) to
+  - Federated replicas sync `/federation/v1/state` with conditional SHA-256
+    `ETag` (`304 Not Modified`) and bounded `gzip` compression—eliminating idle
+    control-plane transfer costs and cutting active registry sync egress by over
+    90%—and report their live tunnel capacity, monthly transfer ratios, and
+    health (`--public-origin` or inferred from TLS certificates) to
     the primary so `GET /v1/manifest` dynamically scales down overloaded,
     bandwidth-draining, or unhealthy gateways across the entire global fleet
-    (served with `ETag` + `stale-while-revalidate=300` for zero-cost CDN edge
-    offload), and replicas automatically mirror the primary's pre-signed /
+    (served with `ETag`, `Cache-Control`, and `CDN-Cache-Control` /
+    `Surrogate-Control` `stale-if-error=86400` for zero-cost CDN edge offload
+    even during 24-hour origin maintenance), and replicas automatically mirror the primary's pre-signed /
     AES-256-GCM encrypted manifest snapshot over `/federation/v1/manifest`
     (`ETag` / `304`) and atomically persist a cryptographically re-verified
     `mirrored-manifest.json` sidecar across cold restarts so every edge replica
@@ -548,7 +552,9 @@ sudo --preserve-env=PORTA_MANIFEST_SECRET ./scripts/deploy.sh \
     stored on replica VPSes even if the primary is temporarily unreachable.
   - `--max-egress-mbps MBPS` (`PORTA_MAX_EGRESS_MBPS`) polices aggregate
     node-wide egress bandwidth on budget cloud VPSes before provider port-cap
-    suspensions or 95th-percentile overage charges trigger.
+    suspensions or 95th-percentile overage charges trigger, while `AbuseGuard`
+    buckets non-loopback IPv6 clients by `/64` prefix and evicts idle shard
+    entries via LRU so IPv6 subnet rotation cannot bypass authentication limits.
   - `--manifest-export-path PATH` (`PORTA_MANIFEST_EXPORT_PATH`, supported on
     both signing primaries and keyless `--federation-primary` replicas) atomically
     exports `0644` raw `.json` and pre-compressed `.json.gz` manifest snapshots
@@ -556,7 +562,8 @@ sudo --preserve-env=PORTA_MANIFEST_SECRET ./scripts/deploy.sh \
     to Cloudflare R2, S3, Backblaze B2, or a static CDN root.
   - `--dns-china-upstreams auto` (`--dns-china-upstream`) pairs with
     `--dns-resolver` (backed by an ECS-scope-aware `/24` & `/56` bounded
-    positive/negative DNS response cache and 30s dead-upstream cooldowns) and
+    positive/negative DNS response cache, 1-hour RFC 8767 `stale-if-error`
+    upstream outage rescue, and 30s dead-upstream cooldowns) and
     `--bypass-china` (covering APNIC Mainland China IPv4 & dual-stack IPv6 ISP,
     cloud, CDN, and education supernets) to route domestic Mainland China
     domains (`.cn` and major Mainland services) to domestic resolvers with

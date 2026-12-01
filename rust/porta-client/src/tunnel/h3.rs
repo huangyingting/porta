@@ -610,7 +610,9 @@ fn validate_response(response: &http::Response<()>) -> Result<(), ClientError> {
             None => format!("gateway returned HTTP {status}"),
         };
         return match status {
-            StatusCode::NOT_FOUND
+            StatusCode::BAD_REQUEST
+            | StatusCode::FORBIDDEN
+            | StatusCode::NOT_FOUND
             | StatusCode::METHOD_NOT_ALLOWED
             | StatusCode::MISDIRECTED_REQUEST
             | StatusCode::NOT_IMPLEMENTED
@@ -623,13 +625,10 @@ fn validate_response(response: &http::Response<()>) -> Result<(), ClientError> {
             {
                 Err(ClientError::Refused(detail))
             }
-            StatusCode::REQUEST_TIMEOUT
-            | StatusCode::TOO_EARLY
-            | StatusCode::TOO_MANY_REQUESTS
-            | StatusCode::INTERNAL_SERVER_ERROR
-            | StatusCode::BAD_GATEWAY
-            | StatusCode::SERVICE_UNAVAILABLE
-            | StatusCode::GATEWAY_TIMEOUT => Err(ClientError::retryable(detail)),
+            StatusCode::REQUEST_TIMEOUT | StatusCode::TOO_EARLY | StatusCode::TOO_MANY_REQUESTS => {
+                Err(ClientError::retryable(detail))
+            }
+            s if s.is_server_error() => Err(ClientError::retryable(detail)),
             _ => Err(ClientError::permanent(detail)),
         };
     }
@@ -2407,6 +2406,8 @@ mod tests {
     #[test]
     fn response_statuses_only_allow_safe_automatic_fallbacks() {
         for status in [
+            StatusCode::BAD_REQUEST,
+            StatusCode::FORBIDDEN,
             StatusCode::NOT_FOUND,
             StatusCode::METHOD_NOT_ALLOWED,
             StatusCode::MISDIRECTED_REQUEST,
@@ -2422,6 +2423,14 @@ mod tests {
                 .unwrap_err()
                 .is_transport_unavailable()
         );
+        // Structured account/device denials on 403 must still remain permanent Denied errors.
+        assert!(matches!(
+            validate_response(&response(
+                StatusCode::FORBIDDEN,
+                &[(super::super::REASON_HEADER, "quota-exceeded")],
+            )),
+            Err(ClientError::Denied { .. })
+        ));
 
         let version_mismatch = response(
             StatusCode::UPGRADE_REQUIRED,
@@ -2440,6 +2449,10 @@ mod tests {
             StatusCode::BAD_GATEWAY,
             StatusCode::SERVICE_UNAVAILABLE,
             StatusCode::GATEWAY_TIMEOUT,
+            StatusCode::from_u16(521).unwrap(),
+            StatusCode::from_u16(522).unwrap(),
+            StatusCode::from_u16(524).unwrap(),
+            StatusCode::from_u16(530).unwrap(),
         ] {
             assert!(validate_response(&response(status, &[]))
                 .unwrap_err()

@@ -340,8 +340,9 @@ class TunnelService : VpnService() {
         protector: Protector,
         tlsSni: String = "",
         thumbprint: String = "",
+        dohUrls: List<String> = emptyList(),
     ): String? = try {
-        dialer.attest(server, token, remoteAddress, identity.attestation, proofProvider, protector, tlsSni, thumbprint)
+        dialer.attest(server, token, remoteAddress, identity.attestation, proofProvider, protector, tlsSni, thumbprint, dohUrls)
         getSharedPreferences(ATTESTATION_PREFERENCES, MODE_PRIVATE).edit()
             .putBoolean("${gatewayHost(server)}|${identity.id}", true)
             .apply()
@@ -586,6 +587,7 @@ class TunnelService : VpnService() {
                             candidateWsPath,
                             currentBypassChina,
                             currentExcludeRoutes,
+                            currentDohUrls,
                         )
                     } catch (error: Exception) {
                         if (accountDenialIn(error.message.orEmpty()) != AccountDenial.HARDWARE_REQUIRED) throw error
@@ -601,6 +603,7 @@ class TunnelService : VpnService() {
                             protector,
                             candidateSni,
                             candidateThumbprint,
+                            currentDohUrls,
                         )?.let { failure -> throw PermanentTunnelException(failure) }
                         dialer.dial(
                             server,
@@ -614,6 +617,7 @@ class TunnelService : VpnService() {
                             candidateWsPath,
                             currentBypassChina,
                             currentExcludeRoutes,
+                            currentDohUrls,
                         )
                     }
                     connected = true
@@ -629,6 +633,7 @@ class TunnelService : VpnService() {
                             protector,
                             candidateSni,
                             candidateThumbprint,
+                            currentDohUrls,
                         )
                             ?.let { failure -> logEvent("Device key not verified: $failure") }
                     }

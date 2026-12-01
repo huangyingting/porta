@@ -113,6 +113,9 @@ struct DnsCacheKey {
     cd_bit: bool,
 }
 
+const STALE_DNS_MAX_AGE: Duration = Duration::from_secs(3600);
+const STALE_SERVE_TTL_SECS: u32 = 5;
+
 #[derive(Clone, Debug)]
 struct CachedDnsEntry {
     packet: Vec<u8>,
@@ -120,6 +123,7 @@ struct CachedDnsEntry {
     ttl_offsets: Vec<(usize, u32)>,
     stored_at: Instant,
     expires_at: Instant,
+    stale_until: Instant,
 }
 
 enum ForwardResult {
@@ -413,7 +417,9 @@ impl Resolver {
         let mut cache = self.cache.lock();
         let entry = cache.get(key)?;
         if now >= entry.expires_at {
-            cache.remove(key);
+            if now >= entry.stale_until {
+                cache.remove(key);
+            }
             return None;
         }
         if entry.question_end != question.end
@@ -439,19 +445,63 @@ impl Resolver {
         Some(out)
     }
 
+    /// RFC 8767 `stale-if-error` rescue: serves a recently expired positive
+    /// DNS answer with a short TTL strictly when all upstream resolvers time
+    /// out or fail.
+    fn lookup_stale_cache(
+        &self,
+        key: &DnsCacheKey,
+        query: &[u8],
+        question: &Question,
+    ) -> Option<Vec<u8>> {
+        let now = Instant::now();
+        let mut cache = self.cache.lock();
+        let entry = cache.get(key)?;
+        if now >= entry.stale_until || entry.ttl_offsets.is_empty() {
+            if now >= entry.stale_until {
+                cache.remove(key);
+            }
+            return None;
+        }
+        if entry.question_end != question.end
+            || entry.packet.len() < entry.question_end
+            || query.len() < question.end
+        {
+            return None;
+        }
+        let mut out = entry.packet.clone();
+        out[0..2].copy_from_slice(&query[0..2]);
+        out[2] = (out[2] & !0x01) | (query[2] & 0x01);
+        out[3] = (out[3] & !0x10) | (query[3] & 0x10);
+        out[12..question.end].copy_from_slice(&query[12..question.end]);
+        for &(ttl_offset, _) in &entry.ttl_offsets {
+            if ttl_offset + 4 <= out.len() {
+                out[ttl_offset..ttl_offset + 4]
+                    .copy_from_slice(&STALE_SERVE_TTL_SECS.to_be_bytes());
+            }
+        }
+        Some(out)
+    }
+
     fn store_cache(&self, key: DnsCacheKey, response: &[u8], expected_question_end: usize) {
         let Some((ttl, ttl_offsets)) = inspect_cacheable_response(response, expected_question_end)
         else {
             return;
         };
         let now = Instant::now();
+        let positive_answer = (response[3] & 0x0f) == 0 && !ttl_offsets.is_empty();
+        let stale_until = if positive_answer {
+            now + ttl + STALE_DNS_MAX_AGE
+        } else {
+            now + ttl
+        };
         let mut cache = self.cache.lock();
         if cache.len() >= MAX_DNS_CACHE_ENTRIES && !cache.contains_key(&key) {
-            cache.retain(|_, v| v.expires_at > now);
+            cache.retain(|_, v| v.stale_until > now);
             if cache.len() >= MAX_DNS_CACHE_ENTRIES {
                 if let Some(oldest_key) = cache
                     .iter()
-                    .min_by_key(|(_, v)| v.expires_at)
+                    .min_by_key(|(_, v)| (v.expires_at > now, v.expires_at))
                     .map(|(k, _)| k.clone())
                 {
                     cache.remove(&oldest_key);
@@ -466,6 +516,7 @@ impl Resolver {
                 ttl_offsets,
                 stored_at: now,
                 expires_at: now + ttl,
+                stale_until,
             },
         );
     }
@@ -613,6 +664,11 @@ impl Resolver {
                 self.store_cache(key, &response, question.end);
             }
             return Some(ForwardResult::Forwarded(response));
+        }
+        if let Some(ref key) = cache_key {
+            if let Some(stale) = self.lookup_stale_cache(key, query, question) {
+                return Some(ForwardResult::Cached(stale));
+            }
         }
         None
     }
@@ -1707,5 +1763,85 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(healthy_hits.load(Ordering::SeqCst), 4);
+    }
+
+    #[tokio::test]
+    async fn stale_if_error_serves_expired_positive_answer_when_upstreams_fail() {
+        let upstream_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let upstream_addr = upstream_sock.local_addr().unwrap();
+        let upstream_task = tokio::spawn(async move {
+            let mut buf = [0_u8; 512];
+            // Serve exactly 1 positive 1-second TTL A response and 1 NXDOMAIN response, then exit.
+            for _ in 0..2 {
+                let Ok((len, peer)) = upstream_sock.recv_from(&mut buf).await else {
+                    break;
+                };
+                let q = parse_question(&buf[..len]).unwrap();
+                let resp = if q.name == "nx.example" {
+                    reply(&buf[..len], &q, RCODE_NXDOMAIN, false, &[])
+                } else {
+                    let mut rec = vec![0xc0, 0x0c];
+                    rec.extend_from_slice(&TYPE_A.to_be_bytes());
+                    rec.extend_from_slice(&1_u16.to_be_bytes());
+                    rec.extend_from_slice(&1_u32.to_be_bytes()); // 1s TTL
+                    rec.extend_from_slice(&4_u16.to_be_bytes());
+                    rec.extend_from_slice(&[203, 0, 113, 88]);
+                    reply(&buf[..len], &q, 0, false, &[rec])
+                };
+                upstream_sock.send_to(&resp, peer).await.unwrap();
+            }
+        });
+
+        let resolver = resolver(vec![upstream_addr], None).await;
+        let client = Ipv4Addr::new(10, 66, 0, 2);
+
+        let fresh = resolver
+            .answer(client, &query("resilient.example", TYPE_A), false)
+            .await
+            .unwrap();
+        assert_eq!(rcode(&fresh), 0);
+        assert!(fresh.ends_with(&[203, 0, 113, 88]));
+
+        let nx = resolver
+            .answer(client, &query("nx.example", TYPE_A), false)
+            .await
+            .unwrap();
+        assert_eq!(rcode(&nx), RCODE_NXDOMAIN);
+
+        upstream_task.await.unwrap();
+        // Force both cached entries past their `expires_at` while keeping positive `stale_until` valid.
+        {
+            let past = Instant::now() - Duration::from_secs(10);
+            let mut guard = resolver.cache.lock();
+            for entry in guard.values_mut() {
+                let had_positive_stale = entry.stale_until > entry.expires_at;
+                entry.stored_at = past;
+                entry.expires_at = past;
+                if !had_positive_stale {
+                    entry.stale_until = past;
+                }
+            }
+        }
+
+        // Upstream is now closed (`ConnectionRefused`); positive entry is rescued via RFC 8767 stale-if-error!
+        let mut stale_q = query("Resilient.Example", TYPE_A);
+        stale_q[0..2].copy_from_slice(&[0xde, 0xad]);
+        let rescued = resolver.answer(client, &stale_q, false).await.unwrap();
+        assert_eq!(&rescued[0..2], &[0xde, 0xad]);
+        assert_eq!(rcode(&rescued), 0);
+        assert!(rescued.ends_with(&[203, 0, 113, 88]));
+        // Rewritten TTL at end-10..end-6 is STALE_SERVE_TTL_SECS (5s).
+        let ttl_pos = rescued.len() - 10;
+        assert_eq!(
+            u32::from_be_bytes(rescued[ttl_pos..ttl_pos + 4].try_into().unwrap()),
+            STALE_SERVE_TTL_SECS
+        );
+
+        // Expired NXDOMAIN is NOT served stale; returns SERVFAIL when upstream is dead.
+        let nx_dead = resolver
+            .answer(client, &query("nx.example", TYPE_A), false)
+            .await
+            .unwrap();
+        assert_eq!(rcode(&nx_dead), RCODE_SERVFAIL);
     }
 }

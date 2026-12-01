@@ -1155,7 +1155,9 @@ fn validate_response(
             None => format!("gateway returned HTTP {status}"),
         };
         return match status {
-            StatusCode::NOT_FOUND
+            StatusCode::BAD_REQUEST
+            | StatusCode::FORBIDDEN
+            | StatusCode::NOT_FOUND
             | StatusCode::METHOD_NOT_ALLOWED
             | StatusCode::LENGTH_REQUIRED
             | StatusCode::UNSUPPORTED_MEDIA_TYPE
@@ -1170,13 +1172,10 @@ fn validate_response(
             {
                 Err(ClientError::Refused(detail))
             }
-            StatusCode::REQUEST_TIMEOUT
-            | StatusCode::TOO_EARLY
-            | StatusCode::TOO_MANY_REQUESTS
-            | StatusCode::INTERNAL_SERVER_ERROR
-            | StatusCode::BAD_GATEWAY
-            | StatusCode::SERVICE_UNAVAILABLE
-            | StatusCode::GATEWAY_TIMEOUT => Err(ClientError::retryable(detail)),
+            StatusCode::REQUEST_TIMEOUT | StatusCode::TOO_EARLY | StatusCode::TOO_MANY_REQUESTS => {
+                Err(ClientError::retryable(detail))
+            }
+            s if s.is_server_error() => Err(ClientError::retryable(detail)),
             _ => Err(ClientError::permanent(detail)),
         };
     }

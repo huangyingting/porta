@@ -78,6 +78,7 @@ class Dialer internal constructor(handle: Long) : AutoCloseable {
         wsPath: String = "",
         bypassChina: Boolean = false,
         excludeRoutes: List<String> = emptyList(),
+        dohUrls: List<String> = emptyList(),
     ): Session {
         val activeHandle = handle.get()
         if (activeHandle == 0L) throw IOException("tunnel dialer is closed")
@@ -94,6 +95,7 @@ class Dialer internal constructor(handle: Long) : AutoCloseable {
                     wsPath,
                     bypassChina,
                     excludeRoutes,
+                    dohUrls,
                     proofProvider,
                     protector,
                 )
@@ -115,6 +117,7 @@ class Dialer internal constructor(handle: Long) : AutoCloseable {
         protector: Protector,
         tlsSni: String = "",
         thumbprint: String = "",
+        dohUrls: List<String> = emptyList(),
     ): String {
         val activeHandle = handle.get()
         if (activeHandle == 0L) throw IOException("tunnel dialer is closed")
@@ -128,6 +131,7 @@ class Dialer internal constructor(handle: Long) : AutoCloseable {
                 certificates.joinToString(",") { encoder.encodeToString(it) },
                 tlsSni,
                 thumbprint,
+                dohUrls,
                 proofProvider,
                 protector,
             )
@@ -267,10 +271,11 @@ object Portamobile {
         wsPath: String,
         bypassChina: Boolean,
         excludeRoutes: List<String>,
+        dohUrls: List<String>,
         proofProvider: ProofProvider,
         protector: Protector,
     ): Long = when {
-        tlsSni.isNotEmpty() || wsPath.isNotEmpty() || bypassChina || excludeRoutes.isNotEmpty() -> nativeDialWithFullOptions(
+        tlsSni.isNotEmpty() || wsPath.isNotEmpty() || bypassChina || excludeRoutes.isNotEmpty() || dohUrls.isNotEmpty() -> nativeDialWithFullOptions(
             dialer,
             server,
             token,
@@ -281,6 +286,7 @@ object Portamobile {
             wsPath,
             bypassChina,
             excludeRoutes.joinToString(","),
+            dohUrls.joinToString(","),
             proofProvider,
             protector,
         )
@@ -321,9 +327,10 @@ object Portamobile {
         certificates: String,
         tlsSni: String,
         thumbprint: String,
+        dohUrls: List<String>,
         proofProvider: ProofProvider,
         protector: Protector,
-    ): String = if (tlsSni.isNotEmpty() || thumbprint.isNotEmpty()) {
+    ): String = if (tlsSni.isNotEmpty() || thumbprint.isNotEmpty() || dohUrls.isNotEmpty()) {
         nativeAttestWithOptions(
             dialer,
             server,
@@ -332,6 +339,7 @@ object Portamobile {
             certificates,
             tlsSni,
             thumbprint,
+            dohUrls.joinToString(","),
             proofProvider,
             protector,
         )
@@ -396,6 +404,7 @@ object Portamobile {
         certificates: String,
         tlsSni: String,
         thumbprint: String,
+        dohUrlsCsv: String,
         proofProvider: ProofProvider,
         protector: Protector,
     ): String
@@ -448,6 +457,7 @@ object Portamobile {
         wsPath: String,
         bypassChina: Boolean,
         excludeRoutesCsv: String,
+        dohUrlsCsv: String,
         proofProvider: ProofProvider,
         protector: Protector,
     ): Long

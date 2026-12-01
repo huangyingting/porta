@@ -84,22 +84,31 @@ final class ProfileTests: XCTestCase {
         XCTAssertEqual(settings.ipv6Settings?.includedRoutes?.map(\.destinationAddress), ["fd66::"])
         XCTAssertEqual(settings.dnsSettings?.matchDomains, ["corp.example"])
 
+        var splitNoV6 = split
+        splitNoV6.address6 = nil
+        let splitNoV6Settings = TunnelSettings.make(info: splitNoV6, remoteAddress: "192.0.2.1")
+        XCTAssertNil(splitNoV6Settings.ipv6Settings)
+
         var full = split
         full.fullTunnel = true
         full.routes = []
         full.address6 = nil
-        let fullSettings = TunnelSettings.make(info: full, remoteAddress: "192.0.2.1")
+        let fullSettings = TunnelSettings.make(info: full, remoteAddress: "2001:db8::10")
         XCTAssertEqual(fullSettings.ipv4Settings?.includedRoutes?.first?.destinationAddress, NEIPv4Route.default().destinationAddress)
-        XCTAssertNil(fullSettings.ipv6Settings)
+        XCTAssertEqual(fullSettings.ipv6Settings?.addresses, ["fd00::ffff:ffff:ffff:ffff"])
+        XCTAssertEqual(fullSettings.ipv6Settings?.includedRoutes?.first?.destinationAddress, NEIPv6Route.default().destinationAddress)
+        XCTAssertEqual(fullSettings.ipv6Settings?.excludedRoutes?.map(\.destinationAddress), ["2001:db8::10"])
         XCTAssertEqual(fullSettings.dnsSettings?.matchDomains, [""])
 
         var chinaBypass = split
         chinaBypass.fullTunnel = true
         chinaBypass.routes = []
+        chinaBypass.address6 = nil
         chinaBypass.excludeRoutes = ["36.0.0.0/10", "223.5.5.0/24"]
         chinaBypass.excludeRoutes6 = ["240e::/18"]
         let bypassSettings = TunnelSettings.make(info: chinaBypass, remoteAddress: "192.0.2.1")
         XCTAssertEqual(bypassSettings.ipv4Settings?.excludedRoutes?.map(\.destinationAddress), ["36.0.0.0", "223.5.5.0"])
+        XCTAssertEqual(bypassSettings.ipv6Settings?.addresses, ["fd00::ffff:ffff:ffff:ffff"])
         XCTAssertEqual(bypassSettings.ipv6Settings?.excludedRoutes?.map(\.destinationAddress), ["240e::"])
     }
 

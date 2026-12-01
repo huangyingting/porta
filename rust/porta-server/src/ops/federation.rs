@@ -205,6 +205,7 @@ struct FederationClientInner {
     mirrored_manifest: MirroredManifest,
     mirrored_manifest_cache_path: Option<PathBuf>,
     manifest_export_path: Option<PathBuf>,
+    last_registry_sync: Mutex<Option<(String, usize)>>,
 }
 
 impl FederationClient {
@@ -290,6 +291,7 @@ impl FederationClient {
                 mirrored_manifest,
                 mirrored_manifest_cache_path,
                 manifest_export_path,
+                last_registry_sync: Mutex::new(None),
             }),
         })
     }
@@ -334,10 +336,15 @@ impl FederationClient {
         let candidates = self.ordered_endpoints();
         let mut last_error = String::new();
         for (idx, base_url) in candidates {
-            let mut req = self.inner.http.get(format!("{base_url}{path}")).header(
-                "Authorization",
-                format!("Bearer {}", self.inner.token.as_str()),
-            );
+            let mut req = self
+                .inner
+                .http
+                .get(format!("{base_url}{path}"))
+                .header(
+                    "Authorization",
+                    format!("Bearer {}", self.inner.token.as_str()),
+                )
+                .header("Accept-Encoding", "gzip");
             if let Some(etag) = if_none_match {
                 req = req.header("If-None-Match", etag);
             }
@@ -357,10 +364,6 @@ impl FederationClient {
             }
         }
         Err(last_error)
-    }
-
-    async fn get_with_failover(&self, path: &str) -> Result<reqwest::Response, String> {
-        self.get_with_failover_etag(path, None).await
     }
 
     async fn post_json_with_failover(
@@ -420,19 +423,56 @@ impl FederationClient {
                 None
             }
         };
-        let response = self.get_with_failover(REGISTRY_PATH).await?;
+        let cached_sync = if pushed_accounts.is_none() && self.inner.registry.is_ready() {
+            self.inner.last_registry_sync.lock().clone()
+        } else {
+            None
+        };
+        let response = self
+            .get_with_failover_etag(
+                REGISTRY_PATH,
+                cached_sync.as_ref().map(|(etag, _)| etag.as_str()),
+            )
+            .await?;
+        if response.status().as_u16() == 304 {
+            if let Some((_, cached_clients)) = cached_sync {
+                if let Err(error) = self.sync_manifest().await {
+                    tracing::debug!(%error, "could not mirror signed manifest from primary gateway");
+                }
+                return Ok(cached_clients);
+            }
+        }
         if !response.status().is_success() {
             return Err(format!("primary returned {}", response.status()));
         }
-        let body = response
+        let response_etag = response
+            .headers()
+            .get("etag")
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(ToOwned::to_owned);
+        let is_gzip = response
+            .headers()
+            .get("content-encoding")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case("gzip"));
+        let raw_body = response
             .bytes()
             .await
             .map_err(|error| format!("read the registry: {error}"))?;
-        if body.len() > MAX_REGISTRY_BYTES {
+        if raw_body.len() > MAX_REGISTRY_BYTES {
             return Err("the primary's registry is too large".into());
         }
+        let decoded_vec;
+        let body: &[u8] = if is_gzip {
+            decoded_vec = porta_client::manifest::gunzip_bounded(&raw_body, MAX_REGISTRY_BYTES)?;
+            &decoded_vec
+        } else {
+            &raw_body
+        };
         let file: RegistryFile =
-            serde_json::from_slice(&body).map_err(|error| format!("invalid registry: {error}"))?;
+            serde_json::from_slice(body).map_err(|error| format!("invalid registry: {error}"))?;
         let current_local = self.local_account_totals();
         let sync = self
             .inner
@@ -440,6 +480,7 @@ impl FederationClient {
             .replace_from_primary_with_usage(file, pushed_accounts.as_ref(), current_local.as_ref())
             .await
             .map_err(|error| error.to_string())?;
+        *self.inner.last_registry_sync.lock() = response_etag.map(|etag| (etag, sync.clients));
         if sync.ended_accounts > 0 || sync.ended_devices > 0 {
             tracing::info!(
                 accounts = sync.ended_accounts,
@@ -612,6 +653,7 @@ impl FederationClient {
         let parsed: FederationEnrollResponse =
             serde_json::from_slice(&bytes).map_err(|_| RegistryError::EnrollOnPrimary)?;
         if let Some(file) = parsed.registry {
+            *self.inner.last_registry_sync.lock() = None;
             let current_local = self.local_account_totals();
             self.inner
                 .registry
@@ -680,6 +722,7 @@ impl FederationClient {
             );
         };
         if let Some(file) = parsed.registry {
+            *self.inner.last_registry_sync.lock() = None;
             let current_local = self.local_account_totals();
             let _ = self
                 .inner
@@ -911,14 +954,10 @@ impl FederationHub {
 
     pub async fn handle_authenticated(&self, request: &RequestContext) -> Response {
         match (request.method.as_str(), request.path.as_str()) {
-            ("GET", REGISTRY_PATH) => {
-                let mut response = Response::json(
-                    200,
-                    serde_json::to_vec(&self.registry.export()).unwrap_or_default(),
-                );
-                response.set_header("Cache-Control", "no-store");
-                response
-            }
+            ("GET", REGISTRY_PATH) => crate::web::portal::negotiated_registry_response(
+                request,
+                serde_json::to_vec(&self.registry.export()).unwrap_or_default(),
+            ),
             ("GET", MANIFEST_FEDERATION_PATH) => {
                 let Some(publisher) = self.manifest.lock().clone() else {
                     return Response::not_found();
@@ -1647,6 +1686,10 @@ mod tests {
             .expect("replica portal should serve mirrored manifest");
         assert_eq!(gz_manifest_resp.status, 200);
         assert_eq!(gz_manifest_resp.header("Content-Encoding"), Some("gzip"));
+        assert!(gz_manifest_resp
+            .header("CDN-Cache-Control")
+            .unwrap_or_default()
+            .contains("stale-if-error=86400"));
         let gz_etag = gz_manifest_resp.header("ETag").unwrap().to_owned();
         let decompressed =
             porta_client::manifest::gunzip_manifest_bounded(&gz_manifest_resp.body).unwrap();
@@ -1676,6 +1719,31 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(not_mod.status, 304);
+
+        // Direct negotiation check on /federation/v1/state: gzip + SHA-256 ETag + 304 Not Modified.
+        let large_raw = format!(
+            "{{\"clients\":[{}]}}",
+            vec!["{\"id\":\"c-1\",\"name\":\"alice\"}"; 20].join(",")
+        )
+        .into_bytes();
+        let reg_gz = crate::web::portal::negotiated_registry_response(
+            &crate::web::session::RequestContext::new("GET", REGISTRY_PATH)
+                .with_header("Accept-Encoding", "gzip"),
+            large_raw.clone(),
+        );
+        assert_eq!(reg_gz.status, 200);
+        assert_eq!(reg_gz.header("Content-Encoding"), Some("gzip"));
+        assert!(reg_gz.body.len() < large_raw.len());
+        let reg_etag = reg_gz.header("ETag").unwrap().to_owned();
+        assert!(reg_etag.ends_with("-gzip\""));
+        let reg_304 = crate::web::portal::negotiated_registry_response(
+            &crate::web::session::RequestContext::new("GET", REGISTRY_PATH)
+                .with_header("Accept-Encoding", "gzip")
+                .with_header("If-None-Match", &reg_etag),
+            large_raw,
+        );
+        assert_eq!(reg_304.status, 304);
+        assert!(reg_304.body.is_empty());
 
         // Cold-restart resilience + replica static export: even when the primary is
         // completely unreachable on reboot, a restarted replica reloads the verified

@@ -265,12 +265,14 @@ public final class TunnelSession {
         tlsSni: String? = nil,
         wsPath: String? = nil,
         excludeRoutes: [String] = [],
+        dohUrls: [String] = [],
         bypassChina: Bool = false,
         transport: TunnelTransport = .automatic,
         timeout: TimeInterval = 15
     ) throws -> TunnelSession {
         let joinedExcludes: String? = excludeRoutes.isEmpty ? nil : excludeRoutes.joined(separator: ",")
-        let strings = [server, token, remoteAddress, caPath, thumbprint, tlsSni, wsPath, joinedExcludes].map { value in
+        let joinedDoh: String? = dohUrls.isEmpty ? nil : dohUrls.joined(separator: ",")
+        let strings = [server, token, remoteAddress, caPath, thumbprint, tlsSni, wsPath, joinedExcludes, joinedDoh].map { value in
             value.map { strdup($0) } ?? nil
         }
         defer { strings.forEach { free($0) } }
@@ -283,6 +285,7 @@ public final class TunnelSession {
             tls_sni: strings[5],
             ws_path: strings[6],
             exclude_routes: strings[7],
+            doh_urls: strings[8],
             bypass_china: bypassChina ? 1 : 0,
             transport: transport.rawValue,
             timeout_ms: UInt32(max(1, timeout * 1000))

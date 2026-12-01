@@ -152,6 +152,10 @@ pub(super) async fn connect(config: ClientConfig) -> Result<Connection, ClientEr
         req.push_str(&format!("Origin: {origin}\r\n"));
         req.push_str("Upgrade: websocket\r\n");
         req.push_str("Connection: Upgrade\r\n");
+        req.push_str("Pragma: no-cache\r\n");
+        req.push_str("Cache-Control: no-cache\r\n");
+        req.push_str("Accept-Encoding: gzip, deflate, br\r\n");
+        req.push_str("Accept-Language: en-US,en;q=0.9\r\n");
         req.push_str(&format!("Sec-WebSocket-Key: {ws_key}\r\n"));
         req.push_str("Sec-WebSocket-Version: 13\r\n");
         req.push_str(&format!("Authorization: Bearer {}\r\n", config.token));
@@ -336,22 +340,20 @@ fn validate_ws_upgrade(
             None => format!("gateway returned HTTP {status}"),
         };
         return match status {
-            StatusCode::NOT_FOUND
+            StatusCode::BAD_REQUEST
+            | StatusCode::FORBIDDEN
+            | StatusCode::NOT_FOUND
             | StatusCode::METHOD_NOT_ALLOWED
             | StatusCode::MISDIRECTED_REQUEST
             | StatusCode::NOT_IMPLEMENTED
-            | StatusCode::BAD_REQUEST
             | StatusCode::HTTP_VERSION_NOT_SUPPORTED => Err(ClientError::unavailable(detail)),
             StatusCode::SERVICE_UNAVAILABLE if reason.is_some() => {
                 Err(ClientError::Refused(detail))
             }
-            StatusCode::REQUEST_TIMEOUT
-            | StatusCode::TOO_EARLY
-            | StatusCode::TOO_MANY_REQUESTS
-            | StatusCode::INTERNAL_SERVER_ERROR
-            | StatusCode::BAD_GATEWAY
-            | StatusCode::SERVICE_UNAVAILABLE
-            | StatusCode::GATEWAY_TIMEOUT => Err(ClientError::retryable(detail)),
+            StatusCode::REQUEST_TIMEOUT | StatusCode::TOO_EARLY | StatusCode::TOO_MANY_REQUESTS => {
+                Err(ClientError::retryable(detail))
+            }
+            s if s.is_server_error() => Err(ClientError::retryable(detail)),
             _ => Err(ClientError::permanent(detail)),
         };
     }
@@ -674,6 +676,16 @@ mod tests {
         let err =
             validate_ws_upgrade(StatusCode::SERVICE_UNAVAILABLE, &headers, "unused").unwrap_err();
         assert!(matches!(err, ClientError::Refused(_)));
+
+        // Cloudflare 520-530 origin errors and WAF headerless 403 must remain retryable for multi-gateway failover.
+        let empty = HeaderMap::new();
+        for code in [403_u16, 520, 521, 522, 524, 530] {
+            let err = validate_ws_upgrade(StatusCode::from_u16(code).unwrap(), &empty, "unused")
+                .unwrap_err();
+            assert!(err.is_retryable(), "HTTP {code} must be retryable: {err:?}");
+        }
+        let unauth = validate_ws_upgrade(StatusCode::UNAUTHORIZED, &empty, "unused").unwrap_err();
+        assert!(matches!(unauth, ClientError::Permanent(_)));
     }
 
     #[tokio::test]

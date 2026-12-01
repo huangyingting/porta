@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import NetworkExtension
 
@@ -35,17 +36,26 @@ public enum TunnelSettings {
             let ipv6 = NEIPv6Settings(addresses: [host(address6)], networkPrefixLengths: [128])
             if info.fullTunnel {
                 ipv6.includedRoutes = [NEIPv6Route.default()]
-                if !info.excludeRoutes6.isEmpty {
-                    ipv6.excludedRoutes = info.excludeRoutes6.compactMap { prefix in
-                        guard let (address, length) = split(prefix) else { return nil }
-                        return NEIPv6Route(destinationAddress: address, networkPrefixLength: NSNumber(value: length))
-                    }
+                let excluded6 = ipv6ExcludedRoutes(prefixes: info.excludeRoutes6, remoteAddress: remoteAddress)
+                if !excluded6.isEmpty {
+                    ipv6.excludedRoutes = excluded6
                 }
             } else {
                 ipv6.includedRoutes = info.routes6.compactMap { prefix in
                     guard let (address, length) = split(prefix) else { return nil }
                     return NEIPv6Route(destinationAddress: address, networkPrefixLength: NSNumber(value: length))
                 }
+            }
+            settings.ipv6Settings = ipv6
+        } else if info.fullTunnel {
+            // Capture IPv6 into the tunnel even on IPv4-only gateways so dual-stack
+            // cellular/Wi-Fi networks (e.g. Mainland China 5G) never leak AAAA traffic
+            // outside the VPN, while still honoring domestic bypass exclusions.
+            let ipv6 = NEIPv6Settings(addresses: ["fd00::ffff:ffff:ffff:ffff"], networkPrefixLengths: [128])
+            ipv6.includedRoutes = [NEIPv6Route.default()]
+            let excluded6 = ipv6ExcludedRoutes(prefixes: info.excludeRoutes6, remoteAddress: remoteAddress)
+            if !excluded6.isEmpty {
+                ipv6.excludedRoutes = excluded6
             }
             settings.ipv6Settings = ipv6
         }
@@ -69,6 +79,19 @@ public enum TunnelSettings {
         let parts = prefix.split(separator: "/")
         guard parts.count == 2, let length = Int(parts[1]) else { return nil }
         return (String(parts[0]), length)
+    }
+
+    private static func ipv6ExcludedRoutes(prefixes: [String], remoteAddress: String) -> [NEIPv6Route] {
+        var routes = prefixes.compactMap { prefix -> NEIPv6Route? in
+            guard let (address, length) = split(prefix) else { return nil }
+            return NEIPv6Route(destinationAddress: address, networkPrefixLength: NSNumber(value: length))
+        }
+        let cleanRemote = remoteAddress.trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
+        var v6 = in6_addr()
+        if cleanRemote.withCString({ inet_pton(AF_INET6, $0, &v6) }) == 1 {
+            routes.append(NEIPv6Route(destinationAddress: cleanRemote, networkPrefixLength: 128))
+        }
+        return routes
     }
 
     /// The dotted mask of an IPv4 prefix length.
