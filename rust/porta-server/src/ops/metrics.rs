@@ -5,7 +5,14 @@ const PUBLIC_TRANSPORTS: usize = 2;
 const PUBLIC_REJECTIONS: usize = 5;
 const ABUSE_SURFACES: usize = 4;
 const TUNNEL_LANES: usize = 4;
-const DNS_OUTCOMES: [&str; 5] = ["local", "forwarded", "blocked", "failed", "invalid"];
+const DNS_OUTCOMES: [&str; 6] = [
+    "local",
+    "forwarded",
+    "cached",
+    "blocked",
+    "failed",
+    "invalid",
+];
 
 /// Renders metrics owned by other components, such as the served TLS
 /// certificate or account federation, when `/metrics` is scraped.

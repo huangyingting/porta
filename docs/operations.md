@@ -82,8 +82,11 @@ What to do when an alert fires:
     CPU-bound.
   - Compare CPU use, `porta_router_queue_bytes` and per-account rate limits.
 - **PortaDnsUpstreamFailing**
-  - The built-in resolver's upstreams time out.
-  - Check `--dns-upstreams` reachability from the host.
+  - The built-in resolver's upstreams time out (`failed / (failed + forwarded)`,
+    computed independent of `outcome="cached"` hits so high cache hit rates
+    never mask dead upstream resolvers; individual timed-out resolvers cool down
+    for 30s automatically).
+  - Check `--dns-upstreams` and `--dns-china-upstreams` reachability from the host.
 - **PortaTunnelCapacityHigh** / **PortaTunnelCapacityRejections**
   - The gateway is above 85% of `--max-tunnels` (`porta_active_tunnels /
     porta_max_tunnels`) or shedding new sessions (`porta_tunnel_capacity_rejections_total`).

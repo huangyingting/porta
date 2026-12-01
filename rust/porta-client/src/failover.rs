@@ -645,6 +645,10 @@ pub struct ResolveCandidatesInput {
     pub transport: Transport,
     pub browser: Browser,
     pub cache_dir: Option<std::path::PathBuf>,
+    /// When `true` (e.g. during periodic in-tunnel manifest refreshes while
+    /// VPN routing is active), skips fleet-wide TCP/TLS latency probes and
+    /// orders candidates purely by gateway `weight` + active failure penalties.
+    pub skip_probes: bool,
 }
 
 /// Resolves signed/encrypted manifests, encrypted DoH (`A`/`AAAA`/`TXT`),
@@ -867,21 +871,25 @@ pub async fn resolve_profile_candidates(
     }
 
     let ordered = if candidates.len() > 1 {
-        let latencies = probe_with_options_and_sni(
-            &gateways,
-            &candidates,
-            &default_tls,
-            &gateway_tls,
-            default_sni,
-            &gateway_snis,
-            input.browser,
-            protector,
-            PROBE_TIMEOUT,
-            cancellation,
-        )
-        .await;
-        let penalized = penalize_latencies(&gateways, &candidates, &latencies);
-        order_weighted(&candidates, &penalized, &weights)
+        if input.skip_probes {
+            order_unprobed_weighted(&gateways, &candidates, &weights)
+        } else {
+            let latencies = probe_with_options_and_sni(
+                &gateways,
+                &candidates,
+                &default_tls,
+                &gateway_tls,
+                default_sni,
+                &gateway_snis,
+                input.browser,
+                protector,
+                PROBE_TIMEOUT,
+                cancellation,
+            )
+            .await;
+            let penalized = penalize_latencies(&gateways, &candidates, &latencies);
+            order_weighted(&candidates, &penalized, &weights)
+        }
     } else {
         candidates
     };
@@ -1061,6 +1069,31 @@ pub fn order_weighted_with_rng<R: rand::Rng + ?Sized>(
     result.extend(drain.into_iter().map(|(_, cand, _)| cand));
     result.extend(unreachable.into_iter().map(|(_, cand)| cand));
     result
+}
+
+/// Orders candidates without opening TCP/TLS latency probes (used when
+/// refreshing manifests inside an active VPN tunnel where underlay RTT cannot
+/// be measured directly). Positive-weight gateways are sampled proportionally
+/// to `weight` (respecting load-cushioning and active endpoint failure
+/// cooldowns), while `weight == 0` draining gateways rank strictly last.
+pub fn order_unprobed_weighted(
+    gateways: &[Url],
+    candidates: &[Candidate],
+    weights: &[u16],
+) -> Vec<Candidate> {
+    let mut rng = rand::rng();
+    order_unprobed_weighted_with_rng(gateways, candidates, weights, &mut rng)
+}
+
+pub fn order_unprobed_weighted_with_rng<R: rand::Rng + ?Sized>(
+    gateways: &[Url],
+    candidates: &[Candidate],
+    weights: &[u16],
+    rng: &mut R,
+) -> Vec<Candidate> {
+    let synthetic = vec![Some(Duration::ZERO); candidates.len()];
+    let penalized = penalize_latencies(gateways, candidates, &synthetic);
+    order_weighted_with_rng(candidates, &penalized, weights, rng)
 }
 
 /// A human-readable summary of a probe, fastest first.
@@ -1391,5 +1424,90 @@ mod tests {
 
         LAST_KNOWN_GOOD.lock().unwrap().clear();
         *LKG_CACHE_PATH.lock().unwrap() = None;
+    }
+
+    #[tokio::test]
+    async fn skip_probes_orders_active_manifest_gateways_ahead_of_draining_without_tls_probes() {
+        let _guard = crate::test_global_state_lock().lock().await;
+        let temp_dir = tempfile::tempdir().unwrap();
+        let signing = p256::ecdsa::SigningKey::from_bytes((&[53_u8; 32]).into()).unwrap();
+        let public_key =
+            porta_wire::manifest::encode_verifying_key(signing.verifying_key()).unwrap();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        let payload = porta_wire::manifest::Manifest {
+            version: porta_wire::manifest::MANIFEST_VERSION,
+            sequence: 12,
+            issued_at: now - 10,
+            expires_at: now + 3600,
+            gateways: vec![
+                porta_wire::manifest::ManifestGateway {
+                    url: "https://draining-jp.porta-edge.io:8443".to_owned(),
+                    dial: vec!["198.51.100.10:8443".parse().unwrap()],
+                    weight: 0,
+                    transport: porta_wire::manifest::ManifestTransport::Auto,
+                    region: "jp".to_owned(),
+                    thumbprint: String::new(),
+                    sni: String::new(),
+                    ws_path: String::new(),
+                },
+                porta_wire::manifest::ManifestGateway {
+                    url: "https://active-sg.porta-edge.io:8443".to_owned(),
+                    dial: vec!["198.51.100.20:8443".parse().unwrap()],
+                    weight: 150,
+                    transport: porta_wire::manifest::ManifestTransport::Auto,
+                    region: "sg".to_owned(),
+                    thumbprint: String::new(),
+                    sni: "cdn.benign.example.com".to_owned(),
+                    ws_path: "/api/v2/realtime".to_owned(),
+                },
+            ],
+            bootstrap_urls: Vec::new(),
+            doh_urls: Vec::new(),
+        };
+        let signed =
+            porta_wire::manifest::sign_payload(&signing, &serde_json::to_vec(&payload).unwrap())
+                .unwrap();
+        let cache = crate::manifest::ManifestCache::beside(
+            &temp_dir.path().join("manifest-anchor"),
+            &public_key,
+        );
+        cache
+            .save(payload.sequence, &serde_json::to_string(&signed).unwrap())
+            .unwrap();
+
+        let dead_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dead_manifest = dead_listener.local_addr().unwrap();
+        drop(dead_listener);
+
+        let started = std::time::Instant::now();
+        let cancel = CancellationToken::new();
+        let resolved = resolve_profile_candidates(
+            &ResolveCandidatesInput {
+                manifest_sources: vec![format!("https://{dead_manifest}/v1/manifest")],
+                manifest_key: Some(public_key),
+                cache_dir: Some(temp_dir.path().to_path_buf()),
+                skip_probes: true,
+                ..ResolveCandidatesInput::default()
+            },
+            None,
+            &cancel,
+        )
+        .await
+        .unwrap();
+
+        // 198.51.100.0/24 is TEST-NET-2 (unroutable): without `skip_probes`,
+        // probing two unroutable IPs would block until `PROBE_TIMEOUT` (3s).
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "skip_probes must not open TCP/TLS probe handshakes to unroutable gateway IPs"
+        );
+        assert_eq!(resolved.len(), 2);
+        assert_eq!(resolved[0].server, "https://active-sg.porta-edge.io:8443");
+        assert_eq!(resolved[0].sni, "cdn.benign.example.com");
+        assert_eq!(resolved[0].ws_path, "/api/v2/realtime");
+        assert_eq!(resolved[1].server, "https://draining-jp.porta-edge.io:8443");
     }
 }

@@ -86,7 +86,11 @@ impl PublicHttpHandler {
         peer: SocketAddr,
     ) -> Result<Response<ResponseBody>> {
         let client_ip = client_address(peer.ip(), request.headers(), &self.trusted_proxies);
+        let camouflage_active = self.landing.has_camouflage();
         if request.method() == http::Method::CONNECT && is_masque_path(request.uri().path()) {
+            if camouflage_active && !has_bearer_authorization(request.headers()) {
+                return Ok(plain_response(StatusCode::NOT_FOUND, "not found\n"));
+            }
             request
                 .extensions_mut()
                 .insert(EffectiveClientAddress(client_ip));
@@ -129,10 +133,12 @@ impl PublicHttpHandler {
         if request.uri().path() == self.ws_path
             && is_websocket_upgrade_request(&request)
             && (!self.landing.enabled
-                || request.headers().contains_key(http::header::AUTHORIZATION)
-                || request
-                    .headers()
-                    .contains_key(porta_wire::frame::HEADER_VERSION))
+                || has_bearer_authorization(request.headers())
+                || (!camouflage_active
+                    && (request.headers().contains_key(http::header::AUTHORIZATION)
+                        || request
+                            .headers()
+                            .contains_key(porta_wire::frame::HEADER_VERSION))))
         {
             request
                 .extensions_mut()
@@ -148,6 +154,9 @@ impl PublicHttpHandler {
             if let Some(response) = self.landing.handle_async(&context).await {
                 return web_response(response).await;
             }
+            if camouflage_active && !has_bearer_authorization(request.headers()) {
+                return Ok(plain_response(StatusCode::NOT_FOUND, "not found\n"));
+            }
             request
                 .extensions_mut()
                 .insert(EffectiveClientAddress(client_ip));
@@ -159,8 +168,16 @@ impl PublicHttpHandler {
             Err(response) => return Ok(*response),
         };
         if let Some(attestation) = &self.attestation {
-            if let Some(response) = attestation.handle(&context).await {
-                return web_response(response).await;
+            let allow_attestation = !camouflage_active
+                || context
+                    .header("authorization")
+                    .map(str::trim)
+                    .and_then(|value| value.strip_prefix("Bearer "))
+                    .is_some_and(|token| !token.trim().is_empty());
+            if allow_attestation {
+                if let Some(response) = attestation.handle(&context).await {
+                    return web_response(response).await;
+                }
             }
         }
         if let Some(response) = self.portal.handle(&context).await {
@@ -416,6 +433,15 @@ fn is_websocket_upgrade_request<B>(request: &Request<B>) -> bool {
             .get(http::header::UPGRADE)
             .and_then(|value| value.to_str().ok())
             .is_some_and(|value| value.trim().eq_ignore_ascii_case("websocket"))
+}
+
+fn has_bearer_authorization(headers: &http::HeaderMap) -> bool {
+    headers
+        .get(http::header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+        .and_then(|value| value.strip_prefix("Bearer "))
+        .is_some_and(|token| !token.trim().is_empty())
 }
 
 fn is_http1_absolute_form<B>(request: &Request<B>) -> bool {
@@ -1286,6 +1312,375 @@ mod tests {
         )
         .await;
         assert!(rtt.is_some());
+
+        drain.stop();
+        let _ = tokio::time::timeout(Duration::from_secs(2), server_task).await;
+        registry.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn camouflage_mode_cloaks_all_active_probing_vectors_while_allowing_authorized_traffic() {
+        use crate::attestation::{android::AndroidVerifier, service::AttestationService};
+        use crate::integration::{NativeAuthenticator, WebRegistryAdapter};
+        use crate::ops::{
+            abuse::{AbuseGuard, Policy},
+            federation::FederationHub,
+            metrics::Metrics,
+            shutdown::Drain,
+            tls::StaticCertificateResolver,
+        };
+        use crate::server::{serve_tcp, ServeOptions};
+        use crate::state::{
+            registry::{ClientRegistry, EnrollmentPolicy},
+            usage::Store,
+        };
+        use crate::transport::{
+            http2::{Http2Config, Http2Handler},
+            session::{
+                Lease, LeaseAllocator, LeaseError, LeaseRequest, NoopCleanup, NoopMetrics,
+                NoopUsage, PacketQueue, PacketRouter, QueueConfig, RouteError, RouteRequest,
+                RouteSession, Services,
+            },
+        };
+        use crate::web::landing::CamouflageProxy;
+        use std::time::Duration;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio_rustls::TlsAcceptor;
+        use tokio_util::{sync::CancellationToken, task::TaskTracker};
+
+        struct SimpleLeases;
+        impl LeaseAllocator for SimpleLeases {
+            fn acquire(
+                &self,
+                _request: LeaseRequest,
+            ) -> BoxFuture<'static, Result<Lease, LeaseError>> {
+                Box::pin(async {
+                    Ok(Lease {
+                        address: "10.66.0.2".parse().unwrap(),
+                        prefix_len: 24,
+                        gateway: "10.66.0.1".parse().unwrap(),
+                        opaque_id: 1,
+                        ipv6: None,
+                    })
+                })
+            }
+            fn release(&self, _lease: &Lease) {}
+        }
+
+        struct NoopRouter {
+            downlink: Arc<PacketQueue>,
+        }
+        impl PacketRouter for NoopRouter {
+            fn register(
+                &self,
+                request: RouteRequest,
+            ) -> BoxFuture<'static, Result<RouteSession, RouteError>> {
+                let downlink = self.downlink.clone();
+                Box::pin(async move {
+                    Ok(RouteSession {
+                        downlink,
+                        cancellation: request.parent.child_token(),
+                        collapsed_backend: false,
+                        cleanup: Arc::new(NoopCleanup),
+                    })
+                })
+            }
+            fn inject_from_client(
+                &self,
+                _cancellation: CancellationToken,
+                _lease: std::net::Ipv4Addr,
+                _packet: Bytes,
+            ) -> BoxFuture<'static, Result<(), RouteError>> {
+                Box::pin(async { Ok(()) })
+            }
+            fn inject_validated(
+                &self,
+                _cancellation: CancellationToken,
+                _packet: Bytes,
+            ) -> BoxFuture<'static, Result<(), RouteError>> {
+                Box::pin(async { Ok(()) })
+            }
+        }
+
+        // Start a live decoy origin that answers GETs with realistic decoy text.
+        let decoy_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let decoy_addr = decoy_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = decoy_listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0_u8; 2048];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let line = req.lines().next().unwrap_or_default();
+                    let body = format!("decoy-upstream:{line}");
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let dir = tempfile::tempdir_in(".").unwrap();
+        let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        let cert_path = dir.path().join("cert.pem");
+        let key_path = dir.path().join("key.pem");
+        std::fs::write(&cert_path, cert.cert.pem()).unwrap();
+        std::fs::write(&key_path, cert.signing_key.serialize_pem()).unwrap();
+        let resolver = StaticCertificateResolver::open(&cert_path, &key_path).unwrap();
+        let tls_acceptor = TlsAcceptor::from(Arc::new(
+            resolver.server_config(vec![b"h2".to_vec(), b"http/1.1".to_vec()]),
+        ));
+
+        let client_token = "camo-client-token-0123456789";
+        let fed_token = "camo-federation-secret-token-012345";
+        let registry = Arc::new(
+            ClientRegistry::open(dir.path().join("clients.json"), client_token)
+                .await
+                .unwrap(),
+        );
+        let clients = registry.list();
+        registry
+            .set_enrollment(&clients[0].id, EnrollmentPolicy::Open, None)
+            .await
+            .unwrap();
+
+        let metrics = Arc::new(Metrics::default());
+        let abuse = Arc::new(AbuseGuard::new(
+            [Policy {
+                burst: 50,
+                refill_interval: Duration::from_secs(1),
+            }; 4],
+            256,
+            Duration::from_secs(60),
+            metrics.clone(),
+        ));
+        let usage = Arc::new(Store::in_memory());
+        let downlink = PacketQueue::new(QueueConfig::HTTP2, 0, Arc::new(NoopMetrics));
+        let services = Arc::new(Services {
+            shutdown: CancellationToken::new(),
+            authenticator: NativeAuthenticator::with_usage(
+                registry.clone(),
+                abuse.clone(),
+                usage.clone(),
+                None,
+            ),
+            leases: Arc::new(SimpleLeases),
+            router: Arc::new(NoopRouter { downlink }),
+            usage: Arc::new(NoopUsage),
+            metrics: metrics.clone(),
+            capacity: Default::default(),
+            routing: Default::default(),
+        });
+        let transport = Arc::new(
+            Http2Handler::new(
+                services,
+                Http2Config {
+                    mtu: 1380,
+                    dns: None,
+                    keepalive_interval: Duration::from_secs(30),
+                    response_queue_chunks: 8,
+                    ..Default::default()
+                },
+            )
+            .unwrap(),
+        );
+        let web_reg = WebRegistryAdapter::new(registry.clone(), usage);
+        let mut portal_inner = Portal::new(web_reg, "admin-secret-0123456789", "", false).unwrap();
+        portal_inner.set_abuse_guard(Some(abuse));
+        portal_inner.set_camouflage(true);
+        portal_inner.set_federation_hub(Some(Arc::new(FederationHub::new(
+            zeroize::Zeroizing::new(fed_token.to_owned()),
+            registry.clone(),
+        ))));
+        let portal = Arc::new(portal_inner);
+        let landing = Arc::new(LandingSite::new(true).with_camouflage(Some(
+            CamouflageProxy::new(format!("http://{decoy_addr}")).unwrap(),
+        )));
+        let attestation = Arc::new(AttestationService::new(
+            registry.clone(),
+            Arc::new(AndroidVerifier::new()),
+        ));
+        let drain = Drain::new();
+        let public_handler: Arc<dyn Handler> = Arc::new(
+            PublicHttpHandler::new(
+                None,
+                portal,
+                landing,
+                transport,
+                false,
+                drain.cancellation(),
+            )
+            .with_attestation(attestation),
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_drain = drain.clone();
+        let server_task = tokio::spawn(async move {
+            serve_tcp(
+                listener,
+                Some(tls_acceptor),
+                public_handler,
+                ServeOptions {
+                    admission: None,
+                    drain: server_drain,
+                    connections: TaskTracker::new(),
+                    initial_timeout: Duration::from_secs(5),
+                    idle_timeout: Duration::from_secs(30),
+                },
+            )
+            .await
+        });
+
+        let tls_client = porta_client::tls::config(Some(&cert_path), None, false).unwrap();
+        let raw_probe = |raw_req: String| {
+            let tls_cfg = tls_client.clone();
+            async move {
+                let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+                let connector = tokio_rustls::TlsConnector::from(tls_cfg);
+                let mut tls = connector
+                    .connect("localhost".try_into().unwrap(), tcp)
+                    .await
+                    .unwrap();
+                tls.write_all(raw_req.as_bytes()).await.unwrap();
+                let mut raw = Vec::new();
+                let mut chunk = [0_u8; 4096];
+                loop {
+                    let n = tokio::time::timeout(Duration::from_secs(2), tls.read(&mut chunk))
+                        .await
+                        .unwrap()
+                        .unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&chunk[..n]);
+                    if let Some(hdr_end) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let body_start = hdr_end + 4;
+                        let hdr_str = String::from_utf8_lossy(&raw[..hdr_end]);
+                        let content_len = hdr_str
+                            .lines()
+                            .find_map(|l| {
+                                let (k, v) = l.split_once(':')?;
+                                k.eq_ignore_ascii_case("content-length")
+                                    .then(|| v.trim().parse::<usize>().ok())
+                                    .flatten()
+                            })
+                            .unwrap_or(0);
+                        if raw.len() >= body_start + content_len {
+                            break;
+                        }
+                    }
+                }
+                String::from_utf8_lossy(&raw).into_owned()
+            }
+        };
+
+        let assert_zero_porta_leak = |label: &str, response: &str| {
+            let lower = response.to_ascii_lowercase();
+            for forbidden in [
+                "porta",
+                "masque",
+                "connect-ip",
+                "capsule-protocol",
+                "www-authenticate",
+                "invalid federation token",
+                "device proof",
+            ] {
+                assert!(
+                    !lower.contains(forbidden),
+                    "{label} leaked `{forbidden}` in response:\n{response}"
+                );
+            }
+        };
+
+        // 1. Unauthenticated GET probes across all internal endpoints see the live decoy upstream!
+        for probe_req in [
+            "GET /v1/tunnel HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n".to_owned(),
+            "GET /v1/devices/attest HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+                .to_owned(),
+            "GET /federation/v1/registry HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+                .to_owned(),
+            "GET /federation/v1/registry HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer wrong-guessed-token\r\nConnection: close\r\n\r\n".to_owned(),
+            "GET /v1/ws HTTP/1.1\r\nHost: localhost\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nX-Porta-Version: 1\r\n\r\n".to_owned(),
+        ] {
+            let resp = raw_probe(probe_req.clone()).await;
+            assert_zero_porta_leak(&probe_req, &resp);
+            assert!(
+                resp.contains("decoy-upstream:GET "),
+                "expected decoy body for:\n{probe_req}\ngot:\n{resp}"
+            );
+        }
+
+        // 2. Unauthenticated POST / CONNECT probes return generic 404 without leaking Porta fingerprints.
+        for probe_req in [
+            "POST /v1/tunnel HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_owned(),
+            "POST /v1/devices/attest HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}".to_owned(),
+            "CONNECT /.well-known/masque/ip/%2A/%2A/ HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n".to_owned(),
+        ] {
+            let resp = raw_probe(probe_req.clone()).await;
+            assert_zero_porta_leak(&probe_req, &resp);
+            assert!(resp.starts_with("HTTP/1.1 404 "), "{resp}");
+        }
+
+        // 3. TLS ALPN h2 unauthenticated POST /v1/tunnel also returns 404 without X-Porta-Version / WWW-Authenticate.
+        let h2_probe = reqwest::Client::builder()
+            .add_root_certificate(
+                reqwest::Certificate::from_pem(cert.cert.pem().as_bytes()).unwrap(),
+            )
+            .build()
+            .unwrap();
+        let h2_resp = h2_probe
+            .post(format!("https://localhost:{}/v1/tunnel", addr.port()))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(h2_resp.status(), reqwest::StatusCode::NOT_FOUND);
+        assert!(!h2_resp.headers().contains_key("www-authenticate"));
+        assert!(!h2_resp.headers().contains_key("x-porta-version"));
+
+        // 4. Legitimate replica with valid federation token STILL syncs `/federation/v1/registry`!
+        let fed_ok = h2_probe
+            .get(format!(
+                "https://localhost:{}/federation/v1/registry",
+                addr.port()
+            ))
+            .bearer_auth(fed_token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(fed_ok.status(), reqwest::StatusCode::OK);
+
+        // 5. Legitimate client with valid token STILL connects tunnel!
+        let signing_key = p256::ecdsa::SigningKey::from_bytes((&[9_u8; 32]).into()).unwrap();
+        let identity = Arc::new(
+            porta_client::identity::Identity::from_signing_key(signing_key, "camo-ok").unwrap(),
+        );
+        let proof_id = identity.clone();
+        let token_owned = client_token.to_owned();
+        let conn = porta_client::tunnel::connect(porta_client::tunnel::ClientConfig {
+            url: format!("https://localhost:{}", addr.port()),
+            token: client_token.to_owned(),
+            transport: porta_client::tunnel::Transport::Http2,
+            tls: tls_client,
+            tls_sni: None,
+            ws_path: None,
+            timeout: Duration::from_secs(5),
+            dial_address: Some(addr),
+            proof: Arc::new(move |method: &str, path: &str| {
+                proof_id
+                    .proof(&token_owned, method, path)
+                    .map_err(porta_client::tunnel::ClientError::permanent)
+            }),
+            socket_protector: None,
+            cancellation: CancellationToken::new(),
+            browser: porta_client::fingerprint::Browser::Chrome,
+        })
+        .await
+        .unwrap();
+        conn.close().await;
 
         drain.stop();
         let _ = tokio::time::timeout(Duration::from_secs(2), server_task).await;

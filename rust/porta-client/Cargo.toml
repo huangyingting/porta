@@ -17,6 +17,7 @@ aws-lc-rs = { version = "1.19.0", default-features = false, features = ["aws-lc-
 base64 = "0.23.1"
 bytes = "1.12.1"
 clap = { version = "4.5.53", features = ["derive"] }
+flate2 = "1.1.11"
 futures-util = "0.3.31"
 h2 = "0.4.12"
 h3 = { git = "https://github.com/hyperium/h3.git", rev = "1f3d5295833ad454343f25d55633fb6bee1027b2" }

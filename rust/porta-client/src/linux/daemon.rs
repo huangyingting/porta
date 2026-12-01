@@ -1110,13 +1110,21 @@ impl Daemon {
         }
         let daemon = Arc::clone(self);
         tokio::spawn(async move {
-            let gateways = std::iter::once(profile.server_url.clone())
-                .chain(profile.backup_servers.iter().cloned())
-                .collect::<Vec<_>>();
+            let (targets, doh_urls) = captive::build_sign_in_targets(&captive::SignInProfile {
+                server_url: &profile.server_url,
+                backup_servers: &profile.backup_servers,
+                default_tls: &tls,
+                ca_path: daemon.config.ca_path.as_deref(),
+                doh_urls: &profile.doh_urls,
+                manifest_sources: &profile.manifest_sources,
+                manifest_key: &profile.manifest_key,
+                manifest_secret: &profile.manifest_secret,
+                state_anchor: &daemon.config.network_state,
+            });
             let browser = daemon.browser(&profile);
-            if !captive::wait_for_sign_in(
-                &gateways,
-                &tls,
+            if !captive::wait_for_sign_in_targets(
+                &targets,
+                &doh_urls,
                 browser,
                 captive::SIGN_IN_PAUSE,
                 &cancellation,

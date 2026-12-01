@@ -367,6 +367,7 @@ pub async fn run(
                 &relay_mappings,
                 &doh_urls,
                 &config,
+                true,
                 &cancellation,
             )
             .await?
@@ -383,6 +384,7 @@ pub async fn run(
             &relay_mappings,
             &doh_urls,
             &config,
+            !network_active,
             &cancellation,
         )
         .await?
@@ -918,6 +920,7 @@ async fn refresh_windows_manifest_in_tunnel(
             &next_relays,
             &current_doh,
             &config,
+            false,
             &cancellation,
         )
         .await
@@ -1090,8 +1093,10 @@ fn retained_if_needed(
     }
 }
 
-/// Every endpoint of every gateway, fastest first; protection is not yet
-/// active, so each can be measured.
+/// Every endpoint of every gateway, fastest first when `probe_candidates` is
+/// `true` (before leak-protection starts); when refreshing inside an active
+/// tunnel (`probe_candidates == false`), orders by gateway `weight` + active
+/// endpoint cooldowns without opening probes through the VPN exit.
 #[allow(clippy::too_many_arguments)]
 async fn ordered_candidates(
     gateways: &[Url],
@@ -1101,6 +1106,7 @@ async fn ordered_candidates(
     relay_mappings: &[String],
     doh_urls: &[Url],
     config: &Config,
+    probe_candidates: bool,
     cancellation: &CancellationToken,
 ) -> Result<Vec<Candidate>, RunError> {
     if gateways.is_empty() {
@@ -1158,6 +1164,13 @@ async fn ordered_candidates(
     }
     if candidates.len() == 1 {
         return Ok(candidates);
+    }
+    if !probe_candidates {
+        return Ok(failover::order_unprobed_weighted(
+            gateways,
+            &candidates,
+            gateway_weights,
+        ));
     }
     let latencies = failover::probe_with_options_and_sni(
         gateways,

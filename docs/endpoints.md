@@ -117,13 +117,15 @@ The operations listener defaults to `127.0.0.1:9090`:
     `porta_node_monthly_transfer_bytes`, `porta_node_monthly_limit_bytes`,
     `porta_node_egress_limit_bps`, `porta_node_egress_shaped_packets_total`,
     packet counters, and `porta_router_dropped_packets_total{reason}`;
-  - manifests: `porta_manifest_requests_total` (`GET /v1/manifest` also emits
-    `ETag` and `Cache-Control: public, max-age=60, stale-while-revalidate=300`
+  - manifests: `porta_manifest_requests_total` (`GET /v1/manifest` negotiates
+    `Content-Encoding: gzip` with `Vary: Accept-Encoding`, emits distinct raw vs.
+    `-gzip` `ETag` validators plus `Cache-Control: public, max-age=60, stale-while-revalidate=300`,
     and answers conditional `If-None-Match` requests with `304 Not Modified`);
   - authentication: `porta_auth_failures_total`, `porta_abuse_rejections_total`;
   - `porta_tls_certificate_expiry_timestamp_seconds` for the certificate being
     served;
-  - `porta_dns_answers_total{outcome}` with the built-in resolver;
+  - `porta_dns_answers_total{outcome}` (`local`, `cached`, `forwarded`,
+    `blocked`, `failed`, `refused`, `malformed`) with the built-in resolver;
   - `porta_upstream_*` on cascade relays;
   - `porta_federation_connected`, `porta_federation_last_sync_timestamp_seconds`
     and `porta_federation_clients` on replicas, plus

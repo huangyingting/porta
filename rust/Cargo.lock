@@ -3643,6 +3643,7 @@ dependencies = [
  "bytes",
  "chrono",
  "clap",
+ "flate2",
  "fs2",
  "futures-util",
  "h2",

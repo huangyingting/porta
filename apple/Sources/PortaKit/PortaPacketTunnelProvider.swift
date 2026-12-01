@@ -227,7 +227,8 @@ open class PortaPacketTunnelProvider: NEPacketTunnelProvider {
                     dohUrls: spec.dohUrls,
                     wsPath: spec.wsPath,
                     transport: spec.transport,
-                    cacheDir: spec.cachePath
+                    cacheDir: spec.cachePath,
+                    skipProbes: true
                 )
             }
         }

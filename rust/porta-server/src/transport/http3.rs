@@ -227,6 +227,26 @@ async fn serve_connection(
                 if request.method() == http::Method::CONNECT
                     && is_masque_path(request.uri().path())
                 {
+                    let has_bearer = request
+                        .headers()
+                        .get(http::header::AUTHORIZATION)
+                        .and_then(|value| value.to_str().ok())
+                        .map(str::trim)
+                        .and_then(|value| value.strip_prefix("Bearer "))
+                        .is_some_and(|token| !token.trim().is_empty());
+                    if server.landing.has_camouflage() && !has_bearer {
+                        requests.spawn(async move {
+                            let mut stream = stream;
+                            let _ = send_error(
+                                &mut stream,
+                                http::StatusCode::NOT_FOUND,
+                                "not found\n",
+                                false,
+                            )
+                            .await;
+                        });
+                        continue;
+                    }
                     if tunnel_active.swap(true, Ordering::AcqRel) {
                         requests.spawn(async move {
                             let mut stream = stream;
@@ -297,13 +317,15 @@ where
     B: Buf + From<Bytes> + Send + 'static,
 {
     if request.method() == http::Method::CONNECT {
-        return send_error(
-            &mut stream,
-            http::StatusCode::NOT_IMPLEMENTED,
-            "HTTP/3 forward proxy is not supported\n",
-            false,
-        )
-        .await;
+        let (status, message) = if server.landing.has_camouflage() {
+            (http::StatusCode::NOT_FOUND, "not found\n")
+        } else {
+            (
+                http::StatusCode::NOT_IMPLEMENTED,
+                "HTTP/3 forward proxy is not supported\n",
+            )
+        };
+        return send_error(&mut stream, status, message, false).await;
     }
     let context = match collect_web_request(request, &mut stream, peer.ip()).await {
         Ok(context) => context,

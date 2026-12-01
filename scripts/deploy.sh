@@ -67,6 +67,11 @@ Options:
                             --upstream-backup S appends; = clears)
   --upstream-doh U[,U...]   Encrypted DNS-over-HTTPS resolvers (auto or https://
                             URLs) for next-hop hostnames; = clears
+  --upstream-manifest S[,S] HTTPS manifest URLs or dns:DOMAIN TXT sources
+                            dynamically advertising next-hop exit gateways; = clears
+  --upstream-manifest-key K Base64URL P-256 SPKI public key verifying
+                            --upstream-manifest (optional $PORTA_UPSTREAM_MANIFEST_SECRET
+                            decrypts AES-256-GCM manifests)
   --no-upstream             Stop relaying and exit traffic from this host again
   --exits NAME=URL[,...]    Named next-hop gateways that access policies can
                             select as an account's exit (supports optional
@@ -162,6 +167,8 @@ Options:
                             unset so manifests are AES-256-GCM encrypted
   --manifest-path PATH      Custom URL path for signed gateway manifests
                             (default: /v1/manifest); = restores /v1/manifest
+  --manifest-export-path P  Atomically export signed .json + .json.gz manifest
+                            snapshots to path P for R2/S3/CDN sync; = disables
   --manifest-extra-signing-key F
                             Secondary P-256 PKCS#8 key attached during
                             zero-downtime manifest key rotation (installed as
@@ -256,6 +263,8 @@ upstream_ws_path=
 upstream_thumbprint=
 upstream_backups=
 upstream_doh=
+upstream_manifest=
+upstream_manifest_key=
 client_to_client=false
 peer_to_peer=false
 client_host_access=false
@@ -289,6 +298,7 @@ manifest_signing_key=
 generate_manifest_key=false
 encrypt_manifest=false
 manifest_path=
+manifest_export_path=
 manifest_extra_signing_key=
 manifest_gateways=
 manifest_bootstrap_urls=
@@ -316,14 +326,14 @@ saved_option_names=(
   domain certificate private_key tls_sni acme_email port admin_port external_interface
   tun_interface pool dns mtu auto_mtu trust_proxy_headers trusted_proxies forward_proxy upstream
   upstream_ca upstream_interface upstream_transport upstream_dial upstream_tls_sni upstream_ws_path upstream_thumbprint
-  upstream_backups upstream_doh
+  upstream_backups upstream_doh upstream_manifest upstream_manifest_key
   client_to_client peer_to_peer client_host_access
   allow_smtp max_tunnels max_monthly_bytes max_egress_mbps public_origin camouflage_upstream ws_path download_base_url verify_tpm routes
   exclude_routes bypass_china
   dns_domains exits local_exit dns_resolver dns_upstreams dns_china_upstreams dns_forwards dns_blocklist oidc_issuer
   min_client_version sso_user_domains sso_max_devices
   oidc_client_id federation_primary federation_backups federation_dials federation_proxy_enrollment
-  manifest_signing_key manifest_path manifest_extra_signing_key manifest_gateways manifest_bootstrap_urls manifest_doh_urls
+  manifest_signing_key manifest_path manifest_export_path manifest_extra_signing_key manifest_gateways manifest_bootstrap_urls manifest_doh_urls
   profile_backup_servers profile_transport profile_doh profile_manifest_only profile_relays
   profile_bypass_china profile_exclude_routes profile_ws_path
   ipv6_pool ipv6_routed
@@ -427,7 +437,17 @@ while [[ $# -gt 0 ]]; do
       ;;
     --upstream-doh) require_value "$@"; upstream_doh=$2; shift 2 ;;
     --upstream-doh=*) upstream_doh=${1#*=}; shift ;;
-    --no-upstream) upstream=; upstream_ca=; upstream_transport=; upstream_dial=; upstream_tls_sni=; upstream_ws_path=; upstream_thumbprint=; upstream_backups=; upstream_doh=; shift ;;
+    --upstream-manifest) require_value "$@"; upstream_manifest=$2; shift 2 ;;
+    --upstream-manifest=*)
+      upstream_manifest=${1#*=}
+      if [[ -z $upstream_manifest ]]; then
+        upstream_manifest_key=
+      fi
+      shift
+      ;;
+    --upstream-manifest-key) require_value "$@"; upstream_manifest_key=$2; shift 2 ;;
+    --upstream-manifest-key=*) upstream_manifest_key=${1#*=}; shift ;;
+    --no-upstream) upstream=; upstream_ca=; upstream_transport=; upstream_dial=; upstream_tls_sni=; upstream_ws_path=; upstream_thumbprint=; upstream_backups=; upstream_doh=; upstream_manifest=; upstream_manifest_key=; shift ;;
     --client-to-client) client_to_client=true; shift ;;
     --client-to-client=*) client_to_client=$(parse_bool --client-to-client "${1#*=}"); shift ;;
     --peer-to-peer) peer_to_peer=true; shift ;;
@@ -505,6 +525,7 @@ while [[ $# -gt 0 ]]; do
         generate_manifest_key=false
         encrypt_manifest=false
         manifest_path=
+        manifest_export_path=
         manifest_extra_signing_key=
         manifest_gateways=
         manifest_bootstrap_urls=
@@ -519,6 +540,8 @@ while [[ $# -gt 0 ]]; do
     --encrypt-manifest=*) encrypt_manifest=$(parse_bool --encrypt-manifest "${1#*=}"); shift ;;
     --manifest-path) require_value "$@"; manifest_path=$2; shift 2 ;;
     --manifest-path=*) manifest_path=${1#*=}; shift ;;
+    --manifest-export-path) require_value "$@"; manifest_export_path=$2; shift 2 ;;
+    --manifest-export-path=*) manifest_export_path=${1#*=}; shift ;;
     --manifest-extra-signing-key) require_value "$@"; manifest_extra_signing_key=$2; shift 2 ;;
     --manifest-extra-signing-key=*) manifest_extra_signing_key=${1#*=}; shift ;;
     --manifest-gateways) require_value "$@"; manifest_gateways=$2; shift 2 ;;
@@ -763,6 +786,27 @@ if [[ -n $download_base_url ]]; then
     die "--download-base-url must be an HTTPS URL"
   download_base_url=${download_base_url%/}
 fi
+[[ ( -z $upstream_manifest && -z $upstream_manifest_key ) || ( -n $upstream_manifest && -n $upstream_manifest_key ) ]] ||
+  die "--upstream-manifest and --upstream-manifest-key must be used together"
+upstream_manifest_list=()
+if [[ -n $upstream_manifest ]]; then
+  [[ $upstream_manifest_key =~ ^[A-Za-z0-9_-]{40,200}$ ]] ||
+    die "invalid --upstream-manifest-key; expected Base64URL P-256 SPKI public key"
+  IFS=, read -ra raw_upstream_manifests <<<"$upstream_manifest"
+  for um_source in "${raw_upstream_manifests[@]}"; do
+    [[ -n $um_source ]] || continue
+    [[ $um_source =~ ^https://[A-Za-z0-9.-]+(:[0-9]{1,5})?(/[A-Za-z0-9._~:/?#@!$&()*+=-]*)?$ ||
+       $um_source =~ ^dns:[A-Za-z0-9_.-]+$ ]] ||
+      die "invalid --upstream-manifest entry: $um_source"
+    upstream_manifest_list+=("$um_source")
+  done
+  (( ${#upstream_manifest_list[@]} > 0 )) || die "--upstream-manifest must not be blank"
+  IFS=, eval 'upstream_manifest="${upstream_manifest_list[*]}"'
+fi
+has_upstream=false
+if [[ -n $upstream || -n $upstream_manifest ]]; then
+  has_upstream=true
+fi
 if $generate_ipv6 && [[ -z $ipv6_pool ]]; then
   # A random unique local prefix (RFC 4193), kept across upgrades.
   ipv6_pool=$(python3 -c 'import ipaddress, secrets; print(ipaddress.IPv6Network((b"\xfd" + secrets.token_bytes(5) + bytes(10), 64)))')
@@ -770,7 +814,7 @@ fi
 ipv6_arguments=
 ipv6_gateway_cidr=
 if [[ -n $ipv6_pool ]]; then
-  [[ -z $upstream ]] || die "IPv6 is not supported on a cascade relay (--upstream) yet"
+  ! $has_upstream || die "IPv6 is not supported on a cascade relay (--upstream / --upstream-manifest) yet"
   (( mtu >= 1280 )) || die "IPv6 needs --mtu of at least 1280"
   ipv6_layout=$(python3 - "$ipv6_pool" "$pool" <<'PY'
 import ipaddress
@@ -1010,8 +1054,8 @@ if [[ -n $upstream_backups ]]; then
 fi
 upstream_doh_list=()
 if [[ -n $upstream_doh ]]; then
-  [[ -n $upstream || ${#exit_names[@]} -gt 0 ]] ||
-    die "--upstream-doh requires --upstream or --exits"
+  [[ $has_upstream == true || ${#exit_names[@]} -gt 0 ]] ||
+    die "--upstream-doh requires --upstream, --upstream-manifest, or --exits"
   IFS=, read -ra raw_upstream_doh <<<"$upstream_doh"
   for doh_entry in "${raw_upstream_doh[@]}"; do
     [[ -n $doh_entry ]] || continue
@@ -1026,46 +1070,52 @@ if [[ -n $upstream_doh ]]; then
   (( ${#upstream_doh_list[@]} > 0 )) || die "--upstream-doh must not be blank"
   IFS=, eval 'upstream_doh="${upstream_doh_list[*]}"'
 fi
-if $local_exit && [[ -z $upstream ]]; then
-  die "--local-exit requires --upstream; without it traffic already exits from this host"
+if $local_exit && ! $has_upstream; then
+  die "--local-exit requires --upstream or --upstream-manifest; without it traffic already exits from this host"
 fi
-if [[ -z $upstream ]]; then
-  [[ -z $upstream_token_file ]] || die "--upstream-token-file requires --upstream"
+if ! $has_upstream; then
+  [[ -z $upstream_token_file ]] || die "--upstream-token-file requires --upstream or --upstream-manifest"
   [[ -z $upstream_dial ]] || die "--upstream-dial requires --upstream"
   [[ -z $upstream_tls_sni ]] || die "--upstream-tls-sni requires --upstream"
   [[ -z $upstream_ws_path ]] || die "--upstream-ws-path requires --upstream"
-  [[ -z $upstream_ca || ${#exit_names[@]} -gt 0 ]] || die "--upstream-ca requires --upstream or --exits"
-  [[ -z $upstream_transport || ${#exit_names[@]} -gt 0 ]] || die "--upstream-transport requires --upstream or --exits"
-  [[ -z $upstream_thumbprint || ${#exit_names[@]} -gt 0 ]] || die "--upstream-thumbprint requires --upstream or --exits"
+  [[ -z $upstream_ca || ${#exit_names[@]} -gt 0 ]] || die "--upstream-ca requires --upstream, --upstream-manifest, or --exits"
+  [[ -z $upstream_transport || ${#exit_names[@]} -gt 0 ]] || die "--upstream-transport requires --upstream, --upstream-manifest, or --exits"
+  [[ -z $upstream_thumbprint || ${#exit_names[@]} -gt 0 ]] || die "--upstream-thumbprint requires --upstream, --upstream-manifest, or --exits"
   if [[ -n $upstream_ca ]]; then
     [[ $upstream_ca == /* && -f $upstream_ca ]] || die "--upstream-ca must name an existing absolute path"
   fi
 else
-  [[ $upstream =~ ^https://[A-Za-z0-9.-]+(:[0-9]{1,5})?/?$ ]] ||
-    die "--upstream must be an HTTPS origin such as https://exit.example.com:8443"
-  upstream=${upstream%/}
-  [[ ${upstream#https://} != "$domain" && ${upstream#https://} != "$domain:$port" ]] ||
-    die "--upstream must name another gateway, not this one"
   [[ $upstream_interface =~ ^[A-Za-z0-9_.-]{1,15}$ && $upstream_interface != "$tun_interface" ]] ||
     die "invalid --upstream-interface"
-  if [[ -n $upstream_dial ]]; then
-    [[ $upstream_dial =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}(:[0-9]{1,5})?$ ||
-       $upstream_dial =~ ^\[[0-9A-Fa-f:]+\](:[0-9]{1,5})?$ ]] ||
-      die "--upstream-dial must be an IP[:PORT] address"
-  fi
-  if [[ -n $upstream_tls_sni ]]; then
-    upstream_tls_sni=${upstream_tls_sni%.}
-    upstream_tls_sni=${upstream_tls_sni,,}
-    [[ ${#upstream_tls_sni} -le 253 &&
-       ! $upstream_tls_sni =~ ^[0-9.]+$ &&
-       $upstream_tls_sni =~ ^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$ ]] ||
-      die "--upstream-tls-sni must be a DNS hostname"
-  fi
-  if [[ -n $upstream_ws_path ]]; then
-    [[ ${#upstream_ws_path} -ge 2 && ${#upstream_ws_path} -le 128 &&
-       $upstream_ws_path =~ ^/[A-Za-z0-9._~/-]*[A-Za-z0-9._~-]$ &&
-       $upstream_ws_path != *//* && $upstream_ws_path != *..* ]] ||
-      die "--upstream-ws-path must start with '/' and contain URL-safe path segments"
+  if [[ -n $upstream ]]; then
+    [[ $upstream =~ ^https://[A-Za-z0-9.-]+(:[0-9]{1,5})?/?$ ]] ||
+      die "--upstream must be an HTTPS origin such as https://exit.example.com:8443"
+    upstream=${upstream%/}
+    [[ ${upstream#https://} != "$domain" && ${upstream#https://} != "$domain:$port" ]] ||
+      die "--upstream must name another gateway, not this one"
+    if [[ -n $upstream_dial ]]; then
+      [[ $upstream_dial =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}(:[0-9]{1,5})?$ ||
+         $upstream_dial =~ ^\[[0-9A-Fa-f:]+\](:[0-9]{1,5})?$ ]] ||
+        die "--upstream-dial must be an IP[:PORT] address"
+    fi
+    if [[ -n $upstream_tls_sni ]]; then
+      upstream_tls_sni=${upstream_tls_sni%.}
+      upstream_tls_sni=${upstream_tls_sni,,}
+      [[ ${#upstream_tls_sni} -le 253 &&
+         ! $upstream_tls_sni =~ ^[0-9.]+$ &&
+         $upstream_tls_sni =~ ^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$ ]] ||
+        die "--upstream-tls-sni must be a DNS hostname"
+    fi
+    if [[ -n $upstream_ws_path ]]; then
+      [[ ${#upstream_ws_path} -ge 2 && ${#upstream_ws_path} -le 128 &&
+         $upstream_ws_path =~ ^/[A-Za-z0-9._~/-]*[A-Za-z0-9._~-]$ &&
+         $upstream_ws_path != *//* && $upstream_ws_path != *..* ]] ||
+        die "--upstream-ws-path must start with '/' and contain URL-safe path segments"
+    fi
+  else
+    [[ -z $upstream_dial ]] || die "--upstream-dial requires --upstream"
+    [[ -z $upstream_tls_sni ]] || die "--upstream-tls-sni requires --upstream"
+    [[ -z $upstream_ws_path ]] || die "--upstream-ws-path requires --upstream"
   fi
   if [[ -n $upstream_token_file ]]; then
     [[ -f $upstream_token_file && -r $upstream_token_file ]] ||
@@ -1105,7 +1155,8 @@ if [[ $tls_mode == static ]]; then
 fi
 
 upstream_token=
-if [[ -n $upstream ]]; then
+upstream_manifest_secret=${PORTA_UPSTREAM_MANIFEST_SECRET:-}
+if $has_upstream; then
   upstream_token=${PORTA_UPSTREAM_TOKEN:-}
   if [[ -n $upstream_token_file ]]; then
     upstream_token=$(<"$upstream_token_file")
@@ -1114,12 +1165,20 @@ if [[ -n $upstream ]]; then
     upstream_token=$(sed -n 's/^PORTA_UPSTREAM_TOKEN=//p' /etc/porta/porta.env | tail -n 1)
   fi
   if [[ -z $upstream_token && -t 0 ]]; then
-    read -rsp "Client token issued by $upstream: " upstream_token
+    read -rsp "Client token issued by ${upstream:-$upstream_manifest}: " upstream_token
     echo
   fi
   upstream_token=${upstream_token//[$'\r\n\t ']/}
   [[ ${#upstream_token} -ge 16 && $upstream_token =~ ^[[:graph:]]+$ ]] ||
-    die "--upstream requires a client token issued by the next hop: set PORTA_UPSTREAM_TOKEN or use --upstream-token-file"
+    die "--upstream / --upstream-manifest requires a client token issued by the next hop: set PORTA_UPSTREAM_TOKEN or use --upstream-token-file"
+  if [[ -z $upstream_manifest_secret && -n $upstream_manifest && -f /etc/porta/porta.env ]]; then
+    upstream_manifest_secret=$(sed -n 's/^PORTA_UPSTREAM_MANIFEST_SECRET=//p' /etc/porta/porta.env | tail -n 1)
+  fi
+elif [[ -n $upstream_manifest_secret ]]; then
+  die "PORTA_UPSTREAM_MANIFEST_SECRET requires --upstream-manifest"
+fi
+if [[ -n $upstream_manifest_secret && ( ${#upstream_manifest_secret} -lt 12 || ! $upstream_manifest_secret =~ ^[[:graph:]]+$ ) ]]; then
+  die "PORTA_UPSTREAM_MANIFEST_SECRET must contain at least 12 printable characters"
 fi
 federation_token=${PORTA_FEDERATION_TOKEN:-}
 if [[ -z $federation_token ]] && ! $disable_federation && [[ -f /etc/porta/porta.env ]]; then
@@ -1195,6 +1254,20 @@ if [[ -n $manifest_signing_key ]]; then
       die "--manifest-path must start with '/' and contain URL-safe path segments"
     distribution_arguments+=" --manifest-path $manifest_path"
   fi
+  if [[ -n $manifest_export_path ]]; then
+    [[ $manifest_export_path == /* &&
+       $manifest_export_path =~ ^/[A-Za-z0-9_./:@+-]+$ &&
+       $manifest_export_path != *//* &&
+       $manifest_export_path != *..* &&
+       $manifest_export_path != */ ]] ||
+      die "--manifest-export-path must be a normalized absolute file path"
+    case "$manifest_export_path" in
+      /etc/porta/*|/tmp/*|/var/tmp/*)
+        die "--manifest-export-path must not reside inside /etc/porta or a temporary directory"
+        ;;
+    esac
+    distribution_arguments+=" --manifest-export-path $manifest_export_path"
+  fi
   if [[ -n $manifest_extra_signing_key ]]; then
     [[ $manifest_extra_signing_key == /* && -f $manifest_extra_signing_key && $manifest_extra_signing_key =~ ^/[A-Za-z0-9_./:@+-]+$ ]] ||
       die "--manifest-extra-signing-key must name an existing absolute path"
@@ -1225,8 +1298,8 @@ if [[ -n $manifest_signing_key ]]; then
       distribution_arguments+=" --manifest-doh-url $doh_url"
     done
   fi
-elif [[ -n $manifest_path || -n $manifest_extra_signing_key || -n $manifest_gateways || -n $manifest_bootstrap_urls || -n $manifest_doh_urls || -n $manifest_secret ]] || $profile_manifest_only; then
-  die "--manifest-path, --manifest-extra-signing-key, --manifest-gateways, --manifest-bootstrap-urls, --manifest-doh-urls, --profile-manifest-only and PORTA_MANIFEST_SECRET require --manifest-signing-key"
+elif [[ -n $manifest_path || -n $manifest_export_path || -n $manifest_extra_signing_key || -n $manifest_gateways || -n $manifest_bootstrap_urls || -n $manifest_doh_urls || -n $manifest_secret ]] || $profile_manifest_only; then
+  die "--manifest-path, --manifest-export-path, --manifest-extra-signing-key, --manifest-gateways, --manifest-bootstrap-urls, --manifest-doh-urls, --profile-manifest-only and PORTA_MANIFEST_SECRET require --manifest-signing-key"
 fi
 if $profile_manifest_only; then
   distribution_arguments+=" --profile-manifest-only"
@@ -1323,7 +1396,7 @@ if [[ -z $external_interface ]]; then
 fi
 [[ $external_interface =~ ^[A-Za-z0-9_.:-]{1,15}$ ]] || die "could not determine a valid external interface"
 [[ $external_interface != "$tun_interface" ]] || die "TUN and external interfaces must differ"
-[[ -z $upstream || $external_interface != "$upstream_interface" ]] ||
+[[ $has_upstream == false || $external_interface != "$upstream_interface" ]] ||
   die "upstream and external interfaces must differ"
 ip link show dev "$external_interface" >/dev/null 2>&1 ||
   die "external interface does not exist: $external_interface"
@@ -1572,6 +1645,9 @@ fi
 if [[ -n $upstream_doh ]] && ! grep -q -- '--upstream-doh' <<<"$server_help"; then
   die "selected server release does not support --upstream-doh"
 fi
+if [[ -n $upstream_manifest ]] && ! grep -q -- '--upstream-manifest' <<<"$server_help"; then
+  die "selected server release does not support --upstream-manifest"
+fi
 if [[ -n $max_monthly_bytes ]] && ! grep -q -- '--max-monthly-bytes' <<<"$server_help"; then
   die "selected server release does not support --max-monthly-bytes"
 fi
@@ -1616,6 +1692,9 @@ if [[ -n $upstream_ws_path ]] && ! grep -q -- '--upstream-ws-path' <<<"$server_h
 fi
 if [[ -n $manifest_path ]] && ! grep -q -- '--manifest-path' <<<"$server_help"; then
   die "selected server release does not support --manifest-path"
+fi
+if [[ -n $manifest_export_path ]] && ! grep -q -- '--manifest-export-path' <<<"$server_help"; then
+  die "selected server release does not support --manifest-export-path"
 fi
 if [[ -n $profile_ws_path ]] && ! grep -q -- '--profile-ws-path' <<<"$server_help"; then
   die "selected server release does not support --profile-ws-path"
@@ -1968,7 +2047,7 @@ fi
 if ! grep -q '^PORTA_ADMIN_TOKEN=' "$environment_file"; then
   printf 'PORTA_ADMIN_TOKEN=%s\n' "$(openssl rand -hex 32)" >>"$environment_file"
 fi
-if [[ -n $upstream ]]; then
+if $has_upstream; then
   grep -v '^PORTA_UPSTREAM_TOKEN=' "$environment_file" >"$environment_file.new" || true
   printf 'PORTA_UPSTREAM_TOKEN=%s\n' "$upstream_token" >>"$environment_file.new"
   chmod 0600 "$environment_file.new"
@@ -1979,7 +2058,7 @@ oidc_client_secret=${PORTA_OIDC_CLIENT_SECRET:-}
 if [[ -z $oidc_client_secret && -n $oidc_arguments ]]; then
   oidc_client_secret=$(sed -n 's/^PORTA_OIDC_CLIENT_SECRET=//p' "$environment_file" | tail -n 1)
 fi
-grep -v '^PORTA_EXIT_TOKEN_\|^PORTA_OIDC_CLIENT_SECRET=\|^PORTA_FEDERATION_TOKEN=\|^PORTA_MANIFEST_SECRET=' "$environment_file" >"$environment_file.new" || true
+grep -v '^PORTA_EXIT_TOKEN_\|^PORTA_OIDC_CLIENT_SECRET=\|^PORTA_FEDERATION_TOKEN=\|^PORTA_MANIFEST_SECRET=\|^PORTA_UPSTREAM_MANIFEST_SECRET=' "$environment_file" >"$environment_file.new" || true
 if [[ -n $federation_token ]]; then
   printf 'PORTA_FEDERATION_TOKEN=%s\n' "$federation_token" >>"$environment_file.new"
 fi
@@ -1988,6 +2067,10 @@ if [[ -n $manifest_signing_key && -n $manifest_secret ]]; then
   printf 'PORTA_MANIFEST_SECRET=%s\n' "$manifest_secret" >>"$environment_file.new"
 fi
 unset manifest_secret
+if [[ -n $upstream_manifest && -n $upstream_manifest_secret ]]; then
+  printf 'PORTA_UPSTREAM_MANIFEST_SECRET=%s\n' "$upstream_manifest_secret" >>"$environment_file.new"
+fi
+unset upstream_manifest_secret
 if [[ -n $oidc_arguments && -n $oidc_client_secret ]]; then
   printf 'PORTA_OIDC_CLIENT_SECRET=%s\n' "$oidc_client_secret" >>"$environment_file.new"
 fi
@@ -1998,7 +2081,7 @@ done
 chmod 0600 "$environment_file.new"
 mv "$environment_file.new" "$environment_file"
 unset exit_tokens
-if [[ -n $upstream || ${#exit_names[@]} -gt 0 ]]; then
+if [[ $has_upstream == true || ${#exit_names[@]} -gt 0 ]]; then
   if [[ -n $upstream_ca ]]; then
     if [[ $(realpath "$upstream_ca") != "$(realpath -m /etc/porta/upstream-ca.pem)" ]]; then
       install -m 0644 "$upstream_ca" /etc/porta/upstream-ca.pem
@@ -2062,6 +2145,20 @@ fi
 chown -R "$service_user:$service_user" /var/lib/porta
 chgrp -R "$service_user" /etc/porta/landing
 chmod -R g+rX /etc/porta/landing
+read_write_paths="/run/porta"
+if [[ -n $manifest_export_path ]]; then
+  manifest_export_dir=$(dirname "$manifest_export_path")
+  if [[ ! -d $manifest_export_dir ]]; then
+    install -d -m 0755 "$manifest_export_dir"
+    chown "$service_user:$service_user" "$manifest_export_dir"
+  elif [[ $manifest_export_dir == /var/lib/porta/* ]]; then
+    chown "$service_user:$service_user" "$manifest_export_dir"
+  fi
+  if [[ $manifest_export_dir != /var/lib/porta && $manifest_export_dir != /var/lib/porta/* &&
+        $manifest_export_dir != /run/porta && $manifest_export_dir != /run/porta/* ]]; then
+    read_write_paths+=" $manifest_export_dir"
+  fi
+fi
 
 if [[ $tls_mode == static ]]; then
   unit_after="After=network-online.target porta-cert-sync.service docker.service"
@@ -2099,8 +2196,17 @@ done
 auto_mtu_argument="--auto-mtu=$auto_mtu"
 upstream_arguments=
 network_up_options=
-if [[ -n $upstream ]]; then
-  upstream_arguments="--upstream $upstream --upstream-interface $upstream_interface"
+if $has_upstream; then
+  if [[ -n $upstream ]]; then
+    upstream_arguments="--upstream $upstream"
+  fi
+  for um_source in "${upstream_manifest_list[@]}"; do
+    upstream_arguments+="${upstream_arguments:+ }--upstream-manifest $um_source"
+  done
+  if [[ -n $upstream_manifest_key ]]; then
+    upstream_arguments+=" --upstream-manifest-key $upstream_manifest_key"
+  fi
+  upstream_arguments+=" --upstream-interface $upstream_interface"
   if [[ -n $upstream_dial ]]; then
     upstream_arguments+=" --upstream-dial $upstream_dial"
   fi
@@ -2115,7 +2221,7 @@ if [[ -n $upstream ]]; then
   done
   network_up_options=" --upstream-interface $upstream_interface"
 fi
-if [[ -n $upstream || ${#exit_names[@]} -gt 0 ]]; then
+if [[ $has_upstream == true || ${#exit_names[@]} -gt 0 ]]; then
   # Every next hop enrolls this gateway with the same device key.
   upstream_arguments+="${upstream_arguments:+ }--upstream-identity /var/lib/porta/upstream-identity.json"
   if [[ -n $upstream_transport ]]; then
@@ -2189,7 +2295,7 @@ TimeoutStopSec=15
 LimitNOFILE=65536
 UMask=0077
 StateDirectory=porta
-ReadWritePaths=/run/porta
+ReadWritePaths=$read_write_paths
 NoNewPrivileges=true
 PrivateTmp=true
 ProtectHome=true
@@ -2267,8 +2373,8 @@ if ! curl --silent --show-error --fail --noproxy '*' --connect-timeout 5 --max-t
   if [[ -n $readiness_report ]]; then
     echo "deploy: readiness report: $readiness_report" >&2
   fi
-  if [[ -n $upstream ]]; then
-    echo "deploy: a relay is ready only after $upstream accepts its token and device" >&2
+  if $has_upstream; then
+    echo "deploy: a relay is ready only after ${upstream:-$upstream_manifest} accepts its token and device" >&2
   fi
   die "gateway started but did not become ready; see: sudo journalctl -u porta -n 50"
 fi
@@ -2317,7 +2423,7 @@ else
 fi
 
 selectable_exits=
-if $local_exit || [[ -z $upstream && ${#exit_names[@]} -gt 0 ]]; then
+if $local_exit || [[ $has_upstream == false && ${#exit_names[@]} -gt 0 ]]; then
   selectable_exits=local
 fi
 for exit_name in "${exit_names[@]}"; do
@@ -2332,7 +2438,7 @@ Transports:      HTTP/2 over TCP $port and HTTP/3 MASQUE over UDP $port
 Forward proxy:   $([[ $forward_proxy == true ]] && echo "enabled (HTTPS CONNECT on port 443 only)" || echo "disabled")
 TLS mode:        $tls_mode
 Server source:   $([[ $build_local == true ]] && echo "local checkout" || echo "GitHub release $release")
-Exit traffic:    $([[ -n $upstream ]] && echo "relayed through $upstream via $upstream_interface" || echo "this host via $external_interface")
+Exit traffic:    $(if [[ -n $upstream ]]; then echo "relayed through $upstream${upstream_manifest:+ (manifest: $upstream_manifest)} via $upstream_interface"; elif [[ -n $upstream_manifest ]]; then echo "relayed through manifest $upstream_manifest via $upstream_interface"; else echo "this host via $external_interface"; fi)
 Selectable exits: ${selectable_exits:-none}
 Client-to-client: $([[ $client_to_client == true ]] && echo "allowed within $pool" || echo "blocked")
 Backups:         daily to /var/backups/porta (porta-backup.timer); restore with sudo porta-backup restore

@@ -93,6 +93,7 @@ pub struct Portal {
     manifest: Option<Arc<ManifestPublisher>>,
     metrics: Option<Arc<crate::ops::metrics::Metrics>>,
     profile_options: PortalProfileOptions,
+    camouflage: bool,
 }
 
 /// Extra single-profile / GFW-resilience fields embedded into `porta://profile`
@@ -179,12 +180,87 @@ struct CachedManifestSnapshot {
     rendered_at_unix: u64,
     document: String,
     etag: String,
+    gzip_document: Vec<u8>,
+    gzip_etag: String,
 }
 
 fn manifest_etag(document: &str) -> String {
     use sha2::Digest as _;
     let digest = sha2::Sha256::digest(document.as_bytes());
     format!("\"{}\"", hex::encode(&digest[..16]))
+}
+
+fn manifest_gzip_etag(document: &str) -> String {
+    use sha2::Digest as _;
+    let digest = sha2::Sha256::digest(document.as_bytes());
+    format!("\"{}-gzip\"", hex::encode(&digest[..16]))
+}
+
+fn accept_encoding_allows_gzip(header_value: Option<&str>) -> bool {
+    let Some(raw) = header_value else {
+        return false;
+    };
+    for part in raw.split(',') {
+        let mut segments = part.split(';');
+        let Some(coding) = segments.next().map(str::trim) else {
+            continue;
+        };
+        if !coding.eq_ignore_ascii_case("gzip") && !coding.eq_ignore_ascii_case("x-gzip") {
+            continue;
+        }
+        let mut allowed = true;
+        for param in segments {
+            let trimmed = param.trim();
+            if let Some(qval) = trimmed
+                .strip_prefix("q=")
+                .or_else(|| trimmed.strip_prefix("Q="))
+            {
+                if qval.trim().parse::<f32>().is_ok_and(|q| q <= 0.0) {
+                    allowed = false;
+                }
+            }
+        }
+        if allowed {
+            return true;
+        }
+    }
+    false
+}
+
+fn atomic_export_file(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)?;
+    }
+    let mut nonce = [0_u8; 6];
+    let _ = rand::rngs::SysRng.try_fill_bytes(&mut nonce);
+    let file_name = path
+        .file_name()
+        .map(|f| f.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "manifest.json".to_owned());
+    let temp = path.with_file_name(format!(".{file_name}.tmp-{}", hex::encode(nonce)));
+    let res = (|| -> std::io::Result<()> {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            opts.mode(0o644);
+        }
+        let mut file = opts.open(&temp)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            file.set_permissions(std::fs::Permissions::from_mode(0o644))?;
+        }
+        std::io::Write::write_all(&mut file, bytes)?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&temp, path)
+    })();
+    if res.is_err() {
+        let _ = std::fs::remove_file(&temp);
+    }
+    res
 }
 
 fn if_none_match_matches(header_value: &str, etag: &str) -> bool {
@@ -219,6 +295,7 @@ pub struct ManifestPublisher {
     default_ws_path: String,
     local_load: Option<LocalNodeLoadProvider>,
     peer_loads: Option<PeerNodeLoadProvider>,
+    export_path: Option<std::path::PathBuf>,
     snapshot_cache: parking_lot::Mutex<Option<CachedManifestSnapshot>>,
 }
 
@@ -249,8 +326,20 @@ impl ManifestPublisher {
             default_ws_path: String::new(),
             local_load: None,
             peer_loads: None,
+            export_path: None,
             snapshot_cache: parking_lot::Mutex::new(None),
         })
+    }
+
+    /// Atomically exports every freshly rendered manifest snapshot (and a
+    /// pre-compressed `<path>.gz` sibling) to local disk for zero-egress R2/S3/CDN sync.
+    pub fn with_export_path(mut self, export_path: Option<std::path::PathBuf>) -> Self {
+        self.export_path = export_path.filter(|p| !p.as_os_str().is_empty());
+        self
+    }
+
+    pub fn export_path(&self) -> Option<&std::path::Path> {
+        self.export_path.as_deref()
     }
 
     pub fn with_manifest_path(mut self, manifest_path: impl Into<String>) -> Self {
@@ -384,6 +473,50 @@ impl ManifestPublisher {
                 }
             }
         }
+        let snap = self.build_and_store_snapshot(fallback_norm, gateways, now_unix)?;
+        Ok((snap.document, snap.etag))
+    }
+
+    /// Renders and negotiates an optional `gzip` representation, returning
+    /// `(body_bytes, negotiated_etag, is_gzip)`.
+    pub fn render_negotiated(
+        &self,
+        fallback_origin: Option<&str>,
+        now_unix: u64,
+        accepts_gzip: bool,
+    ) -> Result<(Vec<u8>, String, bool), String> {
+        let (doc, etag) = self.render_with_etag(fallback_origin, now_unix)?;
+        if accepts_gzip {
+            let guard = self.snapshot_cache.lock();
+            if let Some(snap) = guard.as_ref() {
+                if snap.etag == etag
+                    && !snap.gzip_document.is_empty()
+                    && snap.gzip_document.len() < snap.document.len()
+                {
+                    return Ok((snap.gzip_document.clone(), snap.gzip_etag.clone(), true));
+                }
+            }
+        }
+        Ok((doc.into_bytes(), etag, false))
+    }
+
+    /// Refreshes and writes the exported static manifest files (`<path>` and
+    /// `<path>.gz`) when `--manifest-export-path` is configured.
+    pub fn export_now(&self, now_unix: u64) -> Result<(), String> {
+        if self.export_path.is_none() {
+            return Ok(());
+        }
+        let fallback = self.self_origin.clone();
+        let _ = self.render_with_etag(fallback.as_deref(), now_unix)?;
+        Ok(())
+    }
+
+    fn build_and_store_snapshot(
+        &self,
+        fallback_norm: Option<String>,
+        gateways: Vec<porta_wire::manifest::ManifestGateway>,
+        now_unix: u64,
+    ) -> Result<CachedManifestSnapshot, String> {
         let mut sequence = now_unix.max(1);
         let prev = self
             .last_sequence
@@ -415,14 +548,40 @@ impl ManifestPublisher {
         )
         .map_err(|err| err.to_string())?;
         let etag = manifest_etag(&document);
-        *self.snapshot_cache.lock() = Some(CachedManifestSnapshot {
+        let gzip_document =
+            porta_client::manifest::gzip_compress_manifest(document.as_bytes()).unwrap_or_default();
+        let gzip_etag = manifest_gzip_etag(&document);
+        if let Some(export_path) = &self.export_path {
+            if let Err(error) = atomic_export_file(export_path, document.as_bytes()) {
+                tracing::warn!(
+                    path = %export_path.display(),
+                    %error,
+                    "could not export signed manifest file"
+                );
+            } else if !gzip_document.is_empty() {
+                let gz_path = std::path::PathBuf::from(format!("{}.gz", export_path.display()));
+                let _ = atomic_export_file(&gz_path, &gzip_document);
+            }
+        }
+        let snapshot = CachedManifestSnapshot {
             fallback_origin: fallback_norm,
             gateways,
             rendered_at_unix: now_unix,
-            document: document.clone(),
-            etag: etag.clone(),
+            document,
+            etag,
+            gzip_document,
+            gzip_etag,
+        };
+        *self.snapshot_cache.lock() = Some(CachedManifestSnapshot {
+            fallback_origin: snapshot.fallback_origin.clone(),
+            gateways: snapshot.gateways.clone(),
+            rendered_at_unix: snapshot.rendered_at_unix,
+            document: snapshot.document.clone(),
+            etag: snapshot.etag.clone(),
+            gzip_document: snapshot.gzip_document.clone(),
+            gzip_etag: snapshot.gzip_etag.clone(),
         });
-        Ok((document, etag))
+        Ok(snapshot)
     }
 }
 
@@ -489,7 +648,15 @@ impl Portal {
             manifest: None,
             metrics: None,
             profile_options: PortalProfileOptions::default(),
+            camouflage: false,
         })
+    }
+
+    /// Enables active-probing stealth on internal `/federation/v1/*` paths so
+    /// unauthenticated or wrong-token probes fall through to `--camouflage-upstream`
+    /// instead of leaking `401 invalid federation token`.
+    pub fn set_camouflage(&mut self, camouflage: bool) {
+        self.camouflage = camouflage;
     }
 
     pub fn set_trusted_proxies(&mut self, trusted_proxies: crate::config::TrustedProxies) {
@@ -561,28 +728,37 @@ impl Portal {
         self.profile_options = options;
     }
 
-    async fn serve_federation(&self, request: &RequestContext) -> Response {
+    async fn serve_federation(&self, request: &RequestContext) -> Option<Response> {
         let expected_token = if let Some(hub) = &self.federation_hub {
             hub.token().as_bytes()
         } else if let Some(federation) = &self.federation {
             federation.token.as_bytes()
         } else {
-            return Response::not_found();
+            return (!self.camouflage).then(Response::not_found);
         };
+        let presented_opt = request
+            .header("authorization")
+            .map(str::trim)
+            .and_then(|value| value.strip_prefix("Bearer "))
+            .map(str::trim)
+            .filter(|value| !value.is_empty());
+        if self.camouflage && presented_opt.is_none() {
+            return None;
+        }
         let reservation = match self.reserve_authentication(request, Surface::Portal) {
             Ok(reservation) => reservation,
             Err(_) => {
-                return Response::text(
+                if self.camouflage {
+                    return None;
+                }
+                return Some(Response::text(
                     429,
                     "text/plain; charset=utf-8",
                     b"too many attempts\n".to_vec(),
-                )
+                ));
             }
         };
-        let presented = request
-            .header("authorization")
-            .and_then(|value| value.strip_prefix("Bearer "))
-            .unwrap_or_default();
+        let presented = presented_opt.unwrap_or_default();
         if !constant_time_eq(presented.as_bytes(), expected_token) {
             self.record(
                 AuditEvent::new(
@@ -597,26 +773,29 @@ impl Portal {
                 .outcome("denied")
                 .address(request.client_ip.or(request.peer_ip)),
             );
-            return Response::text(
+            if self.camouflage {
+                return None;
+            }
+            return Some(Response::text(
                 401,
                 "text/plain; charset=utf-8",
                 b"invalid federation token\n".to_vec(),
-            );
+            ));
         }
         if let Some(reservation) = reservation {
             reservation.refund();
         }
         if let Some(hub) = &self.federation_hub {
-            return hub.handle_authenticated(request).await;
+            return Some(hub.handle_authenticated(request).await);
         }
         if request.method == "GET" && request.path == crate::ops::federation::REGISTRY_PATH {
             if let Some(federation) = &self.federation {
                 let mut response = Response::json(200, (federation.export)());
                 response.set_header("Cache-Control", "no-store");
-                return response;
+                return Some(response);
             }
         }
-        Response::not_found()
+        (!self.camouflage).then(Response::not_found)
     }
 
     fn serve_manifest(&self, request: &RequestContext, now: u64) -> Option<Response> {
@@ -631,8 +810,9 @@ impl Portal {
             portal_request_host_with_proxies(request, &self.trusted_proxies)
         ))
         .ok();
-        match publisher.render_with_etag(fallback_origin.as_deref(), now) {
-            Ok((document, etag)) => {
+        let accepts_gzip = accept_encoding_allows_gzip(request.header("accept-encoding"));
+        match publisher.render_negotiated(fallback_origin.as_deref(), now, accepts_gzip) {
+            Ok((body, etag, is_gzip)) => {
                 if let Some(metrics) = &self.metrics {
                     metrics.manifest_served(true);
                 }
@@ -642,12 +822,16 @@ impl Portal {
                 let mut response = if not_modified {
                     Response::new(304)
                 } else {
-                    Response::json(200, document.into_bytes())
+                    Response::json(200, body)
                 };
+                if !not_modified && is_gzip {
+                    response.set_header("Content-Encoding", "gzip");
+                }
                 response.set_header(
                     "Cache-Control",
                     "public, max-age=60, stale-while-revalidate=300",
                 );
+                response.set_header("Vary", "Accept-Encoding");
                 response.set_header("ETag", etag);
                 response.set_header("Access-Control-Allow-Origin", "*");
                 response.set_header("X-Content-Type-Options", "nosniff");
@@ -754,7 +938,7 @@ impl Portal {
                 self.serve_manifest(request, now)
             }
             path if path.starts_with(crate::ops::federation::FEDERATION_PREFIX) => {
-                Some(self.serve_federation(request).await)
+                self.serve_federation(request).await
             }
             "/admin/sign-in" if request.is_get_or_head() => Some(admin_sign_in_page(
                 request,
@@ -4042,5 +4226,122 @@ mod tests {
             parsed.manifest_urls,
             vec!["https://hk1.porta.example/feeds/v1/catalog.json"]
         );
+    }
+
+    #[tokio::test]
+    async fn manifest_endpoint_negotiates_gzip_and_exports_static_r2_files() {
+        let dir = tempfile::tempdir_in(".").unwrap();
+        let export_path = dir.path().join("r2-sync").join("manifest.json");
+        let export_gz_path = dir.path().join("r2-sync").join("manifest.json.gz");
+
+        let signing = p256::ecdsa::SigningKey::from_bytes((&[55_u8; 32]).into()).unwrap();
+        let pub_b64 = porta_wire::manifest::encode_verifying_key(signing.verifying_key()).unwrap();
+        let gateways = (1..=8)
+            .map(|idx| porta_wire::manifest::ManifestGateway {
+                url: format!("https://gw{idx}.global-edge.example"),
+                region: format!("ap-east-{idx}"),
+                weight: 100,
+                dial: vec![format!("198.51.100.{idx}:443").parse().unwrap()],
+                transport: porta_wire::manifest::ManifestTransport::Auto,
+                thumbprint: String::new(),
+                sni: "cdn.cloudflare.com".to_owned(),
+                ws_path: "/v1/ws".to_owned(),
+            })
+            .collect::<Vec<_>>();
+        let publisher = Arc::new(
+            ManifestPublisher::new(
+                signing,
+                None,
+                gateways,
+                vec!["https://pub-r2.example/manifest.json".to_owned()],
+                vec!["https://223.5.5.5/dns-query".to_owned()],
+                std::time::Duration::from_secs(3600),
+            )
+            .unwrap()
+            .with_export_path(Some(export_path.clone())),
+        );
+
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        publisher.export_now(now).unwrap();
+        assert!(export_path.is_file());
+        assert!(export_gz_path.is_file());
+        let exported_raw = std::fs::read(&export_path).unwrap();
+        let exported_gz = std::fs::read(&export_gz_path).unwrap();
+        assert!(
+            exported_gz.len() < exported_raw.len(),
+            "gzip export ({} B) should be smaller than raw JSON ({} B)",
+            exported_gz.len(),
+            exported_raw.len()
+        );
+        let gunzipped = porta_client::manifest::gunzip_manifest_bounded(&exported_gz).unwrap();
+        assert_eq!(gunzipped, exported_raw);
+
+        let registry: Arc<dyn ClientRegistry> = Arc::new(Registry::new(
+            "client-token-0123456789abcdef0123456789abcdef",
+        ));
+        let mut portal = Portal::new(registry, "admin-token-0123456789", "", false).unwrap();
+        portal.set_manifest(Some(publisher));
+
+        // 1. Plain request without Accept-Encoding gets uncompressed JSON and base ETag.
+        let plain_resp = portal
+            .handle(&RequestContext::new("GET", "/v1/manifest").with_host("gw1.example"))
+            .await
+            .unwrap();
+        assert_eq!(plain_resp.status, 200);
+        assert!(plain_resp.header("Content-Encoding").is_none());
+        assert_eq!(plain_resp.header("Vary"), Some("Accept-Encoding"));
+        let plain_etag = plain_resp.header("ETag").unwrap().to_owned();
+        assert!(!plain_etag.contains("-gzip"));
+
+        // 2. Request with Accept-Encoding: br, gzip;q=0.9 gets gzip body and distinct -gzip ETag!
+        let gz_resp = portal
+            .handle(
+                &RequestContext::new("GET", "/v1/manifest")
+                    .with_host("gw1.example")
+                    .with_header("Accept-Encoding", "br, gzip;q=0.9"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(gz_resp.status, 200);
+        assert_eq!(gz_resp.header("Content-Encoding"), Some("gzip"));
+        let gz_etag = gz_resp.header("ETag").unwrap().to_owned();
+        assert!(gz_etag.ends_with("-gzip\""), "{gz_etag}");
+        assert_ne!(gz_etag, plain_etag);
+        let decoded = porta_client::manifest::decode_manifest_document(
+            &porta_client::manifest::gunzip_manifest_bounded(&gz_resp.body).unwrap(),
+            &pub_b64,
+            None,
+            now as i64,
+            None,
+        )
+        .unwrap();
+        assert_eq!(decoded.gateways.len(), 8);
+
+        // 3. Conditional If-None-Match with -gzip ETag returns 304 Not Modified; plain ETag does not collide!
+        let not_mod = portal
+            .handle(
+                &RequestContext::new("GET", "/v1/manifest")
+                    .with_host("gw1.example")
+                    .with_header("Accept-Encoding", "gzip")
+                    .with_header("If-None-Match", &gz_etag),
+            )
+            .await
+            .unwrap();
+        assert_eq!(not_mod.status, 304);
+
+        let mismatch_encoding = portal
+            .handle(
+                &RequestContext::new("GET", "/v1/manifest")
+                    .with_host("gw1.example")
+                    .with_header("Accept-Encoding", "gzip;q=0")
+                    .with_header("If-None-Match", &gz_etag),
+            )
+            .await
+            .unwrap();
+        assert_eq!(mismatch_encoding.status, 200);
+        assert!(mismatch_encoding.header("Content-Encoding").is_none());
     }
 }

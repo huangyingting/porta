@@ -119,6 +119,11 @@ pub struct Config {
     /// Validity window of each signed manifest served at `GET /v1/manifest`.
     #[arg(long, default_value = "6h", value_parser = parse_duration)]
     pub manifest_ttl: Duration,
+    /// Optional local file path where freshly signed/encrypted manifests (and a
+    /// companion `.gz` file) are atomically exported (`PORTA_MANIFEST_EXPORT_PATH`)
+    /// for zero-egress R2/S3/CDN/Nginx static hosting.
+    #[arg(long, value_parser = parse_path)]
+    pub manifest_export_path: Option<PathBuf>,
     /// Backup gateway HTTPS origin embedded in portal `porta://profile` URIs
     /// (repeatable).
     #[arg(long = "profile-backup-server", value_name = "HTTPS_ORIGIN")]
@@ -360,6 +365,23 @@ pub struct Config {
     pub upstream_backups: Vec<String>,
     #[arg(skip)]
     pub parsed_upstream_backups: Vec<UpstreamTargetSpec>,
+    /// Signed (and optionally encrypted) dynamic manifest URL (`https://...` or
+    /// `dns:<domain>`, repeatable; or `PORTA_UPSTREAM_MANIFEST`) advertising the
+    /// next-hop Exit Gateway fleet so cascade Entry Relays auto-discover and
+    /// weight-balance across global exit servers without manual restarts.
+    #[arg(long = "upstream-manifest", value_name = "HTTPS_OR_DNS_TXT")]
+    pub upstream_manifests: Vec<String>,
+    /// Base64url P-256 SPKI public key verifying `--upstream-manifest`
+    /// (`PORTA_UPSTREAM_MANIFEST_KEY`).
+    #[arg(long = "upstream-manifest-key", value_name = "BASE64URL_SPKI")]
+    pub upstream_manifest_key: Option<String>,
+    /// File containing the shared secret (`>= 12` chars) decrypting an
+    /// AES-256-GCM encrypted `--upstream-manifest` (alternative to
+    /// `PORTA_UPSTREAM_MANIFEST_SECRET`).
+    #[arg(long = "upstream-manifest-secret-file", value_name = "PATH", value_parser = parse_path)]
+    pub upstream_manifest_secret_file: Option<PathBuf>,
+    #[arg(skip)]
+    pub upstream_manifest_secret: String,
     /// Encrypted DNS-over-HTTPS resolver (`auto` or `https://...`) used when
     /// resolving `--upstream`, `--upstream-backup`, and `--exit` hostnames
     /// without a fixed `dial` IP (repeatable).
@@ -604,6 +626,7 @@ impl fmt::Debug for Config {
             .field("manifest_bootstrap_urls", &self.manifest_bootstrap_urls)
             .field("manifest_doh_urls", &self.manifest_doh_urls)
             .field("manifest_ttl", &self.manifest_ttl)
+            .field("manifest_export_path", &self.manifest_export_path)
             .field("profile_backup_servers", &self.profile_backup_servers)
             .field("profile_transport", &self.profile_transport)
             .field("profile_doh", &self.profile_doh)
@@ -647,6 +670,16 @@ impl fmt::Debug for Config {
             .field("upstream_ws_path", &self.upstream_ws_path)
             .field("upstream_backups", &self.upstream_backups)
             .field("upstream_doh", &self.upstream_doh)
+            .field("upstream_manifests", &self.upstream_manifests)
+            .field("upstream_manifest_key", &self.upstream_manifest_key)
+            .field(
+                "upstream_manifest_secret_file",
+                &self.upstream_manifest_secret_file,
+            )
+            .field(
+                "upstream_manifest_secret",
+                &redacted(&self.upstream_manifest_secret),
+            )
             .field("exits", &self.exits)
             .field("exit_tokens", &self.exit_tokens.keys().collect::<Vec<_>>())
             .field("local_exit", &self.local_exit)
@@ -721,6 +754,29 @@ impl Config {
         self.oidc_client_secret = std::env::var("PORTA_OIDC_CLIENT_SECRET").unwrap_or_default();
         self.federation_token = std::env::var("PORTA_FEDERATION_TOKEN").unwrap_or_default();
         self.manifest_secret = std::env::var("PORTA_MANIFEST_SECRET").unwrap_or_default();
+        self.upstream_manifest_secret =
+            std::env::var("PORTA_UPSTREAM_MANIFEST_SECRET").unwrap_or_default();
+        if self.upstream_manifests.is_empty() {
+            if let Ok(value) = std::env::var("PORTA_UPSTREAM_MANIFEST") {
+                self.upstream_manifests = value
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .collect();
+            }
+        }
+        if self
+            .upstream_manifest_key
+            .as_deref()
+            .is_none_or(|v| v.trim().is_empty())
+        {
+            if let Ok(value) = std::env::var("PORTA_UPSTREAM_MANIFEST_KEY") {
+                if !value.trim().is_empty() {
+                    self.upstream_manifest_key = Some(value);
+                }
+            }
+        }
         if self
             .camouflage_upstream
             .as_deref()
@@ -757,6 +813,14 @@ impl Config {
                 }
             }
         }
+        if self.manifest_export_path.is_none() {
+            if let Ok(value) = std::env::var("PORTA_MANIFEST_EXPORT_PATH") {
+                let trimmed = value.trim();
+                if !trimmed.is_empty() {
+                    self.manifest_export_path = Some(PathBuf::from(trimmed));
+                }
+            }
+        }
         if self
             .upstream_ws_path
             .as_deref()
@@ -789,6 +853,7 @@ impl Config {
             .collect();
         Self::normalize_optional_path(&mut self.upstream_identity);
         Self::normalize_optional_path(&mut self.upstream_ca);
+        Self::normalize_optional_path(&mut self.upstream_manifest_secret_file);
         if self
             .upstream
             .as_deref()
@@ -1217,9 +1282,10 @@ impl Config {
                 || !self.manifest_gateways.is_empty()
                 || !self.manifest_bootstrap_urls.is_empty()
                 || !self.manifest_doh_urls.is_empty()
-                || !self.manifest_secret.is_empty())
+                || !self.manifest_secret.is_empty()
+                || self.manifest_export_path.is_some())
         {
-            bail!("--manifest-extra-signing-key, --manifest-gateway, --manifest-bootstrap-url, --manifest-doh-url, and manifest secrets require --manifest-signing-key");
+            bail!("--manifest-extra-signing-key, --manifest-gateway, --manifest-bootstrap-url, --manifest-doh-url, --manifest-export-path, and manifest secrets require --manifest-signing-key");
         }
         if let Some(key_path) = &self.manifest_signing_key {
             let raw = std::fs::read_to_string(key_path)
@@ -1402,8 +1468,8 @@ impl Config {
         if usize::from(self.mtu) < porta_wire::ip::IPV6_MIN_MTU {
             bail!("--ipv6-pool needs --mtu of at least 1280, the IPv6 minimum");
         }
-        if self.upstream.is_some() {
-            bail!("--ipv6-pool is not supported on a cascade relay (--upstream) yet; its next hop carries IPv4 only");
+        if self.has_default_upstream() {
+            bail!("--ipv6-pool is not supported on a cascade relay (--upstream or --upstream-manifest) yet; its next hop carries IPv4 only");
         }
         Ok(())
     }
@@ -1629,12 +1695,19 @@ impl Config {
         Ok(())
     }
 
+    /// Whether this server forwards client traffic to a default next-hop
+    /// gateway (`--upstream` or `--upstream-manifest`).
+    pub fn has_default_upstream(&self) -> bool {
+        self.upstream.is_some() || !self.upstream_manifests.is_empty()
+    }
+
     /// Exits an access policy may select, with their routing tables.
     pub fn exit_tables(&self) -> Vec<(String, u32)> {
         let mut tables = Vec::new();
-        // Without --upstream the local exit is the default; offering it lets
-        // a policy name it explicitly next to the named exits.
-        if self.local_exit || (self.upstream.is_none() && !self.exits.is_empty()) {
+        // Without --upstream / --upstream-manifest the local exit is the
+        // default; offering it lets a policy name it explicitly next to the
+        // named exits.
+        if self.local_exit || (!self.has_default_upstream() && !self.exits.is_empty()) {
             tables.push((LOCAL_EXIT.to_owned(), MAIN_TABLE));
         }
         tables.extend(
@@ -1653,8 +1726,8 @@ impl Config {
     }
 
     fn validate_exits(&mut self) -> Result<()> {
-        if self.local_exit && self.upstream.is_none() {
-            bail!("--local-exit only applies with --upstream; without it traffic already exits locally");
+        if self.local_exit && !self.has_default_upstream() {
+            bail!("--local-exit only applies with --upstream or --upstream-manifest; without it traffic already exits locally");
         }
         if self.exit_specs.len() > MAX_EXITS {
             bail!("at most {MAX_EXITS} --exit next hops are supported");
@@ -1751,38 +1824,109 @@ impl Config {
         self.parsed_upstream_doh = porta_client::doh::parse_doh_urls(&self.upstream_doh)
             .map_err(|err| anyhow::anyhow!("invalid --upstream-doh: {err}"))?;
 
-        let Some(upstream) = self.upstream.as_deref() else {
+        let mut normalized_manifests = Vec::new();
+        for raw in &self.upstream_manifests {
+            for part in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                if !porta_wire::manifest::valid_bootstrap_source(part) {
+                    bail!("--upstream-manifest {part:?} must be an https:// URL or dns:<domain>");
+                }
+                if !normalized_manifests.iter().any(|existing| existing == part) {
+                    normalized_manifests.push(part.to_owned());
+                }
+            }
+        }
+        self.upstream_manifests = normalized_manifests;
+
+        if let Some(secret_path) = &self.upstream_manifest_secret_file {
+            if !secret_path.is_absolute() {
+                bail!("--upstream-manifest-secret-file must be an absolute path");
+            }
+            let file_secret = std::fs::read_to_string(secret_path)
+                .with_context(|| {
+                    format!(
+                        "could not read --upstream-manifest-secret-file {}",
+                        secret_path.display()
+                    )
+                })?
+                .trim_end_matches(['\r', '\n'])
+                .to_owned();
+            if !file_secret.is_empty() {
+                self.upstream_manifest_secret = file_secret;
+            }
+        }
+
+        if self.upstream_manifests.is_empty() {
+            if self
+                .upstream_manifest_key
+                .as_deref()
+                .is_some_and(|v| !v.trim().is_empty())
+            {
+                bail!("--upstream-manifest-key requires --upstream-manifest");
+            }
+            if self.upstream_manifest_secret_file.is_some()
+                || !self.upstream_manifest_secret.trim().is_empty()
+            {
+                bail!("--upstream-manifest-secret-file / PORTA_UPSTREAM_MANIFEST_SECRET requires --upstream-manifest");
+            }
+        } else {
+            let key = self
+                .upstream_manifest_key
+                .as_deref()
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .context("--upstream-manifest requires --upstream-manifest-key (or PORTA_UPSTREAM_MANIFEST_KEY)")?
+                .to_owned();
+            porta_wire::manifest::parse_verifying_keys(&key)
+                .map_err(|err| anyhow::anyhow!("--upstream-manifest-key: {err}"))?;
+            self.upstream_manifest_key = Some(key);
+            if !self.upstream_manifest_secret.is_empty() && self.upstream_manifest_secret.len() < 12
+            {
+                bail!(
+                    "PORTA_UPSTREAM_MANIFEST_SECRET / --upstream-manifest-secret-file must be at least 12 characters"
+                );
+            }
+        }
+
+        let has_manifest = !self.upstream_manifests.is_empty();
+        if self.upstream.is_none() && !has_manifest {
             if self.upstream_dial.is_some() {
                 bail!("--upstream-dial requires --upstream");
             }
             if self.upstream_tls_sni.is_some() {
-                bail!("--upstream-tls-sni requires --upstream");
+                bail!("--upstream-tls-sni requires --upstream or --upstream-manifest");
             }
             if self.upstream_ws_path.is_some() {
-                bail!("--upstream-ws-path requires --upstream");
+                bail!("--upstream-ws-path requires --upstream or --upstream-manifest");
             }
             if !self.upstream_backups.is_empty() {
-                bail!("--upstream-backup requires --upstream");
+                bail!("--upstream-backup requires --upstream or --upstream-manifest");
             }
             if !self.upstream_doh.is_empty() && self.exits.is_empty() {
-                bail!("--upstream-doh requires --upstream or --exit");
+                bail!("--upstream-doh requires --upstream, --upstream-manifest, or --exit");
             }
             if !self.exits.is_empty() {
                 self.resolve_upstream_identity()?;
             }
             return Ok(());
-        };
-        let normalized_upstream = normalize_https_origin(upstream).context(
-            "--upstream must be the HTTPS origin of the next-hop gateway, for example https://exit.example.com",
-        )?;
-        let default_port = reqwest::Url::parse(&normalized_upstream)
-            .ok()
-            .and_then(|u| u.port_or_known_default())
-            .unwrap_or(443);
-        if let Some(raw_dial) = &self.upstream_dial {
-            let parsed = porta_client::tunnel::parse_dial_address(raw_dial.trim(), default_port)
-                .map_err(|err| anyhow::anyhow!("--upstream-dial {raw_dial:?}: {err}"))?;
-            self.upstream_dial_address = Some(parsed);
+        }
+
+        if let Some(upstream) = self.upstream.as_deref() {
+            let normalized_upstream = normalize_https_origin(upstream).context(
+                "--upstream must be the HTTPS origin of the next-hop gateway, for example https://exit.example.com",
+            )?;
+            let default_port = reqwest::Url::parse(&normalized_upstream)
+                .ok()
+                .and_then(|u| u.port_or_known_default())
+                .unwrap_or(443);
+            if let Some(raw_dial) = &self.upstream_dial {
+                let parsed =
+                    porta_client::tunnel::parse_dial_address(raw_dial.trim(), default_port)
+                        .map_err(|err| anyhow::anyhow!("--upstream-dial {raw_dial:?}: {err}"))?;
+                self.upstream_dial_address = Some(parsed);
+            }
+            self.upstream = Some(normalized_upstream);
+        } else if self.upstream_dial.is_some() {
+            bail!("--upstream-dial requires --upstream (for manifest gateways, advertise dial IPs in the manifest)");
         }
         let mut backups = Vec::with_capacity(self.upstream_backups.len());
         for spec in &self.upstream_backups {
@@ -1792,9 +1936,8 @@ impl Config {
             }
         }
         self.parsed_upstream_backups = backups;
-        self.upstream = Some(normalized_upstream);
         if self.upstream_token.is_empty() {
-            bail!("PORTA_UPSTREAM_TOKEN is required with --upstream");
+            bail!("PORTA_UPSTREAM_TOKEN is required with --upstream or --upstream-manifest");
         }
         if !valid_interface_name(&self.upstream_interface) {
             bail!("--upstream-interface must be a valid interface name");
@@ -2875,6 +3018,49 @@ mod tests {
             exit_cfg.exits[0].thumbprint.as_deref(),
             Some("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
         );
+
+        let signing_key = p256::ecdsa::SigningKey::from_slice(&[7_u8; 32]).unwrap();
+        let pub_b64 =
+            porta_wire::manifest::encode_verifying_key(signing_key.verifying_key()).unwrap();
+        let secret_dir = tempfile::tempdir().unwrap();
+        let secret_file = secret_dir.path().join("upstream-manifest.secret");
+        std::fs::write(&secret_file, "manifest-secret-987654\n").unwrap();
+        let manifest_only = relay_config(
+            &[
+                "--upstream-manifest",
+                "https://r2.exit-net.org/manifest.json,dns:_porta.exit-net.org",
+                "--upstream-manifest-key",
+                &pub_b64,
+                "--upstream-manifest-secret-file",
+                secret_file.to_str().unwrap(),
+                "--upstream-backup",
+                "https://sg-emergency.exit-net.org;transport=ws",
+                "--local-exit",
+            ],
+            "upstream-token-value",
+        )
+        .unwrap();
+        assert!(manifest_only.has_default_upstream());
+        assert!(manifest_only.upstream.is_none());
+        assert_eq!(
+            manifest_only.upstream_manifests,
+            vec![
+                "https://r2.exit-net.org/manifest.json",
+                "dns:_porta.exit-net.org"
+            ]
+        );
+        assert_eq!(
+            manifest_only.upstream_manifest_secret,
+            "manifest-secret-987654"
+        );
+        assert!(relay_config(
+            &[
+                "--upstream-manifest",
+                "https://r2.exit-net.org/manifest.json"
+            ],
+            "upstream-token-value",
+        )
+        .is_err());
     }
 
     #[test]

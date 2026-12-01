@@ -150,9 +150,11 @@ private struct ResolveCandidatesRequest: Encodable {
     var dohUrls: [String]
     var caPath: String
     var thumbprint: String
+    var tlsSni: String
     var wsPath: String
     var transport: String
     var cacheDir: String
+    var skipProbes: Bool
 }
 
 /// A connected tunnel. `send` and `receive` may run on different threads;
@@ -174,9 +176,11 @@ public final class TunnelSession {
         dohUrls: [String] = [],
         caPath: String? = nil,
         thumbprint: String? = nil,
+        tlsSni: String? = nil,
         wsPath: String? = nil,
         transport: String = "auto",
-        cacheDir: String? = nil
+        cacheDir: String? = nil,
+        skipProbes: Bool = false
     ) throws -> [ResolvedCandidate] {
         let payload = ResolveCandidatesRequest(
             serverUrls: serverUrls,
@@ -187,9 +191,11 @@ public final class TunnelSession {
             dohUrls: dohUrls,
             caPath: caPath ?? "",
             thumbprint: thumbprint ?? "",
+            tlsSni: tlsSni ?? "",
             wsPath: wsPath ?? "",
             transport: transport,
-            cacheDir: cacheDir ?? ""
+            cacheDir: cacheDir ?? "",
+            skipProbes: skipProbes
         )
         let encoded = try JSONEncoder().encode(payload)
         guard let jsonString = String(data: encoded, encoding: .utf8) else {

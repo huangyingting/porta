@@ -732,10 +732,13 @@ pub(super) async fn dial_tcp(
 }
 
 /// Completes a TLS handshake with the gateway, verifying its certificate,
-/// without opening a tunnel.
+/// without opening a tunnel. Supports optional TLS `ClientHello` SNI cloaking
+/// (`tls_sni`) and anti-poisoning encrypted DoH resolution (`doh_urls`).
 pub(super) async fn probe(
     url: &Url,
     tls: &Arc<rustls::ClientConfig>,
+    tls_sni: Option<&str>,
+    doh_urls: Option<&[Url]>,
     browser: Browser,
     cancellation: &CancellationToken,
 ) -> Result<(), ClientError> {
@@ -746,13 +749,36 @@ pub(super) async fn probe(
     let port = url
         .port_or_known_default()
         .ok_or_else(|| ClientError::permanent("gateway URL has no port"))?;
-    let (tcp, _) = dial_tcp(host, port, None, None, cancellation).await?;
-    let tls = browser.tls(tls, false);
-    let server_name = ServerName::try_from(host.to_owned())
+    let (tls_cfg, sni_host) =
+        super::prepare_tls_and_sni(tls, browser, false, false, host, tls_sni)?;
+    let server_name = ServerName::try_from(sni_host)
         .map_err(|_| ClientError::permanent("gateway hostname is invalid for TLS"))?;
+    let effective_doh = doh_urls.filter(|urls| !urls.is_empty());
+    let (tcp, _) = if let Some(doh) = effective_doh {
+        let bootstrap_tls = crate::tls::config(None, None, false)
+            .map_err(|err| ClientError::permanent(err.to_string()))?;
+        let addresses = crate::doh::resolve_host_resilient_with_protector(
+            doh,
+            host,
+            port,
+            Some(&bootstrap_tls),
+            browser,
+            None,
+            cancellation,
+        )
+        .await?;
+        if addresses.is_empty() {
+            return Err(ClientError::unavailable(
+                "gateway hostname resolved to no addresses",
+            ));
+        }
+        crate::doh::connect_tcp_with_nat64_fallback(&addresses, None, cancellation).await?
+    } else {
+        dial_tcp(host, port, None, None, cancellation).await?
+    };
     tokio::select! {
         _ = cancellation.cancelled() => Err(ClientError::Closed),
-        result = TlsConnector::from(Arc::new(tls)).connect(server_name, tcp) => {
+        result = TlsConnector::from(Arc::new(tls_cfg)).connect(server_name, tcp) => {
             result.map(drop).map_err(classify_tls_error)
         }
     }

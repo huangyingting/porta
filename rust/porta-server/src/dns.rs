@@ -8,13 +8,13 @@
 //! resolvers. Only live clients and the gateway host may query it.
 
 use anyhow::{Context, Result};
-use parking_lot::RwLock;
-use std::collections::HashSet;
+use parking_lot::{Mutex, RwLock};
+use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::os::fd::AsRawFd;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::Semaphore;
@@ -24,10 +24,15 @@ use tokio_util::sync::CancellationToken;
 pub const ZONE: &str = "porta.internal";
 const TTL: u32 = 30;
 const UPSTREAM_TIMEOUT: Duration = Duration::from_secs(2);
+const UPSTREAM_COOLDOWN: Duration = Duration::from_secs(30);
 const TCP_IDLE_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_CONCURRENT_QUERIES: usize = 512;
 const MAX_TCP_QUERIES: usize = 32;
 const BLOCKLIST_CHECK_INTERVAL: Duration = Duration::from_secs(60);
+const MAX_DNS_CACHE_ENTRIES: usize = 4096;
+const MIN_POSITIVE_CACHE_TTL: Duration = Duration::from_secs(5);
+const MAX_POSITIVE_CACHE_TTL: Duration = Duration::from_secs(300);
+const NEGATIVE_CACHE_TTL: Duration = Duration::from_secs(15);
 
 const TYPE_A: u16 = 1;
 const TYPE_PTR: u16 = 12;
@@ -92,7 +97,34 @@ pub struct Resolver {
     directory: Arc<dyn Directory>,
     metrics: Arc<crate::ops::metrics::Metrics>,
     blocklist: RwLock<Blocklist>,
+    cache: Mutex<HashMap<DnsCacheKey, CachedDnsEntry>>,
+    upstream_cooldowns: Mutex<HashMap<SocketAddr, Instant>>,
     queries: Arc<Semaphore>,
+}
+
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+struct DnsCacheKey {
+    name: String,
+    qtype: u16,
+    qclass: u16,
+    ecs_scope: Option<[u8; 8]>,
+    client_edns: bool,
+    edns_do_bit: bool,
+    cd_bit: bool,
+}
+
+#[derive(Clone, Debug)]
+struct CachedDnsEntry {
+    packet: Vec<u8>,
+    question_end: usize,
+    ttl_offsets: Vec<(usize, u32)>,
+    stored_at: Instant,
+    expires_at: Instant,
+}
+
+enum ForwardResult {
+    Cached(Vec<u8>),
+    Forwarded(Vec<u8>),
 }
 
 #[derive(Default)]
@@ -122,6 +154,8 @@ impl Resolver {
             directory,
             metrics,
             blocklist: RwLock::new(Blocklist::default()),
+            cache: Mutex::new(HashMap::new()),
+            upstream_cooldowns: Mutex::new(HashMap::new()),
             queries: Arc::new(Semaphore::new(MAX_CONCURRENT_QUERIES)),
         });
         resolver.reload_blocklist()?;
@@ -300,7 +334,8 @@ impl Resolver {
             ));
         }
         Some(match self.forward(querier, query, &question, tcp).await {
-            Some(response) => (response, "forwarded"),
+            Some(ForwardResult::Cached(response)) => (response, "cached"),
+            Some(ForwardResult::Forwarded(response)) => (response, "forwarded"),
             None => (
                 reply(query, &question, RCODE_SERVFAIL, false, &[]),
                 "failed",
@@ -341,6 +376,100 @@ impl Resolver {
         IpAddr::V4(DEFAULT_CHINA_ECS_IPV4)
     }
 
+    fn order_upstreams(&self, candidates: &[SocketAddr]) -> Vec<SocketAddr> {
+        let now = Instant::now();
+        let mut cooldowns = self.upstream_cooldowns.lock();
+        cooldowns.retain(|_, until| *until > now);
+        let mut healthy = Vec::with_capacity(candidates.len());
+        let mut cooling = Vec::new();
+        for &upstream in candidates {
+            if cooldowns.contains_key(&upstream) {
+                cooling.push(upstream);
+            } else {
+                healthy.push(upstream);
+            }
+        }
+        healthy.extend(cooling);
+        healthy
+    }
+
+    fn mark_upstream_failed(&self, upstream: SocketAddr) {
+        self.upstream_cooldowns
+            .lock()
+            .insert(upstream, Instant::now() + UPSTREAM_COOLDOWN);
+    }
+
+    fn mark_upstream_healthy(&self, upstream: SocketAddr) {
+        self.upstream_cooldowns.lock().remove(&upstream);
+    }
+
+    fn lookup_cache(
+        &self,
+        key: &DnsCacheKey,
+        query: &[u8],
+        question: &Question,
+    ) -> Option<Vec<u8>> {
+        let now = Instant::now();
+        let mut cache = self.cache.lock();
+        let entry = cache.get(key)?;
+        if now >= entry.expires_at {
+            cache.remove(key);
+            return None;
+        }
+        if entry.question_end != question.end
+            || entry.packet.len() < entry.question_end
+            || query.len() < question.end
+        {
+            return None;
+        }
+        let elapsed_secs = u32::try_from(now.saturating_duration_since(entry.stored_at).as_secs())
+            .unwrap_or(u32::MAX);
+        let mut out = entry.packet.clone();
+        out[0..2].copy_from_slice(&query[0..2]);
+        // Preserve caller RD (0x01) and CD (0x10) flags, plus 0x20 QNAME case bits.
+        out[2] = (out[2] & !0x01) | (query[2] & 0x01);
+        out[3] = (out[3] & !0x10) | (query[3] & 0x10);
+        out[12..question.end].copy_from_slice(&query[12..question.end]);
+        for &(ttl_offset, orig_ttl) in &entry.ttl_offsets {
+            if ttl_offset + 4 <= out.len() {
+                let remaining = orig_ttl.saturating_sub(elapsed_secs).max(1);
+                out[ttl_offset..ttl_offset + 4].copy_from_slice(&remaining.to_be_bytes());
+            }
+        }
+        Some(out)
+    }
+
+    fn store_cache(&self, key: DnsCacheKey, response: &[u8], expected_question_end: usize) {
+        let Some((ttl, ttl_offsets)) = inspect_cacheable_response(response, expected_question_end)
+        else {
+            return;
+        };
+        let now = Instant::now();
+        let mut cache = self.cache.lock();
+        if cache.len() >= MAX_DNS_CACHE_ENTRIES && !cache.contains_key(&key) {
+            cache.retain(|_, v| v.expires_at > now);
+            if cache.len() >= MAX_DNS_CACHE_ENTRIES {
+                if let Some(oldest_key) = cache
+                    .iter()
+                    .min_by_key(|(_, v)| v.expires_at)
+                    .map(|(k, _)| k.clone())
+                {
+                    cache.remove(&oldest_key);
+                }
+            }
+        }
+        cache.insert(
+            key,
+            CachedDnsEntry {
+                packet: response.to_vec(),
+                question_end: expected_question_end,
+                ttl_offsets,
+                stored_at: now,
+                expires_at: now + ttl,
+            },
+        );
+    }
+
     /// Forwards over UDP, and for a TCP client over TCP too when the UDP
     /// answer is truncated.
     async fn forward(
@@ -349,7 +478,7 @@ impl Resolver {
         query: &[u8],
         question: &Question,
         tcp: bool,
-    ) -> Option<Vec<u8>> {
+    ) -> Option<ForwardResult> {
         let name = question.name.as_str();
         let id = [query[0], query[1]];
         let valid = |response: &Vec<u8>| response.len() >= 12 && response[..2] == id;
@@ -371,14 +500,35 @@ impl Resolver {
             && (self.config.china_ecs || !self.config.china_upstreams.is_empty())
             && porta_wire::routes::is_china_domestic_domain(name);
 
-        let ecs_augmented = if china_split && self.config.china_ecs {
-            inject_edns_ecs(query, question.end, self.select_china_ecs_ip(querier))
+        let ecs_client_ip =
+            (china_split && self.config.china_ecs).then(|| self.select_china_ecs_ip(querier));
+        let ecs_augmented = ecs_client_ip.and_then(|ip| inject_edns_ecs(query, question.end, ip));
+
+        let cache_key = if question.kind != TYPE_ANY {
+            query_cache_edns_profile(query, question.end).map(|(client_edns, edns_do_bit)| {
+                let qclass = u16::from_be_bytes([query[question.end - 2], query[question.end - 1]]);
+                DnsCacheKey {
+                    name: question.name.clone(),
+                    qtype: question.kind,
+                    qclass,
+                    ecs_scope: ecs_client_ip.map(mask_ecs_scope_key),
+                    client_edns,
+                    edns_do_bit,
+                    cd_bit: (query[3] & 0x10) != 0,
+                }
+            })
         } else {
             None
         };
 
+        if let Some(ref key) = cache_key {
+            if let Some(cached) = self.lookup_cache(key, query, question) {
+                return Some(ForwardResult::Cached(cached));
+            }
+        }
+
         let mut china_chain = Vec::new();
-        let upstreams: &[SocketAddr] = if let Some(explicit) = conditional.as_ref() {
+        let base_upstreams: &[SocketAddr] = if let Some(explicit) = conditional.as_ref() {
             explicit.as_slice()
         } else if china_split && !self.config.china_upstreams.is_empty() {
             china_chain.extend_from_slice(&self.config.china_upstreams);
@@ -392,7 +542,9 @@ impl Resolver {
             self.config.upstreams.as_slice()
         };
 
-        for &upstream in upstreams {
+        let ordered_upstreams = self.order_upstreams(base_upstreams);
+
+        for upstream in ordered_upstreams {
             let (wire_query, added_fresh_opt) = match &ecs_augmented {
                 Some((augmented, fresh_opt)) => (augmented.as_slice(), *fresh_opt),
                 None => (query, false),
@@ -411,18 +563,33 @@ impl Resolver {
                             )
                             .await
                             {
-                                Ok(Ok(plain)) if valid(&plain) => plain,
-                                _ => continue,
+                                Ok(Ok(plain)) if valid(&plain) => {
+                                    self.mark_upstream_healthy(upstream);
+                                    plain
+                                }
+                                _ => {
+                                    self.mark_upstream_failed(upstream);
+                                    continue;
+                                }
                             }
                         } else {
+                            self.mark_upstream_healthy(upstream);
                             resp
                         }
                     }
-                    Ok(Err(error)) => {
-                        tracing::debug!(%error, %upstream, "DNS upstream failed");
+                    Ok(Ok(_)) => {
+                        self.mark_upstream_failed(upstream);
                         continue;
                     }
-                    _ => continue,
+                    Ok(Err(error)) => {
+                        tracing::debug!(%error, %upstream, "DNS upstream failed");
+                        self.mark_upstream_failed(upstream);
+                        continue;
+                    }
+                    Err(_) => {
+                        self.mark_upstream_failed(upstream);
+                        continue;
+                    }
                 };
             let truncated = response[2] & 0x02 != 0;
             if tcp && truncated {
@@ -442,7 +609,10 @@ impl Resolver {
             if used_fresh_opt {
                 strip_trailing_opt(&mut response, question.end);
             }
-            return Some(response);
+            if let Some(key) = cache_key {
+                self.store_cache(key, &response, question.end);
+            }
+            return Some(ForwardResult::Forwarded(response));
         }
         None
     }
@@ -786,6 +956,128 @@ fn strip_trailing_opt(response: &mut Vec<u8>, min_question_end: usize) {
             response[10..12].copy_from_slice(&0_u16.to_be_bytes());
         }
     }
+}
+
+fn mask_ecs_scope_key(ip: IpAddr) -> [u8; 8] {
+    match ip {
+        IpAddr::V4(v4) => {
+            let o = v4.octets();
+            [4, o[0], o[1], o[2], 0, 0, 0, 0]
+        }
+        IpAddr::V6(v6) => {
+            let o = v6.octets();
+            [6, o[0], o[1], o[2], o[3], o[4], o[5], o[6]]
+        }
+    }
+}
+
+/// Returns `Some((client_edns, edns_do_bit))` if `query` carries either no
+/// additional records or a standard root EDNS0 OPT record without custom
+/// per-client options (such as Cookie or client-supplied ECS).
+fn query_cache_edns_profile(query: &[u8], question_end: usize) -> Option<(bool, bool)> {
+    if query.len() < question_end || question_end < 16 {
+        return None;
+    }
+    let an = u16::from_be_bytes([query[6], query[7]]);
+    let ns = u16::from_be_bytes([query[8], query[9]]);
+    let ar = u16::from_be_bytes([query[10], query[11]]);
+    if an != 0 || ns != 0 {
+        return None;
+    }
+    if ar == 0 && query.len() == question_end {
+        return Some((false, false));
+    }
+    if ar == 1 && query.len() == question_end + 11 {
+        let opt = &query[question_end..];
+        if opt[0] == 0
+            && u16::from_be_bytes([opt[1], opt[2]]) == TYPE_OPT
+            && u16::from_be_bytes([opt[9], opt[10]]) == 0
+        {
+            let do_bit = (opt[7] & 0x80) != 0;
+            return Some((true, do_bit));
+        }
+    }
+    None
+}
+
+/// Validates all RR sections in `response`, returning `(cache_ttl, non_opt_ttl_offsets)`
+/// when the packet is a complete, non-truncated `NOERROR` or `NXDOMAIN` answer
+/// with positive record TTLs.
+fn inspect_cacheable_response(
+    response: &[u8],
+    expected_question_end: usize,
+) -> Option<(Duration, Vec<(usize, u32)>)> {
+    if response.len() < expected_question_end || response.len() < 12 {
+        return None;
+    }
+    // Must be a non-truncated response (`QR=1`, `TC=0`).
+    if (response[2] & 0x80) == 0 || (response[2] & 0x02) != 0 {
+        return None;
+    }
+    let rcode = response[3] & 0x0f;
+    if rcode != 0 && rcode != RCODE_NXDOMAIN {
+        return None;
+    }
+    let qd = u16::from_be_bytes([response[4], response[5]]);
+    let an = usize::from(u16::from_be_bytes([response[6], response[7]]));
+    let ns = usize::from(u16::from_be_bytes([response[8], response[9]]));
+    let ar = usize::from(u16::from_be_bytes([response[10], response[11]]));
+    if qd != 1 {
+        return None;
+    }
+    let resp_q_end = skip_dns_name(response, 12)?.checked_add(4)?;
+    if resp_q_end != expected_question_end {
+        return None;
+    }
+    let total_rrs = an.checked_add(ns)?.checked_add(ar)?;
+    if total_rrs > 256 {
+        return None;
+    }
+    let mut cursor = resp_q_end;
+    let mut ttl_offsets = Vec::with_capacity(total_rrs);
+    let mut min_answer_ttl: Option<u32> = None;
+    for idx in 0..total_rrs {
+        let after_name = skip_dns_name(response, cursor)?;
+        let header_end = after_name.checked_add(10)?;
+        if header_end > response.len() {
+            return None;
+        }
+        let rtype = u16::from_be_bytes([response[after_name], response[after_name + 1]]);
+        let ttl = u32::from_be_bytes([
+            response[after_name + 4],
+            response[after_name + 5],
+            response[after_name + 6],
+            response[after_name + 7],
+        ]);
+        let rdlen = usize::from(u16::from_be_bytes([
+            response[after_name + 8],
+            response[after_name + 9],
+        ]));
+        let next = header_end.checked_add(rdlen)?;
+        if next > response.len() {
+            return None;
+        }
+        if rtype != TYPE_OPT {
+            if ttl == 0 {
+                return None;
+            }
+            ttl_offsets.push((after_name + 4, ttl));
+            if idx < an {
+                min_answer_ttl = Some(min_answer_ttl.map_or(ttl, |cur| cur.min(ttl)));
+            }
+        }
+        cursor = next;
+    }
+    if cursor != response.len() {
+        return None;
+    }
+    let ttl = if rcode == 0 && an > 0 {
+        let secs = u64::from(min_answer_ttl?);
+        Duration::from_secs(secs).clamp(MIN_POSITIVE_CACHE_TTL, MAX_POSITIVE_CACHE_TTL)
+    } else {
+        NEGATIVE_CACHE_TTL
+    };
+    Some((ttl, ttl_offsets))
 }
 
 async fn forward_udp(upstream: SocketAddr, query: &[u8]) -> std::io::Result<Vec<u8>> {
@@ -1263,5 +1555,157 @@ mod tests {
             u16::from_be_bytes([global_packets[0][10], global_packets[0][11]]),
             0
         );
+    }
+
+    #[tokio::test]
+    async fn dns_cache_preserves_ecs_scope_0x20_case_ages_ttls_and_cools_down_dead_upstreams() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct SubnetDirectory;
+        impl Directory for SubnetDirectory {
+            fn is_client(&self, address: Ipv4Addr) -> bool {
+                matches!(address.octets(), [10, 66, 0, 2..=4])
+            }
+            fn client_ip(&self, querier: Ipv4Addr) -> Option<IpAddr> {
+                match querier.octets() {
+                    // Clients .2 and .3 share the same /24 (36.152.44.0/24).
+                    [10, 66, 0, 2] => Some("36.152.44.10".parse().unwrap()),
+                    [10, 66, 0, 3] => Some("36.152.44.220".parse().unwrap()),
+                    // Client .4 is in a different /24 (223.5.5.0/24).
+                    [10, 66, 0, 4] => Some("223.5.5.88".parse().unwrap()),
+                    _ => None,
+                }
+            }
+            fn resolve(&self, _: Ipv4Addr, _: &str) -> Option<DeviceAddresses> {
+                None
+            }
+            fn reverse(&self, _: Ipv4Addr, _: IpAddr) -> Option<String> {
+                None
+            }
+        }
+
+        // Silent primary upstream simulates a dead/blackholed UDP/53 resolver.
+        let silent_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let silent_addr = silent_sock.local_addr().unwrap();
+        let silent_hits = Arc::new(AtomicUsize::new(0));
+        let silent_hits_srv = silent_hits.clone();
+        tokio::spawn(async move {
+            let mut buf = [0_u8; 512];
+            while silent_sock.recv_from(&mut buf).await.is_ok() {
+                silent_hits_srv.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+
+        let healthy_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let healthy_addr = healthy_sock.local_addr().unwrap();
+        let healthy_hits = Arc::new(AtomicUsize::new(0));
+        let healthy_hits_srv = healthy_hits.clone();
+        tokio::spawn(async move {
+            let mut buf = [0_u8; 512];
+            loop {
+                let Ok((len, peer)) = healthy_sock.recv_from(&mut buf).await else {
+                    break;
+                };
+                let seq = healthy_hits_srv.fetch_add(1, Ordering::SeqCst) as u8;
+                let q = parse_question(&buf[..len]).unwrap();
+                let ttl_bytes = if q.name == "zerottl.example" {
+                    0_u32.to_be_bytes()
+                } else {
+                    120_u32.to_be_bytes()
+                };
+                let mut rec = vec![0xc0, 0x0c];
+                rec.extend_from_slice(&TYPE_A.to_be_bytes());
+                rec.extend_from_slice(&1_u16.to_be_bytes());
+                rec.extend_from_slice(&ttl_bytes);
+                rec.extend_from_slice(&4_u16.to_be_bytes());
+                rec.extend_from_slice(&[198, 51, 100, 10 + seq]);
+                let resp = reply(&buf[..len], &q, 0, false, &[rec]);
+                healthy_sock.send_to(&resp, peer).await.unwrap();
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let blocklist = dir.path().join("blocklist.txt");
+        std::fs::write(&blocklist, "").unwrap();
+        let metrics = Arc::new(crate::ops::metrics::Metrics::default());
+        let resolver = Resolver::new(
+            ResolverConfig {
+                listen: Ipv4Addr::new(10, 66, 0, 1),
+                upstreams: vec![silent_addr, healthy_addr],
+                china_upstreams: Vec::new(),
+                china_ecs: true,
+                forwards: Vec::new(),
+                blocklist: Some(blocklist.clone()),
+            },
+            Arc::new(SubnetDirectory),
+            metrics.clone(),
+        )
+        .unwrap();
+
+        // 1. First query times out on silent_addr (~2s), puts it into 30s cooldown, and caches answer.
+        let mut q1 = query("bilibili.com", TYPE_A);
+        q1[0..2].copy_from_slice(&[0xaa, 0x11]);
+        let r1 = resolver
+            .answer(Ipv4Addr::new(10, 66, 0, 2), &q1, false)
+            .await
+            .unwrap();
+        assert_eq!(&r1[0..2], &[0xaa, 0x11]);
+        assert!(r1.ends_with(&[198, 51, 100, 10]));
+        assert_eq!(silent_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(healthy_hits.load(Ordering::SeqCst), 1);
+
+        // 2. Second query from ANOTHER client in the SAME /24 (10.66.0.3) with 0x20 mixed case
+        //    and new TXID hits cache immediately (0 upstream packets) and preserves 0x20 QNAME case!
+        let mut q2 = query("BiLiBiLi.CoM", TYPE_A);
+        q2[0..2].copy_from_slice(&[0xbb, 0x22]);
+        let r2 = resolver
+            .answer(Ipv4Addr::new(10, 66, 0, 3), &q2, false)
+            .await
+            .unwrap();
+        assert_eq!(&r2[0..2], &[0xbb, 0x22]);
+        assert_eq!(&r2[12..12 + 14], &q2[12..12 + 14]);
+        assert!(r2.ends_with(&[198, 51, 100, 10]));
+        assert_eq!(healthy_hits.load(Ordering::SeqCst), 1);
+        assert!(metrics
+            .render_prometheus()
+            .contains("porta_dns_answers_total{outcome=\"cached\"} 1"));
+
+        // 3. Query from a DIFFERENT /24 (10.66.0.4 -> 223.5.5.0/24) does NOT share the 36.152.44.0/24
+        //    ECS cache entry AND skips the cooled-down silent_addr in < 500ms!
+        let started = Instant::now();
+        let r3 = resolver
+            .answer(
+                Ipv4Addr::new(10, 66, 0, 4),
+                &query("bilibili.com", TYPE_A),
+                false,
+            )
+            .await
+            .unwrap();
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "dead upstream cooldown bypassed 2s timeout"
+        );
+        assert_eq!(silent_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(healthy_hits.load(Ordering::SeqCst), 2);
+        assert!(r3.ends_with(&[198, 51, 100, 11]));
+
+        // 4. Zero-TTL responses respect RFC 2181 and are never cached.
+        let _ = resolver
+            .answer(
+                Ipv4Addr::new(10, 66, 0, 2),
+                &query("zerottl.example", TYPE_A),
+                false,
+            )
+            .await
+            .unwrap();
+        let _ = resolver
+            .answer(
+                Ipv4Addr::new(10, 66, 0, 2),
+                &query("zerottl.example", TYPE_A),
+                false,
+            )
+            .await
+            .unwrap();
+        assert_eq!(healthy_hits.load(Ordering::SeqCst), 4);
     }
 }

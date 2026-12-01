@@ -307,9 +307,14 @@ Deploy from the exit backwards:
    `--upstream-backups SPEC[,...]` (`--upstream-backup` on the daemon, with
    optional `+transport=MODE+dial=IP:PORT+thumbprint=HEX` per target) to fail
    over immediately across backup exit gateways when a next hop goes down or
-   flaps, and `--upstream-doh URL_OR_AUTO[,...]` to resolve next-hop hostnames
-   over encrypted RFC 8484 DNS-over-HTTPS. Upgrades reuse the saved options and
-   token from `/etc/porta/porta.env`.
+   flaps, `--upstream-doh URL_OR_AUTO[,...]` to resolve next-hop hostnames over
+   encrypted RFC 8484 DNS-over-HTTPS (enabled automatically with built-in `"auto"`
+   resolvers for internet exit domains), or `--upstream-manifest SOURCE[,...]
+   --upstream-manifest-key BASE64URL_SPKI` (plus optional
+   `PORTA_UPSTREAM_MANIFEST_SECRET`) so entry relays dynamically discover,
+   deterministically shard across, and proactively drain off `weight=0` exit
+   gateways from a signed exit-fleet manifest—even without a static `--upstream`
+   origin. Upgrades reuse the saved options and secrets from `/etc/porta/porta.env`.
 4. Repeat for each earlier hop, pointing it at the next one.
 
 Clients connect to the first relay exactly as they would to any gateway. Every
@@ -538,21 +543,28 @@ sudo --preserve-env=PORTA_MANIFEST_SECRET ./scripts/deploy.sh \
   - `--max-egress-mbps MBPS` (`PORTA_MAX_EGRESS_MBPS`) polices aggregate
     node-wide egress bandwidth on budget cloud VPSes before provider port-cap
     suspensions or 95th-percentile overage charges trigger.
+  - `--manifest-export-path PATH` (`PORTA_MANIFEST_EXPORT_PATH`) atomically
+    exports `0644` raw `.json` and pre-compressed `.json.gz` manifest snapshots
+    on startup and every refresh for zero-egress sync (`rclone` / `aws s3 cp`)
+    to Cloudflare R2, S3, Backblaze B2, or a static CDN root.
   - `--dns-china-upstreams auto` (`--dns-china-upstream`) pairs with
-    `--dns-resolver` and `--bypass-china` to route domestic Mainland China
-    domains (`.cn` and major Mainland services) to domestic resolvers with
-    privacy-truncated RFC 7871 `/24` & `/56` EDNS0 Client Subnet (ECS) options
-    so Mainland CDNs return nearby domestic edge IPs instead of overseas nodes.
+    `--dns-resolver` (backed by an ECS-scope-aware `/24` & `/56` bounded
+    positive/negative DNS response cache and 30s dead-upstream cooldowns) and
+    `--bypass-china` to route domestic Mainland China domains (`.cn` and major
+    Mainland services) to domestic resolvers with privacy-truncated RFC 7871
+    `/24` & `/56` EDNS0 Client Subnet (ECS) options so Mainland CDNs return
+    nearby domestic edge IPs instead of overseas nodes.
   - `--camouflage-upstream URL` (`PORTA_CAMOUFLAGE_UPSTREAM`) reverse-proxies
-    unauthenticated web/active-probing requests on HTTP/1.1, HTTP/2, and HTTP/3
-    to a live benign website (suppressing bundled Porta SVG/font assets while
-    preserving authenticated tunnel upgrades), `--ws-path PATH`
-    (`--profile-ws-path`, `--upstream-ws-path`, or `+ws_path=PATH` per gateway)
-    and `--manifest-path PATH` relocate `/v1/ws` and `/v1/manifest` behind
-    arbitrary CDN-friendly URI paths so default endpoints fall through to the
-    decoy site, and `--manifest-gateways` / `--upstream-tls-sni` / `+sni=HOST`
-    cloak TLS `ClientHello` SNI hostnames across censored borders while
-    verifying the gateway's true X.509 certificate.
+    all unauthenticated web and active-probing requests across HTTP/1.1, HTTP/2,
+    and HTTP/3—including unauthenticated `POST /v1/tunnel`, WebSocket upgrades,
+    MASQUE Extended `CONNECT`, `/v1/devices/attest*`, and `/federation/v1/*`—to
+    a live benign website without leaking protocol banners or `Bearer` challenges,
+    `--ws-path PATH` (`--profile-ws-path`, `--upstream-ws-path`, or
+    `+ws_path=PATH` per gateway) and `--manifest-path PATH` relocate `/v1/ws`
+    and `/v1/manifest` behind arbitrary CDN-friendly URI paths so default
+    endpoints fall through to the decoy site, and `--manifest-gateways` /
+    `--upstream-tls-sni` / `+sni=HOST` cloak TLS `ClientHello` SNI hostnames
+    across censored borders while verifying the gateway's true X.509 certificate.
 - When the federated control-plane primary should not carry client tunnel
   traffic itself, pass `--profile-manifest-only` (`deploy.sh
   --profile-manifest-only`) so portal `porta://profile` links and QR codes omit
@@ -562,13 +574,13 @@ sudo --preserve-env=PORTA_MANIFEST_SECRET ./scripts/deploy.sh \
   clean-IP dial overrides and split-bypass rules directly into generated setup
   links.
 - Clear saved manifest or profile settings on later upgrades with
-  `--manifest-signing-key=`, `--manifest-path=`, `--max-tunnels=`,
-  `--max-monthly-bytes=`, `--max-egress-mbps=`, `--public-origin=`,
-  `--camouflage-upstream=`, `--ws-path=`, `--dns-china-upstreams=`,
-  `--profile-backup-servers=`, `--profile-transport=`, `--profile-doh=`,
-  `--profile-manifest-only=false`, `--profile-relays=`,
-  `--profile-bypass-china=false`, `--profile-exclude-routes=`, and
-  `--profile-ws-path=`. See
+  `--manifest-signing-key=`, `--manifest-path=`, `--manifest-export-path=`,
+  `--upstream-manifest=`, `--max-tunnels=`, `--max-monthly-bytes=`,
+  `--max-egress-mbps=`, `--public-origin=`, `--camouflage-upstream=`,
+  `--ws-path=`, `--dns-china-upstreams=`, `--profile-backup-servers=`,
+  `--profile-transport=`, `--profile-doh=`, `--profile-manifest-only=false`,
+  `--profile-relays=`, `--profile-bypass-china=false`,
+  `--profile-exclude-routes=`, and `--profile-ws-path=`. See
   [Multi-gateway and decentralized profiles](clients.md#multi-gateway-and-decentralized-profiles).
 
 ## Exit selection

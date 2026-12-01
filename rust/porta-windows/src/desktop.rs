@@ -1039,12 +1039,21 @@ impl Controller {
         let controller = Arc::clone(self);
         let app = app.clone();
         tauri::async_runtime::spawn(async move {
-            let gateways = std::iter::once(profile.server_url.clone())
-                .chain(profile.backup_servers.iter().cloned())
-                .collect::<Vec<_>>();
-            if !captive::wait_for_sign_in(
-                &gateways,
-                &tls,
+            let ca_path = (!profile.ca_path.is_empty()).then(|| Path::new(&profile.ca_path));
+            let (targets, doh_urls) = captive::build_sign_in_targets(&captive::SignInProfile {
+                server_url: &profile.server_url,
+                backup_servers: &profile.backup_servers,
+                default_tls: &tls,
+                ca_path,
+                doh_urls: &profile.doh_urls,
+                manifest_sources: &profile.manifest_sources,
+                manifest_key: &profile.manifest_key,
+                manifest_secret: &profile.manifest_secret,
+                state_anchor: &controller.network_state,
+            });
+            if !captive::wait_for_sign_in_targets(
+                &targets,
+                &doh_urls,
                 profile.browser(),
                 captive::SIGN_IN_PAUSE,
                 &pause,

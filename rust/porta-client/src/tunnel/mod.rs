@@ -986,17 +986,34 @@ pub async fn probe(
     timeout: Duration,
     cancellation: &CancellationToken,
 ) -> Result<(), ClientError> {
+    probe_with_options(url, tls, None, None, browser, timeout, cancellation).await
+}
+
+/// Like [`probe`], supporting an optional TLS `ClientHello` SNI override
+/// (`tls_sni`) and anti-poisoning encrypted DoH resolvers (`doh_urls`).
+pub async fn probe_with_options(
+    url: &str,
+    tls: &Arc<RustlsClientConfig>,
+    tls_sni: Option<&str>,
+    doh_urls: Option<&[url::Url]>,
+    browser: crate::fingerprint::Browser,
+    timeout: Duration,
+    cancellation: &CancellationToken,
+) -> Result<(), ClientError> {
     let url = url::Url::parse(url).map_err(ClientError::permanent)?;
     if url.scheme() != "https" {
         return Err(ClientError::permanent("gateway URL must use https"));
     }
-    tokio::time::timeout(timeout, h2::probe(&url, tls, browser, cancellation))
-        .await
-        .unwrap_or_else(|_| {
-            Err(ClientError::unavailable(
-                "the gateway did not answer in time",
-            ))
-        })
+    tokio::time::timeout(
+        timeout,
+        h2::probe(&url, tls, tls_sni, doh_urls, browser, cancellation),
+    )
+    .await
+    .unwrap_or_else(|_| {
+        Err(ClientError::unavailable(
+            "the gateway did not answer in time",
+        ))
+    })
 }
 
 pub async fn connect(config: ClientConfig) -> Result<Connection, ClientError> {

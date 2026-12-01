@@ -426,7 +426,9 @@ class TunnelService : VpnService() {
                     .put("cacheDir", cacheDir.absolutePath)
                     .toString()
                 if (currentManifestUrls.isNotEmpty() && currentManifestKey.isNotBlank()) {
-                    manifestRefreshConfig = resolveConfig
+                    manifestRefreshConfig = JSONObject(resolveConfig)
+                        .put("skipProbes", true)
+                        .toString()
                 }
                 dialer.resolveCandidates(resolveConfig, protector).also { ordered ->
                     if (ordered.size > 1) {

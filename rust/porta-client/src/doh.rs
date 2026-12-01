@@ -242,7 +242,7 @@ pub fn default_doh_tls() -> Result<Arc<rustls::ClientConfig>, ClientError> {
 
 /// Returns `true` for local/LAN/RFC 2606 reserved names that must not be sent
 /// to public internet DoH resolvers when no explicit `--doh` was configured.
-pub(crate) fn is_local_or_reserved_domain(host: &str) -> bool {
+pub fn is_local_or_reserved_domain(host: &str) -> bool {
     let lower = host.trim().trim_end_matches('.').to_ascii_lowercase();
     !lower.contains('.')
         || lower == "localhost"

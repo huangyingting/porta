@@ -447,6 +447,8 @@ struct AndroidResolveConfig {
     transport: String,
     #[serde(default)]
     cache_dir: String,
+    #[serde(default)]
+    skip_probes: bool,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -578,6 +580,7 @@ pub extern "system" fn Java_portamobile_Portamobile_nativeResolveCandidates(
             browser: porta_client::fingerprint::Browser::platform_default(),
             cache_dir: (!parsed.cache_dir.trim().is_empty())
                 .then(|| std::path::PathBuf::from(parsed.cache_dir.trim())),
+            skip_probes: parsed.skip_probes,
         };
         let resolved = runtime()?
             .block_on(porta_client::failover::resolve_profile_candidates(

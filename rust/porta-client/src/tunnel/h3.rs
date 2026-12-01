@@ -27,6 +27,7 @@ use porta_wire::mtu::{
 use porta_wire::peer::{self, CAPSULE_PEERS, CAPSULE_PEER_OFFER, PEERS_HEADER};
 use quinn::crypto::rustls::QuicClientConfig;
 use quinn::{ClientConfig as QuinnClientConfig, Endpoint};
+use rand::RngExt as _;
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::{timeout, timeout_at, Instant};
 use tokio_util::sync::CancellationToken;
@@ -43,9 +44,69 @@ const CAPSULE_PROTOCOL_HEADER: &str = "capsule-protocol";
 const MTU_BUDGET: Duration = Duration::from_millis(750);
 const MTU_ATTEMPT: Duration = Duration::from_millis(150);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+const PER_CANDIDATE_QUIC_BUDGET: Duration = Duration::from_secs(4);
+const QUIC_KEEPALIVE_MIN_MS: u64 = 9_000;
+const QUIC_KEEPALIVE_MAX_MS: u64 = 15_000;
 const DATAGRAM_RACE_RETRIES: usize = 2;
 const REQUEST_ID: u64 = 1;
 const REQUEST_ID6: u64 = 2;
+
+pub(super) fn interleave_quic_candidates(addresses: &[SocketAddr]) -> Vec<SocketAddr> {
+    let mut v6 = VecDeque::new();
+    let mut v4 = VecDeque::new();
+    let mut deduped = Vec::with_capacity(addresses.len());
+    for &addr in addresses {
+        if deduped.contains(&addr) {
+            continue;
+        }
+        deduped.push(addr);
+        match addr {
+            SocketAddr::V6(_) => v6.push_back(addr),
+            SocketAddr::V4(_) => v4.push_back(addr),
+        }
+    }
+    if v6.is_empty() || v4.is_empty() {
+        return deduped;
+    }
+    let prefer_v6 = matches!(deduped.first(), Some(SocketAddr::V6(_)));
+    let mut out = Vec::with_capacity(deduped.len());
+    let mut next_v6 = prefer_v6;
+    while !v6.is_empty() || !v4.is_empty() {
+        if next_v6 {
+            if let Some(addr) = v6.pop_front() {
+                out.push(addr);
+            } else if let Some(addr) = v4.pop_front() {
+                out.push(addr);
+            }
+        } else if let Some(addr) = v4.pop_front() {
+            out.push(addr);
+        } else if let Some(addr) = v6.pop_front() {
+            out.push(addr);
+        }
+        next_v6 = !next_v6;
+    }
+    out
+}
+
+pub(super) fn candidate_quic_deadline(
+    now: Instant,
+    overall_deadline: Instant,
+    remaining_after_this: usize,
+) -> Instant {
+    if remaining_after_this == 0 || now >= overall_deadline {
+        return overall_deadline;
+    }
+    let remaining = overall_deadline.saturating_duration_since(now);
+    let total_candidates =
+        u32::try_from(remaining_after_this.saturating_add(1)).unwrap_or(u32::MAX);
+    let fair_share = remaining / total_candidates.max(1);
+    let budget = fair_share.max(PER_CANDIDATE_QUIC_BUDGET).min(remaining);
+    (now + budget).min(overall_deadline)
+}
+
+pub(super) fn jittered_quic_keepalive_interval() -> Duration {
+    Duration::from_millis(rand::rng().random_range(QUIC_KEEPALIVE_MIN_MS..=QUIC_KEEPALIVE_MAX_MS))
+}
 
 pub(super) async fn connect(config: ClientConfig) -> Result<Connection, ClientError> {
     let deadline = Instant::now() + config.timeout;
@@ -86,8 +147,13 @@ pub(super) async fn connect(config: ClientConfig) -> Result<Connection, ClientEr
         ));
     }
 
+    let ordered = interleave_quic_candidates(&addresses);
+    let total = ordered.len();
     let mut last_error = None;
-    for candidate in addresses {
+    for (idx, candidate) in ordered.into_iter().enumerate() {
+        if Instant::now() >= deadline {
+            break;
+        }
         let remote_address = match candidate {
             SocketAddr::V4(v4)
                 if crate::doh::ipv4_route_unavailable(v4, config.socket_protector.as_ref()) =>
@@ -96,7 +162,9 @@ pub(super) async fn connect(config: ClientConfig) -> Result<Connection, ClientEr
             }
             other => other,
         };
-        match connect_address(&config, &parsed, &host, remote_address, deadline).await {
+        let attempt_deadline =
+            candidate_quic_deadline(Instant::now(), deadline, total.saturating_sub(idx + 1));
+        match connect_address(&config, &parsed, &host, remote_address, attempt_deadline).await {
             Ok(connection) => return Ok(connection),
             Err(error) if error.is_transport_unavailable() => last_error = Some(error),
             Err(error) => return Err(error),
@@ -144,15 +212,20 @@ async fn connect_address(
         .map_err(|error| ClientError::permanent(format!("configure QUIC TLS: {error}")))?;
     let mut quinn_config = QuinnClientConfig::new(Arc::new(crypto));
     let mut transport = quinn::TransportConfig::default();
-    config
-        .browser
-        .quic_client(&mut quinn_config, &mut transport);
-    transport.keep_alive_interval(Some(Duration::from_secs(12)));
     if let Ok(idle_timeout) = quinn::IdleTimeout::try_from(Duration::from_secs(24)) {
-        transport.max_idle_timeout(Some(idle_timeout));
+        config
+            .browser
+            .quic_client_with_idle(&mut quinn_config, &mut transport, idle_timeout);
+    } else {
+        config
+            .browser
+            .quic_client(&mut quinn_config, &mut transport);
     }
-    transport.datagram_receive_buffer_size(Some(1 << 20));
-    transport.datagram_send_buffer_size(1 << 20);
+    transport.congestion_controller_factory(Arc::new(quinn::congestion::BbrConfig::default()));
+    transport.send_window(16 << 20);
+    transport.keep_alive_interval(Some(jittered_quic_keepalive_interval()));
+    transport.datagram_receive_buffer_size(Some(4 << 20));
+    transport.datagram_send_buffer_size(4 << 20);
     quinn_config.transport_config(Arc::new(transport));
     endpoint.set_default_client_config(quinn_config);
 
@@ -2650,5 +2723,46 @@ mod tests {
             classify_quic_connection(overloaded),
             ClientError::TransportUnavailable(_)
         ));
+    }
+
+    #[test]
+    fn quic_candidates_interleave_families_bound_per_ip_budget_and_jitter_keepalive() {
+        let a_v6_1: SocketAddr = "[2001:db8::1]:443".parse().unwrap();
+        let a_v6_2: SocketAddr = "[2001:db8::2]:443".parse().unwrap();
+        let a_v4_1: SocketAddr = "198.51.100.1:443".parse().unwrap();
+        let a_v4_2: SocketAddr = "198.51.100.2:443".parse().unwrap();
+
+        let ordered = interleave_quic_candidates(&[a_v6_1, a_v6_2, a_v6_1, a_v4_1, a_v4_2]);
+        assert_eq!(ordered, vec![a_v6_1, a_v4_1, a_v6_2, a_v4_2]);
+
+        let now = Instant::now();
+        let overall = now + Duration::from_secs(15);
+        // With 2 backup candidates remaining, candidate #1 gets 5s (fair share > 4s floor),
+        // leaving 10s for the remaining candidates instead of consuming all 15s!
+        assert_eq!(
+            candidate_quic_deadline(now, overall, 2),
+            now + Duration::from_secs(5)
+        );
+        // With 4 backup candidates on a 12s budget (fair share = 2.4s), floor is 4s.
+        assert_eq!(
+            candidate_quic_deadline(now, now + Duration::from_secs(12), 4),
+            now + Duration::from_secs(4)
+        );
+        // Final candidate gets the entire remaining deadline.
+        assert_eq!(candidate_quic_deadline(now, overall, 0), overall);
+
+        let mut distinct = std::collections::HashSet::new();
+        for _ in 0..32 {
+            let ka = jittered_quic_keepalive_interval();
+            assert!(
+                ka >= Duration::from_millis(QUIC_KEEPALIVE_MIN_MS)
+                    && ka <= Duration::from_millis(QUIC_KEEPALIVE_MAX_MS)
+            );
+            distinct.insert(ka.as_millis());
+        }
+        assert!(
+            distinct.len() > 4,
+            "keepalive interval must be randomized across connections to avoid fixed-period UDP beacons"
+        );
     }
 }

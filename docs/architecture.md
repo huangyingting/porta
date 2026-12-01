@@ -45,15 +45,20 @@ Native clients support five transport selection modes:
 
 Native HTTP/3 clients wait for the server's
 `SETTINGS_ENABLE_CONNECT_PROTOCOL` permission before sending Extended CONNECT
-or generating its device proof. Their HTTP/2 fallback uses
+or generating its device proof, run QUIC BBR congestion control with 16 MiB
+windows and 4 MiB datagram buffers on both client and server while preserving
+exact browser `max_idle_timeout` (`30s`) wire parity, and race family-interleaved
+IPv6/IPv4 QUIC candidates with bounded per-IP handshake budgets and anti-DPI
+jittered (`9..=15s`) keepalives. Their HTTP/2 fallback uses
 two-byte length-prefixed packets over independent `POST /v1/tunnel` streams
 instead of one ordered MASQUE stream, limiting a lost outer TCP segment to the
 flows assigned to one lane. Their WebSocket rescue mode negotiates TLS with
 ALPN `http/1.1` only (preventing CDN HTTP/2 upgrade stripping), performs an
 authenticated `GET /v1/ws` handshake, and carries one raw IPv4/IPv6 packet per
-binary WebSocket frame. Active probes to `GET /v1/ws` without a WebSocket
-upgrade receive the gateway's neutral HTML landing page (`200 OK`) instead of
-exposing a protocol signature.
+binary WebSocket frame. Active probes without valid credentials receive the
+gateway's neutral HTML landing page (`200 OK`) or transparent reverse proxy to
+`--camouflage-upstream` across HTTP/1.1, HTTP/2, and HTTP/3 without leaking
+protocol banners or `Bearer` challenges.
 
 The client sends an ADDRESS_REQUEST capsule for IPv4. The gateway responds with
 an ADDRESS_ASSIGN `/32` lease and a ROUTE_ADVERTISEMENT covering IPv4. HTTP/3

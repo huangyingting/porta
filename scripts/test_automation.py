@@ -2701,25 +2701,38 @@ mkdir porta
                         "--profile-ws-path", "--allow-smtp"):
             self.assertNotIn(removed, cleared_unit)
 
-        # Auto-generating P-256 manifest signing key and AES-256-GCM secret on first-time setup.
+        # Auto-generating P-256 manifest signing key, AES-256-GCM secret, and static R2/CDN export path.
+        export_dir = self.root / "r2-export"
+        export_file = export_dir / "manifest.json"
         self.run_deploy(
             deploy,
             "--build-local",
             "--generate-manifest-key",
             "--encrypt-manifest",
             "--manifest-path", "/assets/bootstrap.json",
+            "--manifest-export-path", export_file,
         )
         self.assertTrue(installed_key.is_file())
+        self.assertTrue(export_dir.is_dir())
         self.assertEqual(installed_key.stat().st_mode & 0o777, 0o640)
         self.assertIn("PORTA_MANIFEST_SECRET=", (self.root / "system/etc/porta/porta.env").read_text())
-        self.assertIn("--manifest-path /assets/bootstrap.json", unit_path.read_text())
+        unit_with_export = unit_path.read_text()
+        self.assertIn("--manifest-path /assets/bootstrap.json", unit_with_export)
+        self.assertIn(f"--manifest-export-path {export_file}", unit_with_export)
+        self.assertIn(f"ReadWritePaths=/run/porta {export_dir}", unit_with_export)
         self.run_deploy(deploy, "--build-local", "--manifest-signing-key=")
+        self.assertNotIn("--manifest-export-path", unit_path.read_text())
 
         for invalid in (
             ("--federation-proxy-enrollment",),
             ("--federation-backups", "https://primary-standby.example"),
             ("--federation-dials", "198.51.100.10:443"),
             ("--manifest-path", "/assets/bootstrap.json"),
+            ("--manifest-export-path", str(export_file)),
+            ("--generate-manifest-key", "--manifest-export-path", "relative/manifest.json"),
+            ("--generate-manifest-key", "--manifest-export-path", str(self.root / "system/etc/porta/manifest.json")),
+            ("--upstream-manifest", "https://r2.example.com/manifest.json"),
+            ("--upstream-manifest-key", "A" * 64),
             ("--encrypt-manifest",),
             ("--manifest-extra-signing-key", str(extra_manifest_key)),
             ("--manifest-gateways", "https://hk.example.com"),
@@ -2825,6 +2838,47 @@ mkdir porta
                         "--upstream-backup", "--upstream-transport",
                         "--upstream-thumbprint", "--exit "):
             self.assertNotIn(removed, cleared)
+
+        # Manifest-driven cascade entry relay without a static --upstream origin.
+        upstream_pub_key = "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE" + ("A" * 55)
+        upstream_manifest_secret = "exit-manifest-secret-0123456789"
+        self.env["PORTA_UPSTREAM_TOKEN"] = "manifest-relay-token-0123456789"
+        self.env["PORTA_UPSTREAM_MANIFEST_SECRET"] = upstream_manifest_secret
+        manifest_relay = self.run_deploy(
+            deploy,
+            "--build-local",
+            "--upstream-manifest", "https://r2.example.com/exit-manifest.json,dns:exits.example.com",
+            "--upstream-manifest-key", upstream_pub_key,
+            "--upstream-transport", "prefer-h2",
+            "--upstream-doh", "auto",
+            "--local-exit",
+        )
+        manifest_relay_unit = unit_path.read_text()
+        self.assertIn("--upstream-manifest https://r2.example.com/exit-manifest.json", manifest_relay_unit)
+        self.assertIn("--upstream-manifest dns:exits.example.com", manifest_relay_unit)
+        self.assertIn(f"--upstream-manifest-key {upstream_pub_key}", manifest_relay_unit)
+        self.assertIn("--upstream-interface porta-up0", manifest_relay_unit)
+        self.assertIn("--upstream-identity ", manifest_relay_unit)
+        self.assertIn("--upstream-transport prefer-h2", manifest_relay_unit)
+        self.assertIn("--upstream-doh auto", manifest_relay_unit)
+        self.assertIn("--local-exit", manifest_relay_unit)
+        self.assertIn("relayed through manifest https://r2.example.com/exit-manifest.json,dns:exits.example.com via porta-up0", manifest_relay.stdout)
+        env_text = (self.root / "system/etc/porta/porta.env").read_text()
+        self.assertIn(f"PORTA_UPSTREAM_MANIFEST_SECRET={upstream_manifest_secret}\n", env_text)
+        self.assertNotIn(upstream_manifest_secret, manifest_relay_unit + manifest_relay.stdout + manifest_relay.stderr)
+
+        del self.env["PORTA_UPSTREAM_TOKEN"]
+        del self.env["PORTA_UPSTREAM_MANIFEST_SECRET"]
+        self.run_deploy(deploy, "--build-local")
+        self.assertEqual(unit_path.read_text(), manifest_relay_unit)
+        self.assertIn(
+            f"PORTA_UPSTREAM_MANIFEST_SECRET={upstream_manifest_secret}\n",
+            (self.root / "system/etc/porta/porta.env").read_text(),
+        )
+
+        self.run_deploy(deploy, "--build-local", "--no-upstream", "--local-exit=false")
+        self.assertNotIn("--upstream-manifest", unit_path.read_text())
+        self.assertNotIn("PORTA_UPSTREAM_MANIFEST_SECRET", (self.root / "system/etc/porta/porta.env").read_text())
 
 
 if __name__ == "__main__":

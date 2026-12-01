@@ -7,12 +7,14 @@
 //! comes back once the gateway answers with its own certificate again, or
 //! when the pause ends.
 
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
 use rustls::ClientConfig as RustlsClientConfig;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
+use url::Url;
 
 use crate::fingerprint::Browser;
 
@@ -20,6 +22,139 @@ use crate::fingerprint::Browser;
 pub const SIGN_IN_PAUSE: Duration = Duration::from_secs(5 * 60);
 const PROBE_INTERVAL: Duration = Duration::from_secs(5);
 const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// A gateway endpoint checked during a captive-network sign-in pause, along
+/// with its pinned/CA TLS configuration and optional TLS `ClientHello` SNI.
+#[derive(Clone, Debug)]
+pub struct ProbeTarget {
+    pub url: String,
+    pub tls: Arc<RustlsClientConfig>,
+    pub tls_sni: Option<String>,
+}
+
+/// Profile inputs used to assemble captive-network sign-in probe targets,
+/// including manifest-only profiles backed by a local `ManifestCache`.
+pub struct SignInProfile<'a> {
+    pub server_url: &'a str,
+    pub backup_servers: &'a [String],
+    pub default_tls: &'a Arc<RustlsClientConfig>,
+    pub ca_path: Option<&'a Path>,
+    pub doh_urls: &'a [String],
+    pub manifest_sources: &'a [String],
+    pub manifest_key: &'a str,
+    pub manifest_secret: &'a str,
+    pub state_anchor: &'a Path,
+}
+
+/// Builds captive-portal probe targets and anti-poisoning DoH URLs for a
+/// profile, seamlessly supporting manifest-only profiles (`server_url == ""`),
+/// per-gateway TLS certificate thumbprints, TLS SNI cloaking, and active-first
+/// gateway ordering (`weight > 0` ahead of `weight == 0` draining gateways).
+pub fn build_sign_in_targets(profile: &SignInProfile<'_>) -> (Vec<ProbeTarget>, Vec<Url>) {
+    let mut static_urls: Vec<String> = std::iter::once(profile.server_url)
+        .chain(profile.backup_servers.iter().map(String::as_str))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .collect();
+    static_urls.dedup();
+
+    let mut doh_raw: Vec<String> = profile
+        .doh_urls
+        .iter()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .collect();
+
+    let mut targets: Vec<ProbeTarget> = Vec::new();
+    let mut draining_targets: Vec<ProbeTarget> = Vec::new();
+    let push_unique = |list: &mut Vec<ProbeTarget>, other: &[ProbeTarget], item: ProbeTarget| {
+        if !list.iter().any(|existing| existing.url == item.url)
+            && !other.iter().any(|existing| existing.url == item.url)
+        {
+            list.push(item);
+        }
+    };
+
+    let trimmed_key = profile.manifest_key.trim();
+    if !profile.manifest_sources.is_empty() && !trimmed_key.is_empty() {
+        let cache = crate::manifest::ManifestCache::beside(profile.state_anchor, trimmed_key);
+        let secret_bytes = {
+            let trimmed = profile.manifest_secret.trim();
+            (!trimmed.is_empty()).then_some(trimmed.as_bytes())
+        };
+        let now_unix = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs() as i64;
+        if let Ok(manifest) = cache.load_verified_stale_if_error(
+            trimmed_key,
+            secret_bytes,
+            now_unix,
+            crate::manifest::MAX_STALE_MANIFEST_AGE_SECS,
+        ) {
+            for gw in &manifest.gateways {
+                let gw_url = gw.url.trim();
+                if gw_url.is_empty() {
+                    continue;
+                }
+                let tp = gw.thumbprint.trim();
+                let gw_tls = if tp.is_empty() {
+                    Arc::clone(profile.default_tls)
+                } else {
+                    crate::tls::config(profile.ca_path, Some(tp), false)
+                        .unwrap_or_else(|_| Arc::clone(profile.default_tls))
+                };
+                let sni = gw.sni.trim();
+                let tls_sni = (!sni.is_empty()).then(|| sni.to_ascii_lowercase());
+                let target = ProbeTarget {
+                    url: gw_url.to_owned(),
+                    tls: gw_tls,
+                    tls_sni,
+                };
+                if gw.weight > 0 {
+                    push_unique(&mut targets, &draining_targets, target);
+                } else {
+                    push_unique(&mut draining_targets, &targets, target);
+                }
+            }
+            if doh_raw.is_empty() && !manifest.doh_urls.is_empty() {
+                doh_raw = manifest.doh_urls;
+            }
+        }
+    }
+
+    for url in static_urls {
+        push_unique(
+            &mut targets,
+            &draining_targets,
+            ProbeTarget {
+                url,
+                tls: Arc::clone(profile.default_tls),
+                tls_sni: None,
+            },
+        );
+    }
+    targets.extend(draining_targets);
+
+    if doh_raw.is_empty() && !profile.manifest_sources.is_empty() {
+        let has_public_domain = targets.iter().any(|target| {
+            Url::parse(&target.url)
+                .ok()
+                .and_then(|u| {
+                    u.host_str()
+                        .map(|h| !crate::doh::is_local_or_reserved_domain(h))
+                })
+                .unwrap_or(false)
+        });
+        if has_public_domain {
+            doh_raw.push("auto".to_owned());
+        }
+    }
+
+    let doh_urls = crate::doh::parse_doh_urls(&doh_raw).unwrap_or_default();
+    (targets, doh_urls)
+}
 
 /// Waits out a sign-in pause of `pause`, returning early once any of
 /// `gateways` passes [`crate::tunnel::probe`]. Returns `false` when
@@ -31,9 +166,40 @@ pub async fn wait_for_sign_in(
     pause: Duration,
     cancellation: &CancellationToken,
 ) -> bool {
-    wait(gateways, tls, browser, pause, PROBE_INTERVAL, cancellation).await
+    let targets: Vec<ProbeTarget> = gateways
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .map(|url| ProbeTarget {
+            url: url.to_owned(),
+            tls: Arc::clone(tls),
+            tls_sni: None,
+        })
+        .collect();
+    wait_targets(&targets, &[], browser, pause, PROBE_INTERVAL, cancellation).await
 }
 
+/// Like [`wait_for_sign_in`], supporting per-gateway TLS configs, TLS SNI
+/// cloaking, and anti-poisoning encrypted DoH resolution (`doh_urls`).
+pub async fn wait_for_sign_in_targets(
+    targets: &[ProbeTarget],
+    doh_urls: &[Url],
+    browser: Browser,
+    pause: Duration,
+    cancellation: &CancellationToken,
+) -> bool {
+    wait_targets(
+        targets,
+        doh_urls,
+        browser,
+        pause,
+        PROBE_INTERVAL,
+        cancellation,
+    )
+    .await
+}
+
+#[cfg(test)]
 async fn wait(
     gateways: &[String],
     tls: &Arc<RustlsClientConfig>,
@@ -42,7 +208,29 @@ async fn wait(
     interval: Duration,
     cancellation: &CancellationToken,
 ) -> bool {
+    let targets: Vec<ProbeTarget> = gateways
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .map(|url| ProbeTarget {
+            url: url.to_owned(),
+            tls: Arc::clone(tls),
+            tls_sni: None,
+        })
+        .collect();
+    wait_targets(&targets, &[], browser, pause, interval, cancellation).await
+}
+
+async fn wait_targets(
+    targets: &[ProbeTarget],
+    doh_urls: &[Url],
+    browser: Browser,
+    pause: Duration,
+    interval: Duration,
+    cancellation: &CancellationToken,
+) -> bool {
     let deadline = Instant::now() + pause;
+    let doh_opt = (!doh_urls.is_empty()).then_some(doh_urls);
     loop {
         // Give the user time to sign in before the first check.
         let next = (Instant::now() + interval).min(deadline);
@@ -53,11 +241,19 @@ async fn wait(
         if Instant::now() >= deadline {
             return true;
         }
-        for gateway in gateways {
+        for target in targets {
             let timeout = PROBE_TIMEOUT.min(deadline.saturating_duration_since(Instant::now()));
-            if crate::tunnel::probe(gateway, tls, browser, timeout, cancellation)
-                .await
-                .is_ok()
+            if crate::tunnel::probe_with_options(
+                &target.url,
+                &target.tls,
+                target.tls_sni.as_deref(),
+                doh_opt,
+                browser,
+                timeout,
+                cancellation,
+            )
+            .await
+            .is_ok()
             {
                 return !cancellation.is_cancelled();
             }
@@ -196,5 +392,122 @@ mod tests {
             )
             .await
         );
+    }
+
+    #[tokio::test]
+    async fn sign_in_supports_manifest_only_profiles_and_sni_cloaked_gateways() {
+        let gateway = certificate("localhost");
+        let trusted = trusting(&gateway.0);
+
+        // Bind a TLS server that demands `cdn.benign.example.com` in ClientHello
+        // SNI while presenting the gateway's `localhost` certificate.
+        let config = rustls::ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(vec![gateway.0.clone()], gateway.1)
+            .unwrap();
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let acceptor = acceptor.clone();
+                tokio::spawn(async move {
+                    if let Ok(tls_stream) = acceptor.accept(stream).await {
+                        let (_, server_conn) = tls_stream.get_ref();
+                        assert_eq!(server_conn.server_name(), Some("cdn.benign.example.com"));
+                    }
+                });
+            }
+        });
+        let cloaked_url = format!("https://localhost:{port}");
+
+        // Populate a manifest-only profile cache (`server_url == ""`) containing a
+        // draining gateway (`weight = 0`) and our active SNI-cloaked gateway.
+        let temp_dir = tempfile::tempdir().unwrap();
+        let anchor = temp_dir.path().join("network.json");
+        let signing = p256::ecdsa::SigningKey::from_bytes((&[42_u8; 32]).into()).unwrap();
+        let public_key =
+            porta_wire::manifest::encode_verifying_key(signing.verifying_key()).unwrap();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        let payload = porta_wire::manifest::Manifest {
+            version: porta_wire::manifest::MANIFEST_VERSION,
+            sequence: 7,
+            issued_at: now - 5,
+            expires_at: now + 3600,
+            gateways: vec![
+                porta_wire::manifest::ManifestGateway {
+                    url: "https://localhost:9".to_owned(),
+                    dial: Vec::new(),
+                    weight: 0,
+                    transport: porta_wire::manifest::ManifestTransport::Auto,
+                    region: "jp".to_owned(),
+                    thumbprint: String::new(),
+                    sni: String::new(),
+                    ws_path: String::new(),
+                },
+                porta_wire::manifest::ManifestGateway {
+                    url: cloaked_url.clone(),
+                    dial: Vec::new(),
+                    weight: 100,
+                    transport: porta_wire::manifest::ManifestTransport::Auto,
+                    region: "sg".to_owned(),
+                    thumbprint: String::new(),
+                    sni: "cdn.benign.example.com".to_owned(),
+                    ws_path: String::new(),
+                },
+            ],
+            bootstrap_urls: Vec::new(),
+            doh_urls: Vec::new(),
+        };
+        let signed =
+            porta_wire::manifest::sign_payload(&signing, &serde_json::to_vec(&payload).unwrap())
+                .unwrap();
+        let cache = crate::manifest::ManifestCache::beside(&anchor, &public_key);
+        cache
+            .save(payload.sequence, &serde_json::to_string(&signed).unwrap())
+            .unwrap();
+
+        let manifest_sources = vec!["https://manifest.example.com/v1/manifest".to_owned()];
+        let (targets, doh_urls) = build_sign_in_targets(&SignInProfile {
+            server_url: "",
+            backup_servers: &[],
+            default_tls: &trusted,
+            ca_path: None,
+            doh_urls: &[],
+            manifest_sources: &manifest_sources,
+            manifest_key: &public_key,
+            manifest_secret: "",
+            state_anchor: &anchor,
+        });
+        assert_eq!(targets.len(), 2);
+        // Active (`weight > 0`) gateway must be probed ahead of draining (`weight == 0`).
+        assert_eq!(targets[0].url, cloaked_url);
+        assert_eq!(
+            targets[0].tls_sni.as_deref(),
+            Some("cdn.benign.example.com")
+        );
+        assert_eq!(targets[1].url, "https://localhost:9");
+        assert!(
+            doh_urls.is_empty(),
+            "localhost targets must not force public DoH"
+        );
+
+        let cancellation = CancellationToken::new();
+        let started = Instant::now();
+        assert!(
+            wait_targets(
+                &targets,
+                &doh_urls,
+                Browser::Chrome,
+                Duration::from_secs(30),
+                Duration::from_millis(20),
+                &cancellation,
+            )
+            .await
+        );
+        assert!(started.elapsed() < Duration::from_secs(5));
     }
 }

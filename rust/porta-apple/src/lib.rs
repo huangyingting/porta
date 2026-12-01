@@ -659,6 +659,7 @@ struct ResolveConfigJson {
     ws_path: String,
     transport: String,
     cache_dir: String,
+    skip_probes: bool,
 }
 
 impl ResolveConfigJson {
@@ -684,6 +685,8 @@ impl ResolveConfigJson {
                 })
                 .unwrap_or_default()
         };
+        let bool_field =
+            |key: &str| -> bool { obj.get(key).and_then(|v| v.as_bool()).unwrap_or(false) };
         Ok(Self {
             server_urls: list_field("serverUrls"),
             relays: list_field("relays"),
@@ -697,6 +700,7 @@ impl ResolveConfigJson {
             ws_path: string_field("wsPath"),
             transport: string_field("transport"),
             cache_dir: string_field("cacheDir"),
+            skip_probes: bool_field("skipProbes"),
         })
     }
 }
@@ -750,6 +754,7 @@ pub unsafe extern "C" fn porta_resolve_candidates(
             browser: porta_client::fingerprint::Browser::platform_default(),
             cache_dir: (!parsed.cache_dir.trim().is_empty())
                 .then(|| std::path::PathBuf::from(parsed.cache_dir.trim())),
+            skip_probes: parsed.skip_probes,
         };
         let rt = runtime().map_err(|msg| (PORTA_PERMANENT, msg))?;
         let cancellation = CancellationToken::new();

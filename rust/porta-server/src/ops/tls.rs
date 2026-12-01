@@ -200,6 +200,24 @@ impl fmt::Debug for StaticCertificateResolver {
     }
 }
 
+/// Builds a high-BDP QUIC server transport configuration using BBR congestion
+/// control and expanded flow-control / datagram buffers so 150–250ms trans-oceanic
+/// or GFW-degraded links maintain full throughput despite random packet loss.
+pub fn high_bdp_quic_transport_config() -> quinn::TransportConfig {
+    let mut transport = quinn::TransportConfig::default();
+    transport.congestion_controller_factory(Arc::new(quinn::congestion::BbrConfig::default()));
+    transport.receive_window(quinn::VarInt::from_u32(16 << 20));
+    transport.stream_receive_window(quinn::VarInt::from_u32(8 << 20));
+    transport.send_window(16 << 20);
+    transport.datagram_receive_buffer_size(Some(4 << 20));
+    transport.datagram_send_buffer_size(4 << 20);
+    transport.keep_alive_interval(Some(Duration::from_secs(20)));
+    if let Ok(idle) = quinn::IdleTimeout::try_from(Duration::from_secs(60)) {
+        transport.max_idle_timeout(Some(idle));
+    }
+    transport
+}
+
 impl StaticCertificateResolver {
     pub fn open(
         certificate_path: impl Into<PathBuf>,
@@ -252,7 +270,9 @@ impl StaticCertificateResolver {
         config.alpn_protocols = vec![b"h3".to_vec()];
         let crypto =
             QuicServerConfig::try_from(config).context("build Quinn rustls configuration")?;
-        Ok(quinn::ServerConfig::with_crypto(Arc::new(crypto)))
+        let mut quinn_config = quinn::ServerConfig::with_crypto(Arc::new(crypto));
+        quinn_config.transport_config(Arc::new(high_bdp_quic_transport_config()));
+        Ok(quinn_config)
     }
 
     pub fn spawn_reload(

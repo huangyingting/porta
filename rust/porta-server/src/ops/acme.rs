@@ -138,7 +138,8 @@ impl AutomaticCertificateManager {
         let h3_config = server_config(server_resolver, vec![b"h3".to_vec()], &[&TLS13])?;
         let quic_crypto =
             QuicServerConfig::try_from(h3_config).context("build Quinn rustls configuration")?;
-        let quinn_config = quinn::ServerConfig::with_crypto(Arc::new(quic_crypto));
+        let mut quinn_config = quinn::ServerConfig::with_crypto(Arc::new(quic_crypto));
+        quinn_config.transport_config(Arc::new(crate::ops::tls::high_bdp_quic_transport_config()));
 
         let cancellation = shutdown.child_token();
         let state_cancellation = cancellation.clone();

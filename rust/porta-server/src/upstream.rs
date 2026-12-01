@@ -15,11 +15,14 @@ use crate::ops::metrics::Metrics;
 use anyhow::{Context, Result};
 use parking_lot::Mutex;
 use porta_client::identity::Identity;
+use porta_client::manifest::{ManifestCache, ManifestClientError};
 use porta_client::tunnel::{self, ClientConfig, ClientError, Connection, Lease, Transport};
+use porta_wire::manifest::{Manifest, ManifestTransport};
 use porta_wire::nat::{translate, Direction};
+use std::collections::HashMap;
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
@@ -34,10 +37,20 @@ const PROBE_TIMEOUT: Duration = Duration::from_millis(1500);
 /// Small RTT stickiness bonus awarded to primary index `0` so backups win
 /// only when meaningfully faster than the primary next hop.
 const PRIMARY_PREFERENCE_MS: u64 = 15;
+/// Maximum RTT penalty (ms) applied to lower-weight manifest exit gateways so
+/// capacity weights steer Entry Relays across exit nodes within the same region
+/// without sending relays across oceans.
+const WEIGHT_CUSHION_MS: u64 = 25;
 /// Interval between non-disruptive health probes of primary index `0` while
 /// running on a backup exit so temporary primary outages automatically
 /// fail back without operator intervention.
 const PRIMARY_FAILBACK_INTERVAL: Duration = Duration::from_secs(600);
+/// Interval between background `--upstream-manifest` fleet refreshes while a
+/// next-hop tunnel is connected, enabling proactive switchover off `weight = 0`
+/// draining exit gateways before operator maintenance tears down the exit.
+const MANIFEST_REFRESH_INTERVAL: Duration = Duration::from_secs(300);
+/// Maximum concurrent RTT probes when ranking ready next-hop targets.
+const MAX_CONCURRENT_RTT_PROBES: usize = 6;
 /// Interface MTU used until the first upstream lease is known.
 const INITIAL_MTU: usize = 1280;
 
@@ -53,7 +66,7 @@ pub struct UpstreamTarget {
 
 #[derive(Clone)]
 pub struct UpstreamConfig {
-    pub url: String,
+    pub url: Option<String>,
     pub token: Zeroizing<String>,
     pub transport: Transport,
     pub dial_address: Option<SocketAddr>,
@@ -68,6 +81,9 @@ pub struct UpstreamConfig {
     pub thumbprint: Option<String>,
     pub backups: Vec<UpstreamTarget>,
     pub doh_urls: Vec<reqwest::Url>,
+    pub manifest_urls: Vec<String>,
+    pub manifest_key: Option<String>,
+    pub manifest_secret: Option<Zeroizing<Vec<u8>>>,
 }
 
 /// Connection state shared with readiness and logging.
@@ -150,35 +166,124 @@ pub struct UpstreamSnapshot {
     pub error: Option<String>,
 }
 
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+struct TargetKey {
+    url: String,
+    dial_address: Option<SocketAddr>,
+    transport: &'static str,
+}
+
+#[derive(Clone)]
 struct PreparedTarget {
     url: String,
     transport: Transport,
     dial_address: Option<SocketAddr>,
     tls_sni: Option<String>,
     ws_path: Option<String>,
+    weight: u16,
+    from_manifest: bool,
     tls: Arc<rustls::ClientConfig>,
+}
+
+impl PreparedTarget {
+    fn key(&self) -> TargetKey {
+        TargetKey {
+            url: self.url.clone(),
+            dial_address: self.dial_address,
+            transport: self.transport.as_str(),
+        }
+    }
 }
 
 #[derive(Debug, Eq, PartialEq)]
 enum RelayExit {
     Interrupted(String),
     FailbackToPrimary,
+    DrainCurrentTarget,
 }
 
 struct TargetSelector {
     cooldowns: Vec<Option<Instant>>,
     strikes: Vec<u32>,
+    weights: Vec<u16>,
+    from_manifest: Vec<bool>,
 }
 
 impl TargetSelector {
+    #[cfg(test)]
     fn new(count: usize) -> Self {
+        let len = count.max(1);
         Self {
-            cooldowns: vec![None; count.max(1)],
-            strikes: vec![0; count.max(1)],
+            cooldowns: vec![None; len],
+            strikes: vec![0; len],
+            weights: vec![100; len],
+            from_manifest: vec![false; len],
         }
     }
 
+    fn with_weights(weights: Vec<u16>, from_manifest: Vec<bool>) -> Self {
+        if weights.is_empty() {
+            return Self {
+                cooldowns: vec![None],
+                strikes: vec![0],
+                weights: vec![100],
+                from_manifest: vec![false],
+            };
+        }
+        let len = weights.len();
+        let mut flags = from_manifest;
+        flags.resize(len, false);
+        Self {
+            cooldowns: vec![None; len],
+            strikes: vec![0; len],
+            weights,
+            from_manifest: flags,
+        }
+    }
+
+    fn from_targets(targets: &[PreparedTarget]) -> Self {
+        Self::with_weights(
+            targets.iter().map(|t| t.weight).collect(),
+            targets.iter().map(|t| t.from_manifest).collect(),
+        )
+    }
+
+    fn sync_targets(&mut self, old_keys: &[TargetKey], new_targets: &[PreparedTarget]) {
+        if new_targets.is_empty() {
+            return;
+        }
+        let mut prior: HashMap<&TargetKey, (Option<Instant>, u32)> =
+            HashMap::with_capacity(old_keys.len());
+        for (idx, key) in old_keys.iter().enumerate() {
+            if let (Some(&cd), Some(&st)) = (self.cooldowns.get(idx), self.strikes.get(idx)) {
+                prior.insert(key, (cd, st));
+            }
+        }
+        let mut cooldowns = Vec::with_capacity(new_targets.len());
+        let mut strikes = Vec::with_capacity(new_targets.len());
+        let mut weights = Vec::with_capacity(new_targets.len());
+        let mut from_manifest = Vec::with_capacity(new_targets.len());
+        for target in new_targets {
+            let key = target.key();
+            let (cd, st) = prior.get(&key).copied().unwrap_or((None, 0));
+            cooldowns.push(cd);
+            strikes.push(st);
+            weights.push(target.weight);
+            from_manifest.push(target.from_manifest);
+        }
+        self.cooldowns = cooldowns;
+        self.strikes = strikes;
+        self.weights = weights;
+        self.from_manifest = from_manifest;
+    }
+
     fn select(&self, now: Instant) -> usize {
+        for (idx, cooldown) in self.cooldowns.iter().enumerate() {
+            let w = self.weights.get(idx).copied().unwrap_or(100);
+            if w > 0 && cooldown.is_none_or(|until| until <= now) {
+                return idx;
+            }
+        }
         for (idx, cooldown) in self.cooldowns.iter().enumerate() {
             if cooldown.is_none_or(|until| until <= now) {
                 return idx;
@@ -187,12 +292,31 @@ impl TargetSelector {
         self.cooldowns
             .iter()
             .enumerate()
+            .filter(|(idx, _)| self.weights.get(*idx).copied().unwrap_or(100) > 0)
             .min_by_key(|(_, cooldown)| cooldown.unwrap_or(now))
+            .or_else(|| {
+                self.cooldowns
+                    .iter()
+                    .enumerate()
+                    .min_by_key(|(_, cooldown)| cooldown.unwrap_or(now))
+            })
             .map(|(idx, _)| idx)
             .unwrap_or(0)
     }
 
     fn ready_indices(&self, now: Instant) -> Vec<usize> {
+        let positive: Vec<usize> = self
+            .cooldowns
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, cooldown)| {
+                let w = self.weights.get(idx).copied().unwrap_or(100);
+                (w > 0 && cooldown.is_none_or(|until| until <= now)).then_some(idx)
+            })
+            .collect();
+        if !positive.is_empty() {
+            return positive;
+        }
         self.cooldowns
             .iter()
             .enumerate()
@@ -201,7 +325,21 @@ impl TargetSelector {
     }
 
     fn pick_lowest_rtt(&self, now: Instant, rtts: &[(usize, Option<Duration>)]) -> usize {
-        let mut best: Option<(u64, usize)> = None;
+        let max_weight = rtts
+            .iter()
+            .filter_map(|&(idx, maybe_rtt)| {
+                if idx >= self.cooldowns.len()
+                    || self.cooldowns[idx].is_some_and(|until| until > now)
+                    || maybe_rtt.is_none()
+                {
+                    return None;
+                }
+                Some(u64::from(self.weights.get(idx).copied().unwrap_or(100)))
+            })
+            .max()
+            .unwrap_or(0);
+
+        let mut best: Option<(u8, u64, usize)> = None;
         for &(idx, maybe_rtt) in rtts {
             if idx >= self.cooldowns.len() || self.cooldowns[idx].is_some_and(|until| until > now) {
                 continue;
@@ -209,13 +347,31 @@ impl TargetSelector {
             let Some(rtt) = maybe_rtt else {
                 continue;
             };
+            let w = u64::from(self.weights.get(idx).copied().unwrap_or(100));
+            let drain_tier = u8::from(w == 0);
             let rtt_ms = u64::try_from(rtt.as_millis()).unwrap_or(u64::MAX / 2);
-            let score = rtt_ms.saturating_add(if idx == 0 { 0 } else { PRIMARY_PREFERENCE_MS });
-            if best.is_none_or(|(best_score, best_idx)| (score, idx) < (best_score, best_idx)) {
-                best = Some((score, idx));
+            let weight_penalty = if max_weight > 0 && w > 0 && max_weight > w {
+                ((max_weight - w) * WEIGHT_CUSHION_MS) / max_weight
+            } else {
+                0
+            };
+            let is_manifest = self.from_manifest.get(idx).copied().unwrap_or(false);
+            let stickiness = if is_manifest || idx == 0 {
+                0
+            } else {
+                PRIMARY_PREFERENCE_MS
+            };
+            let score = rtt_ms
+                .saturating_add(weight_penalty)
+                .saturating_add(stickiness);
+            if best.is_none_or(|(best_tier, best_score, best_idx)| {
+                (drain_tier, score, idx) < (best_tier, best_score, best_idx)
+            }) {
+                best = Some((drain_tier, score, idx));
             }
         }
-        best.map(|(_, idx)| idx).unwrap_or_else(|| self.select(now))
+        best.map(|(_, _, idx)| idx)
+            .unwrap_or_else(|| self.select(now))
     }
 
     fn primary_cooldown_remaining(&self, now: Instant) -> Duration {
@@ -230,6 +386,24 @@ impl TargetSelector {
             .iter()
             .enumerate()
             .any(|(idx, cooldown)| idx != current && cooldown.is_none_or(|until| until <= now))
+    }
+
+    fn has_ready_positive_weight_alternative(
+        &self,
+        current_key: &TargetKey,
+        targets: &[PreparedTarget],
+        now: Instant,
+    ) -> bool {
+        targets.iter().enumerate().any(|(idx, target)| {
+            target.weight > 0
+                && target.key() != *current_key
+                && self
+                    .cooldowns
+                    .get(idx)
+                    .copied()
+                    .flatten()
+                    .is_none_or(|until| until <= now)
+        })
     }
 
     fn record_failure(&mut self, index: usize, now: Instant, retryable: bool) {
@@ -254,9 +428,189 @@ impl TargetSelector {
     }
 }
 
+fn effective_doh_urls_for_host(
+    configured: &[reqwest::Url],
+    manifest_doh: &[reqwest::Url],
+    builtin: &[reqwest::Url],
+    host: &str,
+) -> Vec<reqwest::Url> {
+    if !configured.is_empty() || !manifest_doh.is_empty() {
+        let mut combined = configured.to_vec();
+        for url in manifest_doh {
+            if !combined.contains(url) {
+                combined.push(url.clone());
+            }
+        }
+        return combined;
+    }
+    if porta_client::doh::is_local_or_reserved_domain(host) {
+        Vec::new()
+    } else {
+        builtin.to_vec()
+    }
+}
+
+fn effective_doh_urls_for_manifest_sources(
+    configured: &[reqwest::Url],
+    manifest_doh: &[reqwest::Url],
+    builtin: &[reqwest::Url],
+    sources: &[String],
+) -> Vec<reqwest::Url> {
+    if !configured.is_empty() || !manifest_doh.is_empty() {
+        let mut combined = configured.to_vec();
+        for url in manifest_doh {
+            if !combined.contains(url) {
+                combined.push(url.clone());
+            }
+        }
+        return combined;
+    }
+    let needs_public_doh = sources.iter().any(|raw| {
+        let trimmed = raw.trim();
+        if let Some(domain) = trimmed.strip_prefix("dns:") {
+            return !porta_client::doh::is_local_or_reserved_domain(domain);
+        }
+        reqwest::Url::parse(trimmed)
+            .ok()
+            .and_then(|u| u.host_str().map(str::to_owned))
+            .is_some_and(|h| {
+                let clean = h.trim_matches(['[', ']']);
+                clean.parse::<std::net::IpAddr>().is_err()
+                    && !porta_client::doh::is_local_or_reserved_domain(clean)
+            })
+    });
+    if needs_public_doh {
+        builtin.to_vec()
+    } else {
+        Vec::new()
+    }
+}
+
+fn map_manifest_transport(mode: ManifestTransport, default_transport: Transport) -> Transport {
+    match mode {
+        ManifestTransport::Auto => default_transport,
+        ManifestTransport::PreferH2 => Transport::PreferHttp2,
+        ManifestTransport::H3 => Transport::Http3,
+        ManifestTransport::H2 => Transport::Http2,
+        ManifestTransport::Ws => Transport::WebSocket,
+    }
+}
+
+fn deterministic_device_shard_rank(device_id: &str, url: &str) -> u64 {
+    use std::hash::{Hash as _, Hasher as _};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    device_id.hash(&mut hasher);
+    url.hash(&mut hasher);
+    hasher.finish()
+}
+
+fn manifest_to_targets(
+    manifest: &Manifest,
+    device_id: &str,
+    ca_path: Option<&Path>,
+    default_transport: Transport,
+    default_tls_sni: Option<&str>,
+    default_ws_path: Option<&str>,
+    default_thumbprint: Option<&str>,
+) -> Vec<PreparedTarget> {
+    let mut gateways: Vec<_> = manifest.gateways.iter().collect();
+    // Order higher-weight gateways first and deterministically shard equal-weight
+    // gateways by `(device_id, gateway.url)` so multiple Entry Relays spread
+    // across the exit fleet while each relay stays sticky across reconnects.
+    gateways.sort_by(|a, b| {
+        b.weight.cmp(&a.weight).then_with(|| {
+            deterministic_device_shard_rank(device_id, &a.url)
+                .cmp(&deterministic_device_shard_rank(device_id, &b.url))
+        })
+    });
+
+    let mut targets = Vec::new();
+    for gw in gateways {
+        let transport = map_manifest_transport(gw.transport, default_transport);
+        let tls_sni = (!gw.sni.is_empty())
+            .then(|| gw.sni.clone())
+            .or_else(|| default_tls_sni.map(str::to_owned));
+        let ws_path = (!gw.ws_path.is_empty())
+            .then(|| gw.ws_path.clone())
+            .or_else(|| default_ws_path.map(str::to_owned));
+        let thumbprint = (!gw.thumbprint.is_empty())
+            .then(|| gw.thumbprint.clone())
+            .or_else(|| default_thumbprint.map(str::to_owned));
+        let tls = match porta_client::tls::config(ca_path, thumbprint.as_deref(), false) {
+            Ok(cfg) => cfg,
+            Err(error) => {
+                tracing::warn!(
+                    gateway = %gw.url,
+                    %error,
+                    "skipping --upstream-manifest gateway with invalid TLS configuration"
+                );
+                continue;
+            }
+        };
+        let parsed_dials: Vec<SocketAddr> = gw.dial.iter().copied().take(4).collect();
+        if parsed_dials.is_empty() {
+            targets.push(PreparedTarget {
+                url: gw.url.clone(),
+                transport,
+                dial_address: None,
+                tls_sni,
+                ws_path,
+                weight: gw.weight,
+                from_manifest: true,
+                tls,
+            });
+        } else {
+            for dial in parsed_dials {
+                targets.push(PreparedTarget {
+                    url: gw.url.clone(),
+                    transport,
+                    dial_address: Some(dial),
+                    tls_sni: tls_sni.clone(),
+                    ws_path: ws_path.clone(),
+                    weight: gw.weight,
+                    from_manifest: true,
+                    tls: tls.clone(),
+                });
+            }
+        }
+    }
+    targets
+}
+
+fn merge_fleet_targets(
+    dynamic_targets: &[PreparedTarget],
+    static_targets: &[PreparedTarget],
+) -> Vec<PreparedTarget> {
+    let mut merged = Vec::with_capacity(dynamic_targets.len() + static_targets.len());
+    let push_unique = |dest: &mut Vec<PreparedTarget>, candidate: &PreparedTarget| {
+        if !dest
+            .iter()
+            .any(|existing| existing.key() == candidate.key())
+        {
+            dest.push(candidate.clone());
+        }
+    };
+    for target in dynamic_targets.iter().filter(|t| t.weight > 0) {
+        push_unique(&mut merged, target);
+    }
+    for target in static_targets {
+        push_unique(&mut merged, target);
+    }
+    for target in dynamic_targets.iter().filter(|t| t.weight == 0) {
+        push_unique(&mut merged, target);
+    }
+    merged
+}
+
 pub struct Upstream {
     config: UpstreamConfig,
-    targets: Vec<PreparedTarget>,
+    display_url: String,
+    static_targets: Vec<PreparedTarget>,
+    dynamic_targets: Mutex<Vec<PreparedTarget>>,
+    manifest_doh_urls: Mutex<Vec<reqwest::Url>>,
+    builtin_doh_urls: Vec<reqwest::Url>,
+    manifest_tls: Arc<rustls::ClientConfig>,
+    manifest_cache: Option<ManifestCache>,
     doh_tls: Option<Arc<rustls::ClientConfig>>,
     device: Arc<NativeTun>,
     identity: Arc<Identity>,
@@ -268,30 +622,31 @@ impl Upstream {
     /// Validates credentials and opens the upstream interface. Call this
     /// before the network helper runs: it installs routes through the device.
     pub fn open(config: UpstreamConfig, metrics: Arc<Metrics>) -> Result<Self> {
-        let doh_tls = match config.ca_path.as_deref() {
-            Some(ca) => Some(
-                porta_client::tls::config(Some(ca), None, false)
-                    .context("configure next-hop DoH TLS verification")?,
-            ),
-            None => None,
-        };
-        let mut targets = Vec::with_capacity(1 + config.backups.len());
-        let primary_tls = porta_client::tls::config(
-            config.ca_path.as_deref(),
-            config.thumbprint.as_deref(),
-            false,
-        )
-        .context("configure next-hop TLS verification")?;
-        targets.push(PreparedTarget {
-            url: config.url.clone(),
-            transport: config.transport,
-            dial_address: config.dial_address,
-            tls_sni: config.tls_sni.clone(),
-            ws_path: config.ws_path.clone(),
-            tls: primary_tls,
-        });
+        let manifest_tls = porta_client::tls::config(config.ca_path.as_deref(), None, false)
+            .context("configure next-hop manifest/DoH TLS verification")?;
+        let doh_tls = config.ca_path.as_ref().map(|_| manifest_tls.clone());
+        let mut static_targets =
+            Vec::with_capacity(usize::from(config.url.is_some()) + config.backups.len());
+        if let Some(primary_url) = &config.url {
+            let primary_tls = porta_client::tls::config(
+                config.ca_path.as_deref(),
+                config.thumbprint.as_deref(),
+                false,
+            )
+            .context("configure next-hop TLS verification")?;
+            static_targets.push(PreparedTarget {
+                url: primary_url.clone(),
+                transport: config.transport,
+                dial_address: config.dial_address,
+                tls_sni: config.tls_sni.clone(),
+                ws_path: config.ws_path.clone(),
+                weight: 100,
+                from_manifest: false,
+                tls: primary_tls,
+            });
+        }
         for backup in &config.backups {
-            if targets.iter().any(|existing| {
+            if static_targets.iter().any(|existing| {
                 existing.url == backup.url
                     && existing.dial_address == backup.dial_address
                     && existing.transport == backup.transport
@@ -311,15 +666,25 @@ impl Upstream {
                     backup.url
                 )
             })?;
-            targets.push(PreparedTarget {
+            static_targets.push(PreparedTarget {
                 url: backup.url.clone(),
                 transport: backup.transport,
                 dial_address: backup.dial_address,
                 tls_sni: backup.tls_sni.clone(),
                 ws_path: backup.ws_path.clone(),
+                weight: 100,
+                from_manifest: false,
                 tls: backup_tls,
             });
         }
+        if static_targets.is_empty() && config.manifest_urls.is_empty() {
+            anyhow::bail!("either --upstream or --upstream-manifest must be configured");
+        }
+        let manifest_cache = config
+            .manifest_key
+            .as_deref()
+            .filter(|_| !config.manifest_urls.is_empty())
+            .map(|key| ManifestCache::beside(&config.identity_path, key));
         let identity = porta_client::identity::current_at(Some(&config.identity_path))
             .context("load next-hop device identity")?;
         let device = NativeTun::open(&config.interface, INITIAL_MTU)
@@ -330,8 +695,14 @@ impl Upstream {
         device
             .set_up()
             .with_context(|| format!("bring up upstream TUN {}", config.interface))?;
+        let display_url = config
+            .url
+            .clone()
+            .or_else(|| config.manifest_urls.first().cloned())
+            .unwrap_or_default();
         tracing::info!(
-            upstream = %config.url,
+            upstream = %display_url,
+            manifests = config.manifest_urls.len(),
             backups = config.backups.len(),
             interface = device.name(),
             device_id = %identity.id,
@@ -340,7 +711,13 @@ impl Upstream {
         );
         Ok(Self {
             config,
-            targets,
+            display_url,
+            static_targets,
+            dynamic_targets: Mutex::new(Vec::new()),
+            manifest_doh_urls: Mutex::new(Vec::new()),
+            builtin_doh_urls: porta_client::doh::builtin_doh_urls(),
+            manifest_tls,
+            manifest_cache,
             doh_tls,
             device: Arc::new(device),
             identity: Arc::new(identity),
@@ -358,18 +735,105 @@ impl Upstream {
     }
 
     pub fn url(&self) -> &str {
-        &self.config.url
+        &self.display_url
+    }
+
+    fn current_targets(&self) -> Vec<PreparedTarget> {
+        let dynamic = self.dynamic_targets.lock();
+        merge_fleet_targets(&dynamic, &self.static_targets)
+    }
+
+    async fn refresh_manifest_fleet(
+        &self,
+        cancellation: &CancellationToken,
+    ) -> std::result::Result<bool, ManifestClientError> {
+        let Some(key) = self.config.manifest_key.as_deref() else {
+            return Ok(false);
+        };
+        if self.config.manifest_urls.is_empty() {
+            return Ok(false);
+        }
+        let current_manifest_doh = self.manifest_doh_urls.lock().clone();
+        let doh_urls = effective_doh_urls_for_manifest_sources(
+            &self.config.doh_urls,
+            &current_manifest_doh,
+            &self.builtin_doh_urls,
+            &self.config.manifest_urls,
+        );
+        let secret = self.config.manifest_secret.as_ref().map(|s| s.as_slice());
+        let manifest = porta_client::manifest::resolve_manifest(
+            &self.config.manifest_urls,
+            key,
+            secret,
+            self.manifest_cache.as_ref(),
+            &doh_urls,
+            &self.manifest_tls,
+            porta_client::fingerprint::Browser::platform_default(),
+            cancellation,
+        )
+        .await?;
+        if let Ok(parsed_doh) = porta_client::doh::parse_doh_urls(&manifest.doh_urls) {
+            *self.manifest_doh_urls.lock() = parsed_doh;
+        }
+        let discovered = manifest_to_targets(
+            &manifest,
+            &self.identity.id,
+            self.config.ca_path.as_deref(),
+            self.config.transport,
+            self.config.tls_sni.as_deref(),
+            self.config.ws_path.as_deref(),
+            self.config.thumbprint.as_deref(),
+        );
+        *self.dynamic_targets.lock() = discovered;
+        Ok(true)
     }
 
     /// Maintains the next-hop tunnel until cancelled, failing over across
-    /// configured backup exits immediately on unreachable/flapping links and
-    /// reconnecting with bounded exponential backoff when all targets fail.
+    /// dynamic `--upstream-manifest` and static backup exits immediately on
+    /// unreachable/flapping links, proactively draining off `weight = 0` exits,
+    /// and reconnecting with bounded exponential backoff when all targets fail.
     pub async fn run(&self, cancellation: CancellationToken) -> Result<()> {
         let mut failures = 0_u32;
         let mut configured_mtu = None;
-        let mut selector = TargetSelector::new(self.targets.len());
+        let mut targets = self.current_targets();
+        let mut selector = TargetSelector::from_targets(&targets);
         let mut force_primary = false;
         loop {
+            if !self.config.manifest_urls.is_empty() {
+                match self.refresh_manifest_fleet(&cancellation).await {
+                    Ok(true) => {
+                        let old_keys: Vec<TargetKey> =
+                            targets.iter().map(PreparedTarget::key).collect();
+                        let updated = self.current_targets();
+                        selector.sync_targets(&old_keys, &updated);
+                        targets = updated;
+                    }
+                    Ok(false) => {}
+                    Err(error) => {
+                        if cancellation.is_cancelled() {
+                            return Ok(());
+                        }
+                        tracing::warn!(
+                            %error,
+                            "could not refresh --upstream-manifest; keeping existing next-hop targets"
+                        );
+                    }
+                }
+            }
+            if targets.is_empty() {
+                let msg = "no next-hop gateways resolved from --upstream-manifest yet";
+                self.status.failed(msg);
+                let delay = reconnect_delay(failures, &ClientError::unavailable(msg));
+                failures = failures.saturating_add(1);
+                tracing::warn!(
+                    retry_in = %crate::wire::duration::format_duration(delay),
+                    "{msg}"
+                );
+                if !sleep_or_cancel(delay, &cancellation).await {
+                    return Ok(());
+                }
+                continue;
+            }
             let target_idx = if force_primary {
                 force_primary = false;
                 0
@@ -377,14 +841,14 @@ impl Upstream {
                 tokio::select! {
                     biased;
                     _ = cancellation.cancelled() => return Ok(()),
-                    idx = self.select_best_ready_target(&selector, &cancellation) => idx,
+                    idx = self.select_best_ready_target(&targets, &selector, &cancellation) => idx,
                 }
             };
-            let target = &self.targets[target_idx];
+            let target = targets[target_idx].clone();
             let result = tokio::select! {
                 biased;
                 _ = cancellation.cancelled() => return Ok(()),
-                result = self.connect_target(target, &cancellation) => result,
+                result = self.connect_target(&target, &cancellation) => result,
             };
             let connection = match result {
                 Ok(connection) => connection,
@@ -432,6 +896,7 @@ impl Upstream {
             configured_mtu = Some(connection.lease.mtu);
             tracing::info!(
                 upstream = %target.url,
+                weight = target.weight,
                 address = %connection.lease.address,
                 mtu = connection.lease.mtu,
                 transport = ?connection.transport,
@@ -446,7 +911,13 @@ impl Upstream {
                 .primary_cooldown_remaining(started)
                 .max(PRIMARY_FAILBACK_INTERVAL);
             let exit = self
-                .relay(target_idx, primary_wait, connection, &cancellation)
+                .relay(
+                    &targets,
+                    target_idx,
+                    primary_wait,
+                    connection,
+                    &cancellation,
+                )
                 .await;
             self.metrics.upstream_state(false);
             if cancellation.is_cancelled() {
@@ -458,6 +929,11 @@ impl Upstream {
                     selector.record_stable(target_idx);
                     selector.record_stable(0);
                     force_primary = true;
+                    continue;
+                }
+                RelayExit::DrainCurrentTarget => {
+                    failures = 0;
+                    selector.record_stable(target_idx);
                     continue;
                 }
                 RelayExit::Interrupted(reason) => reason,
@@ -514,8 +990,15 @@ impl Upstream {
             let addr = SocketAddr::new(ip, port);
             return tunnel::connect(self.client_config_for(target, Some(addr), cancellation)).await;
         }
-        let addrs = porta_client::doh::resolve_host_resilient(
+        let manifest_doh = self.manifest_doh_urls.lock().clone();
+        let doh_urls = effective_doh_urls_for_host(
             &self.config.doh_urls,
+            &manifest_doh,
+            &self.builtin_doh_urls,
+            host,
+        );
+        let addrs = porta_client::doh::resolve_host_resilient(
+            &doh_urls,
             host,
             port,
             self.doh_tls.as_ref(),
@@ -542,6 +1025,7 @@ impl Upstream {
 
     async fn select_best_ready_target(
         &self,
+        targets: &[PreparedTarget],
         selector: &TargetSelector,
         cancellation: &CancellationToken,
     ) -> usize {
@@ -553,12 +1037,13 @@ impl Upstream {
                 .copied()
                 .unwrap_or_else(|| selector.select(now));
         }
-        let probes = ready.iter().copied().map(|idx| async move {
-            let rtt = self
-                .probe_target_rtt(&self.targets[idx], cancellation)
-                .await;
-            (idx, rtt)
-        });
+        let probes = ready
+            .into_iter()
+            .take(MAX_CONCURRENT_RTT_PROBES)
+            .map(|idx| async move {
+                let rtt = self.probe_target_rtt(&targets[idx], cancellation).await;
+                (idx, rtt)
+            });
         let results = futures_util::future::join_all(probes).await;
         selector.pick_lowest_rtt(Instant::now(), &results)
     }
@@ -581,10 +1066,17 @@ impl Upstream {
             if let Ok(ip) = host.parse::<std::net::IpAddr>() {
                 Some(SocketAddr::new(ip, port))
             } else {
+                let manifest_doh = self.manifest_doh_urls.lock().clone();
+                let doh_urls = effective_doh_urls_for_host(
+                    &self.config.doh_urls,
+                    &manifest_doh,
+                    &self.builtin_doh_urls,
+                    host,
+                );
                 tokio::time::timeout(
                     PROBE_TIMEOUT,
                     porta_client::doh::resolve_host_resilient(
-                        &self.config.doh_urls,
+                        &doh_urls,
                         host,
                         port,
                         self.doh_tls.as_ref(),
@@ -649,6 +1141,7 @@ impl Upstream {
 
     async fn relay(
         &self,
+        targets: &[PreparedTarget],
         target_idx: usize,
         initial_failback_wait: Duration,
         connection: Connection,
@@ -658,6 +1151,8 @@ impl Upstream {
         let lease = connection.lease;
         let local = self.config.local_address;
         let pumps = cancellation.child_token();
+        let current_target = targets[target_idx].clone();
+        let current_key = current_target.key();
 
         let upload = tokio::spawn({
             let connection = connection.clone();
@@ -762,7 +1257,12 @@ impl Upstream {
         let upload_abort = upload.abort_handle();
         let download_abort = download.abort_handle();
         let failback_check = async {
-            if target_idx == 0 || self.targets.len() <= 1 {
+            if target_idx == 0
+                || targets.len() <= 1
+                || targets
+                    .first()
+                    .is_none_or(|primary| primary.weight == 0 || primary.from_manifest)
+            {
                 return std::future::pending::<()>().await;
             }
             let mut delay = initial_failback_wait;
@@ -771,10 +1271,10 @@ impl Upstream {
                     return std::future::pending::<()>().await;
                 }
                 delay = PRIMARY_FAILBACK_INTERVAL;
-                if let Some(rtt) = self.probe_target_rtt(&self.targets[0], &pumps).await {
+                if let Some(rtt) = self.probe_target_rtt(&targets[0], &pumps).await {
                     tracing::info!(
-                        primary = %self.targets[0].url,
-                        backup = %self.targets[target_idx].url,
+                        primary = %targets[0].url,
+                        backup = %targets[target_idx].url,
                         rtt_ms = rtt.as_millis() as u64,
                         "primary next-hop gateway recovered; failing back from backup exit"
                     );
@@ -782,9 +1282,55 @@ impl Upstream {
                 }
             }
         };
+        let manifest_drain_check = async {
+            if self.config.manifest_urls.is_empty() {
+                return std::future::pending::<()>().await;
+            }
+            loop {
+                if !sleep_or_cancel(MANIFEST_REFRESH_INTERVAL, &pumps).await {
+                    return std::future::pending::<()>().await;
+                }
+                if self.refresh_manifest_fleet(&pumps).await.ok() != Some(true) {
+                    continue;
+                }
+                let refreshed = self.current_targets();
+                let current_draining = refreshed
+                    .iter()
+                    .find(|candidate| candidate.key() == current_key)
+                    .map(|candidate| candidate.weight == 0)
+                    .unwrap_or(current_target.from_manifest);
+                if !current_draining {
+                    continue;
+                }
+                let selector_check = TargetSelector::from_targets(&refreshed);
+                if !selector_check.has_ready_positive_weight_alternative(
+                    &current_key,
+                    &refreshed,
+                    Instant::now(),
+                ) {
+                    continue;
+                }
+                for candidate in refreshed
+                    .iter()
+                    .filter(|c| c.weight > 0 && c.key() != current_key)
+                    .take(MAX_CONCURRENT_RTT_PROBES)
+                {
+                    if let Some(rtt) = self.probe_target_rtt(candidate, &pumps).await {
+                        tracing::info!(
+                            draining_exit = %current_target.url,
+                            replacement_exit = %candidate.url,
+                            rtt_ms = rtt.as_millis() as u64,
+                            "active next-hop exit is draining in --upstream-manifest; switching proactively to healthy exit"
+                        );
+                        return;
+                    }
+                }
+            }
+        };
         let outcome = tokio::select! {
             _ = cancellation.cancelled() => RelayExit::Interrupted("gateway shutting down".to_owned()),
             _ = failback_check => RelayExit::FailbackToPrimary,
+            _ = manifest_drain_check => RelayExit::DrainCurrentTarget,
             result = upload => RelayExit::Interrupted(
                 result
                     .unwrap_or_else(|error| Some(error.to_string()))
@@ -977,5 +1523,166 @@ mod tests {
         selector.record_failure(0, t0, true);
         assert_eq!(selector.pick_lowest_rtt(t0, &[(1, None), (2, None)]), 1);
         assert!(selector.primary_cooldown_remaining(t0) > Duration::ZERO);
+    }
+
+    #[test]
+    fn manifest_fleet_discovery_demotes_draining_exits_shards_relays_and_enables_doh() {
+        use porta_wire::manifest::{Manifest, ManifestGateway, MANIFEST_VERSION};
+
+        let manifest = Manifest {
+            version: MANIFEST_VERSION,
+            sequence: 12,
+            issued_at: 1_700_000_000,
+            expires_at: 1_900_000_000,
+            gateways: vec![
+                ManifestGateway {
+                    url: "https://jp-drain.exit-net.org".to_owned(),
+                    region: "jp".to_owned(),
+                    transport: ManifestTransport::PreferH2,
+                    dial: vec!["198.51.100.10:443".parse().unwrap()],
+                    sni: "cdn-jp.exit-net.org".to_owned(),
+                    ws_path: "/cdn/live".to_owned(),
+                    thumbprint: String::new(),
+                    weight: 0,
+                },
+                ManifestGateway {
+                    url: "https://jp-a.exit-net.org".to_owned(),
+                    region: "jp".to_owned(),
+                    transport: ManifestTransport::H2,
+                    dial: vec!["198.51.100.11:443".parse().unwrap()],
+                    sni: String::new(),
+                    ws_path: String::new(),
+                    thumbprint: String::new(),
+                    weight: 100,
+                },
+                ManifestGateway {
+                    url: "https://jp-b.exit-net.org".to_owned(),
+                    region: "jp".to_owned(),
+                    transport: ManifestTransport::H2,
+                    dial: vec!["198.51.100.12:443".parse().unwrap()],
+                    sni: String::new(),
+                    ws_path: String::new(),
+                    thumbprint: String::new(),
+                    weight: 40,
+                },
+            ],
+            bootstrap_urls: Vec::new(),
+            doh_urls: vec!["https://1.1.1.1/dns-query".to_owned()],
+        };
+
+        let tls = porta_client::tls::config(None, None, false).unwrap();
+        let static_backup = vec![PreparedTarget {
+            url: "https://sg-fallback.exit-net.org".to_owned(),
+            transport: Transport::WebSocket,
+            dial_address: None,
+            tls_sni: None,
+            ws_path: None,
+            weight: 100,
+            from_manifest: false,
+            tls,
+        }];
+
+        let dynamic = manifest_to_targets(
+            &manifest,
+            "relay-cn-shanghai-1",
+            None,
+            Transport::Auto,
+            Some("default-sni.exit-net.org"),
+            Some("/default-ws"),
+            None,
+        );
+        let merged = merge_fleet_targets(&dynamic, &static_backup);
+        assert_eq!(merged.len(), 4);
+        assert_eq!(merged[0].url, "https://jp-a.exit-net.org");
+        assert_eq!(
+            merged[0].tls_sni.as_deref(),
+            Some("default-sni.exit-net.org")
+        );
+        assert_eq!(merged[1].url, "https://jp-b.exit-net.org");
+        assert_eq!(merged[2].url, "https://sg-fallback.exit-net.org");
+        // Draining weight=0 exit must be placed strictly behind positive-weight and static exits.
+        assert_eq!(merged[3].url, "https://jp-drain.exit-net.org");
+        assert_eq!(merged[3].weight, 0);
+
+        let mut selector = TargetSelector::from_targets(&merged);
+        let t0 = Instant::now();
+        // Ready indices exclude weight=0 draining exit while positive-weight exits exist.
+        assert_eq!(selector.ready_indices(t0), vec![0, 1, 2]);
+        // Even if draining exit had 10ms RTT, positive-weight exits win; and weight=100 beats
+        // weight=40 when RTTs are within the capacity cushion.
+        assert_eq!(
+            selector.pick_lowest_rtt(
+                t0,
+                &[
+                    (0, Some(Duration::from_millis(42))),
+                    (1, Some(Duration::from_millis(34))),
+                    (3, Some(Duration::from_millis(10))),
+                ],
+            ),
+            0
+        );
+
+        // Cooldown strikes survive dynamic manifest target reordering.
+        let old_keys: Vec<TargetKey> = merged.iter().map(PreparedTarget::key).collect();
+        selector.record_failure(0, t0, true);
+        let reordered = vec![merged[1].clone(), merged[0].clone(), merged[2].clone()];
+        selector.sync_targets(&old_keys, &reordered);
+        assert_eq!(selector.select(t0), 0);
+        assert!(selector.cooldowns[1].is_some());
+        assert!(selector.has_ready_positive_weight_alternative(&merged[3].key(), &reordered, t0));
+
+        // Equal-weight exits deterministically shard across relay device IDs.
+        let equal_manifest = Manifest {
+            gateways: (0..4)
+                .map(|i| ManifestGateway {
+                    url: format!("https://jp-{i}.exit-net.org"),
+                    region: "jp".to_owned(),
+                    transport: ManifestTransport::H2,
+                    dial: Vec::new(),
+                    sni: String::new(),
+                    ws_path: String::new(),
+                    thumbprint: String::new(),
+                    weight: 100,
+                })
+                .collect(),
+            ..manifest
+        };
+        let picked_first: std::collections::HashSet<String> = (0..12)
+            .map(|i| {
+                manifest_to_targets(
+                    &equal_manifest,
+                    &format!("relay-cn-{i}"),
+                    None,
+                    Transport::Auto,
+                    None,
+                    None,
+                    None,
+                )[0]
+                .url
+                .clone()
+            })
+            .collect();
+        assert!(picked_first.len() >= 2);
+
+        // Built-in DoH resolvers activate automatically on public internet exit hostnames,
+        // preventing GFW UDP/53 public-IP DNS poisoning, while skipping local/reserved domains.
+        let builtin = porta_client::doh::builtin_doh_urls();
+        assert!(!effective_doh_urls_for_host(&[], &[], &builtin, "jp-a.exit-net.org").is_empty());
+        assert!(effective_doh_urls_for_host(&[], &[], &builtin, "exit.example").is_empty());
+        assert!(effective_doh_urls_for_host(&[], &[], &builtin, "localhost").is_empty());
+        assert!(effective_doh_urls_for_manifest_sources(
+            &[],
+            &[],
+            &builtin,
+            &["https://127.0.0.1:8443/v1/manifest".to_owned()],
+        )
+        .is_empty());
+        assert!(!effective_doh_urls_for_manifest_sources(
+            &[],
+            &[],
+            &builtin,
+            &["dns:_porta.exit-net.org".to_owned()],
+        )
+        .is_empty());
     }
 }

@@ -142,13 +142,17 @@ inner-TLS bursts are padded with randomized chaff frames up to 512 bytes, and
 endpoints that reject or rapidly drop sessions (<15s) enter an automatic
 cooldown penalty so a low-RTT broken CDN edge or post-handshake GFW reset never
 traps reconnects on one gateway. If the original manifest URLs are later blocked
-after a cached manifest expires, clients still verify its signature from
-persistent app-support storage and try any mirror `bootstrap_urls` (including
-multi-record `<=255`-byte chunked `dns:` TXT manifests) learned from that signed
-manifest, and once connected on Linux, Windows, Android, or Apple they
-periodically refresh the manifest inside the encrypted tunnel so rotated
-gateways, clean IPs, and pins are ready before the next reconnect. Bidirectional
-jittered keepalive frames, OS TCP keepalive + `TCP_USER_TIMEOUT`, high-BDP
+after a cached manifest expires, clients race up to 4 HTTPS/`dns:` manifest
+mirrors in staggered parallel (`600ms` delay, negotiating `Accept-Encoding: gzip`),
+fall back to a verified 7-day `stale-if-error` cached manifest if every live
+mirror is blackholed (never downgrading to unverified plaintext endpoints), use
+verified manifest gateways (including SNI-cloaked targets over built-in DoH)
+during captive-portal sign-in recovery even on manifest-only profiles, and once
+connected on Linux, Windows, Android, or Apple they periodically refresh and
+weight-order the manifest inside the encrypted tunnel with zero external TLS
+probing (`skip_probes`) so rotated gateways, clean IPs, `weight=0` drains, and
+pins take effect silently before the next reconnect. Bidirectional
+jittered keepalive frames (`9..=15s` on QUIC BBR, plus HTTP/2 & WebSocket), OS TCP keepalive + `TCP_USER_TIMEOUT`, high-BDP
 HTTP/2 adaptive receive windows, and idle-read watchdogs on HTTP/3 (~24s),
 HTTP/2, and WebSocket tunnels detect silent cross-border blackholes or NAT drops
 and fail over cleanly. When a gateway returns `503` (`server-overloaded` from

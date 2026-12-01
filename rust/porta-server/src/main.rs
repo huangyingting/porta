@@ -602,7 +602,7 @@ async fn run() -> Result<Stop> {
             }
         })
     });
-    let requires_upstream = config.upstream.is_some() && !config.local_exit;
+    let requires_upstream = config.has_default_upstream() && !config.local_exit;
     if let (Some(fed_client), Some(origin)) = (&federation_client, self_origin.clone()) {
         let capacity_for_replica = services.capacity.clone();
         let metrics_for_replica = metrics.clone();
@@ -702,6 +702,7 @@ async fn run() -> Result<Stop> {
         .map_err(anyhow::Error::msg)?
         .with_manifest_path(config.manifest_path.clone())
         .with_default_ws_path(config.ws_path.clone())
+        .with_export_path(config.manifest_export_path.clone())
         .with_local_load(
             self_origin,
             Arc::new(move || LocalNodeLoad {
@@ -717,7 +718,34 @@ async fn run() -> Result<Stop> {
             let hub_for_manifest = hub.clone();
             publisher = publisher.with_peer_loads(Arc::new(move || hub_for_manifest.peer_loads()));
         }
-        portal.set_manifest(Some(Arc::new(publisher)));
+        let publisher = Arc::new(publisher);
+        if publisher.export_path().is_some() {
+            let now_init = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(1);
+            if let Err(error) = publisher.export_now(now_init) {
+                tracing::warn!(%error, "initial --manifest-export-path write failed");
+            }
+            let export_pub = publisher.clone();
+            let export_shutdown = drain.cancellation();
+            tokio::spawn(async move {
+                loop {
+                    tokio::select! {
+                        _ = export_shutdown.cancelled() => return,
+                        _ = tokio::time::sleep(Duration::from_secs(30)) => {}
+                    }
+                    let now = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_secs())
+                        .unwrap_or(1);
+                    if let Err(error) = export_pub.export_now(now) {
+                        tracing::debug!(%error, "periodic --manifest-export-path refresh skipped");
+                    }
+                }
+            });
+        }
+        portal.set_manifest(Some(publisher));
     }
     if let Some(path) = config.sso_users.clone() {
         let users = SsoUsers::open(&path)
@@ -730,13 +758,14 @@ async fn run() -> Result<Stop> {
             }))
             .map_err(anyhow::Error::msg)?;
     }
-    let portal = Arc::new(portal);
     let camouflage = config
         .camouflage_upstream
         .as_deref()
         .map(porta_server_rust::web::landing::CamouflageProxy::new)
         .transpose()
         .map_err(anyhow::Error::msg)?;
+    portal.set_camouflage(config.landing_page && camouflage.is_some());
+    let portal = Arc::new(portal);
     let landing = Arc::new(
         match &config.landing_template_dir {
             Some(directory) => LandingSite::with_templates(
@@ -1160,7 +1189,7 @@ mod upstream {
         let default_ws_path = config.upstream_ws_path.clone();
         let doh_urls = config.parsed_upstream_doh.clone();
         #[allow(clippy::too_many_arguments)]
-        let build = |url: String,
+        let build = |url: Option<String>,
                      token: String,
                      transport: Transport,
                      dial_address: Option<std::net::SocketAddr>,
@@ -1168,6 +1197,9 @@ mod upstream {
                      ws_path: Option<String>,
                      thumbprint: Option<String>,
                      backups: Vec<UpstreamTarget>,
+                     manifest_urls: Vec<String>,
+                     manifest_key: Option<String>,
+                     manifest_secret: Option<Zeroizing<Vec<u8>>>,
                      interface: String,
                      local_address| UpstreamConfig {
             url,
@@ -1185,9 +1217,12 @@ mod upstream {
             thumbprint,
             backups,
             doh_urls: doh_urls.clone(),
+            manifest_urls,
+            manifest_key,
+            manifest_secret,
         };
         let mut relays = Vec::new();
-        if let Some(url) = config.upstream.clone() {
+        if config.has_default_upstream() {
             let backups = config
                 .parsed_upstream_backups
                 .iter()
@@ -1203,9 +1238,12 @@ mod upstream {
                         .or_else(|| default_thumbprint.clone()),
                 })
                 .collect();
+            let manifest_secret = (!config.upstream_manifest_secret.is_empty()).then(|| {
+                Zeroizing::new(std::mem::take(&mut config.upstream_manifest_secret).into_bytes())
+            });
             let upstream = Upstream::open(
                 build(
-                    url,
+                    config.upstream.clone(),
                     std::mem::take(&mut config.upstream_token),
                     default_transport,
                     config.upstream_dial_address,
@@ -1213,6 +1251,9 @@ mod upstream {
                     default_ws_path.clone(),
                     default_thumbprint.clone(),
                     backups,
+                    config.upstream_manifests.clone(),
+                    config.upstream_manifest_key.clone(),
+                    manifest_secret,
                     config.upstream_interface.clone(),
                     config.upstream_address,
                 ),
@@ -1231,7 +1272,7 @@ mod upstream {
                 .or_else(|| default_thumbprint.clone());
             let upstream = Upstream::open(
                 build(
-                    exit.url.clone(),
+                    Some(exit.url.clone()),
                     std::mem::take(&mut exit.token),
                     exit_transport,
                     exit.dial_address,
@@ -1239,6 +1280,9 @@ mod upstream {
                     exit.ws_path.clone(),
                     exit_thumbprint,
                     Vec::new(),
+                    Vec::new(),
+                    None,
+                    None,
                     exit.interface.clone(),
                     exit.address,
                 ),
@@ -1329,8 +1373,8 @@ mod upstream {
     }
 
     pub fn open(config: &mut Config, _metrics: &Arc<Metrics>) -> Result<Vec<Relay>> {
-        if config.upstream.is_some() || !config.exits.is_empty() {
-            anyhow::bail!("--upstream and --exit relaying require Linux");
+        if config.has_default_upstream() || !config.exits.is_empty() {
+            anyhow::bail!("--upstream, --upstream-manifest, and --exit relaying require Linux");
         }
         Ok(Vec::new())
     }

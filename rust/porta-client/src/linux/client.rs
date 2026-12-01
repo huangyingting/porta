@@ -851,7 +851,7 @@ async fn refresh_manifest_pool_in_tunnel(
             else {
                 continue;
             };
-            resolved
+            failover::order_unprobed_weighted(&next_gateways, &resolved, &next_weights)
         };
         if let Ok(mut guard) = hot_pool.lock() {
             *guard = Some(RefreshedManifestPool {

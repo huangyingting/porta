@@ -106,7 +106,7 @@ impl Http2Handler {
         if request.version() < Version::HTTP_2 {
             return Ok(plain_response(
                 StatusCode::HTTP_VERSION_NOT_SUPPORTED,
-                "Porta requires HTTP/2 or HTTP/3\n",
+                "HTTP/2 or HTTP/3 is required\n",
             ));
         }
         if !protocol_version_supported(request.headers()) {

@@ -289,6 +289,12 @@ impl LandingSite {
         self
     }
 
+    /// Returns `true` when an active-probing decoy (`--camouflage-upstream`) is
+    /// enabled on the public listener.
+    pub fn has_camouflage(&self) -> bool {
+        self.enabled && self.camouflage.is_some()
+    }
+
     fn allows_bundled_asset(&self, request: &RequestContext) -> bool {
         if has_portal_context(request) {
             return true;
