@@ -1437,6 +1437,21 @@ mod tests {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_secs() as i64;
+        let gateway_probe_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let drain_gw_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let drain_gw_addr = drain_gw_listener.local_addr().unwrap();
+        let active_gw_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let active_gw_addr = active_gw_listener.local_addr().unwrap();
+        for listener in [drain_gw_listener, active_gw_listener] {
+            let hits = Arc::clone(&gateway_probe_hits);
+            tokio::spawn(async move {
+                while let Ok((stream, _)) = listener.accept().await {
+                    hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    drop(stream);
+                }
+            });
+        }
+
         let payload = porta_wire::manifest::Manifest {
             version: porta_wire::manifest::MANIFEST_VERSION,
             sequence: 12,
@@ -1445,7 +1460,7 @@ mod tests {
             gateways: vec![
                 porta_wire::manifest::ManifestGateway {
                     url: "https://draining-jp.porta-edge.io:8443".to_owned(),
-                    dial: vec!["198.51.100.10:8443".parse().unwrap()],
+                    dial: vec![drain_gw_addr],
                     weight: 0,
                     transport: porta_wire::manifest::ManifestTransport::Auto,
                     region: "jp".to_owned(),
@@ -1455,7 +1470,7 @@ mod tests {
                 },
                 porta_wire::manifest::ManifestGateway {
                     url: "https://active-sg.porta-edge.io:8443".to_owned(),
-                    dial: vec!["198.51.100.20:8443".parse().unwrap()],
+                    dial: vec![active_gw_addr],
                     weight: 150,
                     transport: porta_wire::manifest::ManifestTransport::Auto,
                     region: "sg".to_owned(),
@@ -1478,11 +1493,14 @@ mod tests {
             .save(payload.sequence, &serde_json::to_string(&signed).unwrap())
             .unwrap();
 
-        let dead_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let dead_manifest = dead_listener.local_addr().unwrap();
-        drop(dead_listener);
+        let reset_manifest_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dead_manifest = reset_manifest_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = reset_manifest_listener.accept().await {
+                drop(stream);
+            }
+        });
 
-        let started = std::time::Instant::now();
         let cancel = CancellationToken::new();
         let resolved = resolve_profile_candidates(
             &ResolveCandidatesInput {
@@ -1498,11 +1516,10 @@ mod tests {
         .await
         .unwrap();
 
-        // 198.51.100.0/24 is TEST-NET-2 (unroutable): without `skip_probes`,
-        // probing two unroutable IPs would block until `PROBE_TIMEOUT` (3s).
-        assert!(
-            started.elapsed() < Duration::from_secs(2),
-            "skip_probes must not open TCP/TLS probe handshakes to unroutable gateway IPs"
+        assert_eq!(
+            gateway_probe_hits.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "skip_probes must never open TCP/TLS probe connections to manifest gateways"
         );
         assert_eq!(resolved.len(), 2);
         assert_eq!(resolved[0].server, "https://active-sg.porta-edge.io:8443");
