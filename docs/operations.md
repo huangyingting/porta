@@ -8,13 +8,16 @@ is in [deployment.md](deployment.md).
 
 | Path | Contents | In backups |
 |---|---|---|
-| `/etc/porta/porta.env` | Admin, client, metrics and federation tokens | yes |
+| `/etc/porta/porta.env` | Admin, client, metrics, federation and manifest secrets | yes |
 | `/etc/porta/tls/` | Certificate and key from `--cert`/`--key` | yes |
+| `/etc/porta/manifest-signing.key` | P-256 private key for `GET /v1/manifest` | yes |
 | `/etc/porta/deploy.conf` | Options `deploy.sh` reuses on upgrades | yes |
 | `/etc/porta/landing/` | Landing page templates | yes |
 | `/var/lib/porta/clients.json` | Accounts, devices, limits and access policies | yes |
 | `/var/lib/porta/leases.json` | Stable tunnel addresses per device | yes |
 | `/var/lib/porta/usage.json` | Monthly data usage per account | yes |
+| `/var/lib/porta/federation-usage.json` | Replica usage snapshots aggregated on a primary | yes |
+| `/var/lib/porta/replica.id` | Persistent replica identifier reported to a primary | yes |
 | `/var/lib/porta/admins.json` | Named administrators, roles and TOTP secrets | yes |
 | `/var/lib/porta/sso-users.json` | Accounts of users who sign in with single sign-on | yes |
 | `/var/lib/porta/audit.log*` | Administrative changes, sign-ins and connections | yes |
@@ -56,9 +59,15 @@ What to do when an alert fires:
     there.
 - **PortaFederationStale**
   - The replica cannot reach its primary or is refused.
-  - Clients keep working with the last mirrored accounts.
+  - Warmed replicas keep working with the last mirrored accounts (and continue
+    enforcing combined global + unsynced local monthly account quotas in real
+    time); a cold-booted replica without an initial snapshot holds `/readyz`
+    (`federation_sync`) and returns retryable `503` until its first sync
+    succeeds.
   - Check `GET /api/gateway` for the federation `error`, then the
-    `PORTA_FEDERATION_TOKEN` on both sides.
+    `PORTA_FEDERATION_TOKEN` on both sides. If the primary sits across a
+    censored border, configure `--federation-backups` and `--federation-dials`
+    so replicas fail over or dial clean IPs directly.
 - **PortaAuthenticationFailures**
   - Usually a revoked token still in use, or a scan.
   - The audit log and `journalctl -u porta | grep "authentication"` show
@@ -73,8 +82,43 @@ What to do when an alert fires:
     CPU-bound.
   - Compare CPU use, `porta_router_queue_bytes` and per-account rate limits.
 - **PortaDnsUpstreamFailing**
-  - The built-in resolver's upstreams time out.
-  - Check `--dns-upstreams` reachability from the host.
+  - The built-in resolver's upstreams time out (`failed / (failed + forwarded)`,
+    computed independent of `outcome="cached"` hits so high cache hit rates
+    never mask dead upstream resolvers; individual timed-out resolvers cool down
+    for 30s automatically).
+  - Check `--dns-upstreams` and `--dns-china-upstreams` reachability from the host.
+- **PortaTunnelCapacityHigh** / **PortaTunnelCapacityRejections**
+  - The gateway is above 85% of `--max-tunnels` (`porta_active_tunnels /
+    porta_max_tunnels`) or shedding new sessions (`porta_tunnel_capacity_rejections_total`).
+  - Add replica capacity or raise `--manifest-gateways` weights on sibling
+    regions; check `porta_websocket_tunnels_active` and
+    `porta_manifest_requests_total` to see whether regional UDP/TCP blocking
+    concentrated rescue traffic onto one edge.
+- **PortaMonthlyBandwidthHigh** / **PortaMonthlyBandwidthExhausted**
+  - The node has consumed over 85% (warning) or 100% (critical) of its
+    configured `--max-monthly-bytes` allowance (`porta_node_monthly_transfer_bytes`
+    vs `porta_node_monthly_limit_bytes`, reset automatically each UTC calendar
+    month).
+  - Above 80% the gateway progressively lowers its advertised manifest `weight`
+    to `0`, and at 100% it sheds new distinct sessions with HTTP `503`
+    (`server-overloaded`) so clients fail over to sibling regions before cloud
+    egress overage charges accrue. Shift traffic to unmetered/flat-rate nodes or
+    raise `--max-monthly-bytes` if the allowance increased.
+- **PortaFederationReplicaStale**
+  - The primary gateway has not received live load/health telemetry from one or
+    more federated replicas within the freshness window (`porta_federation_replicas_stale > 0`),
+    so `GET /v1/manifest` marks those replicas unhealthy/drained until they sync
+    again.
+  - Check replica connectivity to the primary (`--federation-backups` and
+    `--federation-dials`) and verify `--public-origin` matches the replica's
+    published manifest URL when behind a CDN or shared certificate.
+- **PortaNodeEgressShapingActive**
+  - Aggregate gateway traffic is hitting the configured `--max-egress-mbps`
+    ceiling (`porta_node_egress_shaped_packets_total`), policing burst packets
+    so tunneled TCP slows down smoothly instead of triggering provider port
+    throttling or peak-bandwidth overages.
+  - Lower manifest weight or add another low-cost regional replica if sustained
+    shaping degrades user throughput.
 
 ## Backups
 

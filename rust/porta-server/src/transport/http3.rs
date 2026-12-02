@@ -33,10 +33,11 @@ use crate::wire::ip::parse_ipv4;
 use crate::wire::masque::{
     decode_address_assign, decode_address_request, decode_mtu_probe, decode_mtu_selection,
     decode_route_advertisement, encode_address_assign, encode_mtu_selection,
-    encode_route_advertisement, parse_varint, Address, MasqueError, MtuProbe, MtuToken,
-    CAPSULE_ADDRESS_ASSIGN, CAPSULE_ADDRESS_REQUEST, CAPSULE_DATAGRAM, CAPSULE_MTU_SELECT,
-    CAPSULE_MTU_SELECTED, CAPSULE_ROUTE_ADVERTISEMENT, MAX_CAPSULE_SIZE, MAX_DISCOVERED_MTU,
-    MTU_DISCOVERY_HEADER, SAFE_MTU,
+    encode_route_advertisement, parse_varint, write_startup_grease_capsules, Address, Encoder,
+    MasqueError, MtuProbe, MtuToken, CAPSULE_ADDRESS_ASSIGN, CAPSULE_ADDRESS_REQUEST,
+    CAPSULE_DATAGRAM, CAPSULE_MTU_SELECT, CAPSULE_MTU_SELECTED, CAPSULE_ROUTE_ADVERTISEMENT,
+    MAX_CAPSULE_SIZE, MAX_DISCOVERED_MTU, MTU_DISCOVERY_HEADER, SAFE_MTU,
+    STARTUP_GREASE_ENTROPY_LEN,
 };
 use crate::wire::peer::{self, Peer, CAPSULE_PEERS, CAPSULE_PEER_OFFER, PEERS_HEADER};
 
@@ -88,6 +89,8 @@ pub struct Http3Server {
     portal: Arc<Portal>,
     landing: Arc<LandingSite>,
     config: Http3Config,
+    trusted_proxies: crate::config::TrustedProxies,
+    attestation: Option<Arc<crate::attestation::service::AttestationService>>,
 }
 
 impl Http3Server {
@@ -105,7 +108,22 @@ impl Http3Server {
             portal,
             landing,
             config,
+            trusted_proxies: crate::config::TrustedProxies::empty(),
+            attestation: None,
         })
+    }
+
+    pub fn with_trusted_proxies(mut self, trusted_proxies: crate::config::TrustedProxies) -> Self {
+        self.trusted_proxies = trusted_proxies;
+        self
+    }
+
+    pub fn with_attestation(
+        mut self,
+        attestation: Arc<crate::attestation::service::AttestationService>,
+    ) -> Self {
+        self.attestation = Some(attestation);
+        self
     }
 }
 
@@ -169,6 +187,14 @@ async fn serve_connection(
         connection.close(0_u32.into(), b"connection limit reached");
         return Ok(());
     }
+    serve_established_connection(connection, server).await
+}
+
+async fn serve_established_connection(
+    connection: quinn::Connection,
+    server: Arc<Http3Server>,
+) -> Result<()> {
+    let peer = connection.remote_address();
     let quic = h3_quinn::Connection::new(connection.clone());
     let mut builder = h3::server::builder();
     builder
@@ -179,8 +205,24 @@ async fn serve_connection(
     let requests = TaskTracker::new();
     let tunnel_active = Arc::new(AtomicBool::new(false));
     let (resolved_tx, mut resolved_rx) = mpsc::unbounded_channel();
+    let (datagram_tx, mut datagram_rx) = mpsc::unbounded_channel::<(
+        h3::quic::StreamId,
+        tokio::sync::oneshot::Sender<Option<TunnelDatagramGrant>>,
+    )>();
     loop {
         tokio::select! {
+            Some((stream_id, reply)) = datagram_rx.recv() => {
+                let grant = if tunnel_active.swap(true, Ordering::AcqRel) {
+                    None
+                } else {
+                    Some((
+                        h3.get_datagram_sender(stream_id),
+                        h3.get_datagram_reader(),
+                        TunnelSlot(tunnel_active.clone()),
+                    ))
+                };
+                let _ = reply.send(grant);
+            }
             accepted = h3.accept() => {
                 match accepted {
                     Ok(Some(resolver)) => {
@@ -227,35 +269,35 @@ async fn serve_connection(
                 if request.method() == http::Method::CONNECT
                     && is_masque_path(request.uri().path())
                 {
-                    if tunnel_active.swap(true, Ordering::AcqRel) {
+                    let has_bearer = request
+                        .headers()
+                        .get(http::header::AUTHORIZATION)
+                        .and_then(|value| value.to_str().ok())
+                        .map(str::trim)
+                        .and_then(|value| value.strip_prefix("Bearer "))
+                        .is_some_and(|token| !token.trim().is_empty());
+                    if server.landing.has_camouflage() && !has_bearer {
+                        let stealth_server = server.clone();
                         requests.spawn(async move {
                             let mut stream = stream;
-                            if let Err(error) = send_error(
+                            let _ = send_stealth_or_not_found(
+                                &request,
                                 &mut stream,
-                                http::StatusCode::CONFLICT,
-                                "one CONNECT-IP tunnel is allowed per HTTP/3 connection\n",
-                                false,
+                                peer,
+                                &stealth_server,
                             )
-                            .await
-                            {
-                                tracing::debug!(%error, "HTTP/3 duplicate tunnel rejection stopped");
-                            }
+                            .await;
                         });
                         continue;
                     }
-                    let stream_id = stream.id();
-                    let datagram_sender = h3.get_datagram_sender(stream_id);
-                    let datagram_reader = h3.get_datagram_reader();
-                    let tunnel_slot = TunnelSlot(tunnel_active.clone());
                     let tunnel_server = server.clone();
                     let tunnel_connection = connection.clone();
+                    let datagram_tx = datagram_tx.clone();
                     requests.spawn(async move {
-                        let _tunnel_slot = tunnel_slot;
                         if let Err(error) = serve_tunnel(
                             request,
                             stream,
-                            datagram_sender,
-                            datagram_reader,
+                            datagram_tx,
                             peer,
                             tunnel_server,
                             tunnel_connection,
@@ -278,12 +320,37 @@ async fn serve_connection(
     }
 }
 
+type TunnelDatagramGrant = (
+    h3_datagram::datagram_handler::DatagramSender<h3_quinn::datagram::SendDatagramHandler, Bytes>,
+    h3_datagram::datagram_handler::DatagramReader<h3_quinn::datagram::RecvDatagramHandler>,
+    TunnelSlot,
+);
+
 struct TunnelSlot(Arc<AtomicBool>);
 
 impl Drop for TunnelSlot {
     fn drop(&mut self) {
         self.0.store(false, Ordering::Release);
     }
+}
+
+async fn send_stealth_or_not_found<S, B>(
+    request: &http::Request<()>,
+    stream: &mut h3::server::RequestStream<S, B>,
+    peer: SocketAddr,
+    server: &Http3Server,
+) -> Result<()>
+where
+    S: h3::quic::BidiStream<B>,
+    B: Buf + From<Bytes>,
+{
+    let client_ip =
+        crate::http_handler::client_address(peer.ip(), request.headers(), &server.trusted_proxies);
+    let context = web_request_context(request, Bytes::new(), peer.ip(), client_ip);
+    if let Some(decoy) = server.landing.handle_async(&context).await {
+        return send_web_response(stream, decoy).await;
+    }
+    send_error(stream, http::StatusCode::NOT_FOUND, "", false).await
 }
 
 async fn serve_web_request<S, B>(
@@ -297,6 +364,9 @@ where
     B: Buf + From<Bytes> + Send + 'static,
 {
     if request.method() == http::Method::CONNECT {
+        if server.landing.has_camouflage() {
+            return send_stealth_or_not_found(&request, &mut stream, peer, &server).await;
+        }
         return send_error(
             &mut stream,
             http::StatusCode::NOT_IMPLEMENTED,
@@ -305,15 +375,31 @@ where
         )
         .await;
     }
-    let context = match collect_web_request(request, &mut stream, peer.ip()).await {
+    let client_ip =
+        crate::http_handler::client_address(peer.ip(), request.headers(), &server.trusted_proxies);
+    let context = match collect_web_request(request, &mut stream, peer.ip(), client_ip).await {
         Ok(context) => context,
         Err((status, message)) => {
             return send_error(&mut stream, status, message, false).await;
         }
     };
+    let camouflage_active = server.landing.has_camouflage();
+    if let Some(attestation) = &server.attestation {
+        let allow_attestation = !camouflage_active
+            || context
+                .header("authorization")
+                .map(str::trim)
+                .and_then(|value| value.strip_prefix("Bearer "))
+                .is_some_and(|token| !token.trim().is_empty());
+        if allow_attestation {
+            if let Some(response) = attestation.handle(&context).await {
+                return send_web_response(&mut stream, response).await;
+            }
+        }
+    }
     let response = if let Some(response) = server.portal.handle(&context).await {
         response
-    } else if let Some(response) = server.landing.handle(&context) {
+    } else if let Some(response) = server.landing.handle_async(&context).await {
         response
     } else {
         WebResponse::not_found()
@@ -325,6 +411,7 @@ async fn collect_web_request<S, B>(
     request: http::Request<()>,
     stream: &mut h3::server::RequestStream<S, B>,
     peer: IpAddr,
+    client_ip: IpAddr,
 ) -> std::result::Result<RequestContext, (http::StatusCode, &'static str)>
 where
     S: h3::quic::BidiStream<B>,
@@ -344,10 +431,20 @@ where
         }
         body.extend_from_slice(&chunk.copy_to_bytes(chunk.remaining()));
     }
-    Ok(web_request_context(&request, body.freeze(), peer))
+    Ok(web_request_context(
+        &request,
+        body.freeze(),
+        peer,
+        client_ip,
+    ))
 }
 
-fn web_request_context(request: &http::Request<()>, body: Bytes, peer: IpAddr) -> RequestContext {
+fn web_request_context(
+    request: &http::Request<()>,
+    body: Bytes,
+    peer: IpAddr,
+    client_ip: IpAddr,
+) -> RequestContext {
     let host = request
         .uri()
         .authority()
@@ -368,7 +465,7 @@ fn web_request_context(request: &http::Request<()>, body: Bytes, peer: IpAddr) -
         headers: normalized_headers(request.headers()),
         body: body.to_vec(),
         peer_ip: Some(peer),
-        client_ip: Some(peer),
+        client_ip: Some(client_ip),
     }
 }
 
@@ -413,44 +510,55 @@ where
     Ok(())
 }
 
-async fn serve_tunnel<S, B, SendHandler, RecvHandler>(
+async fn serve_tunnel<S>(
     request: http::Request<()>,
-    mut stream: h3::server::RequestStream<S, B>,
-    datagram_sender: h3_datagram::datagram_handler::DatagramSender<SendHandler, B>,
-    datagram_reader: h3_datagram::datagram_handler::DatagramReader<RecvHandler>,
+    mut stream: h3::server::RequestStream<S, Bytes>,
+    datagram_tx: mpsc::UnboundedSender<(
+        h3::quic::StreamId,
+        tokio::sync::oneshot::Sender<Option<TunnelDatagramGrant>>,
+    )>,
     peer: SocketAddr,
     server: Arc<Http3Server>,
     connection: quinn::Connection,
 ) -> Result<()>
 where
-    S: h3::quic::BidiStream<B> + Send + 'static,
-    B: Buf + From<Bytes> + Send + 'static,
-    SendHandler: h3_datagram::quic_traits::SendDatagram<B> + Send,
-    RecvHandler: h3_datagram::quic_traits::RecvDatagram + Send + 'static,
-    RecvHandler::Buffer: Send + 'static,
+    S: h3::quic::BidiStream<Bytes> + Send + 'static,
 {
+    let stealth = server.landing.has_camouflage();
     if !is_masque_path(request.uri().path()) {
-        send_error(
-            &mut stream,
-            http::StatusCode::NOT_FOUND,
-            "not found\n",
-            false,
-        )
-        .await?;
+        if stealth {
+            send_stealth_or_not_found(&request, &mut stream, peer, &server).await?;
+        } else {
+            send_error(
+                &mut stream,
+                http::StatusCode::NOT_FOUND,
+                "not found\n",
+                false,
+            )
+            .await?;
+        }
         return Ok(());
     }
     if request.method() != http::Method::CONNECT {
-        send_method_not_allowed(&mut stream).await?;
+        if stealth {
+            send_stealth_or_not_found(&request, &mut stream, peer, &server).await?;
+        } else {
+            send_method_not_allowed(&mut stream).await?;
+        }
         return Ok(());
     }
     if !is_connect_ip(&request) {
-        send_error(
-            &mut stream,
-            http::StatusCode::BAD_REQUEST,
-            "CONNECT-IP requires HTTP Extended CONNECT\n",
-            false,
-        )
-        .await?;
+        if stealth {
+            send_stealth_or_not_found(&request, &mut stream, peer, &server).await?;
+        } else {
+            send_error(
+                &mut stream,
+                http::StatusCode::BAD_REQUEST,
+                "CONNECT-IP requires HTTP Extended CONNECT\n",
+                false,
+            )
+            .await?;
+        }
         return Ok(());
     }
     if request
@@ -459,13 +567,17 @@ where
         .and_then(|value| value.to_str().ok())
         != Some("?1")
     {
-        send_error(
-            &mut stream,
-            http::StatusCode::BAD_REQUEST,
-            "Capsule-Protocol: ?1 is required\n",
-            false,
-        )
-        .await?;
+        if stealth {
+            send_stealth_or_not_found(&request, &mut stream, peer, &server).await?;
+        } else {
+            send_error(
+                &mut stream,
+                http::StatusCode::BAD_REQUEST,
+                "Capsule-Protocol: ?1 is required\n",
+                false,
+            )
+            .await?;
+        }
         return Ok(());
     }
     let standard = is_standard_request(request.headers());
@@ -476,31 +588,41 @@ where
             .and_then(|value| value.to_str().ok())
             != Some(PROTOCOL_VERSION)
     {
-        send_error(
-            &mut stream,
-            http::StatusCode::UPGRADE_REQUIRED,
-            "unsupported Porta protocol version\n",
-            true,
-        )
-        .await?;
+        if stealth {
+            send_stealth_or_not_found(&request, &mut stream, peer, &server).await?;
+        } else {
+            send_error(
+                &mut stream,
+                http::StatusCode::UPGRADE_REQUIRED,
+                "unsupported Porta protocol version\n",
+                true,
+            )
+            .await?;
+        }
         return Ok(());
     }
     let peer_datagrams = if server.config.enable_datagrams {
         if tokio::time::timeout(Duration::from_secs(2), async {
+            let mut backoff_ms = 1_u64;
             while !stream.settings_received() {
-                tokio::time::sleep(Duration::from_millis(1)).await;
+                tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+                backoff_ms = (backoff_ms * 2).min(16);
             }
         })
         .await
         .is_err()
         {
-            send_error(
-                &mut stream,
-                http::StatusCode::REQUEST_TIMEOUT,
-                "peer HTTP/3 SETTINGS were not received\n",
-                false,
-            )
-            .await?;
+            if stealth {
+                send_stealth_or_not_found(&request, &mut stream, peer, &server).await?;
+            } else {
+                send_error(
+                    &mut stream,
+                    http::StatusCode::REQUEST_TIMEOUT,
+                    "peer HTTP/3 SETTINGS were not received\n",
+                    false,
+                )
+                .await?;
+            }
             return Ok(());
         }
         stream.settings().enable_datagram()
@@ -511,7 +633,11 @@ where
         Ok(token) => token,
         Err(_) => {
             server.services.metrics.authentication_failed();
-            send_unauthorized(&mut stream).await?;
+            if stealth {
+                send_stealth_or_not_found(&request, &mut stream, peer, &server).await?;
+            } else {
+                send_unauthorized(&mut stream).await?;
+            }
             return Ok(());
         }
     };
@@ -529,6 +655,9 @@ where
     } else {
         None
     };
+    let client_ip =
+        crate::http_handler::client_address(peer.ip(), request.headers(), &server.trusted_proxies);
+    let effective_peer = SocketAddr::new(client_ip, peer.port());
     let session = match server
         .services
         .open(OpenSessionRequest {
@@ -541,7 +670,7 @@ where
                 },
                 method: request.method().clone(),
                 path: MASQUE_AUTH_PATH.to_owned(),
-                peer,
+                peer: effective_peer,
                 standard,
                 client_version: client_version(request.headers()),
             },
@@ -557,9 +686,30 @@ where
     {
         Ok(session) => session,
         Err(error) => {
-            send_open_error(&mut stream, error).await?;
+            if stealth && matches!(error, OpenSessionError::Unauthorized) {
+                send_stealth_or_not_found(&request, &mut stream, peer, &server).await?;
+            } else {
+                send_open_error(&mut stream, error).await?;
+            }
             return Ok(());
         }
+    };
+    let (grant_tx, grant_rx) = tokio::sync::oneshot::channel();
+    if datagram_tx.send((stream.id(), grant_tx)).is_err() {
+        session.close_with_reason("connection_closed");
+        return Ok(());
+    }
+    let Some((datagram_sender, datagram_reader, _tunnel_slot)) = grant_rx.await.ok().flatten()
+    else {
+        session.close_with_reason("duplicate_tunnel");
+        send_error(
+            &mut stream,
+            http::StatusCode::CONFLICT,
+            "one CONNECT-IP tunnel is allowed per HTTP/3 connection\n",
+            false,
+        )
+        .await?;
+        return Ok(());
     };
     let span = tracing::info_span!(
         "http3_tunnel",
@@ -1764,13 +1914,28 @@ pub(crate) fn address_response(
         }
     }
     let assignment = encode_address_assign(&responses)?;
-    let mut control = BytesMut::with_capacity(assignment.len() + 32);
+    let mut control = BytesMut::with_capacity(assignment.len() + 352);
+    if becomes_assigned && !assigned {
+        use bytes::BufMut as _;
+        use rand::Rng as _;
+        let mut entropy = [0_u8; STARTUP_GREASE_ENTROPY_LEN];
+        rand::rng().fill_bytes(&mut entropy);
+        let mut writer = (&mut control).writer();
+        write_startup_grease_capsules(&mut Encoder::new(&mut writer), &entropy)?;
+    }
     append_capsule(&mut control, CAPSULE_ADDRESS_ASSIGN, &assignment)?;
     if becomes_assigned {
         let routes = encode_route_advertisement(&routing.advertisement())?;
         append_capsule(&mut control, CAPSULE_ROUTE_ADVERTISEMENT, &routes)?;
     }
     Ok((control.freeze(), becomes_assigned))
+}
+
+pub(crate) fn clamp_packet_mss(packet: Bytes, mtu: usize) -> Bytes {
+    match crate::wire::ip::clamped_tcp_mss(&packet, mtu) {
+        Some(clamped) => Bytes::from(clamped),
+        None => packet,
+    }
 }
 
 pub(crate) async fn inject_packet(session: &Session, packet: Bytes, mtu: u16) -> Result<()> {
@@ -1786,6 +1951,7 @@ pub(crate) async fn inject_packet(session: &Session, packet: Bytes, mtu: u16) ->
         session.services().metrics.dropped_from_client();
         return Ok(());
     }
+    let packet = clamp_packet_mss(packet, usize::from(mtu));
     session
         .services()
         .router
@@ -1867,6 +2033,7 @@ async fn send_downlink(
         } else {
             usize::from(mtu)
         };
+        let packet = clamp_packet_mss(packet, limit);
         if packet.len() > limit
             && diagnostics.datagrams_enabled
             && limit < crate::wire::ip::IPV6_MIN_MTU
@@ -2202,6 +2369,7 @@ mod tests {
             usage: Arc::new(NoopUsage),
             metrics: metrics.clone(),
             routing: Default::default(),
+            capacity: Default::default(),
             shutdown: tokio_util::sync::CancellationToken::new(),
         });
         let session = services
@@ -2821,6 +2989,10 @@ mod tests {
             tokio::time::timeout(Duration::from_secs(2), async {
                 loop {
                     if let Some(capsule) = take_capsule(&mut self.capsules).unwrap() {
+                        if crate::wire::masque::is_grease_capsule_type(capsule.0) {
+                            assert!((16..=96).contains(&capsule.1.len()));
+                            continue;
+                        }
                         return capsule;
                     }
                     let mut data = self
@@ -3408,13 +3580,19 @@ mod tests {
             .body(())
             .unwrap();
         let peer = "192.0.2.10".parse().unwrap();
-        let context = web_request_context(&request, Bytes::from_static(b"token=value"), peer);
+        let client_ip = "198.51.100.77".parse().unwrap();
+        let context = web_request_context(
+            &request,
+            Bytes::from_static(b"token=value"),
+            peer,
+            client_ip,
+        );
         assert_eq!(context.host, "porta.example");
         assert_eq!(context.path, "/portal/login");
         assert_eq!(context.query, "next=%2Fportal");
         assert_eq!(context.body, b"token=value");
         assert_eq!(context.peer_ip, Some(peer));
-        assert_eq!(context.client_ip, Some(peer));
+        assert_eq!(context.client_ip, Some(client_ip));
     }
 
     #[test]
@@ -3428,7 +3606,17 @@ mod tests {
             address_response(&lease(), &Default::default(), false, &request).unwrap();
         assert!(assigned);
         let mut buffered = BytesMut::from(control.as_ref());
-        let (first, assignment) = take_capsule(&mut buffered).unwrap().unwrap();
+        let mut grease_capsules = 0_usize;
+        let (first, assignment) = loop {
+            let (kind, payload) = take_capsule(&mut buffered).unwrap().unwrap();
+            if crate::wire::masque::is_grease_capsule_type(kind) {
+                assert!((16..=96).contains(&payload.len()));
+                grease_capsules += 1;
+                continue;
+            }
+            break (kind, payload);
+        };
+        assert!((1..=3).contains(&grease_capsules));
         assert_eq!(first, CAPSULE_ADDRESS_ASSIGN);
         let assigned = decode_address_assign(&assignment).unwrap();
         assert_eq!(assigned[0].request_id, 7);
@@ -3439,6 +3627,7 @@ mod tests {
             decode_route_advertisement(&route).unwrap()[0].end,
             IpAddr::V4(Ipv4Addr::BROADCAST)
         );
+        assert!(take_capsule(&mut buffered).unwrap().is_none());
 
         let mut datagram = BytesMut::new();
         append_ip_capsule(&mut datagram, &[0x45; 20]).unwrap();
@@ -3470,10 +3659,16 @@ mod tests {
             },
         ])
         .unwrap();
+        let skip_grease = |buf: &mut BytesMut| loop {
+            let (kind, payload) = take_capsule(buf).unwrap().unwrap();
+            if !crate::wire::masque::is_grease_capsule_type(kind) {
+                return (kind, payload);
+            }
+        };
         let (control, assigned) = address_response(&lease, &routing, false, &request).unwrap();
         assert!(assigned);
         let mut buffered = BytesMut::from(control.as_ref());
-        let (_, assignment) = take_capsule(&mut buffered).unwrap().unwrap();
+        let (_, assignment) = skip_grease(&mut buffered);
         let assignment = decode_address_assign(&assignment).unwrap();
         assert_eq!(
             assignment
@@ -3504,7 +3699,7 @@ mod tests {
         let (control, _) =
             address_response(&super::tests::lease(), &Default::default(), false, &request).unwrap();
         let mut buffered = BytesMut::from(control.as_ref());
-        let (_, assignment) = take_capsule(&mut buffered).unwrap().unwrap();
+        let (_, assignment) = skip_grease(&mut buffered);
         let assignment = decode_address_assign(&assignment).unwrap();
         assert_eq!(
             assignment
@@ -3638,6 +3833,7 @@ mod tests {
             usage: Arc::new(NoopUsage),
             metrics: Arc::new(NoopMetrics),
             routing: Default::default(),
+            capacity: Default::default(),
             shutdown: tokio_util::sync::CancellationToken::new(),
         });
         let session = services
@@ -3697,5 +3893,206 @@ mod tests {
             .find(|event| event["fields"]["message"] == "tunnel connected")
             .unwrap();
         assert_eq!(opened["fields"]["tunnel_id"], fields["tunnel_id"]);
+    }
+
+    struct StrictTokenAuthenticator(&'static str);
+
+    impl Authenticator for StrictTokenAuthenticator {
+        fn authenticate(
+            &self,
+            request: AuthenticationRequest,
+        ) -> BoxFuture<'static, Result<Authenticated, AuthenticationError>> {
+            let expected = self.0;
+            Box::pin(async move {
+                if request.bearer_token != expected {
+                    return Err(AuthenticationError::Unauthorized);
+                }
+                let token = CancellationToken::new();
+                Ok(Authenticated {
+                    account: Default::default(),
+                    identity: ClientIdentity {
+                        account_id: "account".into(),
+                        lease_id: "lease".into(),
+                    },
+                    cancellation: Arc::new(TokenCancellation::new(token)),
+                    cleanup: Arc::new(NoopCleanup),
+                    network: Default::default(),
+                })
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn http3_camouflage_cloaks_active_probes_and_keeps_connection_usable_after_failed_connects(
+    ) {
+        use crate::integration::WebRegistryAdapter;
+        use crate::state::{registry::ClientRegistry, usage::Store};
+        use crate::web::{
+            landing::{CamouflageProxy, LandingSite},
+            portal::Portal,
+        };
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let decoy_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let decoy_addr = decoy_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = decoy_listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0_u8; 1024];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first = req.lines().next().unwrap_or_default();
+                    let body = format!("decoy-h3:{first}");
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let registry = Arc::new(
+            ClientRegistry::open(dir.path().join("clients.json"), "valid-h3-secret-token")
+                .await
+                .unwrap(),
+        );
+        let usage = Arc::new(Store::in_memory());
+        let mut portal_inner = Portal::new(
+            WebRegistryAdapter::new(registry.clone(), usage),
+            "admin-secret-0123456789",
+            "",
+            false,
+        )
+        .unwrap();
+        portal_inner.set_camouflage(true);
+        portal_inner.set_public_portal_disabled(true);
+        let landing = Arc::new(
+            LandingSite::new(true)
+                .with_camouflage(Some(
+                    CamouflageProxy::new(format!("http://{decoy_addr}")).unwrap(),
+                ))
+                .with_public_portal_disabled(true),
+        );
+        let services = Arc::new(Services {
+            authenticator: Arc::new(StrictTokenAuthenticator("valid-h3-secret-token")),
+            leases: Arc::new(FakeLeases),
+            router: Arc::new(FakeRouter {
+                packets: Arc::new(Mutex::new(Vec::new())),
+                downlink: PacketQueue::new(QueueConfig::MASQUE, -1, Arc::new(NoopMetrics)),
+            }),
+            usage: Arc::new(NoopUsage),
+            metrics: Arc::new(NoopMetrics),
+            routing: Default::default(),
+            capacity: Default::default(),
+            shutdown: CancellationToken::new(),
+        });
+        let h3_server = Arc::new(
+            Http3Server::new(
+                services,
+                Arc::new(portal_inner),
+                landing,
+                Http3Config::default(),
+            )
+            .unwrap(),
+        );
+
+        let pair = quic_pair(64 << 10).await;
+        let server_conn = pair.server.clone();
+        let server_for_task = h3_server.clone();
+        let server_task = tokio::spawn(async move {
+            let _ = serve_established_connection(server_conn, server_for_task).await;
+        });
+
+        let (mut driver, mut requests) = h3::client::builder()
+            .enable_extended_connect(true)
+            .enable_datagram(true)
+            .build::<_, _, Bytes>(h3_quinn::Connection::new(pair.client.clone()))
+            .await
+            .unwrap();
+        let keepalive = requests.clone();
+        let driver_task = tokio::spawn(async move {
+            let _keepalive = keepalive;
+            let _ = futures_util::future::poll_fn(|cx| driver.poll_close(cx)).await;
+        });
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !requests.settings_received() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+
+        // 1. GET on MASQUE path over HTTP/3 forwards to decoy upstream (no 405 / Allow: CONNECT).
+        let get_req = http::Request::builder()
+            .method(http::Method::GET)
+            .uri(format!("https://localhost{MASQUE_PATH}"))
+            .body(())
+            .unwrap();
+        let mut get_stream = requests.send_request(get_req).await.unwrap();
+        get_stream.finish().await.unwrap();
+        let get_resp = get_stream.recv_response().await.unwrap();
+        assert_eq!(get_resp.status(), http::StatusCode::OK);
+        assert!(!get_resp.headers().contains_key(http::header::ALLOW));
+        let mut get_body = Vec::new();
+        while let Some(mut chunk) = get_stream.recv_data().await.unwrap() {
+            get_body.extend_from_slice(&chunk.copy_to_bytes(chunk.remaining()));
+        }
+        assert!(
+            String::from_utf8_lossy(&get_body).starts_with("decoy-h3:GET /.well-known/masque/ip/"),
+            "{:?}",
+            String::from_utf8_lossy(&get_body)
+        );
+
+        // 2. Multiple unauthenticated / bogus-Bearer Extended CONNECT probes on the SAME QUIC
+        //    connection return generic empty 404 (never 401, never 409 Conflict, never claiming tunnel_active).
+        for maybe_auth in [None, Some("Bearer wrong-probe-token")] {
+            let mut probe = http::Request::builder()
+                .method(http::Method::CONNECT)
+                .uri(format!("https://localhost{MASQUE_PATH}"))
+                .header(CAPSULE_PROTOCOL, "?1")
+                .body(())
+                .unwrap();
+            probe.extensions_mut().insert(Protocol::CONNECT_IP);
+            if let Some(auth) = maybe_auth {
+                probe
+                    .headers_mut()
+                    .insert(http::header::AUTHORIZATION, auth.parse().unwrap());
+            }
+            let mut probe_stream = requests.send_request(probe).await.unwrap();
+            let probe_resp = probe_stream.recv_response().await.unwrap();
+            assert_eq!(probe_resp.status(), http::StatusCode::NOT_FOUND);
+            assert!(!probe_resp
+                .headers()
+                .contains_key(http::header::WWW_AUTHENTICATE));
+            assert!(!probe_resp.headers().contains_key(CAPSULE_PROTOCOL));
+            assert!(probe_stream.recv_data().await.unwrap().is_none());
+        }
+
+        // 3. Legitimate authenticated Extended CONNECT on the SAME QUIC connection still succeeds!
+        let mut auth_req = http::Request::builder()
+            .method(http::Method::CONNECT)
+            .uri(format!("https://localhost{MASQUE_PATH}"))
+            .header(CAPSULE_PROTOCOL, "?1")
+            .header(http::header::AUTHORIZATION, "Bearer valid-h3-secret-token")
+            .body(())
+            .unwrap();
+        auth_req.extensions_mut().insert(Protocol::CONNECT_IP);
+        let mut auth_stream = requests.send_request(auth_req).await.unwrap();
+        let auth_resp = auth_stream.recv_response().await.unwrap();
+        assert_eq!(auth_resp.status(), http::StatusCode::OK);
+        assert_eq!(
+            auth_resp
+                .headers()
+                .get(CAPSULE_PROTOCOL)
+                .and_then(|v| v.to_str().ok()),
+            Some("?1")
+        );
+
+        let _ = auth_stream.finish().await;
+        driver_task.abort();
+        server_task.abort();
+        registry.close().await.unwrap();
     }
 }

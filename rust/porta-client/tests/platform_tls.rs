@@ -97,6 +97,9 @@ async fn public_gateway_uses_platform_trust_over_tcp_and_quic() {
                 token,
                 transport,
                 tls: Arc::clone(&base),
+                tls_sni: None,
+                ws_path: None,
+                doh_urls: Vec::new(),
                 timeout: limit,
                 dial_address: Some(remote),
                 proof: Arc::new(move |method: &str, path: &str| {
@@ -111,6 +114,7 @@ async fn public_gateway_uses_platform_trust_over_tcp_and_quic() {
                 }),
                 socket_protector: None,
                 cancellation: CancellationToken::new(),
+                browser: porta_client::fingerprint::Browser::Chrome,
             }),
         )
         .await

@@ -15,6 +15,12 @@ Required on the first deployment:
 Options:
   --cert PATH               Certificate managed by an external issuer
   --key PATH                Matching private key; required with --cert
+  --tls-sni NAME[,NAME...]  With --cert/--key, abort TLS/QUIC handshakes whose
+                            SNI does not match these DNS names or *.domain
+                            wildcards; --tls-sni= falls back to certificate SANs
+  --allow-any-sni[=BOOL]    With --cert/--key, disable automatic X.509 SAN SNI
+                            rejection so thumbprint-pinned / SNI-cloaked clients
+                            may send decoy SNI hostnames
   --acme                    Forget a saved --cert/--key and use Let's Encrypt
   --acme-email EMAIL        Optional Let's Encrypt account contact
   --port PORT               Direct TCP and UDP port (default: 443)
@@ -28,6 +34,10 @@ Options:
                             device names under porta.internal
   --dns-upstreams IP[,IP]   Resolvers the built-in resolver forwards to
                             (default: the host's resolvers)
+  --dns-china-upstreams S[,S]
+                            Domestic China DNS resolvers (auto or IP[:PORT])
+                            with /24 & /56 ECS for Mainland CDN routing
+                            (--dns-china-upstream S appends; = clears)
   --dns-forwards D=IP[,...] Send a domain's queries to another resolver, such
                             as an internal zone (DOMAIN=IP or DOMAIN=IP:PORT)
   --dns-blocklist FILE      Domains the built-in resolver refuses; installed as
@@ -36,6 +46,9 @@ Options:
   --auto-mtu[=BOOL]         Automatic HTTP/3 MTU selection (default: true)
   --trust-proxy-headers[=BOOL]
                             Trust client IP headers from a loopback reverse proxy
+  --trusted-proxies S[,...] Trust CF-Connecting-IP and X-Forwarded-For from
+                            these reverse-proxy CIDRs, IPs, loopback, or
+                            cloudflare (--trusted-proxy S appends; = clears)
   --forward-proxy=BOOL      Authenticated HTTPS CONNECT proxying (default: true);
                             --disable-forward-proxy is the same as =false
   --reset-leases            Archive leases incompatible with a changed pool
@@ -45,11 +58,34 @@ Options:
                             to $PORTA_UPSTREAM_TOKEN, the saved token, or a prompt
   --upstream-ca PATH        PEM CA for a next hop with a private certificate
   --upstream-interface IF   Upstream TUN interface (default: porta-up0)
+  --upstream-transport MODE Next-hop transport: auto, prefer-h2, h3, h2, or ws
+  --upstream-dial IP[:PORT] Dial this IP[:PORT] directly for --upstream while
+                            preserving TLS SNI and Host
+  --upstream-tls-sni HOST   Send benign TLS SNI HOST when dialing --upstream
+                            while verifying --upstream's X.509 certificate
+  --upstream-ws-path PATH   Custom WebSocket upgrade path on --upstream; = clears
+  --upstream-thumbprint HEX Pin --upstream to a 64-hex SHA-256 certificate digest
+  --upstream-backups S[,..] Fail-over next-hop gateways for --upstream
+                            (HTTPS_ORIGIN[+transport=MODE+dial=IP:PORT+sni=HOST+ws_path=PATH+thumbprint=HEX];
+                            --upstream-backup S appends; = clears)
+  --upstream-doh U[,U...]   Encrypted DNS-over-HTTPS resolvers (auto or https://
+                            URLs) for next-hop hostnames; = clears
+  --upstream-manifest S[,S] HTTPS manifest URLs, dns:DOMAIN TXT sources, or
+                            inline:<base64url> seeds dynamically advertising
+                            next-hop exit gateways; = clears
+  --upstream-manifest-key K Base64URL P-256 SPKI public key verifying
+                            --upstream-manifest (optional $PORTA_UPSTREAM_MANIFEST_SECRET
+                            or --upstream-manifest-secret-file decrypts AES-256-GCM manifests)
+  --upstream-manifest-secret-file F
+                            File holding the AES-256-GCM decryption secret for
+                            an encrypted --upstream-manifest; defaults to
+                            $PORTA_UPSTREAM_MANIFEST_SECRET or the saved secret
   --no-upstream             Stop relaying and exit traffic from this host again
   --exits NAME=URL[,...]    Named next-hop gateways that access policies can
-                            select as an account's exit; each token comes from
-                            $PORTA_EXIT_TOKEN_<NAME> or the saved one. --exits=
-                            removes them
+                            select as an account's exit (supports optional
+                            +transport=MODE+dial=IP:PORT+thumbprint=HEX); each
+                            token comes from $PORTA_EXIT_TOKEN_<NAME> or the
+                            saved one. --exits= removes them
   --local-exit[=BOOL]       With --upstream, also offer this host's egress as
                             the "local" exit
   --client-to-client[=BOOL] Let connected clients reach each other's addresses
@@ -60,12 +96,39 @@ Options:
   --client-host-access[=BOOL]
                             Let clients reach all services on this host; by
                             default they may only ping it and use DNS port 53
+  --allow-smtp[=BOOL]       Let clients reach outbound TCP ports 25, 465, and
+                            587; blocked by default to prevent abuse suspensions
+  --max-tunnels COUNT       Refuse new distinct device tunnels with HTTP 503
+                            after COUNT active sessions so clients fail over;
+                            --max-tunnels= removes the cap
+  --max-monthly-bytes BYTES Cap node-wide monthly transfer (e.g. 1TB, 2000GiB):
+                            drains manifest weight above 80% and sheds new
+                            sessions with HTTP 503 at 100%; = removes the cap
+  --max-egress-mbps MBPS    Cap node-wide peak egress bandwidth in Mbps to
+                            prevent provider port throttling; = removes the cap
+  --public-origin URL       Canonical public HTTPS origin reported by this
+                            node in federated load-balancing telemetry; = clears
+  --camouflage-upstream URL Reverse-proxy unauthenticated web/probe requests
+                            to this decoy HTTP(S) origin; = clears
+  --disable-public-portal[=BOOL]
+                            Hide public landing, portal, and admin HTML on the
+                            external TLS port while keeping loopback --admin-port
+  --ws-path PATH            Custom HTTP/1.1 WebSocket tunnel upgrade path
+                            (default: /v1/ws); --ws-path= restores /v1/ws
+  --download-base-url URL   Redirect signed-in /download/<artifact> requests to
+                            an external HTTPS CDN/bucket URL; --download-base-url=
+                            serves local files again
   --verify-tpm[=BOOL]       Verify TPM device keys against Microsoft's list of
                             TPM vendor CAs, refreshed on every deployment
                             (needs cabextract)
   --routes CIDR[,CIDR...]   Split tunnel: clients route only these prefixes
                             through Porta (IPv6 ones need IPv6); --routes=
                             restores a full tunnel
+  --exclude-routes C[,C...] Full-tunnel exclusions: clients keep these CIDRs on
+                            their local ISP instead of tunneling them
+                            (--exclude-route C appends; = clears)
+  --bypass-china[=BOOL]     In full-tunnel mode, advertise domestic Mainland
+                            China supernets for direct local routing
   --ipv6                    Give clients IPv6 too, from a random unique local
                             /64 masqueraded through the external interface
   --ipv6-pool CIDR          Use this IPv6 prefix instead, such as one routed to
@@ -88,10 +151,78 @@ Options:
   --federation-primary URL  Mirror accounts from this primary gateway, so one
                             profile can fail over between them; --federation-primary=
                             makes this gateway manage its own accounts again
+  --federation-backups U[..] Backup HTTPS origins for --federation-primary
+                            (--federation-backup U appends; = clears)
+  --federation-dials S[,..] Direct [HOST=]IP[:PORT] dial overrides for
+                            federation control-plane origins (--federation-dial
+                            S appends; = clears)
+  --federation-proxy-enrollment[=BOOL]
+                            On a replica (--federation-primary), proxy device
+                            enrollment and hardware attestation to the primary
+                            instead of redirecting clients
   --disable-federation      Stop serving accounts to replicas and forget
                             $PORTA_FEDERATION_TOKEN
                             (Set $PORTA_FEDERATION_TOKEN, at least 32 characters, on the
                             primary and every replica; it is saved.)
+  --manifest-signing-key F  Sign dynamic gateway manifests at GET /v1/manifest
+                            (or --manifest-path) with this P-256 PKCS#8 private
+                            key (installed as /etc/porta/manifest-signing.key;
+                            set optional $PORTA_MANIFEST_SECRET to AES-256-GCM
+                            encrypt it). --manifest-signing-key= turns it off
+  --generate-manifest-key[=BOOL]
+                            Auto-generate /etc/porta/manifest-signing.key on
+                            first deployment if missing so manifest profiles
+                            work without external key tooling
+  --encrypt-manifest[=BOOL] Auto-generate and persist a random 24-byte
+                            PORTA_MANIFEST_SECRET in /etc/porta/porta.env if
+                            unset so manifests are AES-256-GCM encrypted
+  --manifest-path PATH      Custom URL path for signed gateway manifests
+                            (default: /v1/manifest); = restores /v1/manifest
+  --manifest-export-path P  Atomically export signed .json + .json.gz manifest
+                            snapshots to path P for R2/S3/CDN sync; = disables
+  --manifest-extra-signing-key F
+                            Secondary P-256 PKCS#8 key attached during
+                            zero-downtime manifest key rotation (installed as
+                            /etc/porta/manifest-extra-signing.key; = retires it)
+  --manifest-gateways SPECS Comma-separated gateway specs for GET /v1/manifest
+                            (HTTPS_ORIGIN[+region=TAG+weight=N+transport=MODE+dial=IP:PORT]);
+                            --manifest-gateway SPEC appends one; = clears them
+  --manifest-bootstrap-urls S[,S...]
+                            HTTPS manifest mirrors or dns:DOMAIN TXT sources
+                            advertised in manifests and portal profiles
+  --manifest-doh-urls U[,U...]
+                            HTTPS DoH resolvers advertised in signed manifests
+  --profile-backup-servers U[,U...]
+                            Backup gateway HTTPS origins embedded in portal
+                            porta://profile setup URIs
+  --profile-transport MODE  Transport mode (auto, prefer_h2, h3, h2, ws)
+                            embedded in portal porta://profile setup URIs
+  --profile-doh U[,U...]    DoH resolvers (auto or https://...) embedded in
+                            portal porta://profile setup URIs
+  --profile-manifest-only[=BOOL]
+                            Omit this server's static origin from portal
+                            porta://profile URIs so clients bootstrap solely
+                            from signed manifests (needs --manifest-signing-key
+                            or --federation-primary)
+  --profile-inline-manifest[=BOOL]
+                            Embed a signed inline:<base64url> seed manifest in
+                            portal porta://profile URIs for zero-network first
+                            connects (needs --manifest-signing-key or
+                            --federation-primary)
+  --profile-relays R[,R...] Dial relays ([HTTPS_ORIGIN=]IP:PORT) embedded in
+                            portal porta://profile setup URIs; = clears them
+  --profile-bypass-china[=BOOL]
+                            Embed bypass_china=1 in portal porta://profile URIs
+  --profile-exclude-routes C[,C...]
+                            Embed excluded CIDRs in portal porta://profile URIs
+                            (--profile-exclude-route C appends; = clears)
+  --profile-ws-path PATH    Custom WebSocket upgrade path embedded in portal
+                            porta://profile setup URIs; = clears
+  --profile-tls-sni HOST    Benign TLS ClientHello SNI hostname embedded in
+                            portal porta://profile setup URIs; = clears
+  --profile-thumbprint HEX  64-hex SHA-256 certificate thumbprint embedded in
+                            portal porta://profile setup URIs for zero-domain
+                            or private-CA gateways; = clears
   --release VERSION         GitHub release to deploy (default: latest)
   --build-local             Build the server from the current checkout instead
   --help                    Show this help
@@ -135,7 +266,10 @@ gateway_cidr=
 dns=1.1.1.1
 mtu=1400
 auto_mtu=true
+tls_sni=
+allow_any_sni=false
 trust_proxy_headers=false
+trusted_proxies=
 forward_proxy=true
 release=latest
 build_local=false
@@ -145,11 +279,32 @@ upstream=
 upstream_token_file=
 upstream_ca=
 upstream_interface=porta-up0
+upstream_transport=
+upstream_dial=
+upstream_tls_sni=
+upstream_ws_path=
+upstream_thumbprint=
+upstream_backups=
+upstream_doh=
+upstream_manifest=
+upstream_manifest_key=
+upstream_manifest_secret_file=
 client_to_client=false
 peer_to_peer=false
 client_host_access=false
+allow_smtp=false
+max_tunnels=
+max_monthly_bytes=
+max_egress_mbps=
+public_origin=
+camouflage_upstream=
+disable_public_portal=false
+ws_path=
+download_base_url=
 verify_tpm=false
 routes=
+exclude_routes=
+bypass_china=false
 dns_domains=
 exits=
 local_exit=false
@@ -160,8 +315,32 @@ oidc_client_id=
 sso_user_domains=
 sso_max_devices=5
 federation_primary=
+federation_backups=
+federation_dials=
+federation_proxy_enrollment=false
 disable_federation=false
+manifest_signing_key=
+generate_manifest_key=false
+encrypt_manifest=false
+manifest_path=
+manifest_export_path=
+manifest_extra_signing_key=
+manifest_gateways=
+manifest_bootstrap_urls=
+manifest_doh_urls=
+profile_backup_servers=
+profile_transport=
+profile_doh=
+profile_manifest_only=false
+profile_inline_manifest=false
+profile_relays=
+profile_bypass_china=false
+profile_exclude_routes=
+profile_ws_path=
+profile_tls_sni=
+profile_thumbprint=
 dns_upstreams=
+dns_china_upstreams=
 dns_forwards=
 dns_blocklist=
 ipv6_pool=
@@ -172,12 +351,20 @@ generate_ipv6=false
 # validated below exactly like command-line input.
 deploy_config=/etc/porta/deploy.conf
 saved_option_names=(
-  domain certificate private_key acme_email port admin_port external_interface
-  tun_interface pool dns mtu auto_mtu trust_proxy_headers forward_proxy upstream
-  upstream_ca upstream_interface client_to_client peer_to_peer client_host_access verify_tpm routes
-  dns_domains exits local_exit dns_resolver dns_upstreams dns_forwards dns_blocklist oidc_issuer
+  domain certificate private_key tls_sni allow_any_sni acme_email port admin_port external_interface
+  tun_interface pool dns mtu auto_mtu trust_proxy_headers trusted_proxies forward_proxy upstream
+  upstream_ca upstream_interface upstream_transport upstream_dial upstream_tls_sni upstream_ws_path upstream_thumbprint
+  upstream_backups upstream_doh upstream_manifest upstream_manifest_key
+  client_to_client peer_to_peer client_host_access
+  allow_smtp max_tunnels max_monthly_bytes max_egress_mbps public_origin camouflage_upstream disable_public_portal ws_path download_base_url verify_tpm routes
+  exclude_routes bypass_china
+  dns_domains exits local_exit dns_resolver dns_upstreams dns_china_upstreams dns_forwards dns_blocklist oidc_issuer
   min_client_version sso_user_domains sso_max_devices
-  oidc_client_id federation_primary ipv6_pool ipv6_routed
+  oidc_client_id federation_primary federation_backups federation_dials federation_proxy_enrollment
+  manifest_signing_key manifest_path manifest_export_path manifest_extra_signing_key manifest_gateways manifest_bootstrap_urls manifest_doh_urls
+  profile_backup_servers profile_transport profile_doh profile_manifest_only profile_inline_manifest profile_relays
+  profile_bypass_china profile_exclude_routes profile_ws_path profile_tls_sni profile_thumbprint
+  ipv6_pool ipv6_routed
 )
 declare -A saved_options=()
 if [[ -e $deploy_config || -L $deploy_config ]]; then
@@ -187,7 +374,7 @@ if [[ -e $deploy_config || -L $deploy_config ]]; then
   while IFS= read -r line || [[ -n $line ]]; do
     line_number=$((line_number + 1))
     [[ -z $line || $line == \#* ]] && continue
-    [[ $line =~ ^([a-z][a-z0-9_]*)=([A-Za-z0-9_./:@+,=-]*)$ ]] ||
+    [[ $line =~ ^([a-z][a-z0-9_]*)=([][A-Za-z0-9_./:@+,=*-]*)$ ]] ||
       die "invalid line $line_number in $deploy_config"
     key=${BASH_REMATCH[1]}
     value=${BASH_REMATCH[2]}
@@ -210,6 +397,10 @@ while [[ $# -gt 0 ]]; do
     --domain) require_value "$@"; domain=$2; shift 2 ;;
     --cert) require_value "$@"; certificate=$2; shift 2 ;;
     --key) require_value "$@"; private_key=$2; shift 2 ;;
+    --tls-sni) require_value "$@"; tls_sni=$2; shift 2 ;;
+    --tls-sni=*) tls_sni=${1#*=}; shift ;;
+    --allow-any-sni) allow_any_sni=true; shift ;;
+    --allow-any-sni=*) allow_any_sni=$(parse_bool --allow-any-sni "${1#*=}"); shift ;;
     --acme-email) require_value "$@"; acme_email=$2; shift 2 ;;
     --port) require_value "$@"; port=$2; shift 2 ;;
     --admin-port) require_value "$@"; admin_port=$2; shift 2 ;;
@@ -221,9 +412,24 @@ while [[ $# -gt 0 ]]; do
     --mtu) require_value "$@"; mtu=$2; shift 2 ;;
     --auto-mtu|--auto-mtu=true) auto_mtu=true; shift ;;
     --auto-mtu=false) auto_mtu=false; shift ;;
-    --acme) certificate=; private_key=; shift ;;
+    --acme) certificate=; private_key=; tls_sni=; allow_any_sni=false; shift ;;
     --trust-proxy-headers) trust_proxy_headers=true; shift ;;
     --trust-proxy-headers=*) trust_proxy_headers=$(parse_bool --trust-proxy-headers "${1#*=}"); shift ;;
+    --trusted-proxies) require_value "$@"; trusted_proxies=$2; shift 2 ;;
+    --trusted-proxies=*) trusted_proxies=${1#*=}; shift ;;
+    --trusted-proxy)
+      require_value "$@"
+      trusted_proxies="${trusted_proxies:+$trusted_proxies,}$2"
+      shift 2
+      ;;
+    --trusted-proxy=*)
+      if [[ -z ${1#*=} ]]; then
+        trusted_proxies=
+      else
+        trusted_proxies="${trusted_proxies:+$trusted_proxies,}${1#*=}"
+      fi
+      shift
+      ;;
     --disable-forward-proxy) forward_proxy=false; shift ;;
     --forward-proxy=*) forward_proxy=$(parse_bool --forward-proxy "${1#*=}"); shift ;;
     --reset-leases) reset_leases=true; shift ;;
@@ -231,18 +437,203 @@ while [[ $# -gt 0 ]]; do
     --upstream-token-file) require_value "$@"; upstream_token_file=$2; shift 2 ;;
     --upstream-ca) require_value "$@"; upstream_ca=$2; shift 2 ;;
     --upstream-interface) require_value "$@"; upstream_interface=$2; shift 2 ;;
-    --no-upstream) upstream=; upstream_ca=; shift ;;
+    --upstream-transport) require_value "$@"; upstream_transport=$2; shift 2 ;;
+    --upstream-transport=*) upstream_transport=${1#*=}; shift ;;
+    --upstream-dial) require_value "$@"; upstream_dial=$2; shift 2 ;;
+    --upstream-dial=*) upstream_dial=${1#*=}; shift ;;
+    --upstream-tls-sni) require_value "$@"; upstream_tls_sni=$2; shift 2 ;;
+    --upstream-tls-sni=*) upstream_tls_sni=${1#*=}; shift ;;
+    --upstream-ws-path) require_value "$@"; upstream_ws_path=$2; shift 2 ;;
+    --upstream-ws-path=*) upstream_ws_path=${1#*=}; shift ;;
+    --upstream-thumbprint) require_value "$@"; upstream_thumbprint=$2; shift 2 ;;
+    --upstream-thumbprint=*) upstream_thumbprint=${1#*=}; shift ;;
+    --upstream-backups) require_value "$@"; upstream_backups=${2//[;|]/+}; shift 2 ;;
+    --upstream-backups=*) upstream_backups=${1#*=}; upstream_backups=${upstream_backups//[;|]/+}; shift ;;
+    --upstream-backup)
+      require_value "$@"
+      normalized_ub=${2//[;|]/+}
+      upstream_backups="${upstream_backups:+$upstream_backups,}$normalized_ub"
+      shift 2
+      ;;
+    --upstream-backup=*)
+      if [[ -z ${1#*=} ]]; then
+        upstream_backups=
+      else
+        normalized_ub=${1#*=}
+        normalized_ub=${normalized_ub//[;|]/+}
+        upstream_backups="${upstream_backups:+$upstream_backups,}$normalized_ub"
+      fi
+      shift
+      ;;
+    --upstream-doh) require_value "$@"; upstream_doh=$2; shift 2 ;;
+    --upstream-doh=*) upstream_doh=${1#*=}; shift ;;
+    --upstream-manifest) require_value "$@"; upstream_manifest=$2; shift 2 ;;
+    --upstream-manifest=*)
+      upstream_manifest=${1#*=}
+      if [[ -z $upstream_manifest ]]; then
+        upstream_manifest_key=
+      fi
+      shift
+      ;;
+    --upstream-manifest-key) require_value "$@"; upstream_manifest_key=$2; shift 2 ;;
+    --upstream-manifest-key=*) upstream_manifest_key=${1#*=}; shift ;;
+    --upstream-manifest-secret-file) require_value "$@"; upstream_manifest_secret_file=$2; shift 2 ;;
+    --upstream-manifest-secret-file=*) upstream_manifest_secret_file=${1#*=}; shift ;;
+    --no-upstream) upstream=; upstream_ca=; upstream_transport=; upstream_dial=; upstream_tls_sni=; upstream_ws_path=; upstream_thumbprint=; upstream_backups=; upstream_doh=; upstream_manifest=; upstream_manifest_key=; upstream_manifest_secret_file=; shift ;;
     --client-to-client) client_to_client=true; shift ;;
     --client-to-client=*) client_to_client=$(parse_bool --client-to-client "${1#*=}"); shift ;;
     --peer-to-peer) peer_to_peer=true; shift ;;
     --peer-to-peer=*) peer_to_peer=$(parse_bool --peer-to-peer "${1#*=}"); shift ;;
     --client-host-access) client_host_access=true; shift ;;
     --client-host-access=*) client_host_access=$(parse_bool --client-host-access "${1#*=}"); shift ;;
+    --allow-smtp) allow_smtp=true; shift ;;
+    --allow-smtp=*) allow_smtp=$(parse_bool --allow-smtp "${1#*=}"); shift ;;
+    --max-tunnels) require_value "$@"; max_tunnels=$2; shift 2 ;;
+    --max-tunnels=*) max_tunnels=${1#*=}; shift ;;
+    --max-monthly-bytes) require_value "$@"; max_monthly_bytes=$2; shift 2 ;;
+    --max-monthly-bytes=*) max_monthly_bytes=${1#*=}; shift ;;
+    --max-egress-mbps) require_value "$@"; max_egress_mbps=$2; shift 2 ;;
+    --max-egress-mbps=*) max_egress_mbps=${1#*=}; shift ;;
+    --public-origin) require_value "$@"; public_origin=$2; shift 2 ;;
+    --public-origin=*) public_origin=${1#*=}; shift ;;
+    --camouflage-upstream) require_value "$@"; camouflage_upstream=$2; shift 2 ;;
+    --camouflage-upstream=*) camouflage_upstream=${1#*=}; shift ;;
+    --disable-public-portal) disable_public_portal=true; shift ;;
+    --disable-public-portal=*) disable_public_portal=$(parse_bool --disable-public-portal "${1#*=}"); shift ;;
+    --ws-path) require_value "$@"; ws_path=$2; shift 2 ;;
+    --ws-path=*) ws_path=${1#*=}; shift ;;
+    --download-base-url) require_value "$@"; download_base_url=$2; shift 2 ;;
+    --download-base-url=*) download_base_url=${1#*=}; shift ;;
     --verify-tpm) verify_tpm=true; shift ;;
     --verify-tpm=*) verify_tpm=$(parse_bool --verify-tpm "${1#*=}"); shift ;;
     --federation-primary) require_value "$@"; federation_primary=$2; shift 2 ;;
-    --federation-primary=*) federation_primary=${1#*=}; shift ;;
+    --federation-primary=*)
+      federation_primary=${1#*=}
+      if [[ -z $federation_primary ]]; then
+        federation_backups=
+        federation_dials=
+        federation_proxy_enrollment=false
+        if [[ -z $manifest_signing_key ]]; then
+          manifest_path=
+          manifest_export_path=
+          profile_manifest_only=false
+          profile_inline_manifest=false
+        fi
+      fi
+      shift
+      ;;
+    --federation-backups) require_value "$@"; federation_backups=$2; shift 2 ;;
+    --federation-backups=*) federation_backups=${1#*=}; shift ;;
+    --federation-backup)
+      require_value "$@"
+      federation_backups="${federation_backups:+$federation_backups,}$2"
+      shift 2
+      ;;
+    --federation-backup=*)
+      if [[ -z ${1#*=} ]]; then
+        federation_backups=
+      else
+        federation_backups="${federation_backups:+$federation_backups,}${1#*=}"
+      fi
+      shift
+      ;;
+    --federation-dials) require_value "$@"; federation_dials=$2; shift 2 ;;
+    --federation-dials=*) federation_dials=${1#*=}; shift ;;
+    --federation-dial)
+      require_value "$@"
+      federation_dials="${federation_dials:+$federation_dials,}$2"
+      shift 2
+      ;;
+    --federation-dial=*)
+      if [[ -z ${1#*=} ]]; then
+        federation_dials=
+      else
+        federation_dials="${federation_dials:+$federation_dials,}${1#*=}"
+      fi
+      shift
+      ;;
+    --federation-proxy-enrollment) federation_proxy_enrollment=true; shift ;;
+    --federation-proxy-enrollment=*)
+      federation_proxy_enrollment=$(parse_bool --federation-proxy-enrollment "${1#*=}")
+      shift
+      ;;
     --disable-federation) disable_federation=true; shift ;;
+    --manifest-signing-key) require_value "$@"; manifest_signing_key=$2; shift 2 ;;
+    --manifest-signing-key=*)
+      manifest_signing_key=${1#*=}
+      if [[ -z $manifest_signing_key ]]; then
+        generate_manifest_key=false
+        encrypt_manifest=false
+        manifest_extra_signing_key=
+        manifest_gateways=
+        manifest_bootstrap_urls=
+        manifest_doh_urls=
+        if [[ -z $federation_primary ]]; then
+          manifest_path=
+          manifest_export_path=
+          profile_manifest_only=false
+          profile_inline_manifest=false
+        fi
+      fi
+      shift
+      ;;
+    --generate-manifest-key) generate_manifest_key=true; shift ;;
+    --generate-manifest-key=*) generate_manifest_key=$(parse_bool --generate-manifest-key "${1#*=}"); shift ;;
+    --encrypt-manifest) encrypt_manifest=true; shift ;;
+    --encrypt-manifest=*) encrypt_manifest=$(parse_bool --encrypt-manifest "${1#*=}"); shift ;;
+    --manifest-path) require_value "$@"; manifest_path=$2; shift 2 ;;
+    --manifest-path=*) manifest_path=${1#*=}; shift ;;
+    --manifest-export-path) require_value "$@"; manifest_export_path=$2; shift 2 ;;
+    --manifest-export-path=*) manifest_export_path=${1#*=}; shift ;;
+    --manifest-extra-signing-key) require_value "$@"; manifest_extra_signing_key=$2; shift 2 ;;
+    --manifest-extra-signing-key=*) manifest_extra_signing_key=${1#*=}; shift ;;
+    --manifest-gateways) require_value "$@"; manifest_gateways=$2; shift 2 ;;
+    --manifest-gateways=*) manifest_gateways=${1#*=}; shift ;;
+    --manifest-gateway)
+      require_value "$@"
+      normalized_gw=${2//[;|]/+}
+      manifest_gateways="${manifest_gateways:+$manifest_gateways,}$normalized_gw"
+      shift 2
+      ;;
+    --manifest-bootstrap-urls) require_value "$@"; manifest_bootstrap_urls=$2; shift 2 ;;
+    --manifest-bootstrap-urls=*) manifest_bootstrap_urls=${1#*=}; shift ;;
+    --manifest-doh-urls) require_value "$@"; manifest_doh_urls=$2; shift 2 ;;
+    --manifest-doh-urls=*) manifest_doh_urls=${1#*=}; shift ;;
+    --profile-backup-servers) require_value "$@"; profile_backup_servers=$2; shift 2 ;;
+    --profile-backup-servers=*) profile_backup_servers=${1#*=}; shift ;;
+    --profile-transport) require_value "$@"; profile_transport=$2; shift 2 ;;
+    --profile-transport=*) profile_transport=${1#*=}; shift ;;
+    --profile-doh) require_value "$@"; profile_doh=$2; shift 2 ;;
+    --profile-doh=*) profile_doh=${1#*=}; shift ;;
+    --profile-manifest-only) profile_manifest_only=true; shift ;;
+    --profile-manifest-only=*) profile_manifest_only=$(parse_bool --profile-manifest-only "${1#*=}"); shift ;;
+    --profile-inline-manifest) profile_inline_manifest=true; shift ;;
+    --profile-inline-manifest=*) profile_inline_manifest=$(parse_bool --profile-inline-manifest "${1#*=}"); shift ;;
+    --profile-relays) require_value "$@"; profile_relays=$2; shift 2 ;;
+    --profile-relays=*) profile_relays=${1#*=}; shift ;;
+    --profile-bypass-china) profile_bypass_china=true; shift ;;
+    --profile-bypass-china=*) profile_bypass_china=$(parse_bool --profile-bypass-china "${1#*=}"); shift ;;
+    --profile-exclude-routes) require_value "$@"; profile_exclude_routes=$2; shift 2 ;;
+    --profile-exclude-routes=*) profile_exclude_routes=${1#*=}; shift ;;
+    --profile-exclude-route)
+      require_value "$@"
+      profile_exclude_routes="${profile_exclude_routes:+$profile_exclude_routes,}$2"
+      shift 2
+      ;;
+    --profile-exclude-route=*)
+      if [[ -z ${1#*=} ]]; then
+        profile_exclude_routes=
+      else
+        profile_exclude_routes="${profile_exclude_routes:+$profile_exclude_routes,}${1#*=}"
+      fi
+      shift
+      ;;
+    --profile-ws-path) require_value "$@"; profile_ws_path=$2; shift 2 ;;
+    --profile-ws-path=*) profile_ws_path=${1#*=}; shift ;;
+    --profile-tls-sni) require_value "$@"; profile_tls_sni=$2; shift 2 ;;
+    --profile-tls-sni=*) profile_tls_sni=${1#*=}; shift ;;
+    --profile-thumbprint) require_value "$@"; profile_thumbprint=$2; shift 2 ;;
+    --profile-thumbprint=*) profile_thumbprint=${1#*=}; shift ;;
     --oidc-issuer) require_value "$@"; oidc_issuer=$2; shift 2 ;;
     --min-client-version) require_value "$@"; min_client_version=$2; shift 2 ;;
     --min-client-version=*) min_client_version=${1#*=}; shift ;;
@@ -257,6 +648,21 @@ while [[ $# -gt 0 ]]; do
     --dns-resolver=*) dns_resolver=$(parse_bool --dns-resolver "${1#*=}"); shift ;;
     --dns-upstreams) require_value "$@"; dns_upstreams=$2; shift 2 ;;
     --dns-upstreams=*) dns_upstreams=${1#*=}; shift ;;
+    --dns-china-upstreams) require_value "$@"; dns_china_upstreams=$2; shift 2 ;;
+    --dns-china-upstreams=*) dns_china_upstreams=${1#*=}; shift ;;
+    --dns-china-upstream)
+      require_value "$@"
+      dns_china_upstreams="${dns_china_upstreams:+$dns_china_upstreams,}$2"
+      shift 2
+      ;;
+    --dns-china-upstream=*)
+      if [[ -z ${1#*=} ]]; then
+        dns_china_upstreams=
+      else
+        dns_china_upstreams="${dns_china_upstreams:+$dns_china_upstreams,}${1#*=}"
+      fi
+      shift
+      ;;
     --dns-forwards) require_value "$@"; dns_forwards=$2; shift 2 ;;
     --dns-forwards=*) dns_forwards=${1#*=}; shift ;;
     --dns-blocklist) require_value "$@"; dns_blocklist=$2; shift 2 ;;
@@ -272,6 +678,23 @@ while [[ $# -gt 0 ]]; do
     --ipv6-routed=*) ipv6_routed=$(parse_bool --ipv6-routed "${1#*=}"); shift ;;
     --routes) require_value "$@"; routes=$2; shift 2 ;;
     --routes=*) routes=${1#*=}; shift ;;
+    --exclude-routes) require_value "$@"; exclude_routes=$2; shift 2 ;;
+    --exclude-routes=*) exclude_routes=${1#*=}; shift ;;
+    --exclude-route)
+      require_value "$@"
+      exclude_routes="${exclude_routes:+$exclude_routes,}$2"
+      shift 2
+      ;;
+    --exclude-route=*)
+      if [[ -z ${1#*=} ]]; then
+        exclude_routes=
+      else
+        exclude_routes="${exclude_routes:+$exclude_routes,}${1#*=}"
+      fi
+      shift
+      ;;
+    --bypass-china) bypass_china=true; shift ;;
+    --bypass-china=*) bypass_china=$(parse_bool --bypass-china "${1#*=}"); shift ;;
     --dns-domains) require_value "$@"; dns_domains=$2; shift 2 ;;
     --dns-domains=*) dns_domains=${1#*=}; shift ;;
     --release) require_value "$@"; release=$2; shift 2 ;;
@@ -282,7 +705,7 @@ while [[ $# -gt 0 ]]; do
 done
 
 [[ $EUID -eq 0 ]] || die "run this script with sudo"
-for option in auto_mtu trust_proxy_headers forward_proxy client_to_client peer_to_peer client_host_access verify_tpm local_exit dns_resolver ipv6_routed; do
+for option in auto_mtu allow_any_sni trust_proxy_headers forward_proxy client_to_client peer_to_peer client_host_access allow_smtp disable_public_portal verify_tpm local_exit dns_resolver federation_proxy_enrollment ipv6_routed profile_manifest_only profile_inline_manifest bypass_china profile_bypass_china; do
   [[ ${!option} == true || ${!option} == false ]] || die "invalid saved value for $option"
 done
 [[ -n $domain ]] || die "--domain is required on the first deployment"
@@ -300,8 +723,83 @@ if [[ -n $certificate || -n $private_key ]]; then
   [[ $certificate =~ ^/[A-Za-z0-9_./:@+-]+$ && $private_key =~ ^/[A-Za-z0-9_./:@+-]+$ ]] ||
     die "certificate paths contain unsupported characters"
   tls_mode=static
+  if $allow_any_sni && [[ -n $tls_sni ]]; then
+    die "--allow-any-sni cannot be combined with --tls-sni"
+  fi
 else
   tls_mode=acme
+  [[ -z $tls_sni ]] ||
+    die "--tls-sni requires --cert and --key; ACME already restricts SNI to $domain"
+  ! $allow_any_sni ||
+    die "--allow-any-sni requires --cert and --key; ACME restricts SNI to $domain"
+fi
+tls_sni_list=()
+if [[ -n $tls_sni ]]; then
+  tls_sni=${tls_sni,,}
+  IFS=, read -ra raw_tls_snis <<<"$tls_sni"
+  domain_lower=${domain,,}
+  domain_covered=false
+  normalized_tls_snis=()
+  for sni_entry in "${raw_tls_snis[@]}"; do
+    sni_entry=${sni_entry%.}
+    [[ -n $sni_entry ]] || continue
+    sni_host=${sni_entry#\*.}
+    [[ ${#sni_entry} -le 253 &&
+       ! $sni_host =~ ^[0-9.]+$ &&
+       $sni_host =~ ^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$ ]] ||
+      die "invalid --tls-sni entry: $sni_entry"
+    if [[ $sni_entry == "$domain_lower" ]]; then
+      domain_covered=true
+    elif [[ $sni_entry == \*.* ]]; then
+      sni_suffix=${sni_entry#\*}
+      if [[ $domain_lower == *"$sni_suffix" ]]; then
+        sni_prefix=${domain_lower%"$sni_suffix"}
+        if [[ -n $sni_prefix && $sni_prefix != *.* ]]; then
+          domain_covered=true
+        fi
+      fi
+    fi
+    tls_sni_list+=("$sni_entry")
+    normalized_tls_snis+=("$sni_entry")
+  done
+  (( ${#tls_sni_list[@]} > 0 )) || die "--tls-sni must name at least one DNS hostname or *.domain wildcard"
+  $domain_covered || die "--tls-sni must cover --domain ($domain) so readiness checks succeed"
+  IFS=, eval 'tls_sni="${normalized_tls_snis[*]}"'
+fi
+trusted_proxy_list=()
+if [[ -n $trusted_proxies ]]; then
+  trusted_proxies=$(python3 - "$trusted_proxies" <<'PY'
+import ipaddress
+import sys
+
+normalized = []
+for raw in sys.argv[1].split(","):
+    item = raw.strip().lower()
+    if not item:
+        continue
+    if item in ("cloudflare", "loopback"):
+        if item not in normalized:
+            normalized.append(item)
+        continue
+    try:
+        if "/" in item:
+            net = ipaddress.ip_network(item, strict=False)
+            if net.prefixlen == 0:
+                raise SystemExit("--trusted-proxies must not use a /0 wildcard CIDR")
+            text = str(net)
+        else:
+            addr = ipaddress.ip_address(item)
+            text = str(addr)
+    except ValueError as error:
+        raise SystemExit(f"invalid --trusted-proxies entry {raw!r}: {error}")
+    if text not in normalized:
+        normalized.append(text)
+if not normalized:
+    raise SystemExit("--trusted-proxies must name at least one CIDR, IP, loopback, or cloudflare")
+print(",".join(normalized))
+PY
+) || die "invalid --trusted-proxies"
+  IFS=, read -ra trusted_proxy_list <<<"$trusted_proxies"
 fi
 email_pattern='^[A-Za-z0-9._+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$'
 [[ -z $acme_email || $acme_email =~ $email_pattern ]] ||
@@ -321,6 +819,49 @@ mtu=$((10#$mtu))
 [[ $dns =~ ^[0-9.]+$ ]] || die "invalid --dns"
 [[ -z $min_client_version || $min_client_version =~ ^[0-9]{1,5}\.[0-9]{1,5}\.[0-9]{1,5}$ ]] ||
   die "invalid --min-client-version; use MAJOR.MINOR.PATCH"
+[[ -z $max_tunnels || $max_tunnels =~ ^[1-9][0-9]{0,5}$ ]] ||
+  die "invalid --max-tunnels"
+[[ -z $max_monthly_bytes || $max_monthly_bytes =~ ^[1-9][0-9]{0,18}([KkMmGgTt][Ii]?[Bb]?)?$ ]] ||
+  die "invalid --max-monthly-bytes; use a positive byte count or KB/MB/GB/TB/KiB/MiB/GiB/TiB suffix"
+[[ -z $max_egress_mbps || $max_egress_mbps =~ ^[1-9][0-9]{0,5}$ ]] ||
+  die "invalid --max-egress-mbps"
+if [[ -n $public_origin ]]; then
+  [[ $public_origin =~ ^https://([A-Za-z0-9.-]+|\[[0-9A-Fa-f:]+\])(:[0-9]{1,5})?/?$ ]] ||
+    die "--public-origin must be an HTTPS origin such as https://gw.example.com"
+  public_origin=${public_origin%/}
+fi
+if [[ -n $camouflage_upstream ]]; then
+  [[ $camouflage_upstream =~ ^https?://[][A-Za-z0-9.:-]+(/[A-Za-z0-9._~/-]*)?$ ]] ||
+    die "--camouflage-upstream must be an HTTP or HTTPS URL without credentials"
+  camouflage_upstream=${camouflage_upstream%/}
+fi
+if [[ -n $download_base_url ]]; then
+  [[ $download_base_url =~ ^https://([A-Za-z0-9.-]+|\[[0-9A-Fa-f:]+\])(:[0-9]{1,5})?(/[A-Za-z0-9._~/-]*)?$ ]] ||
+    die "--download-base-url must be an HTTPS URL"
+  download_base_url=${download_base_url%/}
+fi
+[[ ( -z $upstream_manifest && -z $upstream_manifest_key ) || ( -n $upstream_manifest && -n $upstream_manifest_key ) ]] ||
+  die "--upstream-manifest and --upstream-manifest-key must be used together"
+upstream_manifest_list=()
+if [[ -n $upstream_manifest ]]; then
+  [[ $upstream_manifest_key =~ ^[A-Za-z0-9+/=_-]{40,200}(,[A-Za-z0-9+/=_-]{40,200}){0,7}$ ]] ||
+    die "invalid --upstream-manifest-key; expected Base64URL P-256 SPKI public key(s)"
+  IFS=, read -ra raw_upstream_manifests <<<"$upstream_manifest"
+  for um_source in "${raw_upstream_manifests[@]}"; do
+    [[ -n $um_source ]] || continue
+    [[ $um_source =~ ^https://([A-Za-z0-9.-]+|\[[0-9A-Fa-f:]+\])(:[0-9]{1,5})?(/[A-Za-z0-9._~:/?#@!$&()*+=-]*)?$ ||
+       $um_source =~ ^dns:[A-Za-z0-9_.-]+$ ||
+       $um_source =~ ^inline:[A-Za-z0-9+/=_-]{32,12288}$ ]] ||
+      die "invalid --upstream-manifest entry: $um_source"
+    upstream_manifest_list+=("$um_source")
+  done
+  (( ${#upstream_manifest_list[@]} > 0 )) || die "--upstream-manifest must not be blank"
+  IFS=, eval 'upstream_manifest="${upstream_manifest_list[*]}"'
+fi
+has_upstream=false
+if [[ -n $upstream || -n $upstream_manifest ]]; then
+  has_upstream=true
+fi
 if $generate_ipv6 && [[ -z $ipv6_pool ]]; then
   # A random unique local prefix (RFC 4193), kept across upgrades.
   ipv6_pool=$(python3 -c 'import ipaddress, secrets; print(ipaddress.IPv6Network((b"\xfd" + secrets.token_bytes(5) + bytes(10), 64)))')
@@ -328,7 +869,7 @@ fi
 ipv6_arguments=
 ipv6_gateway_cidr=
 if [[ -n $ipv6_pool ]]; then
-  [[ -z $upstream ]] || die "IPv6 is not supported on a cascade relay (--upstream) yet"
+  ! $has_upstream || die "IPv6 is not supported on a cascade relay (--upstream / --upstream-manifest) yet"
   (( mtu >= 1280 )) || die "IPv6 needs --mtu of at least 1280"
   ipv6_layout=$(python3 - "$ipv6_pool" "$pool" <<'PY'
 import ipaddress
@@ -353,6 +894,9 @@ elif $ipv6_routed; then
 fi
 route_arguments=
 if [[ -n $routes ]]; then
+  if [[ -n $exclude_routes ]] || $bypass_china; then
+    die "--exclude-routes and --bypass-china cannot be combined with split-tunnel --routes"
+  fi
   IFS=, read -ra route_list <<<"$routes"
   for route in "${route_list[@]}"; do
     if [[ $route =~ ^[0-9A-Fa-f:]+/[0-9]{1,3}$ && $route == *:* ]]; then
@@ -362,6 +906,39 @@ if [[ -n $routes ]]; then
     fi
     route_arguments+=" --route $route"
   done
+fi
+if [[ -n $exclude_routes ]]; then
+  exclude_routes=$(python3 - "$exclude_routes" <<'PY'
+import ipaddress
+import sys
+
+normalized = []
+for raw in sys.argv[1].split(","):
+    item = raw.strip()
+    if not item:
+        continue
+    try:
+        net = ipaddress.ip_network(item, strict=False)
+    except ValueError as error:
+        raise SystemExit(f"invalid --exclude-routes entry {raw!r}: {error}")
+    if net.prefixlen == 0 or net.is_unspecified or net.is_loopback or net.is_multicast or net.is_link_local:
+        raise SystemExit(f"invalid --exclude-routes entry {raw!r}: must be a routable unicast prefix")
+    text = str(net)
+    if text not in normalized:
+        normalized.append(text)
+if not normalized:
+    raise SystemExit("--exclude-routes must name at least one CIDR")
+print(",".join(normalized))
+PY
+) || die "invalid --exclude-routes"
+  IFS=, read -ra exclude_route_list <<<"$exclude_routes"
+  (( ${#exclude_route_list[@]} <= 64 )) || die "--exclude-routes supports at most 64 prefixes"
+  for ex_route in "${exclude_route_list[@]}"; do
+    route_arguments+=" --exclude-route $ex_route"
+  done
+fi
+if $bypass_china; then
+  route_arguments+=" --bypass-china"
 fi
 if [[ -n $dns_domains ]]; then
   [[ -n $routes ]] || die "--dns-domains requires --routes"
@@ -377,13 +954,45 @@ fi
   die "--release must be latest or a tag beginning with v"
 federation_arguments=
 if [[ -n $federation_primary ]]; then
-  [[ $federation_primary =~ ^https://[A-Za-z0-9.-]+(:[0-9]{1,5})?/?$ ]] ||
+  [[ $federation_primary =~ ^https://([A-Za-z0-9.-]+|\[[0-9A-Fa-f:]+\])(:[0-9]{1,5})?/?$ ]] ||
     die "--federation-primary must be an HTTPS origin such as https://primary.example.com"
   federation_primary=${federation_primary%/}
   federation_arguments=" --federation-primary $federation_primary"
+  if [[ -n $federation_backups ]]; then
+    normalized_fed_backups=
+    IFS=, read -ra raw_fed_backups <<<"$federation_backups"
+    for fed_backup in "${raw_fed_backups[@]}"; do
+      [[ -n $fed_backup ]] || continue
+      fed_backup=${fed_backup%/}
+      [[ $fed_backup =~ ^https://([A-Za-z0-9.-]+|\[[0-9A-Fa-f:]+\])(:[0-9]{1,5})?$ ]] ||
+        die "invalid --federation-backups entry: $fed_backup"
+      normalized_fed_backups="${normalized_fed_backups:+$normalized_fed_backups,}$fed_backup"
+      federation_arguments+=" --federation-backup $fed_backup"
+    done
+    [[ -n $normalized_fed_backups ]] || die "--federation-backups must not be blank"
+    federation_backups=$normalized_fed_backups
+  fi
+  if [[ -n $federation_dials ]]; then
+    normalized_fed_dials=
+    IFS=, read -ra raw_fed_dials <<<"$federation_dials"
+    for fed_dial in "${raw_fed_dials[@]}"; do
+      [[ -n $fed_dial ]] || continue
+      [[ $fed_dial =~ ^([A-Za-z0-9.-]+=)?([0-9]{1,3}(\.[0-9]{1,3}){3}|\[[0-9A-Fa-f:]+\])(:[0-9]{1,5})?$ ]] ||
+        die "invalid --federation-dials entry: $fed_dial"
+      normalized_fed_dials="${normalized_fed_dials:+$normalized_fed_dials,}$fed_dial"
+      federation_arguments+=" --federation-dial $fed_dial"
+    done
+    [[ -n $normalized_fed_dials ]] || die "--federation-dials must not be blank"
+    federation_dials=$normalized_fed_dials
+  fi
   if [[ -n $upstream_ca ]]; then
     federation_arguments+=" --federation-ca /etc/porta/upstream-ca.pem"
   fi
+  if $federation_proxy_enrollment; then
+    federation_arguments+=" --federation-proxy-enrollment"
+  fi
+elif $federation_proxy_enrollment || [[ -n $federation_backups || -n $federation_dials ]]; then
+  die "--federation-proxy-enrollment, --federation-backups, and --federation-dials require --federation-primary"
 fi
 oidc_arguments=
 if [[ -n $oidc_issuer || -n $oidc_client_id ]]; then
@@ -409,10 +1018,29 @@ if $dns_resolver; then
   if [[ -n $dns_upstreams ]]; then
     IFS=, read -ra upstream_resolvers <<<"$dns_upstreams"
     for upstream_resolver in "${upstream_resolvers[@]}"; do
-      [[ $upstream_resolver =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}(:[0-9]{1,5})?$ ]] ||
+      [[ $upstream_resolver =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}(:[0-9]{1,5})?$ ||
+         $upstream_resolver =~ ^\[[0-9A-Fa-f:]+\](:[0-9]{1,5})?$ ]] ||
         die "invalid --dns-upstreams entry: $upstream_resolver"
       resolver_arguments+=" --dns-upstream $upstream_resolver"
     done
+  fi
+  if [[ -n $dns_china_upstreams ]]; then
+    normalized_china_dns=
+    IFS=, read -ra china_resolvers <<<"$dns_china_upstreams"
+    for china_resolver in "${china_resolvers[@]}"; do
+      [[ -n $china_resolver ]] || continue
+      if [[ ${china_resolver,,} == auto ]]; then
+        china_resolver=auto
+      else
+        [[ $china_resolver =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}(:[0-9]{1,5})?$ ||
+           $china_resolver =~ ^\[[0-9A-Fa-f:]+\](:[0-9]{1,5})?$ ]] ||
+          die "invalid --dns-china-upstreams entry: $china_resolver"
+      fi
+      normalized_china_dns="${normalized_china_dns:+$normalized_china_dns,}$china_resolver"
+      resolver_arguments+=" --dns-china-upstream $china_resolver"
+    done
+    [[ -n $normalized_china_dns ]] || die "--dns-china-upstreams must not be blank"
+    dns_china_upstreams=$normalized_china_dns
   fi
   if [[ -n $dns_forwards ]]; then
     IFS=, read -ra forward_specs <<<"$dns_forwards"
@@ -428,43 +1056,128 @@ if $dns_resolver; then
     resolver_arguments+=" --dns-blocklist /etc/porta/dns-blocklist.txt"
   fi
 else
-  [[ -z $dns_upstreams && -z $dns_forwards && -z $dns_blocklist ]] ||
-    die "--dns-upstreams, --dns-forwards and --dns-blocklist require --dns-resolver"
+  [[ -z $dns_upstreams && -z $dns_china_upstreams && -z $dns_forwards && -z $dns_blocklist ]] ||
+    die "--dns-upstreams, --dns-china-upstreams, --dns-forwards and --dns-blocklist require --dns-resolver"
 fi
 exit_names=()
 exit_urls=()
+exits=${exits//[;|]/+}
 if [[ -n $exits ]]; then
   IFS=, read -ra exit_specs <<<"$exits"
   for exit_spec in "${exit_specs[@]}"; do
     exit_name=${exit_spec%%=*}
-    exit_url=${exit_spec#*=}
+    exit_rest=${exit_spec#*=}
     [[ $exit_spec == *=* && $exit_name =~ ^[a-z0-9-]{1,16}$ && $exit_name != local ]] ||
       die "--exits entries must be NAME=URL with a lower-case name other than local: $exit_spec"
-    [[ $exit_url =~ ^https://[A-Za-z0-9.-]+(:[0-9]{1,5})?$ ]] ||
-      die "--exits $exit_name must be an HTTPS origin such as https://exit.example.com:8443"
+    [[ $exit_rest =~ ^https://([A-Za-z0-9.-]+|\[[0-9A-Fa-f:]+\])(:[0-9]{1,5})?(\+[A-Za-z0-9_.-]+=[][A-Za-z0-9_.:/-]+)*$ ]] ||
+      die "--exits $exit_name must be an HTTPS origin (with optional +transport/dial/thumbprint attributes): $exit_spec"
     [[ " ${exit_names[*]} " != *" $exit_name "* ]] || die "--exits names $exit_name twice"
     exit_names+=("$exit_name")
-    exit_urls+=("$exit_url")
+    exit_urls+=("$exit_rest")
   done
   (( ${#exit_names[@]} <= 8 )) || die "--exits supports at most 8 exits"
 fi
-if $local_exit && [[ -z $upstream ]]; then
-  die "--local-exit requires --upstream; without it traffic already exits from this host"
+if [[ -n $upstream_transport ]]; then
+  case "$upstream_transport" in
+    auto|prefer-h2|prefer_h2|h3|h2|ws)
+      upstream_transport=${upstream_transport/_/-}
+      ;;
+    *) die "--upstream-transport must be auto, prefer-h2, h3, h2, or ws" ;;
+  esac
 fi
-if [[ -z $upstream ]]; then
-  [[ -z $upstream_token_file ]] || die "--upstream-token-file requires --upstream"
-  [[ -z $upstream_ca || ${#exit_names[@]} -gt 0 ]] || die "--upstream-ca requires --upstream or --exits"
+if [[ -n $upstream_thumbprint ]]; then
+  upstream_thumbprint=$(tr 'A-F' 'a-f' <<<"$upstream_thumbprint")
+  [[ $upstream_thumbprint =~ ^[0-9a-f]{64}$ ]] ||
+    die "--upstream-thumbprint must be 64 hexadecimal characters"
+fi
+upstream_backups=${upstream_backups//[;|]/+}
+upstream_backup_list=()
+if [[ -n $upstream_backups ]]; then
+  [[ -n $upstream ]] || die "--upstream-backups requires --upstream"
+  IFS=, read -ra raw_upstream_backups <<<"$upstream_backups"
+  for backup_spec in "${raw_upstream_backups[@]}"; do
+    [[ -n $backup_spec ]] || continue
+    [[ $backup_spec =~ ^https://([A-Za-z0-9.-]+|\[[0-9A-Fa-f:]+\])(:[0-9]{1,5})?(\+[A-Za-z0-9_.-]+=[][A-Za-z0-9_.:/-]+)*$ ]] ||
+      die "invalid --upstream-backups entry: $backup_spec"
+    backup_origin=${backup_spec%%+*}
+    backup_origin=${backup_origin%/}
+    [[ ${backup_origin#https://} != "$domain" && ${backup_origin#https://} != "$domain:$port" ]] ||
+      die "--upstream-backups must name another gateway, not this one"
+    upstream_backup_list+=("$backup_spec")
+  done
+  (( ${#upstream_backup_list[@]} > 0 )) || die "--upstream-backups must not be blank"
+  IFS=, eval 'upstream_backups="${upstream_backup_list[*]}"'
+fi
+upstream_doh_list=()
+if [[ -n $upstream_doh ]]; then
+  [[ $has_upstream == true || ${#exit_names[@]} -gt 0 ]] ||
+    die "--upstream-doh requires --upstream, --upstream-manifest, or --exits"
+  IFS=, read -ra raw_upstream_doh <<<"$upstream_doh"
+  for doh_entry in "${raw_upstream_doh[@]}"; do
+    [[ -n $doh_entry ]] || continue
+    if [[ ${doh_entry,,} == auto ]]; then
+      upstream_doh_list+=("auto")
+    elif [[ $doh_entry =~ ^https://([A-Za-z0-9.-]+|\[[0-9A-Fa-f:]+\])(:[0-9]{1,5})?(/[A-Za-z0-9._~/-]*)?$ ]]; then
+      upstream_doh_list+=("$doh_entry")
+    else
+      die "invalid --upstream-doh entry: $doh_entry"
+    fi
+  done
+  (( ${#upstream_doh_list[@]} > 0 )) || die "--upstream-doh must not be blank"
+  IFS=, eval 'upstream_doh="${upstream_doh_list[*]}"'
+fi
+if $local_exit && ! $has_upstream; then
+  die "--local-exit requires --upstream or --upstream-manifest; without it traffic already exits from this host"
+fi
+if [[ -n $upstream_manifest_secret_file ]]; then
+  [[ -n $upstream_manifest ]] || die "--upstream-manifest-secret-file requires --upstream-manifest"
+  [[ -f $upstream_manifest_secret_file && -r $upstream_manifest_secret_file ]] ||
+    die "--upstream-manifest-secret-file must name a readable file"
+fi
+if ! $has_upstream; then
+  [[ -z $upstream_token_file ]] || die "--upstream-token-file requires --upstream or --upstream-manifest"
+  [[ -z $upstream_dial ]] || die "--upstream-dial requires --upstream"
+  [[ -z $upstream_tls_sni ]] || die "--upstream-tls-sni requires --upstream"
+  [[ -z $upstream_ws_path ]] || die "--upstream-ws-path requires --upstream"
+  [[ -z $upstream_ca || ${#exit_names[@]} -gt 0 ]] || die "--upstream-ca requires --upstream, --upstream-manifest, or --exits"
+  [[ -z $upstream_transport || ${#exit_names[@]} -gt 0 ]] || die "--upstream-transport requires --upstream, --upstream-manifest, or --exits"
+  [[ -z $upstream_thumbprint || ${#exit_names[@]} -gt 0 ]] || die "--upstream-thumbprint requires --upstream, --upstream-manifest, or --exits"
   if [[ -n $upstream_ca ]]; then
     [[ $upstream_ca == /* && -f $upstream_ca ]] || die "--upstream-ca must name an existing absolute path"
   fi
 else
-  [[ $upstream =~ ^https://[A-Za-z0-9.-]+(:[0-9]{1,5})?/?$ ]] ||
-    die "--upstream must be an HTTPS origin such as https://exit.example.com:8443"
-  upstream=${upstream%/}
-  [[ ${upstream#https://} != "$domain" && ${upstream#https://} != "$domain:$port" ]] ||
-    die "--upstream must name another gateway, not this one"
   [[ $upstream_interface =~ ^[A-Za-z0-9_.-]{1,15}$ && $upstream_interface != "$tun_interface" ]] ||
     die "invalid --upstream-interface"
+  if [[ -n $upstream ]]; then
+    [[ $upstream =~ ^https://([A-Za-z0-9.-]+|\[[0-9A-Fa-f:]+\])(:[0-9]{1,5})?/?$ ]] ||
+      die "--upstream must be an HTTPS origin such as https://exit.example.com:8443"
+    upstream=${upstream%/}
+    [[ ${upstream#https://} != "$domain" && ${upstream#https://} != "$domain:$port" ]] ||
+      die "--upstream must name another gateway, not this one"
+    if [[ -n $upstream_dial ]]; then
+      [[ $upstream_dial =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}(:[0-9]{1,5})?$ ||
+         $upstream_dial =~ ^\[[0-9A-Fa-f:]+\](:[0-9]{1,5})?$ ]] ||
+        die "--upstream-dial must be an IP[:PORT] address"
+    fi
+    if [[ -n $upstream_tls_sni ]]; then
+      upstream_tls_sni=${upstream_tls_sni%.}
+      upstream_tls_sni=${upstream_tls_sni,,}
+      [[ ${#upstream_tls_sni} -le 253 &&
+         ! $upstream_tls_sni =~ ^[0-9.]+$ &&
+         $upstream_tls_sni =~ ^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$ ]] ||
+        die "--upstream-tls-sni must be a DNS hostname"
+    fi
+    if [[ -n $upstream_ws_path ]]; then
+      [[ ${#upstream_ws_path} -ge 2 && ${#upstream_ws_path} -le 128 &&
+         $upstream_ws_path =~ ^/[A-Za-z0-9._~/-]*[A-Za-z0-9._~-]$ &&
+         $upstream_ws_path != *//* && $upstream_ws_path != *..* ]] ||
+        die "--upstream-ws-path must start with '/' and contain URL-safe path segments"
+    fi
+  else
+    [[ -z $upstream_dial ]] || die "--upstream-dial requires --upstream"
+    [[ -z $upstream_tls_sni ]] || die "--upstream-tls-sni requires --upstream"
+    [[ -z $upstream_ws_path ]] || die "--upstream-ws-path requires --upstream"
+  fi
   if [[ -n $upstream_token_file ]]; then
     [[ -f $upstream_token_file && -r $upstream_token_file ]] ||
       die "--upstream-token-file must name a readable file"
@@ -503,7 +1216,8 @@ if [[ $tls_mode == static ]]; then
 fi
 
 upstream_token=
-if [[ -n $upstream ]]; then
+upstream_manifest_secret=${PORTA_UPSTREAM_MANIFEST_SECRET:-}
+if $has_upstream; then
   upstream_token=${PORTA_UPSTREAM_TOKEN:-}
   if [[ -n $upstream_token_file ]]; then
     upstream_token=$(<"$upstream_token_file")
@@ -512,12 +1226,24 @@ if [[ -n $upstream ]]; then
     upstream_token=$(sed -n 's/^PORTA_UPSTREAM_TOKEN=//p' /etc/porta/porta.env | tail -n 1)
   fi
   if [[ -z $upstream_token && -t 0 ]]; then
-    read -rsp "Client token issued by $upstream: " upstream_token
+    read -rsp "Client token issued by ${upstream:-$upstream_manifest}: " upstream_token
     echo
   fi
   upstream_token=${upstream_token//[$'\r\n\t ']/}
   [[ ${#upstream_token} -ge 16 && $upstream_token =~ ^[[:graph:]]+$ ]] ||
-    die "--upstream requires a client token issued by the next hop: set PORTA_UPSTREAM_TOKEN or use --upstream-token-file"
+    die "--upstream / --upstream-manifest requires a client token issued by the next hop: set PORTA_UPSTREAM_TOKEN or use --upstream-token-file"
+  if [[ -n $upstream_manifest_secret_file ]]; then
+    upstream_manifest_secret=$(<"$upstream_manifest_secret_file")
+    upstream_manifest_secret=${upstream_manifest_secret//[$'\r\n\t ']/}
+  fi
+  if [[ -z $upstream_manifest_secret && -n $upstream_manifest && -f /etc/porta/porta.env ]]; then
+    upstream_manifest_secret=$(sed -n 's/^PORTA_UPSTREAM_MANIFEST_SECRET=//p' /etc/porta/porta.env | tail -n 1)
+  fi
+elif [[ -n $upstream_manifest_secret ]]; then
+  die "PORTA_UPSTREAM_MANIFEST_SECRET requires --upstream-manifest"
+fi
+if [[ -n $upstream_manifest_secret && ( ${#upstream_manifest_secret} -lt 12 || ! $upstream_manifest_secret =~ ^[[:graph:]]+$ ) ]]; then
+  die "PORTA_UPSTREAM_MANIFEST_SECRET must contain at least 12 printable characters"
 fi
 federation_token=${PORTA_FEDERATION_TOKEN:-}
 if [[ -z $federation_token ]] && ! $disable_federation && [[ -f /etc/porta/porta.env ]]; then
@@ -532,6 +1258,221 @@ if [[ -n $federation_token && ( ${#federation_token} -lt 32 || ! $federation_tok
 fi
 [[ -z $federation_primary || -n $federation_token ]] ||
   die "--federation-primary needs PORTA_FEDERATION_TOKEN, the token the primary uses"
+generated_manifest_key=false
+if $generate_manifest_key && [[ -z $manifest_signing_key ]]; then
+  manifest_signing_key=/etc/porta/manifest-signing.key
+  if [[ ! -s $manifest_signing_key ]]; then
+    generated_manifest_key=true
+  fi
+fi
+manifest_secret=${PORTA_MANIFEST_SECRET:-}
+if [[ -z $manifest_secret && -n $manifest_signing_key && -f /etc/porta/porta.env ]]; then
+  manifest_secret=$(sed -n 's/^PORTA_MANIFEST_SECRET=//p' /etc/porta/porta.env | tail -n 1)
+fi
+if $encrypt_manifest; then
+  [[ -n $manifest_signing_key ]] ||
+    die "--encrypt-manifest requires --manifest-signing-key or --generate-manifest-key"
+  if [[ -z $manifest_secret ]]; then
+    manifest_secret=$(openssl rand -base64 24 | tr '+/' '-_' | tr -d '=\r\n')
+  fi
+fi
+if [[ -n $manifest_secret && ( ${#manifest_secret} -lt 12 || ! $manifest_secret =~ ^[[:graph:]]+$ ) ]]; then
+  die "PORTA_MANIFEST_SECRET must contain at least 12 printable characters"
+fi
+distribution_arguments=
+if [[ -n $max_tunnels ]]; then
+  distribution_arguments+=" --max-tunnels $max_tunnels"
+fi
+if [[ -n $max_monthly_bytes ]]; then
+  distribution_arguments+=" --max-monthly-bytes $max_monthly_bytes"
+fi
+if [[ -n $max_egress_mbps ]]; then
+  distribution_arguments+=" --max-egress-mbps $max_egress_mbps"
+fi
+if [[ -n $public_origin ]]; then
+  distribution_arguments+=" --public-origin $public_origin"
+fi
+if [[ -n $camouflage_upstream ]]; then
+  distribution_arguments+=" --camouflage-upstream $camouflage_upstream"
+fi
+if $disable_public_portal; then
+  distribution_arguments+=" --disable-public-portal"
+fi
+if [[ -n $ws_path ]]; then
+  [[ ${#ws_path} -ge 2 && ${#ws_path} -le 128 &&
+     $ws_path =~ ^/[A-Za-z0-9._~/-]*[A-Za-z0-9._~-]$ &&
+     $ws_path != *//* && $ws_path != *..* ]] ||
+    die "--ws-path must start with '/' and contain URL-safe path segments"
+  distribution_arguments+=" --ws-path $ws_path"
+fi
+if [[ -n $download_base_url ]]; then
+  distribution_arguments+=" --download-base-url $download_base_url"
+fi
+manifest_gateways=${manifest_gateways//[;|]/+}
+if [[ -n $manifest_signing_key ]]; then
+  if ! $generated_manifest_key; then
+    [[ $manifest_signing_key == /* && -f $manifest_signing_key && $manifest_signing_key =~ ^/[A-Za-z0-9_./:@+-]+$ ]] ||
+      die "--manifest-signing-key must name an existing absolute path"
+  fi
+  distribution_arguments+=" --manifest-signing-key /etc/porta/manifest-signing.key"
+  if [[ -n $manifest_extra_signing_key ]]; then
+    [[ $manifest_extra_signing_key == /* && -f $manifest_extra_signing_key && $manifest_extra_signing_key =~ ^/[A-Za-z0-9_./:@+-]+$ ]] ||
+      die "--manifest-extra-signing-key must name an existing absolute path"
+    distribution_arguments+=" --manifest-extra-signing-key /etc/porta/manifest-extra-signing.key"
+  fi
+  if [[ -n $manifest_gateways ]]; then
+    IFS=, read -ra manifest_gateway_list <<<"$manifest_gateways"
+    for gw_spec in "${manifest_gateway_list[@]}"; do
+      [[ $gw_spec =~ ^https://[A-Za-z0-9.-]+(:[0-9]{1,5})?(\+[A-Za-z0-9_.-]+=[][A-Za-z0-9_.:/-]+)*$ ]] ||
+        die "invalid --manifest-gateways entry: $gw_spec"
+      distribution_arguments+=" --manifest-gateway $gw_spec"
+    done
+  fi
+  if [[ -n $manifest_bootstrap_urls ]]; then
+    IFS=, read -ra bootstrap_list <<<"$manifest_bootstrap_urls"
+    for bootstrap_source in "${bootstrap_list[@]}"; do
+      [[ $bootstrap_source =~ ^https://[A-Za-z0-9.-]+(:[0-9]{1,5})?(/[A-Za-z0-9._~:/?#@!$&()*+=-]*)?$ ||
+         $bootstrap_source =~ ^dns:[A-Za-z0-9_.-]+$ ]] ||
+        die "invalid --manifest-bootstrap-urls entry: $bootstrap_source"
+      distribution_arguments+=" --manifest-bootstrap-url $bootstrap_source"
+    done
+  fi
+  if [[ -n $manifest_doh_urls ]]; then
+    IFS=, read -ra manifest_doh_list <<<"$manifest_doh_urls"
+    for doh_url in "${manifest_doh_list[@]}"; do
+      [[ $doh_url =~ ^https://[A-Za-z0-9.:-]+(/[A-Za-z0-9._~/-]*)?$ ]] ||
+        die "invalid --manifest-doh-urls entry: $doh_url"
+      distribution_arguments+=" --manifest-doh-url $doh_url"
+    done
+  fi
+elif [[ -n $manifest_extra_signing_key || -n $manifest_gateways || -n $manifest_bootstrap_urls || -n $manifest_doh_urls || -n $manifest_secret ]]; then
+  die "--manifest-extra-signing-key, --manifest-gateways, --manifest-bootstrap-urls, --manifest-doh-urls, and PORTA_MANIFEST_SECRET require --manifest-signing-key"
+fi
+if [[ -n $manifest_path || -n $manifest_export_path ]] && [[ -z $manifest_signing_key && -z $federation_primary ]]; then
+  die "--manifest-path and --manifest-export-path require --manifest-signing-key or --federation-primary"
+fi
+if [[ -n $manifest_path ]]; then
+  [[ ${#manifest_path} -ge 2 && ${#manifest_path} -le 128 &&
+     $manifest_path =~ ^/[A-Za-z0-9._~/-]*[A-Za-z0-9._~-]$ &&
+     $manifest_path != *//* && $manifest_path != *..* ]] ||
+    die "--manifest-path must start with '/' and contain URL-safe path segments"
+  distribution_arguments+=" --manifest-path $manifest_path"
+fi
+if [[ -n $manifest_export_path ]]; then
+  [[ $manifest_export_path == /* &&
+     $manifest_export_path =~ ^/[A-Za-z0-9_./:@+-]+$ &&
+     $manifest_export_path != *//* &&
+     $manifest_export_path != *..* &&
+     $manifest_export_path != */ ]] ||
+    die "--manifest-export-path must be a normalized absolute file path"
+  case "$manifest_export_path" in
+    /etc/porta/*|/tmp/*|/var/tmp/*)
+      die "--manifest-export-path must not reside inside /etc/porta or a temporary directory"
+      ;;
+  esac
+  distribution_arguments+=" --manifest-export-path $manifest_export_path"
+fi
+if ($profile_manifest_only || $profile_inline_manifest) && [[ -z $manifest_signing_key && -z $federation_primary ]]; then
+  die "--profile-manifest-only and --profile-inline-manifest require --manifest-signing-key or --federation-primary"
+fi
+if $profile_manifest_only; then
+  distribution_arguments+=" --profile-manifest-only"
+fi
+if $profile_inline_manifest; then
+  distribution_arguments+=" --profile-inline-manifest"
+fi
+if [[ -n $profile_relays ]]; then
+  IFS=, read -ra profile_relay_list <<<"$profile_relays"
+  for relay_spec in "${profile_relay_list[@]}"; do
+    [[ $relay_spec =~ ^(https://[A-Za-z0-9.-]+(:[0-9]{1,5})?=)?([0-9]{1,3}(\.[0-9]{1,3}){3}|\[[0-9A-Fa-f:]+\])(:[0-9]{1,5})?$ ]] ||
+      die "invalid --profile-relays entry: $relay_spec"
+    distribution_arguments+=" --profile-relay $relay_spec"
+  done
+fi
+if [[ -n $profile_backup_servers ]]; then
+  normalized_backups=
+  IFS=, read -ra backup_server_list <<<"$profile_backup_servers"
+  for backup_origin in "${backup_server_list[@]}"; do
+    backup_origin=${backup_origin%/}
+    [[ $backup_origin =~ ^https://[A-Za-z0-9.-]+(:[0-9]{1,5})?$ ]] ||
+      die "invalid --profile-backup-servers entry: $backup_origin"
+    normalized_backups="${normalized_backups:+$normalized_backups,}$backup_origin"
+    distribution_arguments+=" --profile-backup-server $backup_origin"
+  done
+  profile_backup_servers=$normalized_backups
+fi
+if [[ -n $profile_transport ]]; then
+  case "$profile_transport" in
+    auto|prefer_h2|h3|h2|ws) distribution_arguments+=" --profile-transport $profile_transport" ;;
+    *) die "--profile-transport must be auto, prefer_h2, h3, h2, or ws" ;;
+  esac
+fi
+if [[ -n $profile_doh ]]; then
+  IFS=, read -ra profile_doh_list <<<"$profile_doh"
+  for doh_entry in "${profile_doh_list[@]}"; do
+    [[ $doh_entry == auto || $doh_entry =~ ^https://[A-Za-z0-9.:-]+(/[A-Za-z0-9._~/-]*)?$ ]] ||
+      die "invalid --profile-doh entry: $doh_entry"
+    distribution_arguments+=" --profile-doh $doh_entry"
+  done
+fi
+if $profile_bypass_china; then
+  distribution_arguments+=" --profile-bypass-china"
+fi
+if [[ -n $profile_ws_path ]]; then
+  [[ ${#profile_ws_path} -ge 2 && ${#profile_ws_path} -le 128 &&
+     $profile_ws_path =~ ^/[A-Za-z0-9._~/-]*[A-Za-z0-9._~-]$ &&
+     $profile_ws_path != *//* && $profile_ws_path != *..* ]] ||
+    die "--profile-ws-path must start with '/' and contain URL-safe path segments"
+  distribution_arguments+=" --profile-ws-path $profile_ws_path"
+fi
+if [[ -n $profile_tls_sni ]]; then
+  profile_tls_sni=${profile_tls_sni%.}
+  profile_tls_sni=${profile_tls_sni,,}
+  [[ ${#profile_tls_sni} -le 253 &&
+     ! $profile_tls_sni =~ ^[0-9.]+$ &&
+     $profile_tls_sni =~ ^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$ ]] ||
+    die "--profile-tls-sni must be a DNS hostname"
+  distribution_arguments+=" --profile-tls-sni $profile_tls_sni"
+fi
+if [[ -n $profile_thumbprint ]]; then
+  profile_thumbprint=${profile_thumbprint#sha256:}
+  profile_thumbprint=${profile_thumbprint#SHA256:}
+  profile_thumbprint=${profile_thumbprint//:/}
+  profile_thumbprint=${profile_thumbprint,,}
+  [[ $profile_thumbprint =~ ^[0-9a-f]{64}$ ]] ||
+    die "--profile-thumbprint must be a 64-character hexadecimal SHA-256 digest"
+  distribution_arguments+=" --profile-thumbprint $profile_thumbprint"
+fi
+if [[ -n $profile_exclude_routes ]]; then
+  profile_exclude_routes=$(python3 - "$profile_exclude_routes" <<'PY'
+import ipaddress
+import sys
+
+normalized = []
+for raw in sys.argv[1].split(","):
+    item = raw.strip()
+    if not item:
+        continue
+    try:
+        net = ipaddress.ip_network(item, strict=False)
+    except ValueError as error:
+        raise SystemExit(f"invalid --profile-exclude-routes entry {raw!r}: {error}")
+    if net.prefixlen == 0 or net.is_unspecified or net.is_loopback or net.is_multicast or net.is_link_local:
+        raise SystemExit(f"invalid --profile-exclude-routes entry {raw!r}: must be a routable unicast prefix")
+    text = str(net)
+    if text not in normalized:
+        normalized.append(text)
+if not normalized:
+    raise SystemExit("--profile-exclude-routes must name at least one CIDR")
+print(",".join(normalized))
+PY
+) || die "invalid --profile-exclude-routes"
+  IFS=, read -ra profile_exclude_list <<<"$profile_exclude_routes"
+  (( ${#profile_exclude_list[@]} <= 32 )) || die "--profile-exclude-routes supports at most 32 prefixes"
+  for p_ex in "${profile_exclude_list[@]}"; do
+    distribution_arguments+=" --profile-exclude-route $p_ex"
+  done
+fi
 exit_tokens=()
 for exit_name in "${exit_names[@]}"; do
   exit_variable=PORTA_EXIT_TOKEN_$(tr 'a-z-' 'A-Z_' <<<"$exit_name")
@@ -550,7 +1491,7 @@ if [[ -z $external_interface ]]; then
 fi
 [[ $external_interface =~ ^[A-Za-z0-9_.:-]{1,15}$ ]] || die "could not determine a valid external interface"
 [[ $external_interface != "$tun_interface" ]] || die "TUN and external interfaces must differ"
-[[ -z $upstream || $external_interface != "$upstream_interface" ]] ||
+[[ $has_upstream == false || $external_interface != "$upstream_interface" ]] ||
   die "upstream and external interfaces must differ"
 ip link show dev "$external_interface" >/dev/null 2>&1 ||
   die "external interface does not exist: $external_interface"
@@ -784,8 +1725,89 @@ grep -q -- 'landing-template-dir' <<<"$server_help" ||
 if $trust_proxy_headers && ! grep -q -- 'trust-proxy-headers' <<<"$server_help"; then
   die "selected server release does not support trusted reverse-proxy client addresses"
 fi
+if [[ -n $trusted_proxies ]] && ! grep -q -- '--trusted-proxy' <<<"$server_help"; then
+  die "selected server release does not support --trusted-proxy"
+fi
+if [[ -n $tls_sni ]] && ! grep -q -- '--tls-sni' <<<"$server_help"; then
+  die "selected server release does not support --tls-sni"
+fi
 if [[ -n $upstream ]] && ! grep -q -- '--upstream ' <<<"$server_help"; then
   die "selected server release does not support cascade relays (--upstream)"
+fi
+if [[ -n $upstream_backups ]] && ! grep -q -- '--upstream-backup' <<<"$server_help"; then
+  die "selected server release does not support --upstream-backup"
+fi
+if [[ -n $upstream_doh ]] && ! grep -q -- '--upstream-doh' <<<"$server_help"; then
+  die "selected server release does not support --upstream-doh"
+fi
+if [[ -n $upstream_manifest ]] && ! grep -q -- '--upstream-manifest' <<<"$server_help"; then
+  die "selected server release does not support --upstream-manifest"
+fi
+if [[ -n $max_monthly_bytes ]] && ! grep -q -- '--max-monthly-bytes' <<<"$server_help"; then
+  die "selected server release does not support --max-monthly-bytes"
+fi
+if [[ -n $exclude_routes ]] && ! grep -q -- '--exclude-route' <<<"$server_help"; then
+  die "selected server release does not support --exclude-route"
+fi
+if $bypass_china && ! grep -q -- '--bypass-china' <<<"$server_help"; then
+  die "selected server release does not support --bypass-china"
+fi
+if [[ -n $federation_backups ]] && ! grep -q -- '--federation-backup' <<<"$server_help"; then
+  die "selected server release does not support --federation-backup"
+fi
+if [[ -n $federation_dials ]] && ! grep -q -- '--federation-dial' <<<"$server_help"; then
+  die "selected server release does not support --federation-dial"
+fi
+if [[ -n $max_egress_mbps ]] && ! grep -q -- '--max-egress-mbps' <<<"$server_help"; then
+  die "selected server release does not support --max-egress-mbps"
+fi
+if [[ -n $public_origin ]] && ! grep -q -- '--public-origin' <<<"$server_help"; then
+  die "selected server release does not support --public-origin"
+fi
+if [[ -n $camouflage_upstream ]] && ! grep -q -- '--camouflage-upstream' <<<"$server_help"; then
+  die "selected server release does not support --camouflage-upstream"
+fi
+if $disable_public_portal && ! grep -q -- '--disable-public-portal' <<<"$server_help"; then
+  die "selected server release does not support --disable-public-portal"
+fi
+if $allow_any_sni && ! grep -q -- '--allow-any-sni' <<<"$server_help"; then
+  die "selected server release does not support --allow-any-sni"
+fi
+if $profile_inline_manifest && ! grep -q -- '--profile-inline-manifest' <<<"$server_help"; then
+  die "selected server release does not support --profile-inline-manifest"
+fi
+if [[ -n $upstream_tls_sni ]] && ! grep -q -- '--upstream-tls-sni' <<<"$server_help"; then
+  die "selected server release does not support --upstream-tls-sni"
+fi
+if [[ -n $dns_china_upstreams ]] && ! grep -q -- '--dns-china-upstream' <<<"$server_help"; then
+  die "selected server release does not support --dns-china-upstream"
+fi
+if $profile_bypass_china && ! grep -q -- '--profile-bypass-china' <<<"$server_help"; then
+  die "selected server release does not support --profile-bypass-china"
+fi
+if [[ -n $profile_exclude_routes ]] && ! grep -q -- '--profile-exclude-route' <<<"$server_help"; then
+  die "selected server release does not support --profile-exclude-route"
+fi
+if [[ -n $ws_path ]] && ! grep -q -- '--ws-path' <<<"$server_help"; then
+  die "selected server release does not support --ws-path"
+fi
+if [[ -n $upstream_ws_path ]] && ! grep -q -- '--upstream-ws-path' <<<"$server_help"; then
+  die "selected server release does not support --upstream-ws-path"
+fi
+if [[ -n $manifest_path ]] && ! grep -q -- '--manifest-path' <<<"$server_help"; then
+  die "selected server release does not support --manifest-path"
+fi
+if [[ -n $manifest_export_path ]] && ! grep -q -- '--manifest-export-path' <<<"$server_help"; then
+  die "selected server release does not support --manifest-export-path"
+fi
+if [[ -n $profile_ws_path ]] && ! grep -q -- '--profile-ws-path' <<<"$server_help"; then
+  die "selected server release does not support --profile-ws-path"
+fi
+if [[ -n $profile_tls_sni ]] && ! grep -q -- '--profile-tls-sni' <<<"$server_help"; then
+  die "selected server release does not support --profile-tls-sni"
+fi
+if [[ -n $profile_thumbprint ]] && ! grep -q -- '--profile-thumbprint' <<<"$server_help"; then
+  die "selected server release does not support --profile-thumbprint"
 fi
 
 lease_state=/var/lib/porta/leases.json
@@ -831,7 +1853,29 @@ fi
 if systemctl is-active --quiet porta-cert-sync.timer; then
   had_active_timer=true
 fi
+available_cc=$(sysctl -n net.ipv4.tcp_available_congestion_control 2>/dev/null || true)
+if [[ -n $available_cc && " $available_cc " != *" bbr "* ]] && command -v modprobe >/dev/null 2>&1; then
+  modprobe tcp_bbr >/dev/null 2>&1 || true
+  available_cc=$(sysctl -n net.ipv4.tcp_available_congestion_control 2>/dev/null || true)
+fi
+enable_bbr=false
+if [[ " $available_cc " == *" bbr "* ]] &&
+   sysctl -n net.core.default_qdisc >/dev/null 2>&1 &&
+   sysctl -n net.ipv4.tcp_congestion_control >/dev/null 2>&1; then
+  enable_bbr=true
+fi
+enable_tcp_tuning=false
+if sysctl -n net.ipv4.tcp_mtu_probing >/dev/null 2>&1 &&
+   sysctl -n net.ipv4.tcp_slow_start_after_idle >/dev/null 2>&1; then
+  enable_tcp_tuning=true
+fi
 sysctl_keys=(net.core.rmem_max net.core.wmem_max net.ipv4.ip_forward)
+if $enable_bbr; then
+  sysctl_keys+=(net.core.default_qdisc net.ipv4.tcp_congestion_control)
+fi
+if $enable_tcp_tuning; then
+  sysctl_keys+=(net.ipv4.tcp_mtu_probing net.ipv4.tcp_slow_start_after_idle)
+fi
 sysctl_values=()
 for key in "${sysctl_keys[@]}"; do
   sysctl_values+=("$(sysctl -n "$key")")
@@ -896,12 +1940,15 @@ rollback() {
       rollback_run restore_file server-down.sh /usr/local/libexec/porta/server-down.sh
       rollback_run restore_file sync-cert.sh /usr/local/libexec/porta/sync-cert.sh
       rollback_run restore_file 99-porta-quic.conf /etc/sysctl.d/99-porta-quic.conf
+      rollback_run restore_file 99-porta-bbr.conf /etc/sysctl.d/99-porta-bbr.conf
+      rollback_run restore_file 99-porta-tcp.conf /etc/sysctl.d/99-porta-tcp.conf
       rollback_run restore_file porta-tmpfiles.conf /etc/tmpfiles.d/porta.conf
       rollback_run restore_directory configuration /etc/porta
       rollback_run restore_directory downloads /var/lib/porta/downloads
-      for state in leases clients usage; do
+      for state in leases clients usage federation-usage; do
         rollback_run restore_file "$state.json" "/var/lib/porta/$state.json"
       done
+      rollback_run restore_file replica.id /var/lib/porta/replica.id
       if [[ -n $leases_archive ]]; then
         rollback_run rm -f "$leases_archive"
       fi
@@ -975,6 +2022,12 @@ fi
 if [[ -n $dns_blocklist ]]; then
   effective_options[dns_blocklist]=/etc/porta/dns-blocklist.txt
 fi
+if [[ -n $manifest_signing_key ]]; then
+  effective_options[manifest_signing_key]=/etc/porta/manifest-signing.key
+fi
+if [[ -n $manifest_extra_signing_key ]]; then
+  effective_options[manifest_extra_signing_key]=/etc/porta/manifest-extra-signing.key
+fi
 options_changed=true
 if [[ ${#saved_options[@]} -gt 0 ]]; then
   options_changed=false
@@ -1025,12 +2078,15 @@ backup_file /usr/local/libexec/porta/server-up.sh server-up.sh
 backup_file /usr/local/libexec/porta/server-down.sh server-down.sh
 backup_file /usr/local/libexec/porta/sync-cert.sh sync-cert.sh
 backup_file /etc/sysctl.d/99-porta-quic.conf 99-porta-quic.conf
+backup_file /etc/sysctl.d/99-porta-bbr.conf 99-porta-bbr.conf
+backup_file /etc/sysctl.d/99-porta-tcp.conf 99-porta-tcp.conf
 backup_file /etc/tmpfiles.d/porta.conf porta-tmpfiles.conf
 backup_directory /etc/porta configuration
 backup_directory /var/lib/porta/downloads downloads
-for state in leases clients usage; do
+for state in leases clients usage federation-usage; do
   backup_file "/var/lib/porta/$state.json" "$state.json"
 done
+backup_file /var/lib/porta/replica.id replica.id
 for unit in porta.service porta-cert-sync.service porta-cert-sync.timer \
   porta-backup.service porta-backup.timer; do
   backup_file "/etc/systemd/system/$unit" "$unit"
@@ -1054,6 +2110,22 @@ install -m 0755 scripts/porta-tpm-cas.sh /usr/local/sbin/porta-tpm-cas
 install -d -m 0700 /var/backups/porta
 install -m 0644 deploy/porta-backup.service deploy/porta-backup.timer /etc/systemd/system/
 install -m 0644 deploy/99-porta-quic.conf /etc/sysctl.d/99-porta-quic.conf
+if $enable_bbr; then
+  install -m 0644 deploy/99-porta-bbr.conf /etc/sysctl.d/99-porta-bbr.conf
+else
+  rm -f /etc/sysctl.d/99-porta-bbr.conf
+fi
+if $enable_tcp_tuning; then
+  cat >/etc/sysctl.d/99-porta-tcp.conf <<'EOF'
+# Enable RFC 4821 blackhole PMTU probing and keep TCP congestion windows warm
+# across short idle intervals on HTTP/2 and WebSocket tunnels.
+net.ipv4.tcp_mtu_probing = 1
+net.ipv4.tcp_slow_start_after_idle = 0
+EOF
+  chmod 0644 /etc/sysctl.d/99-porta-tcp.conf
+else
+  rm -f /etc/sysctl.d/99-porta-tcp.conf
+fi
 install -m 0644 deploy/porta-tmpfiles.conf /etc/tmpfiles.d/porta.conf
 systemd-tmpfiles --create /etc/tmpfiles.d/porta.conf
 if ! $build_local; then
@@ -1085,7 +2157,7 @@ fi
 if ! grep -q '^PORTA_ADMIN_TOKEN=' "$environment_file"; then
   printf 'PORTA_ADMIN_TOKEN=%s\n' "$(openssl rand -hex 32)" >>"$environment_file"
 fi
-if [[ -n $upstream ]]; then
+if $has_upstream; then
   grep -v '^PORTA_UPSTREAM_TOKEN=' "$environment_file" >"$environment_file.new" || true
   printf 'PORTA_UPSTREAM_TOKEN=%s\n' "$upstream_token" >>"$environment_file.new"
   chmod 0600 "$environment_file.new"
@@ -1096,11 +2168,19 @@ oidc_client_secret=${PORTA_OIDC_CLIENT_SECRET:-}
 if [[ -z $oidc_client_secret && -n $oidc_arguments ]]; then
   oidc_client_secret=$(sed -n 's/^PORTA_OIDC_CLIENT_SECRET=//p' "$environment_file" | tail -n 1)
 fi
-grep -v '^PORTA_EXIT_TOKEN_\|^PORTA_OIDC_CLIENT_SECRET=\|^PORTA_FEDERATION_TOKEN=' "$environment_file" >"$environment_file.new" || true
+grep -v '^PORTA_EXIT_TOKEN_\|^PORTA_OIDC_CLIENT_SECRET=\|^PORTA_FEDERATION_TOKEN=\|^PORTA_MANIFEST_SECRET=\|^PORTA_UPSTREAM_MANIFEST_SECRET=' "$environment_file" >"$environment_file.new" || true
 if [[ -n $federation_token ]]; then
   printf 'PORTA_FEDERATION_TOKEN=%s\n' "$federation_token" >>"$environment_file.new"
 fi
 unset federation_token
+if [[ -n $manifest_signing_key && -n $manifest_secret ]]; then
+  printf 'PORTA_MANIFEST_SECRET=%s\n' "$manifest_secret" >>"$environment_file.new"
+fi
+unset manifest_secret
+if [[ -n $upstream_manifest && -n $upstream_manifest_secret ]]; then
+  printf 'PORTA_UPSTREAM_MANIFEST_SECRET=%s\n' "$upstream_manifest_secret" >>"$environment_file.new"
+fi
+unset upstream_manifest_secret
 if [[ -n $oidc_arguments && -n $oidc_client_secret ]]; then
   printf 'PORTA_OIDC_CLIENT_SECRET=%s\n' "$oidc_client_secret" >>"$environment_file.new"
 fi
@@ -1111,7 +2191,7 @@ done
 chmod 0600 "$environment_file.new"
 mv "$environment_file.new" "$environment_file"
 unset exit_tokens
-if [[ -n $upstream || ${#exit_names[@]} -gt 0 ]]; then
+if [[ $has_upstream == true || ${#exit_names[@]} -gt 0 ]]; then
   if [[ -n $upstream_ca ]]; then
     if [[ $(realpath "$upstream_ca") != "$(realpath -m /etc/porta/upstream-ca.pem)" ]]; then
       install -m 0644 "$upstream_ca" /etc/porta/upstream-ca.pem
@@ -1127,6 +2207,29 @@ if [[ -n $dns_blocklist ]]; then
   fi
 else
   rm -f /etc/porta/dns-blocklist.txt
+fi
+if [[ -n $manifest_signing_key ]]; then
+  if $generated_manifest_key && [[ ! -s /etc/porta/manifest-signing.key ]]; then
+    (umask 077 && openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 \
+      -out /etc/porta/manifest-signing.key >/dev/null 2>&1) ||
+      die "could not generate /etc/porta/manifest-signing.key with openssl"
+  elif [[ $(realpath "$manifest_signing_key") != "$(realpath -m /etc/porta/manifest-signing.key)" ]]; then
+    install -m 0640 "$manifest_signing_key" /etc/porta/manifest-signing.key
+  fi
+  chmod 0640 /etc/porta/manifest-signing.key
+  chgrp "$service_user" /etc/porta/manifest-signing.key
+else
+  rm -f /etc/porta/manifest-signing.key
+fi
+if [[ -n $manifest_extra_signing_key ]]; then
+  if [[ $(realpath "$manifest_extra_signing_key") != "$(realpath -m /etc/porta/manifest-extra-signing.key)" ]]; then
+    install -m 0640 "$manifest_extra_signing_key" /etc/porta/manifest-extra-signing.key
+  else
+    chmod 0640 /etc/porta/manifest-extra-signing.key
+  fi
+  chgrp "$service_user" /etc/porta/manifest-extra-signing.key
+else
+  rm -f /etc/porta/manifest-extra-signing.key
 fi
 chmod 0600 "$environment_file"
 {
@@ -1152,11 +2255,31 @@ fi
 chown -R "$service_user:$service_user" /var/lib/porta
 chgrp -R "$service_user" /etc/porta/landing
 chmod -R g+rX /etc/porta/landing
+read_write_paths="/run/porta"
+if [[ -n $manifest_export_path ]]; then
+  manifest_export_dir=$(dirname "$manifest_export_path")
+  if [[ ! -d $manifest_export_dir ]]; then
+    install -d -m 0755 "$manifest_export_dir"
+    chown "$service_user:$service_user" "$manifest_export_dir"
+  elif [[ $manifest_export_dir == /var/lib/porta/* ]]; then
+    chown "$service_user:$service_user" "$manifest_export_dir"
+  fi
+  if [[ $manifest_export_dir != /var/lib/porta && $manifest_export_dir != /var/lib/porta/* &&
+        $manifest_export_dir != /run/porta && $manifest_export_dir != /run/porta/* ]]; then
+    read_write_paths+=" $manifest_export_dir"
+  fi
+fi
 
 if [[ $tls_mode == static ]]; then
   unit_after="After=network-online.target porta-cert-sync.service docker.service"
   unit_wants="Wants=network-online.target porta-cert-sync.service"
   tls_arguments="--tls-cert /etc/porta/tls/server.crt --tls-key /etc/porta/tls/server.key"
+  if $allow_any_sni; then
+    tls_arguments+=" --allow-any-sni"
+  fi
+  for sni_entry in "${tls_sni_list[@]}"; do
+    tls_arguments+=" --tls-sni $sni_entry"
+  done
   tls_preflight="ExecStartPre=/bin/sh -c 'test -s /etc/porta/tls/server.crt && test -r /etc/porta/tls/server.key'"
   capabilities=CAP_NET_ADMIN
 else
@@ -1180,16 +2303,49 @@ trust_proxy_argument=
 if $trust_proxy_headers; then
   trust_proxy_argument="--trust-proxy-headers"
 fi
+for proxy_entry in "${trusted_proxy_list[@]}"; do
+  trust_proxy_argument+="${trust_proxy_argument:+ }--trusted-proxy $proxy_entry"
+done
 auto_mtu_argument="--auto-mtu=$auto_mtu"
 upstream_arguments=
 network_up_options=
-if [[ -n $upstream ]]; then
-  upstream_arguments="--upstream $upstream --upstream-interface $upstream_interface"
+if $has_upstream; then
+  if [[ -n $upstream ]]; then
+    upstream_arguments="--upstream $upstream"
+  fi
+  for um_source in "${upstream_manifest_list[@]}"; do
+    upstream_arguments+="${upstream_arguments:+ }--upstream-manifest $um_source"
+  done
+  if [[ -n $upstream_manifest_key ]]; then
+    upstream_arguments+=" --upstream-manifest-key $upstream_manifest_key"
+  fi
+  upstream_arguments+=" --upstream-interface $upstream_interface"
+  if [[ -n $upstream_dial ]]; then
+    upstream_arguments+=" --upstream-dial $upstream_dial"
+  fi
+  if [[ -n $upstream_tls_sni ]]; then
+    upstream_arguments+=" --upstream-tls-sni $upstream_tls_sni"
+  fi
+  if [[ -n $upstream_ws_path ]]; then
+    upstream_arguments+=" --upstream-ws-path $upstream_ws_path"
+  fi
+  for backup_spec in "${upstream_backup_list[@]}"; do
+    upstream_arguments+=" --upstream-backup $backup_spec"
+  done
   network_up_options=" --upstream-interface $upstream_interface"
 fi
-if [[ -n $upstream || ${#exit_names[@]} -gt 0 ]]; then
+if [[ $has_upstream == true || ${#exit_names[@]} -gt 0 ]]; then
   # Every next hop enrolls this gateway with the same device key.
   upstream_arguments+="${upstream_arguments:+ }--upstream-identity /var/lib/porta/upstream-identity.json"
+  if [[ -n $upstream_transport ]]; then
+    upstream_arguments+=" --upstream-transport $upstream_transport"
+  fi
+  if [[ -n $upstream_thumbprint ]]; then
+    upstream_arguments+=" --upstream-thumbprint $upstream_thumbprint"
+  fi
+  for doh_entry in "${upstream_doh_list[@]}"; do
+    upstream_arguments+=" --upstream-doh $doh_entry"
+  done
   if [[ -n $upstream_ca ]]; then
     upstream_arguments+=" --upstream-ca /etc/porta/upstream-ca.pem"
   fi
@@ -1215,6 +2371,9 @@ fi
 if $client_host_access; then
   network_up_options+=" --client-host-access"
 fi
+if $allow_smtp; then
+  network_up_options+=" --allow-smtp"
+fi
 if [[ -n $ipv6_pool ]]; then
   network_up_options+=" --ipv6 $ipv6_gateway_cidr $ipv6_pool"
   if $ipv6_routed; then
@@ -1238,7 +2397,7 @@ User=$service_user
 Group=$service_user
 EnvironmentFile=/etc/porta/porta.env
 $tls_preflight
-ExecStart=/usr/local/bin/porta-server --listen :$port --admin-listen 127.0.0.1:$admin_port $tls_arguments $forward_proxy_argument $trust_proxy_argument $auto_mtu_argument $upstream_arguments --landing-template-dir /etc/porta/landing --client-downloads /var/lib/porta/downloads --client-registry /var/lib/porta/clients.json --interface $tun_interface --egress-interface $external_interface --pool $pool --lease-state /var/lib/porta/leases.json --dns $dns$route_arguments$resolver_arguments$client_to_client_argument$oidc_arguments$federation_arguments$ipv6_arguments$tpm_arguments --mtu $mtu --json-logs
+ExecStart=/usr/local/bin/porta-server --listen :$port --admin-listen 127.0.0.1:$admin_port $tls_arguments $forward_proxy_argument $trust_proxy_argument $auto_mtu_argument $upstream_arguments --landing-template-dir /etc/porta/landing --client-downloads /var/lib/porta/downloads --client-registry /var/lib/porta/clients.json --interface $tun_interface --egress-interface $external_interface --pool $pool --lease-state /var/lib/porta/leases.json --dns $dns$route_arguments$resolver_arguments$client_to_client_argument$oidc_arguments$federation_arguments$ipv6_arguments$tpm_arguments$distribution_arguments --mtu $mtu --json-logs
 ExecStartPost=!/bin/bash -c 'for i in \$(seq 1 50); do /usr/sbin/ip link show dev $tun_interface >/dev/null 2>&1 && exec /usr/local/libexec/porta/server-up.sh $tun_interface $gateway_cidr $pool $external_interface $port$network_up_options; sleep 0.1; done; exit 1'
 ExecStopPost=!/usr/local/libexec/porta/server-down.sh $tun_interface $external_interface
 # Restarts in place for upgrades, keeping sockets, interfaces and leases.
@@ -1249,7 +2408,7 @@ TimeoutStopSec=15
 LimitNOFILE=65536
 UMask=0077
 StateDirectory=porta
-ReadWritePaths=/run/porta
+ReadWritePaths=$read_write_paths
 NoNewPrivileges=true
 PrivateTmp=true
 ProtectHome=true
@@ -1292,6 +2451,12 @@ else
   rm -f /etc/systemd/system/porta-cert-sync.service /etc/systemd/system/porta-cert-sync.timer
 fi
 sysctl -p /etc/sysctl.d/99-porta-quic.conf >/dev/null
+if $enable_bbr; then
+  sysctl -p /etc/sysctl.d/99-porta-bbr.conf >/dev/null
+fi
+if $enable_tcp_tuning; then
+  sysctl -p /etc/sysctl.d/99-porta-tcp.conf >/dev/null
+fi
 systemctl daemon-reload
 systemctl enable porta.service >/dev/null
 systemctl enable --now porta-backup.timer >/dev/null
@@ -1321,8 +2486,8 @@ if ! curl --silent --show-error --fail --noproxy '*' --connect-timeout 5 --max-t
   if [[ -n $readiness_report ]]; then
     echo "deploy: readiness report: $readiness_report" >&2
   fi
-  if [[ -n $upstream ]]; then
-    echo "deploy: a relay is ready only after $upstream accepts its token and device" >&2
+  if $has_upstream; then
+    echo "deploy: a relay is ready only after ${upstream:-$upstream_manifest} accepts its token and device" >&2
   fi
   die "gateway started but did not become ready; see: sudo journalctl -u porta -n 50"
 fi
@@ -1330,17 +2495,33 @@ landing_tls_arguments=()
 if [[ $tls_mode == static ]]; then
   landing_tls_arguments+=(--cacert /etc/porta/tls/server.crt)
 fi
-landing_probe=$(curl --silent --show-error --fail --noproxy '*' --head --output /dev/null \
-  --write-out '%{http_code}|%{content_type}' --connect-timeout 5 --max-time 30 \
-  "${landing_tls_arguments[@]}" \
-  --resolve "$domain:$port:127.0.0.1" "https://$domain:$port/") ||
-  die "gateway admin endpoint is ready but public TLS is unavailable"
-landing_status=${landing_probe%%|*}
-landing_content_type=${landing_probe#*|}
-[[ $landing_status == 200 ]] ||
-  die "public endpoint returned HTTP $landing_status instead of the landing page"
-[[ $landing_content_type == text/html* ]] ||
-  die "public endpoint did not return an HTML landing page"
+if $disable_public_portal || [[ -n $camouflage_upstream ]]; then
+  landing_probe=$(curl --silent --show-error --noproxy '*' --head --output /dev/null \
+    --write-out '%{http_code}|%{content_type}' --connect-timeout 5 --max-time 30 \
+    "${landing_tls_arguments[@]}" \
+    --resolve "$domain:$port:127.0.0.1" "https://$domain:$port/") ||
+    die "gateway admin endpoint is ready but public TLS is unavailable"
+  landing_status=${landing_probe%%|*}
+  if $disable_public_portal && [[ -z $camouflage_upstream ]]; then
+    [[ $landing_status == 404 || $landing_status == 200 ]] ||
+      die "public endpoint returned unexpected HTTP $landing_status with --disable-public-portal"
+  else
+    [[ $landing_status =~ ^[234][0-9][0-9]$ ]] ||
+      die "public camouflage endpoint returned unexpected HTTP $landing_status"
+  fi
+else
+  landing_probe=$(curl --silent --show-error --fail --noproxy '*' --head --output /dev/null \
+    --write-out '%{http_code}|%{content_type}' --connect-timeout 5 --max-time 30 \
+    "${landing_tls_arguments[@]}" \
+    --resolve "$domain:$port:127.0.0.1" "https://$domain:$port/") ||
+    die "gateway admin endpoint is ready but public TLS is unavailable"
+  landing_status=${landing_probe%%|*}
+  landing_content_type=${landing_probe#*|}
+  [[ $landing_status == 200 ]] ||
+    die "public endpoint returned HTTP $landing_status instead of the landing page"
+  [[ $landing_content_type == text/html* ]] ||
+    die "public endpoint did not return an HTML landing page"
+fi
 systemctl is-active --quiet porta.service ||
   die "gateway exited after its readiness check"
 ss -H -ltnp "sport = :$port" | grep -q '"porta-server"' ||
@@ -1349,7 +2530,9 @@ ss -H -lunp "sport = :$port" | grep -q '"porta-server"' ||
   die "gateway is not listening on public UDP port $port"
 deployment_complete=true
 
-if [[ -f /var/lib/porta/downloads/porta-android-arm64-v8a.apk ]]; then
+if [[ -n $download_base_url ]]; then
+  client_download_summary="Client downloads: redirected after portal sign-in to $download_base_url"
+elif [[ -f /var/lib/porta/downloads/porta-android-arm64-v8a.apk ]]; then
   public_origin=https://$domain
   if (( port != 443 )); then
     public_origin+=:$port
@@ -1369,7 +2552,7 @@ else
 fi
 
 selectable_exits=
-if $local_exit || [[ -z $upstream && ${#exit_names[@]} -gt 0 ]]; then
+if $local_exit || [[ $has_upstream == false && ${#exit_names[@]} -gt 0 ]]; then
   selectable_exits=local
 fi
 for exit_name in "${exit_names[@]}"; do
@@ -1384,7 +2567,7 @@ Transports:      HTTP/2 over TCP $port and HTTP/3 MASQUE over UDP $port
 Forward proxy:   $([[ $forward_proxy == true ]] && echo "enabled (HTTPS CONNECT on port 443 only)" || echo "disabled")
 TLS mode:        $tls_mode
 Server source:   $([[ $build_local == true ]] && echo "local checkout" || echo "GitHub release $release")
-Exit traffic:    $([[ -n $upstream ]] && echo "relayed through $upstream via $upstream_interface" || echo "this host via $external_interface")
+Exit traffic:    $(if [[ -n $upstream ]]; then echo "relayed through $upstream${upstream_manifest:+ (manifest: $upstream_manifest)} via $upstream_interface"; elif [[ -n $upstream_manifest ]]; then echo "relayed through manifest $upstream_manifest via $upstream_interface"; else echo "this host via $external_interface"; fi)
 Selectable exits: ${selectable_exits:-none}
 Client-to-client: $([[ $client_to_client == true ]] && echo "allowed within $pool" || echo "blocked")
 Backups:         daily to /var/backups/porta (porta-backup.timer); restore with sudo porta-backup restore
@@ -1394,7 +2577,11 @@ Client IPv6:     $([[ -n $ipv6_pool ]] && echo "$ipv6_pool, $([[ $ipv6_routed ==
 Host services:   $([[ $client_host_access == true ]] && echo "reachable from clients" || echo "ping and DNS only from clients")
 Client DNS:      $([[ $dns_resolver == true ]] && echo "built-in resolver on ${gateway_cidr%/*} with names under porta.internal" || echo "$dns")
 Client routing:  $([[ -n $routes ]] && echo "split tunnel: ${routes//,/, }${dns_domains:+ (DNS for ${dns_domains//,/, })}" || echo "full tunnel")
-Accounts:        $([[ -n $federation_primary ]] && echo "mirrored from $federation_primary (read-only here)" || echo "managed here")
+Outbound SMTP:   $([[ $allow_smtp == true ]] && echo "allowed from clients" || echo "blocked on TCP 25, 465, 587")
+Tunnel cap:      ${max_tunnels:-unlimited}
+Monthly cap:     ${max_monthly_bytes:-unlimited}
+Manifest feed:   $([[ -n $manifest_signing_key ]] && echo "https://$domain$([[ $port == 443 ]] || printf ':%s' "$port")/v1/manifest" || echo "disabled")
+Accounts:        $([[ -n $federation_primary ]] && echo "mirrored from $federation_primary ($([[ $federation_proxy_enrollment == true ]] && echo "proxying enrollment" || echo "read-only here"))" || echo "managed here")
 Admin endpoint:  http://127.0.0.1:$admin_port
 Admin sign-in:   https://$domain$([[ $port == 443 ]] || printf ':%s' "$port")/admin/sign-in$([[ -n $oidc_arguments ]] && echo " (single sign-on through $oidc_issuer)")
 TPM device keys: $([[ $verify_tpm == true ]] && echo "verified against Microsoft's TPM vendor CAs in /var/lib/porta/tpm-ca" || echo "not verified (--verify-tpm)")

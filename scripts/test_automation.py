@@ -1351,6 +1351,66 @@ class AutomationTests(unittest.TestCase):
         self.assertIn("--listen :8443", unit)
         self.assertIn("upstream=\n", config.read_text())
 
+    def test_deploy_trusted_proxies_tls_sni_and_upstream_failover_options(self):
+        deploy = self.prepare_deploy(timer=False)
+        cert, key = self.certificate_pair("source", "new")
+        self.env["PORTA_UPSTREAM_TOKEN"] = "relay-account-token-0123456789"
+        colon_fp = "SHA256:" + ":".join(["AB"] * 32)
+        self.run_deploy(
+            deploy,
+            "--build-local",
+            "--cert", cert,
+            "--key", key,
+            "--tls-sni", "vpn.example,*.edge.example",
+            "--trusted-proxies", "cloudflare,10.10.0.0/16",
+            "--upstream", "https://exit1.example",
+            "--upstream-backups", "https://exit2.example+transport=ws+dial=198.51.100.8:443",
+            "--upstream-doh", "auto,https://1.1.1.1/dns-query",
+            "--profile-tls-sni", "CDN.Example.COM.",
+            "--profile-thumbprint", colon_fp,
+        )
+        del self.env["PORTA_UPSTREAM_TOKEN"]
+        unit_path = self.root / "system/etc/systemd/system/porta.service"
+        unit = unit_path.read_text()
+        self.assertIn("--tls-sni vpn.example --tls-sni *.edge.example", unit)
+        self.assertIn("--trusted-proxy cloudflare --trusted-proxy 10.10.0.0/16", unit)
+        self.assertIn("--upstream-backup https://exit2.example+transport=ws+dial=198.51.100.8:443", unit)
+        self.assertIn("--upstream-doh auto --upstream-doh https://1.1.1.1/dns-query", unit)
+        self.assertIn("--profile-tls-sni cdn.example.com", unit)
+        self.assertIn("--profile-thumbprint " + ("ab" * 32), unit)
+
+        # Persisted in deploy.conf including wildcard *.edge.example and survives upgrade.
+        self.run_deploy(deploy, "--build-local")
+        self.assertEqual(unit_path.read_text(), unit)
+
+        # Validation rejects unsafe /0 proxy CIDRs, uncovered --tls-sni, conflicting --allow-any-sni, invalid profile SNI/thumbprint, and --tls-sni/--allow-any-sni on ACME.
+        self.run_deploy(deploy, "--build-local", "--trusted-proxies", "0.0.0.0/0", success=False)
+        self.run_deploy(deploy, "--build-local", "--tls-sni", "other.example", success=False)
+        self.run_deploy(deploy, "--build-local", "--allow-any-sni", success=False)
+        self.run_deploy(deploy, "--build-local", "--profile-tls-sni", "203.0.113.10", success=False)
+        self.run_deploy(deploy, "--build-local", "--profile-thumbprint", "not-a-sha256", success=False)
+        self.run_deploy(deploy, "--build-local", "--acme", "--tls-sni", "vpn.example", success=False)
+        self.run_deploy(deploy, "--build-local", "--acme", "--allow-any-sni", success=False)
+
+        # --tls-sni= + --allow-any-sni works on static certificates and clears cleanly on --acme.
+        self.run_deploy(deploy, "--build-local", "--tls-sni=", "--allow-any-sni")
+        self.assertIn("--allow-any-sni", unit_path.read_text())
+        self.assertNotIn("--tls-sni", unit_path.read_text())
+
+        # Clearing options removes flags cleanly.
+        self.run_deploy(
+            deploy, "--build-local", "--acme", "--trusted-proxies=", "--no-upstream",
+            "--profile-tls-sni=", "--profile-thumbprint=",
+        )
+        cleared = unit_path.read_text()
+        self.assertNotIn("--tls-sni", cleared)
+        self.assertNotIn("--allow-any-sni", cleared)
+        self.assertNotIn("--trusted-proxy", cleared)
+        self.assertNotIn("--upstream-backup", cleared)
+        self.assertNotIn("--upstream-doh", cleared)
+        self.assertNotIn("--profile-tls-sni", cleared)
+        self.assertNotIn("--profile-thumbprint", cleared)
+
     def test_deploy_rejects_invalid_saved_configuration_before_stopping_service(self):
         deploy = self.prepare_deploy(timer=False)
         config = self.root / "system/etc/porta/deploy.conf"
@@ -1782,7 +1842,8 @@ class AutomationTests(unittest.TestCase):
         (config / "porta.env").write_text("PORTA_ADMIN_TOKEN=secret\n")
         (config / "tls/server.key").write_text("key")
         for name, text in {"clients.json": "clients-v1", "leases.json": "leases-v1",
-                           "usage.json": "{}", "admins.json": "[]", "sso-users.json": "{}", "audit.log": "line\n",
+                           "usage.json": "{}", "federation-usage.json": "{\"r1\":{}}", "replica.id": "r1",
+                           "admins.json": "[]", "sso-users.json": "{}", "audit.log": "line\n",
                            "audit.log.1": "older\n", "acme/cert": "acme",
                            "downloads/porta-client": "binary", "clients.json.lock": ""}.items():
             (state / name).write_text(text)
@@ -1806,6 +1867,7 @@ class AutomationTests(unittest.TestCase):
         self.assertEqual(first.stat().st_mode & 0o777, 0o600)
         listing = subprocess.run(["tar", "-tzf", str(first)], text=True, capture_output=True).stdout
         for member in ("config/porta.env", "config/tls/server.key", "state/clients.json",
+                       "state/federation-usage.json", "state/replica.id",
                        "state/sso-users.json", "state/audit.log.1", "state/acme/cert", "MANIFEST", "SHA256SUMS"):
             self.assertIn(member, listing)
         self.assertNotIn("downloads", listing)
@@ -1845,6 +1907,8 @@ class AutomationTests(unittest.TestCase):
         self.assertEqual((config / "porta.env").read_text(), "PORTA_ADMIN_TOKEN=secret\n")
         self.assertEqual((state / "clients.json").read_text(), "clients-v1")
         self.assertEqual((state / "leases.json").read_text(), "leases-v1")
+        self.assertEqual((state / "federation-usage.json").read_text(), "{\"r1\":{}}")
+        self.assertEqual((state / "replica.id").read_text(), "r1")
         self.assertEqual((state / "downloads/porta-client").read_text(), "binary")
         undo = next(state.glob("restore-replaced-*"))
         self.assertEqual((undo / "state/clients.json").read_text(), "clients-v2")
@@ -1948,14 +2012,15 @@ class AutomationTests(unittest.TestCase):
 
     def test_android_rust_build_tracks_patched_transport_sources(self):
         gradle = (ROOT / "android/app/build.gradle.kts").read_text()
-        for path in (
-            "rust/porta-server/vendor/h3/Cargo.toml",
-            "rust/porta-server/vendor/h3/src",
-            "rust/porta-server/vendor/hyper/Cargo.toml",
-            "rust/porta-server/vendor/hyper/src",
-        ):
-            self.assertIn(path, gradle)
-        self.assertNotIn("vendor/quinn-proto", gradle)
+        vendored = sorted(
+            path.name
+            for path in (ROOT / "rust/porta-server/vendor").iterdir()
+            if path.is_dir()
+        )
+        self.assertEqual(vendored, ["h2", "h3", "hyper", "quinn-proto", "rustls"])
+        for crate in vendored:
+            self.assertIn(f"rust/porta-server/vendor/{crate}/Cargo.toml", gradle)
+            self.assertIn(f"rust/porta-server/vendor/{crate}/src", gradle)
         build = (ROOT / "scripts/build-android-rust.sh").read_text()
         self.assertIn("max-page-size=16384", build)
         self.assertIn("common-page-size=16384", build)
@@ -2482,6 +2547,406 @@ mkdir porta
         self.update_state(release_draft=False)
         self.publish_release(success=False)
         self.assertEqual(len(self.commands()), 1)
+
+    def test_server_up_blocks_outbound_smtp_unless_allowed(self):
+        self.update_state(sysctl={
+            **self.state()["sysctl"],
+            "net.ipv6.conf.all.forwarding": "0",
+            "net.ipv6.conf.eth0.accept_ra": "1",
+        })
+        self.run_script(
+            "server-up.sh", "porta0", "10.66.0.1/24", "10.66.0.0/24", "eth0", "8443",
+            "--ipv6", "fd66::1/64", "fd66::/64",
+        )
+        transaction = self.state()["nft_transaction"]
+        self.assertEqual(
+            transaction.count('iifname "porta0" tcp dport { 25, 465, 587 } drop'),
+            2,
+        )
+
+        self.run_script(
+            "server-up.sh", "porta0", "10.66.0.1/24", "10.66.0.0/24", "eth0", "8443",
+            "--ipv6", "fd66::1/64", "fd66::/64", "--allow-smtp",
+        )
+        transaction = self.state()["nft_transaction"]
+        self.assertNotIn("tcp dport { 25, 465, 587 }", transaction)
+
+    def test_deploy_global_production_manifest_federation_and_offload_options(self):
+        deploy = self.prepare_deploy(timer=False)
+        manifest_key = self.root / "manifest.key"
+        manifest_key.write_text("-----BEGIN PRIVATE KEY-----\nmock\n-----END PRIVATE KEY-----\n")
+        extra_manifest_key = self.root / "manifest-next.key"
+        extra_manifest_key.write_text("-----BEGIN PRIVATE KEY-----\nmock-next\n-----END PRIVATE KEY-----\n")
+        fed_token = "federation-token-0123456789abcdefghij"
+        manifest_secret = "manifest-secret-0123456789"
+        self.env["PORTA_FEDERATION_TOKEN"] = fed_token
+        self.env["PORTA_MANIFEST_SECRET"] = manifest_secret
+
+        result = self.run_deploy(
+            deploy,
+            "--build-local",
+            "--allow-smtp",
+            "--max-tunnels", "250",
+            "--max-monthly-bytes", "2TB",
+            "--max-egress-mbps", "300",
+            "--public-origin", "https://hk-edge.example.com/",
+            "--camouflage-upstream", "https://decoy.example.org/",
+            "--disable-public-portal",
+            "--ws-path", "/cdn-assets/live",
+            "--dns-resolver",
+            "--dns-china-upstreams", "auto,114.114.114.114:53",
+            "--exclude-routes", "198.51.100.0/24",
+            "--bypass-china",
+            "--download-base-url", "https://cdn.example.com/releases/",
+            "--federation-primary", "https://primary.example/",
+            "--federation-backups", "https://primary-standby.example/",
+            "--federation-dials", "primary.example=198.51.100.10:443",
+            "--federation-proxy-enrollment",
+            "--manifest-signing-key", manifest_key,
+            "--manifest-path", "/static/config.v1.json",
+            "--manifest-extra-signing-key", extra_manifest_key,
+            "--manifest-gateways",
+            "https://hk.example.com;region=hk;weight=100;transport=prefer_h2;sni=cdn-hk.example.net;ws_path=/cdn-assets/live,"
+            "https://sg.example.com;region=sg;weight=50;dial=1.2.3.4:443",
+            "--manifest-bootstrap-urls", "https://mirror.example.com/v1/manifest,dns:cfg.example.com",
+            "--manifest-doh-urls", "https://1.1.1.1/dns-query",
+            "--profile-backup-servers", "https://sg.example.com/",
+            "--profile-transport", "prefer_h2",
+            "--profile-doh", "auto,https://1.1.1.1/dns-query",
+            "--profile-manifest-only",
+            "--profile-inline-manifest",
+            "--profile-relays", "https://hk.example.com=1.2.3.4:443,104.16.1.2:443",
+            "--profile-bypass-china",
+            "--profile-exclude-routes", "203.0.113.0/24",
+            "--profile-ws-path", "/cdn-assets/live",
+        )
+        unit_path = self.root / "system/etc/systemd/system/porta.service"
+        unit = unit_path.read_text()
+        installed_key = self.root / "system/etc/porta/manifest-signing.key"
+        installed_extra_key = self.root / "system/etc/porta/manifest-extra-signing.key"
+        self.assertTrue(installed_key.is_file())
+        self.assertTrue(installed_extra_key.is_file())
+        self.assertEqual(installed_key.stat().st_mode & 0o777, 0o640)
+        self.assertEqual(installed_extra_key.stat().st_mode & 0o777, 0o640)
+        self.assertIn(
+            "--federation-primary https://primary.example "
+            "--federation-backup https://primary-standby.example "
+            "--federation-dial primary.example=198.51.100.10:443 "
+            "--federation-proxy-enrollment",
+            unit,
+        )
+        self.assertIn("--max-tunnels 250", unit)
+        self.assertIn("--max-monthly-bytes 2TB", unit)
+        self.assertIn("--max-egress-mbps 300", unit)
+        self.assertIn("--public-origin https://hk-edge.example.com", unit)
+        self.assertIn("--camouflage-upstream https://decoy.example.org", unit)
+        self.assertIn("--disable-public-portal", unit)
+        self.assertIn("--ws-path /cdn-assets/live", unit)
+        self.assertIn("--dns-resolver --dns-china-upstream auto --dns-china-upstream 114.114.114.114:53", unit)
+        self.assertIn("--exclude-route 198.51.100.0/24 --bypass-china", unit)
+        self.assertIn("--download-base-url https://cdn.example.com/releases", unit)
+        self.assertIn(f"--manifest-signing-key {installed_key}", unit)
+        self.assertIn("--manifest-path /static/config.v1.json", unit)
+        self.assertIn(f"--manifest-extra-signing-key {installed_extra_key}", unit)
+        self.assertIn("--manifest-gateway https://hk.example.com+region=hk+weight=100+transport=prefer_h2+sni=cdn-hk.example.net+ws_path=/cdn-assets/live", unit)
+        self.assertIn("--manifest-gateway https://sg.example.com+region=sg+weight=50+dial=1.2.3.4:443", unit)
+        self.assertIn("--manifest-bootstrap-url https://mirror.example.com/v1/manifest", unit)
+        self.assertIn("--manifest-bootstrap-url dns:cfg.example.com", unit)
+        self.assertIn("--manifest-doh-url https://1.1.1.1/dns-query", unit)
+        self.assertIn("--profile-backup-server https://sg.example.com", unit)
+        self.assertIn("--profile-transport prefer_h2", unit)
+        self.assertIn("--profile-doh auto --profile-doh https://1.1.1.1/dns-query", unit)
+        self.assertIn("--profile-manifest-only", unit)
+        self.assertIn("--profile-inline-manifest", unit)
+        self.assertIn("--profile-relay https://hk.example.com=1.2.3.4:443", unit)
+        self.assertIn("--profile-relay 104.16.1.2:443", unit)
+        self.assertIn("--profile-bypass-china", unit)
+        self.assertIn("--profile-exclude-route 203.0.113.0/24", unit)
+        self.assertIn("--profile-ws-path /cdn-assets/live", unit)
+        self.assertIn(" --allow-smtp;", unit)
+        self.assertIn("Outbound SMTP:   allowed from clients", result.stdout)
+        self.assertIn("Tunnel cap:      250", result.stdout)
+        self.assertIn("Monthly cap:     2TB", result.stdout)
+        self.assertIn("proxying enrollment", result.stdout)
+        self.assertIn("redirected after portal sign-in to https://cdn.example.com/releases", result.stdout)
+
+        env_file = (self.root / "system/etc/porta/porta.env").read_text()
+        self.assertIn(f"PORTA_MANIFEST_SECRET={manifest_secret}\n", env_file)
+        self.assertNotIn(manifest_secret, unit + result.stdout + result.stderr)
+
+        del self.env["PORTA_FEDERATION_TOKEN"]
+        del self.env["PORTA_MANIFEST_SECRET"]
+        # Upgrade with no flags preserves saved options and secrets in place.
+        upgrade = self.run_deploy(deploy, "--build-local")
+        self.assertEqual(unit_path.read_text(), unit)
+        self.assertIn(f"PORTA_MANIFEST_SECRET={manifest_secret}\n",
+                      (self.root / "system/etc/porta/porta.env").read_text())
+
+        # Clearing options removes flags, secrets, and installed manifest key.
+        self.run_deploy(
+            deploy,
+            "--build-local",
+            "--allow-smtp=false",
+            "--max-tunnels=",
+            "--max-monthly-bytes=",
+            "--max-egress-mbps=",
+            "--public-origin=",
+            "--camouflage-upstream=",
+            "--disable-public-portal=false",
+            "--ws-path=",
+            "--dns-china-upstreams=",
+            "--dns-resolver=false",
+            "--exclude-routes=",
+            "--bypass-china=false",
+            "--download-base-url=",
+            "--federation-primary=",
+            "--manifest-signing-key=",
+            "--profile-backup-servers=",
+            "--profile-transport=",
+            "--profile-doh=",
+            "--profile-relays=",
+            "--profile-bypass-china=false",
+            "--profile-exclude-routes=",
+            "--profile-ws-path=",
+        )
+        cleared_unit = unit_path.read_text()
+        self.assertFalse(installed_key.exists())
+        self.assertFalse(installed_extra_key.exists())
+        self.assertNotIn("PORTA_MANIFEST_SECRET", (self.root / "system/etc/porta/porta.env").read_text())
+        for removed in ("--max-tunnels", "--max-monthly-bytes", "--max-egress-mbps",
+                        "--public-origin", "--camouflage-upstream", "--disable-public-portal", "--ws-path", "--dns-china-upstream",
+                        "--exclude-route", "--bypass-china", "--download-base-url",
+                        "--federation-primary", "--federation-backup", "--federation-dial",
+                        "--federation-proxy-enrollment", "--manifest-signing-key",
+                        "--manifest-path", "--manifest-extra-signing-key",
+                        "--manifest-gateway", "--profile-backup-server",
+                        "--profile-transport", "--profile-doh",
+                        "--profile-manifest-only", "--profile-inline-manifest", "--profile-relay",
+                        "--profile-bypass-china", "--profile-exclude-route",
+                        "--profile-ws-path", "--allow-smtp"):
+            self.assertNotIn(removed, cleared_unit)
+
+        # Auto-generating P-256 manifest signing key, AES-256-GCM secret, and static R2/CDN export path.
+        export_dir = self.root / "r2-export"
+        export_file = export_dir / "manifest.json"
+        self.run_deploy(
+            deploy,
+            "--build-local",
+            "--generate-manifest-key",
+            "--encrypt-manifest",
+            "--manifest-path", "/assets/bootstrap.json",
+            "--manifest-export-path", export_file,
+        )
+        self.assertTrue(installed_key.is_file())
+        self.assertTrue(export_dir.is_dir())
+        self.assertEqual(installed_key.stat().st_mode & 0o777, 0o640)
+        self.assertIn("PORTA_MANIFEST_SECRET=", (self.root / "system/etc/porta/porta.env").read_text())
+        unit_with_export = unit_path.read_text()
+        self.assertIn("--manifest-path /assets/bootstrap.json", unit_with_export)
+        self.assertIn(f"--manifest-export-path {export_file}", unit_with_export)
+        self.assertIn(f"ReadWritePaths=/run/porta {export_dir}", unit_with_export)
+        self.run_deploy(deploy, "--build-local", "--manifest-signing-key=")
+        self.assertNotIn("--manifest-export-path", unit_path.read_text())
+
+        # Keyless federation replicas can also export mirrored manifests and serve custom manifest paths.
+        replica_export = self.root / "replica-r2/manifest.json"
+        self.run_deploy(
+            deploy,
+            "--build-local",
+            "--federation-primary", "https://primary.example",
+            "--manifest-path", "/cdn-config/manifest.v1.json",
+            "--manifest-export-path", replica_export,
+        )
+        replica_unit = unit_path.read_text()
+        self.assertIn("--federation-primary https://primary.example", replica_unit)
+        self.assertNotIn("--manifest-signing-key", replica_unit)
+        self.assertIn("--manifest-path /cdn-config/manifest.v1.json", replica_unit)
+        self.assertIn(f"--manifest-export-path {replica_export}", replica_unit)
+        self.assertIn(f"ReadWritePaths=/run/porta {replica_export.parent}", replica_unit)
+        self.run_deploy(deploy, "--build-local", "--federation-primary=")
+        self.assertNotIn("--manifest-export-path", unit_path.read_text())
+        self.assertNotIn("--manifest-path", unit_path.read_text())
+
+        for invalid in (
+            ("--federation-proxy-enrollment",),
+            ("--federation-backups", "https://primary-standby.example"),
+            ("--federation-dials", "198.51.100.10:443"),
+            ("--manifest-path", "/assets/bootstrap.json"),
+            ("--manifest-export-path", str(export_file)),
+            ("--generate-manifest-key", "--manifest-export-path", "relative/manifest.json"),
+            ("--generate-manifest-key", "--manifest-export-path", str(self.root / "system/etc/porta/manifest.json")),
+            ("--upstream-manifest", "https://r2.example.com/manifest.json"),
+            ("--upstream-manifest-key", "A" * 64),
+            ("--encrypt-manifest",),
+            ("--manifest-extra-signing-key", str(extra_manifest_key)),
+            ("--manifest-gateways", "https://hk.example.com"),
+            ("--profile-manifest-only",),
+            ("--profile-inline-manifest",),
+            ("--profile-relays", "bad relay"),
+            ("--profile-exclude-routes", "0.0.0.0/0"),
+            ("--ws-path", "no-leading-slash"),
+            ("--ws-path", "/double//slash"),
+            ("--profile-ws-path", "/dot/../escape"),
+            ("--upstream-ws-path", "/ws/relay"),
+            ("--max-tunnels", "0"),
+            ("--max-monthly-bytes", "0"),
+            ("--max-monthly-bytes", "5PB"),
+            ("--max-egress-mbps", "0"),
+            ("--public-origin", "http://insecure.example.com"),
+            ("--camouflage-upstream", "ftp://bad.example.com"),
+            ("--dns-china-upstreams", "auto"),
+            ("--upstream-tls-sni", "cdn.example.com"),
+            ("--exclude-routes", "0.0.0.0/0"),
+            ("--routes", "10.20.0.0/16", "--bypass-china"),
+            ("--download-base-url", "http://insecure.example.com"),
+            ("--profile-transport", "quic"),
+        ):
+            with self.subTest(invalid=invalid):
+                self.run_deploy(deploy, "--build-local", *invalid, success=False)
+
+    def test_deploy_cascade_relay_options_and_bbr_sysctl_rollback(self):
+        deploy = self.prepare_deploy()
+        sysctl = dict(self.state()["sysctl"])
+        sysctl.update({
+            "net.ipv4.tcp_available_congestion_control": "reno cubic bbr",
+            "net.core.default_qdisc": "pfifo_fast",
+            "net.ipv4.tcp_congestion_control": "cubic",
+            "net.ipv4.tcp_mtu_probing": "0",
+            "net.ipv4.tcp_slow_start_after_idle": "1",
+        })
+        self.update_state(sysctl=sysctl, fail_health=True)
+        before = self.snapshot()
+
+        # Failed deploy restores original congestion control & TCP sysctls and removes 99-porta-{bbr,tcp}.conf.
+        self.run_deploy(deploy, "--build-local", success=False)
+        self.assertEqual(self.snapshot(), before)
+        self.assertEqual(self.state()["sysctl"]["net.core.default_qdisc"], "pfifo_fast")
+        self.assertEqual(self.state()["sysctl"]["net.ipv4.tcp_congestion_control"], "cubic")
+        self.assertEqual(self.state()["sysctl"]["net.ipv4.tcp_mtu_probing"], "0")
+        self.assertEqual(self.state()["sysctl"]["net.ipv4.tcp_slow_start_after_idle"], "1")
+        self.assertFalse((self.root / "system/etc/sysctl.d/99-porta-bbr.conf").exists())
+        self.assertFalse((self.root / "system/etc/sysctl.d/99-porta-tcp.conf").exists())
+
+        self.update_state(fail_health=False)
+        pin = "AB" * 32
+        self.env["PORTA_UPSTREAM_TOKEN"] = "upstream-account-token-0123456789"
+        self.env["PORTA_EXIT_TOKEN_SG"] = "sg-exit-account-token-0123456789"
+        self.env["PORTA_EXIT_TOKEN_JP"] = "jp-exit-account-token-0123456789"
+        self.run_deploy(
+            deploy,
+            "--build-local",
+            "--upstream", "https://exit.example.com:8443",
+            "--upstream-transport", "ws",
+            "--upstream-ws-path", "/cdn-relay/ws",
+            "--upstream-dial", "104.16.1.2:443",
+            "--upstream-tls-sni", "CDN-Front.Example.net.",
+            "--upstream-backups", "https://backup-exit.example.com:8443;transport=prefer-h2;sni=cdn-bk.example.net;ws_path=/cdn-bk/ws",
+            "--upstream-thumbprint", pin,
+            "--exits", (
+                "sg=https://sg.example.com:8443;transport=ws;dial=104.16.2.3:443;sni=cdn-sg.example.net;ws_path=/cdn-sg/ws,"
+                "jp=https://jp.example.com:8443+transport=prefer-h2"
+            ),
+        )
+        self.assertTrue((self.root / "system/etc/sysctl.d/99-porta-bbr.conf").is_file())
+        self.assertTrue((self.root / "system/etc/sysctl.d/99-porta-tcp.conf").is_file())
+        self.assertEqual(self.state()["sysctl"]["net.core.default_qdisc"], "fq")
+        self.assertEqual(self.state()["sysctl"]["net.ipv4.tcp_congestion_control"], "bbr")
+        self.assertEqual(self.state()["sysctl"]["net.ipv4.tcp_mtu_probing"], "1")
+        self.assertEqual(self.state()["sysctl"]["net.ipv4.tcp_slow_start_after_idle"], "0")
+        self.assertEqual(self.state()["sysctl"]["net.core.rmem_max"], "16777216")
+        self.assertEqual(self.state()["sysctl"]["net.core.wmem_max"], "16777216")
+
+        unit_path = self.root / "system/etc/systemd/system/porta.service"
+        unit = unit_path.read_text()
+        self.assertIn("--upstream https://exit.example.com:8443", unit)
+        self.assertIn("--upstream-dial 104.16.1.2:443", unit)
+        self.assertIn("--upstream-tls-sni cdn-front.example.net", unit)
+        self.assertIn("--upstream-ws-path /cdn-relay/ws", unit)
+        self.assertIn(
+            "--upstream-backup https://backup-exit.example.com:8443+transport=prefer-h2+sni=cdn-bk.example.net+ws_path=/cdn-bk/ws",
+            unit,
+        )
+        self.assertIn("--upstream-transport ws", unit)
+        self.assertIn(f"--upstream-thumbprint {pin.lower()}", unit)
+        self.assertIn("--exit sg=https://sg.example.com:8443+transport=ws+dial=104.16.2.3:443+sni=cdn-sg.example.net", unit)
+        self.assertIn("--exit jp=https://jp.example.com:8443+transport=prefer-h2", unit)
+
+        del self.env["PORTA_UPSTREAM_TOKEN"]
+        del self.env["PORTA_EXIT_TOKEN_SG"]
+        del self.env["PORTA_EXIT_TOKEN_JP"]
+        self.run_deploy(deploy, "--build-local")
+        self.assertEqual(unit_path.read_text(), unit)
+
+        self.run_deploy(deploy, "--build-local", "--no-upstream", "--exits=")
+        cleared = unit_path.read_text()
+        for removed in ("--upstream", "--upstream-dial", "--upstream-tls-sni",
+                        "--upstream-backup", "--upstream-transport",
+                        "--upstream-thumbprint", "--exit "):
+            self.assertNotIn(removed, cleared)
+
+        # Manifest-driven cascade entry relay without a static --upstream origin (including multi-key rotation, IPv6 origin, and standard base64 inline: seed + secret file).
+        upstream_pub_key = (
+            "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE" + ("A" * 55)
+            + ",MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE" + ("B" * 55)
+        )
+        upstream_manifest_secret = "exit-manifest-secret-0123456789"
+        inline_seed = "inline:" + ("H4sI+/AAAAAA" * 3) + "=="
+        secret_file = self.root / "upstream-manifest.secret"
+        secret_file.write_text(upstream_manifest_secret + "\n")
+        self.env["PORTA_UPSTREAM_TOKEN"] = "manifest-relay-token-0123456789"
+        manifest_relay = self.run_deploy(
+            deploy,
+            "--build-local",
+            "--upstream-manifest", f"https://r2.example.com/exit-manifest.json,https://[2001:db8::9]:8443/v1/manifest,dns:exits.example.com,{inline_seed}",
+            "--upstream-manifest-key", upstream_pub_key,
+            "--upstream-manifest-secret-file", str(secret_file),
+            "--upstream-transport", "prefer-h2",
+            "--upstream-doh", "auto",
+            "--local-exit",
+        )
+        manifest_relay_unit = unit_path.read_text()
+        self.assertIn("--upstream-manifest https://r2.example.com/exit-manifest.json", manifest_relay_unit)
+        self.assertIn("--upstream-manifest https://[2001:db8::9]:8443/v1/manifest", manifest_relay_unit)
+        self.assertIn("--upstream-manifest dns:exits.example.com", manifest_relay_unit)
+        self.assertIn(f"--upstream-manifest {inline_seed}", manifest_relay_unit)
+        self.assertIn(f"--upstream-manifest-key {upstream_pub_key}", manifest_relay_unit)
+        self.assertIn("--upstream-interface porta-up0", manifest_relay_unit)
+        self.assertIn("--upstream-identity ", manifest_relay_unit)
+        self.assertIn("--upstream-transport prefer-h2", manifest_relay_unit)
+        self.assertIn("--upstream-doh auto", manifest_relay_unit)
+        self.assertIn("--local-exit", manifest_relay_unit)
+        self.assertIn(f"relayed through manifest https://r2.example.com/exit-manifest.json,https://[2001:db8::9]:8443/v1/manifest,dns:exits.example.com,{inline_seed} via porta-up0", manifest_relay.stdout)
+        env_text = (self.root / "system/etc/porta/porta.env").read_text()
+        self.assertIn(f"PORTA_UPSTREAM_MANIFEST_SECRET={upstream_manifest_secret}\n", env_text)
+        self.assertNotIn(upstream_manifest_secret, manifest_relay_unit + manifest_relay.stdout + manifest_relay.stderr)
+
+        del self.env["PORTA_UPSTREAM_TOKEN"]
+        self.env.pop("PORTA_UPSTREAM_MANIFEST_SECRET", None)
+        self.run_deploy(deploy, "--build-local")
+        self.assertEqual(unit_path.read_text(), manifest_relay_unit)
+        self.assertIn(
+            f"PORTA_UPSTREAM_MANIFEST_SECRET={upstream_manifest_secret}\n",
+            (self.root / "system/etc/porta/porta.env").read_text(),
+        )
+
+        self.run_deploy(deploy, "--build-local", "--no-upstream", "--local-exit=false")
+        self.assertNotIn("--upstream-manifest", unit_path.read_text())
+        self.assertNotIn("PORTA_UPSTREAM_MANIFEST_SECRET", (self.root / "system/etc/porta/porta.env").read_text())
+
+    def test_apple_and_mobile_parity_invariants(self):
+        apple_settings = (ROOT / "apple/Sources/PortaKit/TunnelSettings.swift").read_text()
+        self.assertIn("fd00::ffff:ffff:ffff:ffff", apple_settings)
+        self.assertIn("ipv6ExcludedRoutes", apple_settings)
+
+        apple_store = (ROOT / "apple/App/Shared/ProfileStore.swift").read_text()
+        self.assertIn("fullTunnel && !hasBypassRoutes", apple_store)
+
+        apple_header = (ROOT / "rust/porta-apple/include/porta.h").read_text()
+        self.assertIn("const char *doh_urls;", apple_header)
+
+        portal_rs = (ROOT / "rust/porta-server/src/web/portal.rs").read_text()
+        self.assertIn("CDN-Cache-Control", portal_rs)
+        self.assertIn("negotiated_registry_response", portal_rs)
 
 
 if __name__ == "__main__":

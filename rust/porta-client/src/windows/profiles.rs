@@ -49,11 +49,62 @@ pub struct Profile {
     /// `IP[:PORT]` of a relay that forwards to the gateway.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub relay: String,
+    /// Per-gateway `origin=IP[:PORT]` relay mappings.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub relays: Vec<String>,
+    /// DNS-over-HTTPS resolver URLs (`auto` for built-in resolvers).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub doh_urls: Vec<String>,
+    /// Signed manifest HTTPS URLs or `dns:domain` records.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub manifest_sources: Vec<String>,
+    /// Ed25519 manifest verification public key (base64url).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub manifest_key: String,
+    /// Optional manifest decryption secret (base64url).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub manifest_secret: String,
+    /// Bypass Mainland China domestic IPv4/IPv6 supernets in a full tunnel.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub bypass_china: bool,
+    /// Full-tunnel excluded CIDRs imported from a single-profile URI.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exclude_routes: Vec<String>,
+    /// Custom HTTP/1.1 WebSocket tunnel upgrade path (empty uses `/v1/ws`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub ws_path: String,
+    /// Benign TLS ClientHello SNI hostname override imported from `porta://profile`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub tls_sni: String,
+    /// The browser whose handshakes connections copy; empty for the default.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub browser: String,
     pub created_at: String,
     pub updated_at: String,
 }
 
 impl Profile {
+    /// The browser this profile's connections copy.
+    pub fn browser(&self) -> crate::fingerprint::Browser {
+        self.browser
+            .parse()
+            .unwrap_or_else(|_| crate::fingerprint::Browser::platform_default())
+    }
+
+    pub fn display_endpoint(&self) -> &str {
+        if !self.server_url.is_empty() {
+            &self.server_url
+        } else if let Some(first) = self
+            .manifest_sources
+            .iter()
+            .find(|s| !s.starts_with(porta_wire::manifest::INLINE_MANIFEST_PREFIX))
+        {
+            first.as_str()
+        } else {
+            "manifest"
+        }
+    }
+
     pub fn new(
         name: impl Into<String>,
         server_url: impl Into<String>,
@@ -72,6 +123,16 @@ impl Profile {
             allow_lan: false,
             connect_at_login: false,
             relay: String::new(),
+            relays: Vec::new(),
+            doh_urls: Vec::new(),
+            manifest_sources: Vec::new(),
+            manifest_key: String::new(),
+            manifest_secret: String::new(),
+            bypass_china: false,
+            exclude_routes: Vec::new(),
+            ws_path: String::new(),
+            tls_sni: String::new(),
+            browser: String::new(),
             created_at: String::new(),
             updated_at: String::new(),
         }
@@ -272,13 +333,15 @@ fn validate(profile: &Profile) -> Result<(), ProfileError> {
             "profile name must contain 1 to 80 characters".to_owned(),
         ));
     }
-    if profile.server_url.is_empty() {
+    let has_manifest = !profile.manifest_sources.is_empty() && !profile.manifest_key.is_empty();
+    if profile.server_url.is_empty() && !has_manifest {
         return Err(ProfileError::Invalid("server URL is required".to_owned()));
     }
-    if profile.backup_servers.len() > 7 {
-        return Err(ProfileError::Invalid(
-            "a profile lists at most 7 backup gateways".to_owned(),
-        ));
+    if profile.backup_servers.len() > porta_wire::profile::MAX_PROFILE_BACKUPS {
+        return Err(ProfileError::Invalid(format!(
+            "a profile lists at most {} backup gateways",
+            porta_wire::profile::MAX_PROFILE_BACKUPS
+        )));
     }
     Ok(())
 }
@@ -366,25 +429,15 @@ mod transport_serde {
     where
         S: Serializer,
     {
-        serializer.serialize_str(match value {
-            Transport::Auto => "auto",
-            Transport::Http2 => "h2",
-            Transport::Http3 => "h3",
-        })
+        serializer.serialize_str(value.as_str())
     }
 
     pub fn deserialize<'de, D>(deserializer: D) -> Result<Transport, D::Error>
     where
         D: Deserializer<'de>,
     {
-        match String::deserialize(deserializer)?.as_str() {
-            "auto" => Ok(Transport::Auto),
-            "h2" => Ok(Transport::Http2),
-            "h3" => Ok(Transport::Http3),
-            value => Err(serde::de::Error::custom(format!(
-                "unsupported transport {value}"
-            ))),
-        }
+        let raw = String::deserialize(deserializer)?;
+        Transport::parse_setting(&raw).map_err(serde::de::Error::custom)
     }
 }
 

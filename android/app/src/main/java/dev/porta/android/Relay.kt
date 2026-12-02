@@ -23,3 +23,15 @@ internal fun isRelayAddress(value: String): Boolean {
 }
 
 private fun validPort(port: String): Boolean = port.isEmpty() || port.toInt() in 1..65535
+
+/**
+ * Whether [value] is a per-gateway relay mapping `https://origin=IP[:PORT]`.
+ */
+internal fun isOriginRelayMapping(value: String): Boolean {
+    val trimmed = value.trim()
+    val separator = trimmed.lastIndexOf('=')
+    if (separator <= 0 || separator + 1 >= trimmed.length) return false
+    val origin = trimmed.substring(0, separator)
+    val address = trimmed.substring(separator + 1)
+    return isHttpsOrigin(origin) && isRelayAddress(address)
+}

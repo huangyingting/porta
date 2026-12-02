@@ -18,6 +18,8 @@ use crate::{ext::Protocol, qpack::HeaderField};
 pub struct Header {
     pseudo: Pseudo,
     fields: HeaderMap,
+    /// Encode `:authority` before `:scheme` (Porta patch).
+    authority_first: bool,
 }
 
 #[allow(clippy::len_without_is_empty)]
@@ -33,6 +35,7 @@ impl Header {
             (None, None) => Err(HeaderError::MissingAuthority),
             (Some(a), Some(h)) if a.as_str() != h => Err(HeaderError::ContradictedAuthority),
             _ => Ok(Self {
+                authority_first: ext.get::<crate::ext::AuthorityBeforeScheme>().is_some(),
                 pseudo: Pseudo::request(method, uri, ext),
                 fields,
             }),
@@ -43,6 +46,7 @@ impl Header {
         Self {
             pseudo: Pseudo::response(status),
             fields,
+            authority_first: false,
         }
     }
 
@@ -53,6 +57,7 @@ impl Header {
             //# sections.
             pseudo: Pseudo::default(),
             fields,
+            authority_first: false,
         }
     }
 
@@ -141,6 +146,7 @@ impl IntoIterator for Header {
     fn into_iter(self) -> Self::IntoIter {
         HeaderIter {
             pseudo: Some(self.pseudo),
+            authority_first: self.authority_first,
             last_header_name: None,
             fields: self.fields.into_iter(),
         }
@@ -149,6 +155,7 @@ impl IntoIterator for Header {
 
 pub struct HeaderIter {
     pseudo: Option<Pseudo>,
+    authority_first: bool,
     last_header_name: Option<HeaderName>,
     fields: header::IntoIter<HeaderValue>,
 }
@@ -163,6 +170,12 @@ impl Iterator for HeaderIter {
         if let Some(ref mut pseudo) = self.pseudo {
             if let Some(method) = pseudo.method.take() {
                 return Some((":method", method.as_str()).into());
+            }
+
+            if self.authority_first {
+                if let Some(authority) = pseudo.authority.take() {
+                    return Some((":authority", authority.as_str().as_bytes()).into());
+                }
             }
 
             if let Some(scheme) = pseudo.scheme.take() {
@@ -256,7 +269,11 @@ impl TryFrom<Vec<HeaderField>> for Header {
             }
         }
 
-        Ok(Header { pseudo, fields })
+        Ok(Header {
+            pseudo,
+            fields,
+            authority_first: false,
+        })
     }
 }
 

@@ -35,7 +35,40 @@ internal data class VpnProfile(
     val apps: List<String> = emptyList(),
     /** `IP[:PORT]` of a relay that forwards to the gateway, or empty. */
     val relay: String = "",
+    /** `auto`, `prefer-h2`, `h3`, `h2` or `ws`. */
+    val transport: String = "auto",
+    /** Per-gateway `https://origin=IP[:PORT]` relay mappings. */
+    val relays: List<String> = emptyList(),
+    /** Signed/encrypted manifest URLs (`https://...` or `dns:...`). */
+    val manifestUrls: List<String> = emptyList(),
+    /** Base64/SPKI Ed25519 verifying key for [manifestUrls]. */
+    val manifestKey: String = "",
+    /** Optional pre-shared secret for encrypted manifests (`enc:v1:...`). */
+    val manifestSecret: String = "",
+    /** Encrypted DoH resolver URLs or `auto`. */
+    val dohUrls: List<String> = emptyList(),
+    /** Optional custom HTTP/1.1 WebSocket tunnel upgrade path (defaults to `/v1/ws`). */
+    val wsPath: String = "",
+    /** Optional TLS ClientHello SNI override for domain fronting / IP-literal cloaking. */
+    val tlsSni: String = "",
+    /** Optional 64-hex SHA-256 leaf certificate pin for self-signed / raw-IP gateways. */
+    val thumbprint: String = "",
+    /** Bypass Mainland China domestic IPv4/IPv6 supernets outside a full tunnel. */
+    val bypassChina: Boolean = false,
+    /** Explicit IPv4/IPv6 CIDRs bypassed outside a full tunnel. */
+    val excludeRoutes: List<String> = emptyList(),
 )
+
+internal fun VpnProfile.hasEndpointOrManifest(): Boolean =
+    isHttpsOrigin(server) || (manifestUrls.isNotEmpty() && manifestKey.isNotBlank())
+
+internal fun VpnProfile.displayServerLabel(): String = when {
+    server.isNotBlank() -> server.removePrefix("https://")
+    manifestUrls.any { !it.startsWith("inline:") } ->
+        manifestUrls.first { !it.startsWith("inline:") }.removePrefix("https://").removePrefix("dns:")
+    manifestUrls.isNotEmpty() -> "Porta Fleet"
+    else -> "Porta"
+}
 
 internal class VpnProfileStore(private val context: Context) {
     private val preferences = context.getSharedPreferences(PREFERENCES, Context.MODE_PRIVATE)
@@ -145,11 +178,12 @@ internal class VpnProfileStore(private val context: Context) {
     }
 
     private fun encode(profile: VpnProfile, keyAlias: String): JSONObject {
+        val secretKey = encryptionKey(keyAlias, create = true)
         val cipher = Cipher.getInstance(TRANSFORMATION)
-        cipher.init(Cipher.ENCRYPT_MODE, encryptionKey(keyAlias, create = true))
+        cipher.init(Cipher.ENCRYPT_MODE, secretKey)
         cipher.updateAAD(ProfileTokenFormat.associatedData(profile.id, profile.server))
         val encrypted = cipher.doFinal(profile.token.toByteArray(Charsets.UTF_8))
-        return JSONObject()
+        val encoded = JSONObject()
             .put(KEY_VERSION, ProfileTokenFormat.VERSION)
             .put(KEY_ID, profile.id)
             .put(KEY_NAME, profile.name)
@@ -160,8 +194,29 @@ internal class VpnProfileStore(private val context: Context) {
             .put(KEY_APP_MODE, profile.appMode.code)
             .put(KEY_APPS, org.json.JSONArray(profile.apps))
             .put(KEY_RELAY, profile.relay)
+            .put(KEY_TRANSPORT, profile.transport)
+            .put(KEY_RELAYS, org.json.JSONArray(profile.relays))
+            .put(KEY_MANIFEST_URLS, org.json.JSONArray(profile.manifestUrls))
+            .put(KEY_MANIFEST_KEY, profile.manifestKey)
+            .put(KEY_DOH_URLS, org.json.JSONArray(profile.dohUrls))
+            .put(KEY_WS_PATH, profile.wsPath)
+            .put(KEY_TLS_SNI, profile.tlsSni)
+            .put(KEY_THUMBPRINT, profile.thumbprint)
+            .put(KEY_BYPASS_CHINA, profile.bypassChina)
+            .put(KEY_EXCLUDE_ROUTES, org.json.JSONArray(profile.excludeRoutes))
             .put(KEY_IV, Base64.encodeToString(cipher.iv, Base64.NO_WRAP))
             .put(KEY_TOKEN, Base64.encodeToString(encrypted, Base64.NO_WRAP))
+        if (profile.manifestSecret.isNotEmpty()) {
+            val secretCipher = Cipher.getInstance(TRANSFORMATION)
+            secretCipher.init(Cipher.ENCRYPT_MODE, secretKey)
+            secretCipher.updateAAD(
+                ProfileTokenFormat.associatedData(profile.id, "${profile.server}#manifestSecret"),
+            )
+            val encryptedSecret = secretCipher.doFinal(profile.manifestSecret.toByteArray(Charsets.UTF_8))
+            encoded.put(KEY_MANIFEST_SECRET_IV, Base64.encodeToString(secretCipher.iv, Base64.NO_WRAP))
+            encoded.put(KEY_MANIFEST_SECRET, Base64.encodeToString(encryptedSecret, Base64.NO_WRAP))
+        }
+        return encoded
     }
 
     private fun decode(entry: JSONObject, keyAlias: String): VpnProfile? {
@@ -184,17 +239,57 @@ internal class VpnProfileStore(private val context: Context) {
                     (0 until array.length()).map { array.getString(it) }.filter(::isPackageName)
                 }.orEmpty().take(MAX_PROFILE_APPS),
                 relay = entry.optString(KEY_RELAY).takeIf(::isRelayAddress)?.trim().orEmpty(),
+                transport = normalizeProfileTransport(entry.optString(KEY_TRANSPORT)),
+                relays = entry.optJSONArray(KEY_RELAYS)?.let { array ->
+                    (0 until array.length()).map { array.getString(it) }.filter(::isOriginRelayMapping)
+                }.orEmpty().take(16),
+                manifestUrls = entry.optJSONArray(KEY_MANIFEST_URLS)?.let { array ->
+                    (0 until array.length()).map { array.getString(it).trim() }
+                        .filter {
+                            it.startsWith("https://") || it.startsWith("dns:") || it.startsWith("inline:")
+                        }
+                }.orEmpty().take(16),
+                manifestKey = entry.optString(KEY_MANIFEST_KEY).trim(),
+                dohUrls = entry.optJSONArray(KEY_DOH_URLS)?.let { array ->
+                    (0 until array.length()).map { array.getString(it).trim() }
+                        .filter { it == "auto" || it.startsWith("https://") }
+                }.orEmpty().take(8),
+                wsPath = entry.optString(KEY_WS_PATH).trim().takeIf(::isWsPath).orEmpty(),
+                tlsSni = normalizeTlsSni(entry.optString(KEY_TLS_SNI).trim()).orEmpty(),
+                thumbprint = normalizeThumbprint(entry.optString(KEY_THUMBPRINT).trim()).orEmpty(),
+                bypassChina = entry.optBoolean(KEY_BYPASS_CHINA, false),
+                excludeRoutes = entry.optJSONArray(KEY_EXCLUDE_ROUTES)?.let { array ->
+                    (0 until array.length()).map { array.getString(it).trim() }
+                        .filter(::isExcludedPrefix)
+                }.orEmpty().take(64),
             )
+            val secretKey = encryptionKey(keyAlias, create = false)
             val cipher = Cipher.getInstance(TRANSFORMATION)
             cipher.init(
                 Cipher.DECRYPT_MODE,
-                encryptionKey(keyAlias, create = false),
+                secretKey,
                 GCMParameterSpec(128, Base64.decode(entry.getString(KEY_IV), Base64.NO_WRAP)),
             )
             cipher.updateAAD(ProfileTokenFormat.associatedData(profile.id, profile.server))
+            val decryptedManifestSecret = if (entry.has(KEY_MANIFEST_SECRET) && entry.has(KEY_MANIFEST_SECRET_IV)) {
+                val secretCipher = Cipher.getInstance(TRANSFORMATION)
+                secretCipher.init(
+                    Cipher.DECRYPT_MODE,
+                    secretKey,
+                    GCMParameterSpec(128, Base64.decode(entry.getString(KEY_MANIFEST_SECRET_IV), Base64.NO_WRAP)),
+                )
+                secretCipher.updateAAD(
+                    ProfileTokenFormat.associatedData(profile.id, "${profile.server}#manifestSecret"),
+                )
+                secretCipher.doFinal(Base64.decode(entry.getString(KEY_MANIFEST_SECRET), Base64.NO_WRAP))
+                    .toString(Charsets.UTF_8)
+            } else {
+                ""
+            }
             profile.copy(
                 token = cipher.doFinal(Base64.decode(entry.getString(KEY_TOKEN), Base64.NO_WRAP))
                     .toString(Charsets.UTF_8),
+                manifestSecret = decryptedManifestSecret,
             )
         } catch (error: GeneralSecurityException) {
             Log.e(TAG, "Could not decrypt a VPN profile", error)
@@ -249,11 +344,31 @@ internal class VpnProfileStore(private val context: Context) {
         private const val KEY_APP_MODE = "appMode"
         private const val KEY_APPS = "apps"
         private const val KEY_RELAY = "relay"
+        private const val KEY_RELAYS = "relays"
+        private const val KEY_MANIFEST_URLS = "manifestUrls"
+        private const val KEY_MANIFEST_KEY = "manifestKey"
+        private const val KEY_MANIFEST_SECRET = "manifestSecret"
+        private const val KEY_MANIFEST_SECRET_IV = "manifestSecretIv"
+        private const val KEY_DOH_URLS = "dohUrls"
+        private const val KEY_WS_PATH = "wsPath"
+        private const val KEY_TLS_SNI = "tlsSni"
+        private const val KEY_THUMBPRINT = "thumbprint"
+        private const val KEY_BYPASS_CHINA = "bypassChina"
+        private const val KEY_EXCLUDE_ROUTES = "excludeRoutes"
+        private const val KEY_TRANSPORT = "transport"
         private const val KEY_VERSION = "version"
         private const val KEY_AUTO_CONNECT = "auto_connect"
         private const val KEY_IV = "iv"
         private const val KEY_TOKEN = "token"
     }
+}
+
+internal fun normalizeProfileTransport(value: String?): String = when (value?.trim()) {
+    "prefer-h2", "prefer_h2" -> "prefer-h2"
+    "h3" -> "h3"
+    "h2" -> "h2"
+    "ws" -> "ws"
+    else -> "auto"
 }
 
 internal fun profileName(server: String): String = try {
@@ -274,3 +389,79 @@ internal fun isHttpsOrigin(server: String): Boolean = try {
 
 internal fun isValidToken(token: String): Boolean =
     token.isNotBlank() && token.all { it in ' '..'~' }
+
+internal fun isWsPath(value: String): Boolean {
+    if (value.toByteArray(Charsets.UTF_8).size !in 2..128 || value != value.trim() || !value.startsWith('/')) {
+        return false
+    }
+    for (segment in value.substring(1).split('/')) {
+        if (segment.isEmpty() || segment == "." || segment == "..") return false
+        if (!segment.all {
+                it in '0'..'9' || it in 'a'..'z' || it in 'A'..'Z' ||
+                    it == '-' || it == '_' || it == '.' || it == '~'
+            }
+        ) {
+            return false
+        }
+    }
+    return true
+}
+
+internal fun normalizeTlsSni(value: String): String? {
+    if (value.isEmpty() || value != value.trim()) return null
+    val clean = value.removeSuffix(".").lowercase()
+    if (clean.toByteArray(Charsets.UTF_8).size !in 1..253) return null
+    if (parseIPv4Address(clean) != null || parseIPv6Address(clean) != null) return null
+    val labels = clean.split('.')
+    if (labels.isEmpty()) return null
+    for (label in labels) {
+        if (label.length !in 1..63 || label.startsWith('-') || label.endsWith('-')) return null
+        if (!label.all { it in '0'..'9' || it in 'a'..'z' || it == '-' }) return null
+    }
+    return clean
+}
+
+internal fun normalizeThumbprint(value: String): String? {
+    if (value.isEmpty() || value != value.trim()) return null
+    val stripped = if (value.startsWith("sha256:", ignoreCase = true)) {
+        value.substring(7)
+    } else {
+        value
+    }
+    val out = StringBuilder(64)
+    for (ch in stripped) {
+        if (ch == ':') continue
+        when (ch) {
+            in '0'..'9', in 'a'..'f' -> out.append(ch)
+            in 'A'..'F' -> out.append(ch.lowercaseChar())
+            else -> return null
+        }
+        if (out.length > 64) return null
+    }
+    return if (out.length == 64) out.toString() else null
+}
+
+internal fun isExcludedPrefix(value: String): Boolean {
+    if (value.isEmpty() || value.length > 64 || value != value.trim()) return false
+    val parts = value.split('/')
+    if (parts.size != 2) return false
+    val v4 = parseIPv4Address(parts[0])
+    if (v4 != null) {
+        val len = parts[1].toIntOrNull() ?: return false
+        if (len !in 1..32) return false
+        val b0 = v4[0].toInt() and 0xff
+        val isZero = v4.all { it == 0.toByte() }
+        val isBroadcast = v4.all { (it.toInt() and 0xff) == 0xff }
+        return !isZero && b0 != 127 && (b0 and 0xf0) != 224 && !isBroadcast
+    }
+    val v6 = parseIPv6Address(parts[0]) ?: return false
+    val len = parts[1].toIntOrNull() ?: return false
+    if (len !in 1..128) return false
+    val isZero = v6.all { it == 0.toByte() }
+    val isLoopback = v6.dropLast(1).all { it == 0.toByte() } && v6.last() == 1.toByte()
+    val b0 = v6[0].toInt() and 0xff
+    val b1 = v6[1].toInt() and 0xff
+    val isMulticast = b0 == 0xff
+    val isLinkLocal = b0 == 0xfe && (b1 and 0xc0) == 0x80
+    return !isZero && !isLoopback && !isMulticast && !isLinkLocal
+}

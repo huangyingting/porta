@@ -6,11 +6,54 @@ public struct Profile: Equatable {
     public var server: String
     public var token: String
     public var name: String?
+    public var backupServers: [String]
+    public var relayAddress: String?
+    public var relays: [String]
+    public var manifestUrls: [String]
+    public var manifestPublicKey: String?
+    public var manifestSecret: String?
+    public var dohUrls: [String]
+    public var transport: String?
+    public var wsPath: String?
+    public var tlsSni: String?
+    public var thumbprint: String?
+    public var bypassChina: Bool
+    public var excludeRoutes: [String]
 
-    public init(server: String, token: String, name: String? = nil) {
+    public init(
+        server: String,
+        token: String,
+        name: String? = nil,
+        backupServers: [String] = [],
+        relayAddress: String? = nil,
+        relays: [String] = [],
+        manifestUrls: [String] = [],
+        manifestPublicKey: String? = nil,
+        manifestSecret: String? = nil,
+        dohUrls: [String] = [],
+        transport: String? = nil,
+        wsPath: String? = nil,
+        tlsSni: String? = nil,
+        thumbprint: String? = nil,
+        bypassChina: Bool = false,
+        excludeRoutes: [String] = []
+    ) {
         self.server = server
         self.token = token
         self.name = name
+        self.backupServers = backupServers
+        self.relayAddress = relayAddress
+        self.relays = relays
+        self.manifestUrls = manifestUrls
+        self.manifestPublicKey = manifestPublicKey
+        self.manifestSecret = manifestSecret
+        self.dohUrls = dohUrls
+        self.transport = transport
+        self.wsPath = wsPath
+        self.tlsSni = tlsSni
+        self.thumbprint = thumbprint
+        self.bypassChina = bypassChina
+        self.excludeRoutes = excludeRoutes
     }
 
     /// Parses a setup link, rejecting anything the Android app rejects.
@@ -18,29 +61,172 @@ public struct Profile: Equatable {
         func invalid(_ reason: String) -> PortaError {
             .permanent("invalid setup link: \(reason)")
         }
-        guard setupLink.utf8.count <= 2048 else { throw invalid("too long") }
+        guard setupLink.utf8.count <= 12288 else { throw invalid("too long") }
         guard setupLink == setupLink.trimmingCharacters(in: .whitespacesAndNewlines),
               !setupLink.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) })
         else { throw invalid("surrounding whitespace or control characters") }
         let prefix = "porta://profile?"
         guard setupLink.hasPrefix(prefix) else { throw invalid("not a Porta profile") }
+        let singleFields: Set<String> = [
+            "v", "server", "token", "name", "manifest_secret", "transport",
+            "ws_path", "sni", "thumbprint", "bypass_china",
+        ]
+        let repeatableFields: Set<String> = ["backup", "manifest", "manifest_key", "doh", "relay", "exclude"]
         var fields: [String: String] = [:]
+        var backups: [String] = []
+        var manifests: [String] = []
+        var manifestKeys: [String] = []
+        var dohs: [String] = []
+        var rawRelays: [String] = []
+        var rawExcludes: [String] = []
         for pair in setupLink.dropFirst(prefix.count).split(separator: "&", omittingEmptySubsequences: false) {
             let parts = pair.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false)
             guard parts.count == 2,
                   let key = Profile.formDecode(String(parts[0])),
                   let value = Profile.formDecode(String(parts[1]))
             else { throw invalid("malformed encoding") }
-            guard ["v", "server", "token", "name"].contains(key) else { throw invalid("unknown field \(key)") }
-            guard fields[key] == nil else { throw invalid("duplicate field \(key)") }
-            fields[key] = value
+            if singleFields.contains(key) {
+                guard fields[key] == nil else { throw invalid("duplicate field \(key)") }
+                fields[key] = value
+            } else if repeatableFields.contains(key) {
+                switch key {
+                case "backup": backups.append(value)
+                case "manifest": manifests.append(value)
+                case "manifest_key":
+                    for part in value.split(separator: ",", omittingEmptySubsequences: false) {
+                        let trimmed = part.trimmingCharacters(in: .whitespaces)
+                        if trimmed.isEmpty { throw invalid("empty manifest_key entry") }
+                        if !manifestKeys.contains(trimmed) {
+                            manifestKeys.append(trimmed)
+                        }
+                    }
+                case "doh": dohs.append(value)
+                case "relay": rawRelays.append(value)
+                case "exclude": rawExcludes.append(value)
+                default: break
+                }
+            } else {
+                throw invalid("unknown field \(key)")
+            }
         }
         guard fields["v"] == "1" else { throw invalid("unsupported version") }
-        guard let server = fields["server"], let token = fields["token"] else {
-            throw invalid("server and token are required")
+        guard let token = fields["token"] else {
+            throw invalid("token is required")
         }
-        guard server.utf8.count <= 512, Profile.isHTTPSOrigin(server) else {
-            throw invalid("the server must be an HTTPS origin")
+        let joinedManifestKey: String? = manifestKeys.isEmpty ? nil : manifestKeys.joined(separator: ",")
+        if !manifests.isEmpty {
+            guard (1 ... 8).contains(manifestKeys.count),
+                  manifestKeys.allSatisfy({ key in
+                      (32 ... 256).contains(key.utf8.count) &&
+                          key.unicodeScalars.allSatisfy({
+                              ("0"..."9").contains($0) || ("a"..."z").contains($0) || ("A"..."Z").contains($0) || $0 == "-" || $0 == "_"
+                          })
+                  })
+            else { throw invalid("manifest URLs require 1..8 base64url manifest_key values") }
+            for manifest in manifests {
+                if let inlinePayload = manifest.hasPrefix("inline:") ? String(manifest.dropFirst(7)) : nil {
+                    guard (16 ... 8185).contains(inlinePayload.utf8.count),
+                          inlinePayload.unicodeScalars.allSatisfy({
+                              ("0"..."9").contains($0) || ("a"..."z").contains($0) || ("A"..."Z").contains($0)
+                                  || $0 == "-" || $0 == "_" || $0 == "+" || $0 == "/" || $0 == "="
+                          })
+                    else { throw invalid("inline manifest must be base64/base64url within 8 KiB") }
+                } else {
+                    guard !manifest.isEmpty, manifest.utf8.count <= 512,
+                          manifest.hasPrefix("https://") || manifest.hasPrefix("dns:")
+                    else { throw invalid("manifest must be an https:// URL, dns: domain, or inline: seed") }
+                }
+            }
+        } else if joinedManifestKey != nil || fields["manifest_secret"] != nil {
+            throw invalid("manifest_key and manifest_secret require a manifest URL")
+        }
+        let server: String
+        if let explicitServer = fields["server"] {
+            guard explicitServer.utf8.count <= 512, Profile.isHTTPSOrigin(explicitServer) else {
+                throw invalid("the server must be an HTTPS origin")
+            }
+            server = explicitServer
+        } else if !manifests.isEmpty {
+            server = ""
+        } else {
+            throw invalid("server or manifest is required")
+        }
+        guard backups.count <= 16 else {
+            throw invalid("a profile lists at most 16 backup gateways")
+        }
+        for backup in backups {
+            guard backup.utf8.count <= 512, Profile.isHTTPSOrigin(backup) else {
+                throw invalid("backup servers must be HTTPS origins")
+            }
+        }
+        var singleRelay: String?
+        var originRelays: [String] = []
+        if rawRelays.count == 1, !rawRelays[0].contains("=") {
+            let relay = rawRelays[0]
+            guard !relay.isEmpty, relay.utf8.count <= 128, !server.isEmpty else {
+                throw invalid("invalid relay")
+            }
+            guard backups.isEmpty else { throw invalid("relay and backup servers cannot both be set") }
+            singleRelay = relay
+        } else if !rawRelays.isEmpty {
+            guard rawRelays.count <= 16,
+                  rawRelays.allSatisfy({ !$0.isEmpty && $0.utf8.count <= 512 && Profile.isOriginRelayMapping($0) })
+            else { throw invalid("invalid origin relay mapping") }
+            originRelays = rawRelays
+        }
+        for doh in dohs {
+            guard doh == "auto" || (doh.utf8.count <= 512 && doh.hasPrefix("https://")) else {
+                throw invalid("doh must be auto or an https:// URL")
+            }
+        }
+        var normalizedTransport: String?
+        if let transport = fields["transport"] {
+            switch transport {
+            case "auto", "h3", "h2", "ws": normalizedTransport = transport
+            case "prefer-h2", "prefer_h2": normalizedTransport = "prefer-h2"
+            default: throw invalid("unsupported transport \(transport)")
+            }
+        }
+        if let wsPath = fields["ws_path"], !Profile.isWsPath(wsPath) {
+            throw invalid("invalid ws_path \(wsPath)")
+        }
+        let normalizedSni: String?
+        if let rawSni = fields["sni"] {
+            guard let cleanSni = Profile.normalizeTlsSni(rawSni) else {
+                throw invalid("invalid sni \(rawSni)")
+            }
+            normalizedSni = cleanSni
+        } else {
+            normalizedSni = nil
+        }
+        let normalizedThumbprint: String?
+        if let rawThumbprint = fields["thumbprint"] {
+            guard let cleanThumbprint = Profile.normalizeThumbprint(rawThumbprint) else {
+                throw invalid("invalid thumbprint \(rawThumbprint)")
+            }
+            normalizedThumbprint = cleanThumbprint
+        } else {
+            normalizedThumbprint = nil
+        }
+        let bypassChina: Bool
+        if let rawBypass = fields["bypass_china"] {
+            switch rawBypass {
+            case "1", "true": bypassChina = true
+            case "0", "false": bypassChina = false
+            default: throw invalid("unsupported bypass_china \(rawBypass)")
+            }
+        } else {
+            bypassChina = false
+        }
+        guard rawExcludes.count <= 64 else { throw invalid("too many exclude entries") }
+        var normalizedExcludes: [String] = []
+        for exclude in rawExcludes {
+            guard Profile.isExcludedPrefix(exclude) else {
+                throw invalid("invalid exclude prefix \(exclude)")
+            }
+            if !normalizedExcludes.contains(exclude) {
+                normalizedExcludes.append(exclude)
+            }
         }
         guard !token.isEmpty, token.utf8.count <= 512,
               token.unicodeScalars.allSatisfy({ $0.value > 0x20 && $0.value < 0x7F })
@@ -48,7 +234,124 @@ public struct Profile: Equatable {
         if let name = fields["name"], name.utf8.count > 80 {
             throw invalid("the name is too long")
         }
-        self.init(server: server, token: token, name: fields["name"])
+        self.init(
+            server: server,
+            token: token,
+            name: fields["name"],
+            backupServers: backups,
+            relayAddress: singleRelay,
+            relays: originRelays,
+            manifestUrls: manifests,
+            manifestPublicKey: joinedManifestKey,
+            manifestSecret: fields["manifest_secret"],
+            dohUrls: dohs,
+            transport: normalizedTransport,
+            wsPath: fields["ws_path"],
+            tlsSni: normalizedSni,
+            thumbprint: normalizedThumbprint,
+            bypassChina: bypassChina,
+            excludeRoutes: normalizedExcludes
+        )
+    }
+
+    public static func normalizeTlsSni(_ value: String) -> String? {
+        guard value == value.trimmingCharacters(in: .whitespacesAndNewlines) else { return nil }
+        let clean = value.hasSuffix(".") ? String(value.dropLast()).lowercased() : value.lowercased()
+        guard (1 ... 253).contains(clean.utf8.count) else { return nil }
+        var v4 = in_addr()
+        if clean.withCString({ inet_pton(AF_INET, $0, &v4) }) == 1 { return nil }
+        var v6 = in6_addr()
+        if clean.withCString({ inet_pton(AF_INET6, $0, &v6) }) == 1 { return nil }
+        let labels = clean.split(separator: ".", omittingEmptySubsequences: false)
+        guard !labels.isEmpty else { return nil }
+        for label in labels {
+            guard (1 ... 63).contains(label.utf8.count),
+                  !label.hasPrefix("-"), !label.hasSuffix("-"),
+                  label.unicodeScalars.allSatisfy({
+                      ("0" ... "9").contains($0) || ("a" ... "z").contains($0) || $0 == "-"
+                  })
+            else { return nil }
+        }
+        return clean
+    }
+
+    public static func normalizeThumbprint(_ value: String) -> String? {
+        guard value == value.trimmingCharacters(in: .whitespacesAndNewlines) else { return nil }
+        let stripped: Substring
+        if value.lowercased().hasPrefix("sha256:") {
+            stripped = value.dropFirst(7)
+        } else {
+            stripped = value[...]
+        }
+        var out = ""
+        out.reserveCapacity(64)
+        for scalar in stripped.unicodeScalars {
+            if scalar == ":" { continue }
+            if ("0" ... "9").contains(scalar) || ("a" ... "f").contains(scalar) {
+                out.unicodeScalars.append(scalar)
+            } else if ("A" ... "F").contains(scalar) {
+                out.append(String(scalar).lowercased())
+            } else {
+                return nil
+            }
+            if out.utf8.count > 64 { return nil }
+        }
+        return out.utf8.count == 64 ? out : nil
+    }
+
+    public static func isWsPath(_ value: String) -> Bool {
+        guard (2 ... 128).contains(value.utf8.count),
+              value == value.trimmingCharacters(in: .whitespacesAndNewlines),
+              value.hasPrefix("/")
+        else { return false }
+        for segment in value.dropFirst().split(separator: "/", omittingEmptySubsequences: false) {
+            if segment.isEmpty || segment == "." || segment == ".." {
+                return false
+            }
+            let validChars = segment.unicodeScalars.allSatisfy { scalar in
+                ("0" ... "9").contains(scalar)
+                    || ("a" ... "z").contains(scalar)
+                    || ("A" ... "Z").contains(scalar)
+                    || scalar == "-" || scalar == "_" || scalar == "." || scalar == "~"
+            }
+            if !validChars {
+                return false
+            }
+        }
+        return true
+    }
+
+    public static func isExcludedPrefix(_ value: String) -> Bool {
+        guard !value.isEmpty, value.utf8.count <= 64, value == value.trimmingCharacters(in: .whitespacesAndNewlines),
+              let (host, prefixLength) = TunnelSettings.split(value)
+        else { return false }
+        var v4 = in_addr()
+        if host.withCString({ inet_pton(AF_INET, $0, &v4) }) == 1 {
+            let addr = UInt32(bigEndian: v4.s_addr)
+            let top = addr >> 24
+            return (1 ... 32).contains(prefixLength) && addr != 0 && top != 127 && (top & 0xF0) != 224 && addr != UInt32.max
+        }
+        var v6 = in6_addr()
+        if host.withCString({ inet_pton(AF_INET6, $0, &v6) }) == 1 {
+            let bytes = withUnsafeBytes(of: v6) { Array($0) }
+            let isZero = bytes.allSatisfy { $0 == 0 }
+            let isLoopback = bytes.dropLast().allSatisfy { $0 == 0 } && bytes.last == 1
+            let isMulticast = bytes[0] == 0xFF
+            let isLinkLocal = bytes[0] == 0xFE && (bytes[1] & 0xC0) == 0x80
+            return (1 ... 128).contains(prefixLength) && !isZero && !isLoopback && !isMulticast && !isLinkLocal
+        }
+        return false
+    }
+
+    public static func isOriginRelayMapping(_ value: String) -> Bool {
+        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let separator = trimmed.lastIndex(of: "="),
+              separator > trimmed.startIndex,
+              trimmed.index(after: separator) < trimmed.endIndex
+        else { return false }
+        let origin = String(trimmed[..<separator])
+        let address = String(trimmed[trimmed.index(after: separator)...])
+        return isHTTPSOrigin(origin) && !address.isEmpty && !address.contains(" ")
     }
 
     /// Form decoding: `+` is a space, then percent escapes.

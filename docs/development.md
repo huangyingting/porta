@@ -419,6 +419,48 @@ bundling the Android verifier AAR that the Android build loads from the
 crate. Moving past it means fetching that AAR from a pinned, checksummed
 source in `android/app/build.gradle.kts`.
 
+`rustls`, `quinn-proto`, `h2`, `h3` and `hyper` build from patched copies in
+`rust/porta-server/vendor` (see its README). A Dependabot update of one of
+them has no effect until the patch is carried onto a copy of the new release
+and `Cargo.lock` follows it.
+
+## Browser profiles
+
+Native clients open connections with the handshakes of one release each of
+Chrome, Edge and Firefox, recorded in `rust/porta-client/src/fingerprint` (see
+[Client handshakes](architecture.md#client-handshakes)). When a browser
+changes its handshake, record a current browser and a current client with
+`scripts/browser_fingerprint.py` and compare them; its help shows the browser
+command lines. Run the client inside a network namespace so its routes and
+interface stay away from the host, for example as Firefox over HTTP/3:
+
+```sh
+sudo ip netns add fp && sudo ip netns exec fp ip link set lo up
+sudo ip netns exec fp scripts/browser_fingerprint.py capture quic 14433 /tmp/porta &
+sudo ip netns exec fp env PORTA_TOKEN=probe rust/target/debug/porta-client \
+  --server https://fp.example.com --relay-address 127.0.0.1:14433 --transport h3 \
+  --browser firefox --insecure --reconnect=false --manual-network --interface fp0 \
+  --identity /root/fp-identity/identity --network-state /tmp/fp-state.json
+scripts/browser_fingerprint.py compare /tmp/firefox/quic-0.hex /tmp/porta/quic-0.hex
+```
+
+Edge installs on Linux from Microsoft's `microsoft-edge-stable` package and
+Firefox from Mozilla's release tarball; both run unpacked from a temporary
+directory. Firefox needs a fresh profile whose `user.js` sets
+`network.dns.localDomains` to the test name and, for HTTP/3,
+`network.http.http3.alt-svc-mapping-for-testing` to `fp.example.com;h3=:PORT`.
+
+`compare` prints both JA4 fingerprints and every difference left once
+GREASE values, extension order and random payloads are set aside; the
+`-initials.json` files record each QUIC Initial's size, packet number,
+connection ID lengths and frame layout. HTTP/2 and HTTP/3 SETTINGS are
+encrypted, so check them against a local server that terminates the browser's
+connections with a certificate from a test CA the browser trusts. Chromium
+reads trust from an NSS database under `$HOME/.pki/nssdb`, Firefox from its
+profile's, and Firefox also needs
+`network.http.http3.disable_when_third_party_roots_found` off for HTTP/3.
+Update the profile and its tests together.
+
 ## Fuzzing
 
 `rust/fuzz` holds coverage-guided fuzz targets for every parser that reads

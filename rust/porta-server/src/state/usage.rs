@@ -4,7 +4,7 @@ use std::fs::{self, File, OpenOptions};
 use std::future::pending;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 use thiserror::Error;
@@ -98,6 +98,9 @@ struct StoreInner {
     path: Option<PathBuf>,
     data: RwLock<StoreData>,
     persist: Mutex<()>,
+    monthly_ym: AtomicU32,
+    monthly_bytes: AtomicU64,
+    monthly_rollover: Mutex<()>,
     next_id: AtomicU64,
     change_version: AtomicU64,
     persisted_version: AtomicU64,
@@ -156,7 +159,55 @@ struct CounterSnapshot {
 #[serde(default)]
 struct PersistentState {
     version: u32,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    monthly_period: String,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    monthly_bytes: u64,
     devices: Vec<DeviceSnapshot>,
+}
+
+fn is_zero_u64(value: &u64) -> bool {
+    *value == 0
+}
+
+fn ym_from_datetime(now: OffsetDateTime) -> u32 {
+    (now.year().max(0) as u32)
+        .saturating_mul(100)
+        .saturating_add(u32::from(u8::from(now.month())))
+}
+
+fn format_ym(ym: u32) -> String {
+    format!("{:04}-{:02}", ym / 100, ym % 100)
+}
+
+fn parse_ym(value: &str) -> Option<u32> {
+    let (year, month) = value.trim().split_once('-')?;
+    if year.len() != 4 || month.len() != 2 {
+        return None;
+    }
+    let year: u32 = year.parse().ok()?;
+    let month: u32 = month.parse().ok()?;
+    (1..=12).contains(&month).then_some(year * 100 + month)
+}
+
+impl StoreInner {
+    fn ensure_month(&self, target_ym: u32) -> u32 {
+        if self.monthly_ym.load(Ordering::Acquire) != target_ym {
+            let _guard = self
+                .monthly_rollover
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            if self.monthly_ym.load(Ordering::Relaxed) != target_ym {
+                self.monthly_bytes.store(0, Ordering::Release);
+                self.monthly_ym.store(target_ym, Ordering::Release);
+                if self.path.is_some() {
+                    self.change_version.fetch_add(1, Ordering::AcqRel);
+                    self.persist_requested.notify_one();
+                }
+            }
+        }
+        target_ym
+    }
 }
 
 impl Store {
@@ -169,11 +220,15 @@ impl Store {
             }
             None => Some(path.to_owned()),
         };
+        let initial_ym = ym_from_datetime(OffsetDateTime::now_utc());
         let store = Self {
             inner: Arc::new(StoreInner {
                 path,
                 data: RwLock::new(StoreData::default()),
                 persist: Mutex::new(()),
+                monthly_ym: AtomicU32::new(initial_ym),
+                monthly_bytes: AtomicU64::new(0),
+                monthly_rollover: Mutex::new(()),
                 next_id: AtomicU64::new(0),
                 change_version: AtomicU64::new(0),
                 persisted_version: AtomicU64::new(0),
@@ -214,6 +269,16 @@ impl Store {
                 state.version
             )));
         }
+        let current_ym = ym_from_datetime(OffsetDateTime::now_utc());
+        if parse_ym(&state.monthly_period) == Some(current_ym) {
+            self.inner.monthly_ym.store(current_ym, Ordering::Release);
+            self.inner
+                .monthly_bytes
+                .store(state.monthly_bytes, Ordering::Release);
+        } else {
+            self.inner.monthly_ym.store(current_ym, Ordering::Release);
+            self.inner.monthly_bytes.store(0, Ordering::Release);
+        }
         let mut data = self
             .inner
             .data
@@ -234,6 +299,24 @@ impl Store {
         Ok(())
     }
 
+    /// Node-wide transfer `(YYYY-MM, bytes)` for the current UTC calendar month.
+    pub fn monthly_transfer(&self) -> (String, u64) {
+        self.monthly_transfer_at(OffsetDateTime::now_utc())
+    }
+
+    /// Node-wide transfer bytes (upload + download) for the current UTC month.
+    pub fn monthly_transfer_bytes(&self) -> u64 {
+        self.monthly_transfer().1
+    }
+
+    pub fn monthly_transfer_at(&self, now: OffsetDateTime) -> (String, u64) {
+        let ym = self.inner.ensure_month(ym_from_datetime(now));
+        (
+            format_ym(ym),
+            self.inner.monthly_bytes.load(Ordering::Acquire),
+        )
+    }
+
     pub fn begin(
         &self,
         session_key: impl Into<String>,
@@ -243,6 +326,8 @@ impl Store {
         assigned_address: impl Into<String>,
         target: impl Into<String>,
     ) -> Session {
+        self.inner
+            .ensure_month(ym_from_datetime(OffsetDateTime::now_utc()));
         let mut session_key = session_key.into();
         let account_id = account_id.into();
         let device_id = device_id.into();
@@ -416,6 +501,10 @@ impl Store {
         let Some(path) = &self.inner.path else {
             return Ok(());
         };
+        let ym = self
+            .inner
+            .ensure_month(ym_from_datetime(OffsetDateTime::now_utc()));
+        let monthly_bytes = self.inner.monthly_bytes.load(Ordering::Acquire);
         let data = self
             .inner
             .data
@@ -438,6 +527,12 @@ impl Store {
         });
         let mut encoded = serde_json::to_vec_pretty(&PersistentState {
             version: STATE_VERSION,
+            monthly_period: if monthly_bytes > 0 {
+                format_ym(ym)
+            } else {
+                String::new()
+            },
+            monthly_bytes,
             devices,
         })
         .map_err(|source| UsageError::Json {
@@ -468,7 +563,7 @@ impl Store {
             let debounce_deadline = persistence_deadline;
             tokio::select! {
                 _ = cancellation.cancelled() => {
-                    return self.flush_background(self.has_active_sessions()).await;
+                    return self.flush_background(true).await;
                 }
                 _ = self.inner.persist_requested.notified() => {
                     persistence_deadline = Some(
@@ -496,16 +591,6 @@ impl Store {
                 }
             }
         }
-    }
-
-    fn has_active_sessions(&self) -> bool {
-        !self
-            .inner
-            .data
-            .read()
-            .unwrap_or_else(|error| error.into_inner())
-            .sessions
-            .is_empty()
     }
 
     async fn flush_background(&self, force: bool) -> Result<()> {
@@ -552,6 +637,7 @@ impl Session {
         self.counters
             .packets_up
             .fetch_add(packets, Ordering::Relaxed);
+        self.store.monthly_bytes.fetch_add(bytes, Ordering::Relaxed);
         self.counters.end_update();
     }
 
@@ -563,6 +649,7 @@ impl Session {
         self.counters
             .packets_down
             .fetch_add(packets, Ordering::Relaxed);
+        self.store.monthly_bytes.fetch_add(bytes, Ordering::Relaxed);
         self.counters.end_update();
     }
 
@@ -1153,5 +1240,34 @@ mod tests {
         assert_eq!(persisted.connections_total, 25);
         assert_eq!(persisted.bytes_uploaded, 25 * 26 / 2);
         assert_eq!(persisted.packets_uploaded, 25);
+        assert_eq!(reopened.monthly_transfer_bytes(), 25 * 26 / 2);
+    }
+
+    #[test]
+    fn monthly_transfer_persists_without_double_counting_and_resets_on_new_month() {
+        let directory = tempdir().unwrap();
+        let path = directory.path().join("usage.json");
+        let store = Store::open(&path).unwrap();
+        let session = store.begin("", "account", "phone", "HTTP/2.0", "10.66.0.2", "");
+        session.add_uploaded(1_000, 1);
+        session.add_downloaded(2_500, 2);
+        store.checkpoint().unwrap();
+        session.add_uploaded(500, 1);
+        session.close();
+        store.flush().unwrap();
+
+        let reopened = Store::open(&path).unwrap();
+        assert_eq!(reopened.monthly_transfer_bytes(), 4_000);
+        // Deleting a client account must not erase physical NIC bytes already
+        // billed for the month.
+        reopened.delete_client("account").unwrap();
+        assert_eq!(reopened.monthly_transfer_bytes(), 4_000);
+
+        // Advancing into the next UTC calendar month resets the node-wide counter.
+        let now = OffsetDateTime::now_utc();
+        let next_month = now + Duration::from_secs(35 * 24 * 3600);
+        let (next_period, reset_bytes) = reopened.monthly_transfer_at(next_month);
+        assert_eq!(reset_bytes, 0);
+        assert_ne!(next_period, format_ym(ym_from_datetime(now)));
     }
 }

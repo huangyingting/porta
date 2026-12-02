@@ -104,7 +104,9 @@ const messages = {
     configuringTunnel: "Applying private routes, DNS, and tunnel MTU…",
     connectedH3: "HTTP/3 MASQUE · fast and resilient · MTU {mtu}",
     connectedH2: "4-lane HTTP/2 fallback · encrypted · MTU {mtu}",
+    connectedWs: "WebSocket rescue · CDN-compatible · MTU {mtu}",
     connectedAuto: "Encrypted tunnel active · MTU {mtu}",
+    manifestGateway: "Auto-discovered gateways",
     reconnectingDetail: "The network changed; restoring the secure tunnel…",
     signInRequired: "Network sign-in required",
     signInRequiredDetail: "This network is holding the connection to the gateway. If it has a sign-in page, choose Sign in to network.",
@@ -226,7 +228,9 @@ const messages = {
     configuringTunnel: "正在应用私有路由、DNS 和隧道 MTU…",
     connectedH3: "HTTP/3 MASQUE · 快速且稳定 · MTU {mtu}",
     connectedH2: "4 通道 HTTP/2 备用连接 · 已加密 · MTU {mtu}",
+    connectedWs: "WebSocket 穿透通道 · 兼容 CDN · MTU {mtu}",
     connectedAuto: "加密隧道已启用 · MTU {mtu}",
+    manifestGateway: "自动发现网关",
     reconnectingDetail: "网络已变化，正在恢复安全隧道…",
     signInRequired: "需要登录网络",
     signInRequiredDetail: "此网络拦截了与网关的连接。如果它有登录页面，请选择“登录网络”。",
@@ -562,7 +566,7 @@ function localizedDetail(snapshot) {
       return snapshot.profiles?.length ? t("chooseProfile") : t("addProfileDetail");
     case "Ready":
       return selected
-        ? t("profileReady", { name: selected.name, server: cleanServer(selected.serverUrl) })
+        ? t("profileReady", { name: selected.name, server: cleanServer(selected.serverUrl, selected) })
         : t("chooseProfile");
     case "Connecting":
       return t("establishingTunnel");
@@ -571,6 +575,7 @@ function localizedDetail(snapshot) {
     case "Connected":
       if (snapshot.transport === "h3") return t("connectedH3", { mtu: snapshot.mtu });
       if (snapshot.transport === "h2") return t("connectedH2", { mtu: snapshot.mtu });
+      if (snapshot.transport === "ws") return t("connectedWs", { mtu: snapshot.mtu });
       return t("connectedAuto", { mtu: snapshot.mtu });
     case "Reconnecting":
       return t("reconnectingDetail");
@@ -684,7 +689,7 @@ function renderProfiles() {
     name.textContent = profile.name;
     const server = document.createElement("span");
     server.className = "profile-server";
-    server.textContent = cleanServer(profile.serverUrl);
+    server.textContent = cleanServer(profile.serverUrl, profile);
     const status = document.createElement("span");
     status.className = "profile-status";
     status.classList.toggle("active", profile.active);
@@ -752,7 +757,7 @@ function openEditor(profile = null) {
   state.editorProfile = profile ? { ...profile } : null;
   resetDeleteAction();
   $("profile-name").value = profile?.name || "";
-  $("profile-server").value = profile?.serverUrl || "https://";
+  $("profile-server").value = profile ? (profile.serverUrl || "") : "https://";
   $("profile-backups").value = (profile?.backupServers || []).join("\n");
   $("profile-relay").value = profile?.relay || "";
   $("profile-allow-lan").checked = Boolean(profile?.allowLan);
@@ -827,10 +832,14 @@ async function saveActivity() {
 
 async function saveProfile(event) {
   event.preventDefault();
+  const normalizedServer = $("profile-server").value.trim().replace(/^https:\/\/(?=porta:\/\/)/i, "");
+  if (normalizedServer !== $("profile-server").value.trim()) {
+    $("profile-server").value = normalizedServer;
+  }
   const input = {
     id: state.editorProfile?.id || "",
     name: $("profile-name").value,
-    serverUrl: $("profile-server").value,
+    serverUrl: normalizedServer,
     backupServers: $("profile-backups").value.split(/[\s,]+/).map((value) => value.trim()).filter(Boolean),
     transport: state.editorProfile?.transport || "auto",
     token: $("profile-token").value,
@@ -857,21 +866,43 @@ async function saveProfile(event) {
 
 function validateProfileInput(input) {
   if (!input.name.trim()) return { field: "profile-name", message: t("nameRequired") };
-  try {
-    const url = new URL(input.serverUrl);
-    if (
-      url.protocol !== "https:" ||
-      !url.hostname ||
-      url.username ||
-      url.password ||
-      (url.pathname !== "" && url.pathname !== "/") ||
-      url.search ||
-      url.hash
-    ) {
-      return { field: "profile-server", message: t("httpsOriginRequired") };
+  const rawServer = input.serverUrl.trim();
+  const isPortaUri = rawServer.startsWith("porta://");
+  let uriToken = "";
+  if (isPortaUri) {
+    try {
+      const parsed = new URL(rawServer);
+      const hasServer = Boolean((parsed.searchParams.get("server") || "").trim());
+      const hasManifest = Boolean(
+        (parsed.searchParams.get("manifest") || "").trim() &&
+        (parsed.searchParams.get("manifest_key") || "").trim(),
+      );
+      if (!hasServer && !hasManifest) {
+        return { field: "profile-server", message: t("invalidServer") };
+      }
+      uriToken = (parsed.searchParams.get("token") || "").trim();
+    } catch (_) {
+      return { field: "profile-server", message: t("invalidServer") };
     }
-  } catch (_) {
-    return { field: "profile-server", message: t("invalidServer") };
+  } else if (rawServer === "" && state.editorProfile?.manifestSources?.length) {
+    // Editing an existing manifest-backed profile without an explicit bootstrap server URL.
+  } else {
+    try {
+      const url = new URL(rawServer);
+      if (
+        url.protocol !== "https:" ||
+        !url.hostname ||
+        url.username ||
+        url.password ||
+        (url.pathname !== "" && url.pathname !== "/") ||
+        url.search ||
+        url.hash
+      ) {
+        return { field: "profile-server", message: t("httpsOriginRequired") };
+      }
+    } catch (_) {
+      return { field: "profile-server", message: t("invalidServer") };
+    }
   }
   for (const backup of input.backupServers) {
     try {
@@ -891,7 +922,7 @@ function validateProfileInput(input) {
       return { field: "profile-relay", message: t("invalidRelay") };
     }
   }
-  if (!state.editorProfile && !input.token.trim()) {
+  if (!state.editorProfile && !input.token.trim() && !uriToken) {
     return { field: "profile-token", message: t("tokenRequired") };
   }
   return null;
@@ -979,8 +1010,10 @@ function formatRate(value = 0) {
   return `${formatBytes(value)}/s`;
 }
 
-function cleanServer(value = "") {
-  return value.replace(/^https:\/\//i, "").replace(/\/$/, "");
+function cleanServer(value = "", profile = null) {
+  const cleaned = value.replace(/^https:\/\//i, "").replace(/\/$/, "");
+  if (!cleaned && profile?.manifestSources?.length) return t("manifestGateway");
+  return cleaned;
 }
 
 function firstLetter(value = "") {
@@ -1106,6 +1139,20 @@ $("language-action").addEventListener("click", () => {
 $("add-action").addEventListener("click", () => openEditor());
 $("empty-add").addEventListener("click", () => openEditor());
 $("editor-cancel").addEventListener("click", closeEditor);
+$("profile-server").addEventListener("input", () => {
+  const normalized = $("profile-server").value.trim().replace(/^https:\/\/(?=porta:\/\/)/i, "");
+  if (normalized !== $("profile-server").value.trim()) {
+    $("profile-server").value = normalized;
+  }
+  const raw = normalized;
+  if (!raw.startsWith("porta://") || $("profile-name").value.trim()) return;
+  try {
+    const parsed = new URL(raw);
+    const fragment = decodeURIComponent((parsed.hash || "").replace(/^#/, "")).trim();
+    const label = fragment || (parsed.searchParams.get("name") || "").trim();
+    if (label) $("profile-name").value = label.slice(0, 80);
+  } catch (_) {}
+});
 $("profile-form").addEventListener("submit", saveProfile);
 $("delete-profile").addEventListener("click", deleteProfile);
 $("error-dismiss").addEventListener("click", hideError);

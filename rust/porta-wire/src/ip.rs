@@ -500,6 +500,133 @@ pub fn decrement_hop_limit(packet: &mut [u8]) -> bool {
     }
 }
 
+fn rfc1624_update(old_check: u16, old_word: u16, new_word: u16) -> u16 {
+    let mut sum = u32::from(!old_check) + u32::from(!old_word) + u32::from(new_word);
+    while (sum >> 16) != 0 {
+        sum = (sum & 0xffff) + (sum >> 16);
+    }
+    !(sum as u16)
+}
+
+/// Locates the TCP MSS option value offset (`idx + 2`) and returns
+/// `(value_offset, tcp_offset, current_mss, max_mss)` when `packet` is an
+/// unfragmented IPv4 or IPv6 TCP `SYN` (without `RST`) whose advertised MSS
+/// exceeds `mtu - tcp_offset - 20`.
+fn locate_oversized_tcp_mss(packet: &[u8], mtu: usize) -> Option<(usize, usize, u16, u16)> {
+    // Fast-path reject for 99.9%+ non-SYN packets before full validation.
+    let first = *packet.first()?;
+    match first >> 4 {
+        4 => {
+            if packet.len() < 44 || packet[9] != 6 {
+                return None;
+            }
+            let ihl = usize::from(first & 0x0f) * 4;
+            if ihl < 20 || packet.len() < ihl + 24 || packet[ihl + 13] & 0x06 != 0x02 {
+                return None;
+            }
+        }
+        6 => {
+            if packet.len() < IPV6_HEADER_LENGTH + 24 {
+                return None;
+            }
+        }
+        _ => return None,
+    }
+
+    let (protocol, tcp_offset, fragmented, _) = transport_header(packet)?;
+    if protocol != 6 || fragmented {
+        return None;
+    }
+    let tcp = packet.get(tcp_offset..)?;
+    if tcp.len() < 24 || tcp[13] & 0x06 != 0x02 {
+        return None;
+    }
+    let tcp_hdr_len = usize::from(tcp[12] >> 4) * 4;
+    if tcp_hdr_len < 24 || tcp_offset + tcp_hdr_len > packet.len() {
+        return None;
+    }
+    let overhead = tcp_offset.checked_add(20)?;
+    if mtu < overhead.saturating_add(68) {
+        return None;
+    }
+    let max_mss = u16::try_from(mtu - overhead).unwrap_or(u16::MAX);
+    let opts_end = tcp_offset + tcp_hdr_len;
+    let mut idx = overhead;
+    while idx < opts_end {
+        match packet[idx] {
+            0 => break,
+            1 => idx += 1,
+            2 => {
+                if idx + 4 > opts_end || packet[idx + 1] != 4 {
+                    return None;
+                }
+                let current_mss = u16::from_be_bytes([packet[idx + 2], packet[idx + 3]]);
+                if current_mss > max_mss {
+                    return Some((idx + 2, tcp_offset, current_mss, max_mss));
+                }
+                return None;
+            }
+            _ => {
+                if idx + 2 > opts_end {
+                    return None;
+                }
+                let opt_len = usize::from(packet[idx + 1]);
+                if opt_len < 2 || idx + opt_len > opts_end {
+                    return None;
+                }
+                idx += opt_len;
+            }
+        }
+    }
+    None
+}
+
+/// Clamps the TCP Maximum Segment Size (MSS) option in-place on IPv4 and IPv6
+/// `SYN` / `SYN+ACK` packets to `mtu - sizeof(IP) - 20` (RFC 6691) and updates
+/// the TCP checksum incrementally per RFC 1624. Returns `true` if modified.
+///
+/// This prevents PMTU blackholes over GFW-filtered paths, PPPoE (`1492`), mobile
+/// LTE/5G (`1280`–`1380`), and multi-hop `--upstream` cascades where middleboxes
+/// drop ICMP Fragmentation Needed / ICMPv6 Packet Too Big messages.
+pub fn clamp_tcp_mss(packet: &mut [u8], mtu: usize) -> bool {
+    let Some((val_offset, tcp_offset, old_mss, new_mss)) = locate_oversized_tcp_mss(packet, mtu)
+    else {
+        return false;
+    };
+    let [old_hi, old_lo] = old_mss.to_be_bytes();
+    let [new_hi, new_lo] = new_mss.to_be_bytes();
+    let old_check = u16::from_be_bytes([packet[tcp_offset + 16], packet[tcp_offset + 17]]);
+    let new_check = if (val_offset - tcp_offset).is_multiple_of(2) {
+        rfc1624_update(old_check, old_mss, new_mss)
+    } else {
+        let prev = packet[val_offset - 1];
+        let next = packet.get(val_offset + 2).copied().unwrap_or(0);
+        let step1 = rfc1624_update(
+            old_check,
+            u16::from_be_bytes([prev, old_hi]),
+            u16::from_be_bytes([prev, new_hi]),
+        );
+        rfc1624_update(
+            step1,
+            u16::from_be_bytes([old_lo, next]),
+            u16::from_be_bytes([new_lo, next]),
+        )
+    };
+    packet[val_offset..val_offset + 2].copy_from_slice(&[new_hi, new_lo]);
+    packet[tcp_offset + 16..tcp_offset + 18].copy_from_slice(&new_check.to_be_bytes());
+    true
+}
+
+/// Zero-allocation fast-path wrapper around [`clamp_tcp_mss`]: returns `None`
+/// without copying for all data/UDP/control packets or already-clamped SYNs,
+/// allocating a modified packet buffer only when the TCP MSS option exceeds
+/// `mtu`.
+pub fn clamped_tcp_mss(packet: &[u8], mtu: usize) -> Option<Vec<u8>> {
+    locate_oversized_tcp_mss(packet, mtu)?;
+    let mut copy = packet.to_vec();
+    clamp_tcp_mss(&mut copy, mtu).then_some(copy)
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -783,5 +910,82 @@ pub(crate) mod tests {
         ipv6[7] = 1;
         assert!(!decrement_hop_limit(&mut ipv6));
         assert!(!decrement_hop_limit(&mut [0x50; 40]));
+    }
+
+    fn tcp_checksum_ipv4(src: [u8; 4], dst: [u8; 4], tcp: &[u8]) -> u16 {
+        let mut buf = Vec::with_capacity(12 + tcp.len());
+        buf.extend_from_slice(&src);
+        buf.extend_from_slice(&dst);
+        buf.extend_from_slice(&[0, 6]);
+        buf.extend_from_slice(&(tcp.len() as u16).to_be_bytes());
+        buf.extend_from_slice(tcp);
+        internet_checksum(&buf)
+    }
+
+    fn tcp_checksum_ipv6(src: Ipv6Addr, dst: Ipv6Addr, tcp: &[u8]) -> u16 {
+        let mut buf = Vec::with_capacity(40 + tcp.len());
+        buf.extend_from_slice(&src.octets());
+        buf.extend_from_slice(&dst.octets());
+        buf.extend_from_slice(&(tcp.len() as u32).to_be_bytes());
+        buf.extend_from_slice(&[0, 0, 0, 6]);
+        buf.extend_from_slice(tcp);
+        internet_checksum(&buf)
+    }
+
+    #[test]
+    fn clamps_ipv4_and_ipv6_tcp_mss_with_valid_rfc1624_checksum() {
+        let src4 = [10, 66, 0, 2];
+        let dst4 = [93, 184, 216, 34];
+        // Even-aligned MSS (offset 20 in TCP header): [0x02, 0x04, 1460_be]
+        let mut syn4 = ipv4_packet(src4, dst4, 24);
+        syn4[9] = 6;
+        syn4[20..24].copy_from_slice(&[0xc0, 0x01, 0x01, 0xbb]);
+        syn4[32] = 6 << 4;
+        syn4[33] = Transport::TCP_SYN;
+        syn4[40..44].copy_from_slice(&[2, 4, 0x05, 0xb4]); // 1460
+        set_ipv4_header_checksum(&mut syn4).unwrap();
+        let csum = tcp_checksum_ipv4(src4, dst4, &syn4[20..]);
+        syn4[36..38].copy_from_slice(&csum.to_be_bytes());
+        assert_eq!(tcp_checksum_ipv4(src4, dst4, &syn4[20..]), 0);
+
+        let clamped = clamped_tcp_mss(&syn4, 1280).expect("1460 > 1240 should clamp");
+        assert_eq!(u16::from_be_bytes([clamped[42], clamped[43]]), 1240);
+        assert_eq!(ipv4_header_checksum(&clamped).unwrap(), 0);
+        assert_eq!(tcp_checksum_ipv4(src4, dst4, &clamped[20..]), 0);
+        // Idempotent once <= max_mss
+        assert!(clamped_tcp_mss(&clamped, 1280).is_none());
+
+        // Odd-aligned MSS (1-byte NOP before MSS, padded with 3 NOPs -> 28-byte TCP header) on SYN+ACK
+        let mut synack4 = ipv4_packet(dst4, src4, 28);
+        synack4[9] = 6;
+        synack4[20..24].copy_from_slice(&[0x01, 0xbb, 0xc0, 0x01]);
+        synack4[32] = 7 << 4;
+        synack4[33] = Transport::TCP_SYN | Transport::TCP_ACK;
+        synack4[40..48].copy_from_slice(&[1, 2, 4, 0x05, 0xb4, 1, 1, 0]);
+        set_ipv4_header_checksum(&mut synack4).unwrap();
+        let csum_odd = tcp_checksum_ipv4(dst4, src4, &synack4[20..]);
+        synack4[36..38].copy_from_slice(&csum_odd.to_be_bytes());
+
+        let clamped_odd = clamped_tcp_mss(&synack4, 1360).expect("1460 > 1320 should clamp");
+        assert_eq!(u16::from_be_bytes([clamped_odd[43], clamped_odd[44]]), 1320);
+        assert_eq!(tcp_checksum_ipv4(dst4, src4, &clamped_odd[20..]), 0);
+
+        // IPv6 SYN with 8-byte Hop-by-Hop extension header: overhead = 40 + 8 + 20 = 68 -> max_mss = 1280 - 68 = 1212
+        let src6: Ipv6Addr = "fd66::2".parse().unwrap();
+        let dst6: Ipv6Addr = "2606:4700:4700::1111".parse().unwrap();
+        let mut tcp6 = vec![0_u8; 24];
+        tcp6[0..4].copy_from_slice(&[0xc0, 0x02, 0x01, 0xbb]);
+        tcp6[12] = 6 << 4;
+        tcp6[13] = Transport::TCP_SYN;
+        tcp6[20..24].copy_from_slice(&[2, 4, 0x05, 0xa0]); // 1440
+        let csum6 = tcp_checksum_ipv6(src6, dst6, &tcp6);
+        tcp6[16..18].copy_from_slice(&csum6.to_be_bytes());
+        let mut ext_payload = vec![6, 0, 0, 0, 0, 0, 0, 0];
+        ext_payload.extend_from_slice(&tcp6);
+        let pkt6 = ipv6_packet(src6, dst6, 0, &ext_payload);
+
+        let clamped6 = clamped_tcp_mss(&pkt6, 1280).expect("1440 > 1212 should clamp");
+        assert_eq!(u16::from_be_bytes([clamped6[70], clamped6[71]]), 1212);
+        assert_eq!(tcp_checksum_ipv6(src6, dst6, &clamped6[48..]), 0);
     }
 }

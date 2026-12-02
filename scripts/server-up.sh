@@ -2,7 +2,7 @@
 set -euo pipefail
 
 usage() {
-  echo "usage: sudo $0 <tun-interface> <gateway-cidr> <pool-cidr> <external-interface> <public-port> [--upstream-interface IF] [--exit-interface IF]... [--local-exit] [--client-host-access] [--ipv6 GATEWAY6-CIDR POOL6-CIDR [--ipv6-routed]]" >&2
+  echo "usage: sudo $0 <tun-interface> <gateway-cidr> <pool-cidr> <external-interface> <public-port> [--upstream-interface IF] [--exit-interface IF]... [--local-exit] [--client-host-access] [--allow-smtp] [--ipv6 GATEWAY6-CIDR POOL6-CIDR [--ipv6-routed]]" >&2
   echo "example: sudo $0 porta0 10.66.0.1/24 10.66.0.0/24 eth0 8443" >&2
   echo "dual stack: sudo $0 porta0 10.66.0.1/24 10.66.0.0/24 eth0 8443 --ipv6 fd66::1/64 fd66::/64" >&2
   echo "cascade relay: sudo $0 porta0 10.66.0.1/24 10.66.0.0/24 eth0 8443 --upstream-interface porta-up0" >&2
@@ -20,6 +20,7 @@ upstream_interface=
 exit_interfaces=()
 local_exit=false
 client_host_access=false
+allow_smtp=false
 ipv6_gateway=
 ipv6_pool=
 ipv6_routed=false
@@ -37,6 +38,7 @@ while [[ $# -gt 0 ]]; do
       ;;
     --local-exit) local_exit=true; shift ;;
     --client-host-access) client_host_access=true; shift ;;
+    --allow-smtp) allow_smtp=true; shift ;;
     --ipv6)
       [[ $# -ge 3 && -z $ipv6_pool ]] || usage
       ipv6_gateway=$2
@@ -274,14 +276,14 @@ EOF
     printf '    oifname "%s" ip saddr %s masquerade\n' "$egress_interface" "$pool_cidr"
   done
   echo "  }"
+  echo "  chain forward_mss {"
+  echo "    type filter hook forward priority mangle; policy accept;"
+  for egress_interface in "${egress_interfaces[@]}"; do
+    printf '    iifname "%s" oifname "%s" tcp flags & (syn | rst) == syn tcp option maxseg size set rt mtu\n' "$tun_interface" "$egress_interface"
+    printf '    iifname "%s" oifname "%s" tcp flags & (syn | rst) == syn tcp option maxseg size set rt mtu\n' "$egress_interface" "$tun_interface"
+  done
+  echo "  }"
   if [[ ${#relay_interfaces[@]} -gt 0 ]]; then
-    echo "  chain relay_mss {"
-    echo "    type filter hook forward priority mangle; policy accept;"
-    for relay_interface in "${relay_interfaces[@]}"; do
-      printf '    iifname "%s" oifname "%s" tcp flags & (syn | rst) == syn tcp option maxseg size set rt mtu\n' "$tun_interface" "$relay_interface"
-      printf '    iifname "%s" oifname "%s" tcp flags & (syn | rst) == syn tcp option maxseg size set rt mtu\n' "$relay_interface" "$tun_interface"
-    done
-    echo "  }"
     echo "  chain relay_input {"
     echo "    type filter hook input priority filter; policy accept;"
     for relay_interface in "${relay_interfaces[@]}"; do
@@ -297,6 +299,11 @@ EOF
   chain client_forward_guard {
     type filter hook forward priority -10; policy accept;
     iifname "$tun_interface" ip daddr { 169.254.0.0/16, 100.100.100.200 } drop
+EOF
+  if ! $allow_smtp; then
+    printf '    iifname "%s" tcp dport { 25, 465, 587 } drop\n' "$tun_interface"
+  fi
+  cat <<EOF
   }
   # Services on the gateway's tunnel address, such as the built-in DNS
   # resolver, serve clients only, never other networks.
@@ -331,6 +338,11 @@ table ip6 porta {
     iifname "$tun_interface" drop
     oifname "$tun_interface" drop
   }
+  chain forward_mss {
+    type filter hook forward priority mangle; policy accept;
+    iifname "$tun_interface" oifname "$external_interface" tcp flags & (syn | rst) == syn tcp option maxseg size set rt mtu
+    iifname "$external_interface" oifname "$tun_interface" tcp flags & (syn | rst) == syn tcp option maxseg size set rt mtu
+  }
 EOF
     if ! $ipv6_routed; then
       cat <<EOF
@@ -344,6 +356,11 @@ EOF
   chain client_forward_guard {
     type filter hook forward priority -10; policy accept;
     iifname "$tun_interface" ip6 daddr { fe80::/10, ff00::/8, fd00:ec2::254 } drop
+EOF
+    if ! $allow_smtp; then
+      printf '    iifname "%s" tcp dport { 25, 465, 587 } drop\n' "$tun_interface"
+    fi
+    cat <<EOF
   }
   chain gateway_guard {
     type filter hook input priority -5; policy accept;

@@ -302,6 +302,7 @@ if (-not $split -and -not $DnsServer) { throw "A full tunnel requires a tunnel r
 $tunnelPrefixes = @("0.0.0.0/1", "128.0.0.0/1")
 if ($AddressCidr6) { $tunnelPrefixes += @("::/1", "8000::/1") }
 if ($split) { $tunnelPrefixes = $SplitRoutes }
+elseif ($state.tunnel_prefixes -and @($state.tunnel_prefixes).Count -gt 0) { $tunnelPrefixes = @($state.tunnel_prefixes) }
 if ($DnsServer) { Add-OwnedRoute "dns" "$DnsServer/32" $index "0.0.0.0" 1 }
 if ($split) {
     # A split tunnel never takes over the host resolver: names under the

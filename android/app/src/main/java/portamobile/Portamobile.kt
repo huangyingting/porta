@@ -29,8 +29,42 @@ internal fun nativeFailureKind(message: String): NativeFailureKind {
     }
 }
 
+data class ResolvedEndpoint(
+    val server: String,
+    val remoteAddress: String,
+    val transport: String = "",
+    val thumbprint: String = "",
+    val sni: String = "",
+    val wsPath: String = "",
+    val weight: Int = 100,
+)
+
 class Dialer internal constructor(handle: Long) : AutoCloseable {
     private val handle = AtomicLong(handle)
+
+    fun resolveCandidates(
+        configJson: String,
+        protector: Protector,
+    ): List<ResolvedEndpoint> {
+        val activeHandle = handle.get()
+        if (activeHandle == 0L) throw IOException("tunnel dialer is closed")
+        val raw = Portamobile.callNative {
+            Portamobile.resolveCandidates(activeHandle, configJson, protector)
+        }
+        val array = org.json.JSONArray(raw)
+        return (0 until array.length()).map { index ->
+            val obj = array.getJSONObject(index)
+            ResolvedEndpoint(
+                server = obj.getString("server"),
+                remoteAddress = obj.getString("remoteAddress"),
+                transport = obj.optString("transport"),
+                thumbprint = obj.optString("thumbprint"),
+                sni = obj.optString("sni"),
+                wsPath = obj.optString("wsPath"),
+                weight = obj.optInt("weight", 100),
+            )
+        }
+    }
 
     fun dial(
         server: String,
@@ -38,6 +72,13 @@ class Dialer internal constructor(handle: Long) : AutoCloseable {
         remoteIP: String,
         proofProvider: ProofProvider,
         protector: Protector,
+        transport: String = "auto",
+        thumbprint: String = "",
+        tlsSni: String = "",
+        wsPath: String = "",
+        bypassChina: Boolean = false,
+        excludeRoutes: List<String> = emptyList(),
+        dohUrls: List<String> = emptyList(),
     ): Session {
         val activeHandle = handle.get()
         if (activeHandle == 0L) throw IOException("tunnel dialer is closed")
@@ -48,6 +89,13 @@ class Dialer internal constructor(handle: Long) : AutoCloseable {
                     server,
                     token,
                     remoteIP,
+                    transport,
+                    thumbprint,
+                    tlsSni,
+                    wsPath,
+                    bypassChina,
+                    excludeRoutes,
+                    dohUrls,
                     proofProvider,
                     protector,
                 )
@@ -67,6 +115,9 @@ class Dialer internal constructor(handle: Long) : AutoCloseable {
         certificates: List<ByteArray>,
         proofProvider: ProofProvider,
         protector: Protector,
+        tlsSni: String = "",
+        thumbprint: String = "",
+        dohUrls: List<String> = emptyList(),
     ): String {
         val activeHandle = handle.get()
         if (activeHandle == 0L) throw IOException("tunnel dialer is closed")
@@ -78,6 +129,9 @@ class Dialer internal constructor(handle: Long) : AutoCloseable {
                 token,
                 remoteIP,
                 certificates.joinToString(",") { encoder.encodeToString(it) },
+                tlsSni,
+                thumbprint,
+                dohUrls,
                 proofProvider,
                 protector,
             )
@@ -162,6 +216,8 @@ object Portamobile {
 
     fun newDialer(): Dialer = Dialer(callNative { nativeNewDialer() })
 
+    fun notifyNetworkChange() = callNative { nativeNotifyNetworkChange() }
+
     fun deviceID(publicKey: ByteArray): String =
         callNative { nativeDeviceIDFromPublicKey(publicKey) }
 
@@ -198,21 +254,70 @@ object Portamobile {
             throw IOException(normalizeMessage(error), error)
         }
 
+    internal fun resolveCandidates(
+        dialer: Long,
+        configJson: String,
+        protector: Protector,
+    ): String = nativeResolveCandidates(dialer, configJson, protector)
+
     internal fun dial(
         dialer: Long,
         server: String,
         token: String,
         remoteIP: String,
+        transport: String,
+        thumbprint: String,
+        tlsSni: String,
+        wsPath: String,
+        bypassChina: Boolean,
+        excludeRoutes: List<String>,
+        dohUrls: List<String>,
         proofProvider: ProofProvider,
         protector: Protector,
-    ): Long = nativeDial(
-        dialer,
-        server,
-        token,
-        remoteIP,
-        proofProvider,
-        protector,
-    )
+    ): Long = when {
+        tlsSni.isNotEmpty() || wsPath.isNotEmpty() || bypassChina || excludeRoutes.isNotEmpty() || dohUrls.isNotEmpty() -> nativeDialWithFullOptions(
+            dialer,
+            server,
+            token,
+            remoteIP,
+            transport.ifEmpty { "auto" },
+            thumbprint,
+            tlsSni,
+            wsPath,
+            bypassChina,
+            excludeRoutes.joinToString(","),
+            dohUrls.joinToString(","),
+            proofProvider,
+            protector,
+        )
+        thumbprint.isNotEmpty() -> nativeDialWithOptions(
+            dialer,
+            server,
+            token,
+            remoteIP,
+            transport.ifEmpty { "auto" },
+            thumbprint,
+            proofProvider,
+            protector,
+        )
+        transport.isEmpty() || transport == "auto" -> nativeDial(
+            dialer,
+            server,
+            token,
+            remoteIP,
+            proofProvider,
+            protector,
+        )
+        else -> nativeDialWithTransport(
+            dialer,
+            server,
+            token,
+            remoteIP,
+            transport,
+            proofProvider,
+            protector,
+        )
+    }
 
     internal fun attest(
         dialer: Long,
@@ -220,9 +325,31 @@ object Portamobile {
         token: String,
         remoteIP: String,
         certificates: String,
+        tlsSni: String,
+        thumbprint: String,
+        dohUrls: List<String>,
         proofProvider: ProofProvider,
         protector: Protector,
-    ): String = nativeAttest(dialer, server, token, remoteIP, certificates, proofProvider, protector)
+    ): String = if (tlsSni.isNotEmpty() || thumbprint.isNotEmpty() || dohUrls.isNotEmpty()) {
+        nativeAttestWithOptions(
+            dialer,
+            server,
+            token,
+            remoteIP,
+            certificates,
+            tlsSni,
+            thumbprint,
+            dohUrls.joinToString(","),
+            proofProvider,
+            protector,
+        )
+    } else {
+        nativeAttest(dialer, server, token, remoteIP, certificates, proofProvider, protector)
+    }
+
+    /** Milliseconds the gateway at [server] takes to accept [remoteIP], or null; see nativeProbe. */
+    internal fun probe(server: String, remoteIP: String, timeoutMillis: Int, protector: Protector): Long? =
+        nativeProbe(server, remoteIP, timeoutMillis, protector).takeIf { it >= 0 }
 
     internal fun closeDialer(handle: Long) = nativeCloseDialer(handle)
     internal fun sessionSend(handle: Long, packet: ByteArray) = nativeSessionSend(handle, packet)
@@ -249,6 +376,7 @@ object Portamobile {
     @JvmStatic private external fun nativeVersion(): String
     @JvmStatic private external fun nativeNewDialer(): Long
     @JvmStatic private external fun nativeCloseDialer(handle: Long)
+    @JvmStatic private external fun nativeNotifyNetworkChange()
     @JvmStatic private external fun nativeDeviceIDFromPublicKey(publicKey: ByteArray): String
     @JvmStatic private external fun nativeDeviceProofMessage(
         token: String,
@@ -268,11 +396,68 @@ object Portamobile {
         proofProvider: ProofProvider,
         protector: Protector,
     ): String
+    @JvmStatic private external fun nativeAttestWithOptions(
+        dialer: Long,
+        server: String,
+        token: String,
+        remoteIP: String,
+        certificates: String,
+        tlsSni: String,
+        thumbprint: String,
+        dohUrlsCsv: String,
+        proofProvider: ProofProvider,
+        protector: Protector,
+    ): String
+    @JvmStatic private external fun nativeProbe(
+        server: String,
+        remoteIP: String,
+        timeoutMillis: Int,
+        protector: Protector,
+    ): Long
+    @JvmStatic private external fun nativeResolveCandidates(
+        dialer: Long,
+        configJson: String,
+        protector: Protector,
+    ): String
     @JvmStatic private external fun nativeDial(
         dialer: Long,
         server: String,
         token: String,
         remoteIP: String,
+        proofProvider: ProofProvider,
+        protector: Protector,
+    ): Long
+    @JvmStatic private external fun nativeDialWithTransport(
+        dialer: Long,
+        server: String,
+        token: String,
+        remoteIP: String,
+        transport: String,
+        proofProvider: ProofProvider,
+        protector: Protector,
+    ): Long
+    @JvmStatic private external fun nativeDialWithOptions(
+        dialer: Long,
+        server: String,
+        token: String,
+        remoteIP: String,
+        transport: String,
+        thumbprint: String,
+        proofProvider: ProofProvider,
+        protector: Protector,
+    ): Long
+    @JvmStatic private external fun nativeDialWithFullOptions(
+        dialer: Long,
+        server: String,
+        token: String,
+        remoteIP: String,
+        transport: String,
+        thumbprint: String,
+        tlsSni: String,
+        wsPath: String,
+        bypassChina: Boolean,
+        excludeRoutesCsv: String,
+        dohUrlsCsv: String,
         proofProvider: ProofProvider,
         protector: Protector,
     ): Long

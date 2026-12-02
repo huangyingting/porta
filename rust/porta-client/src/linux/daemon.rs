@@ -26,6 +26,7 @@ use zeroize::Zeroizing;
 
 use super::client::{self, Event, RunError, State};
 use crate::captive;
+use crate::fingerprint::Browser;
 use crate::tunnel::{AccountStatus, Routing, Transport};
 
 const STORE_VERSION: u8 = 1;
@@ -48,6 +49,8 @@ pub struct DaemonConfig {
     /// Trust for privately signed gateways, applied to every profile.
     pub ca_path: Option<PathBuf>,
     pub thumbprint: Option<String>,
+    /// The browser whose handshakes profiles without their own setting copy.
+    pub browser: Browser,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -67,6 +70,29 @@ struct StoredProfile {
     /// `IP[:PORT]` of a relay that forwards to the gateway.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     relay: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    relays: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    doh_urls: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    manifest_sources: Vec<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    manifest_key: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    manifest_secret: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    bypass_china: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    exclude_routes: Vec<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    ws_path: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    tls_sni: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    thumbprint: String,
+    /// The browser whose handshakes connections copy; empty for the default.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    browser: String,
 }
 
 #[derive(Debug, Default, Deserialize, Serialize)]
@@ -98,6 +124,9 @@ struct ProfileInput {
     connect_at_login: bool,
     #[serde(default)]
     relay: String,
+    /// `auto` or a browser; absent keeps the saved setting.
+    #[serde(default)]
+    browser: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -138,10 +167,13 @@ struct SnapshotProfile {
     name: String,
     server_url: String,
     backup_servers: Vec<String>,
+    manifest_sources: Vec<String>,
     transport: String,
     allow_lan: bool,
     connect_at_login: bool,
     relay: String,
+    /// `auto` or the browser the profile's connections copy.
+    browser: String,
     selected: bool,
     active: bool,
     status: String,
@@ -366,10 +398,16 @@ impl Daemon {
                 name: profile.name.clone(),
                 server_url: profile.server_url.clone(),
                 backup_servers: profile.backup_servers.clone(),
+                manifest_sources: profile.manifest_sources.clone(),
                 transport: profile.transport.clone(),
                 allow_lan: profile.allow_lan,
                 connect_at_login: profile.connect_at_login,
                 relay: profile.relay.clone(),
+                browser: if profile.browser.is_empty() {
+                    "auto".to_owned()
+                } else {
+                    profile.browser.clone()
+                },
                 selected: profile.id == store.selected,
                 active: profile.id == status.active_id && status.running,
                 status: if profile.id == status.active_id {
@@ -458,38 +496,161 @@ impl Daemon {
         if name.is_empty() || name.chars().count() > 80 {
             return Err("profile name must contain 1 to 80 characters".to_owned());
         }
-        let server_url = input.server_url.trim().to_owned();
-        parse_origin(&server_url)?;
-        let backup_servers = input
-            .backup_servers
-            .iter()
-            .map(|server| server.trim())
-            .filter(|server| !server.is_empty())
-            .map(|server| parse_origin(server).map(|_| server.to_owned()))
-            .collect::<Result<Vec<_>, _>>()?;
-        if backup_servers.len() > 7 {
-            return Err("a profile lists at most 7 backup gateways".to_owned());
-        }
-        let relay = input.relay.trim().to_owned();
-        crate::failover::relay_candidate(
-            &std::iter::once(parse_origin(&server_url)?)
-                .chain(
-                    backup_servers
-                        .iter()
-                        .map(|server| parse_origin(server))
-                        .collect::<Result<Vec<_>, _>>()?,
-                )
-                .collect::<Vec<_>>(),
-            Some(&relay),
-        )?;
-        let transport = match input.transport.trim() {
-            "" | "auto" => "auto",
-            "h3" => "h3",
-            "h2" => "h2",
-            _ => return Err("transport must be auto, h2, or h3".to_owned()),
-        }
-        .to_owned();
-        let token = Zeroizing::new(input.token.trim().to_owned());
+        let id = input.id.trim().to_owned();
+        let existing_profile = if id.is_empty() {
+            None
+        } else {
+            let store = self.lock_store();
+            let found = store
+                .profiles
+                .iter()
+                .find(|profile| profile.id == id)
+                .cloned();
+            if found.is_none() {
+                return Err("profile not found".to_owned());
+            }
+            found
+        };
+        let raw_server_url = input.server_url.trim().to_owned();
+        let (
+            server_url,
+            backup_servers,
+            relay,
+            relays,
+            doh_urls,
+            manifest_sources,
+            manifest_key,
+            manifest_secret,
+            bypass_china,
+            exclude_routes,
+            ws_path,
+            tls_sni,
+            thumbprint,
+            uri_transport,
+            uri_token,
+        ) = if raw_server_url.starts_with("porta://") {
+            let parsed = porta_wire::profile::ProfileUri::parse(&raw_server_url)
+                .map_err(|error| error.to_string())?;
+            let mut single_relay = String::new();
+            let mut mapped_relays = Vec::new();
+            for item in parsed.relays {
+                if item.contains('=') {
+                    mapped_relays.push(item);
+                } else if single_relay.is_empty() {
+                    single_relay = item;
+                }
+            }
+            (
+                parsed.server,
+                parsed.backup_servers,
+                if input.relay.trim().is_empty() {
+                    single_relay
+                } else {
+                    input.relay.trim().to_owned()
+                },
+                mapped_relays,
+                parsed.doh_urls,
+                parsed.manifest_urls,
+                parsed.manifest_key,
+                parsed.manifest_secret,
+                parsed.bypass_china,
+                parsed.exclude_routes,
+                parsed.ws_path,
+                parsed.sni,
+                parsed.thumbprint,
+                Some(parsed.transport.as_str().to_owned()),
+                Some(parsed.token),
+            )
+        } else {
+            let has_saved_manifest = existing_profile
+                .as_ref()
+                .is_some_and(|p| !p.manifest_sources.is_empty() && !p.manifest_key.is_empty());
+            if !raw_server_url.is_empty() || !has_saved_manifest {
+                parse_origin(&raw_server_url)?;
+            }
+            let backup_servers = input
+                .backup_servers
+                .iter()
+                .map(|server| server.trim())
+                .filter(|server| !server.is_empty())
+                .map(|server| parse_origin(server).map(|_| server.to_owned()))
+                .collect::<Result<Vec<_>, _>>()?;
+            if backup_servers.len() > porta_wire::profile::MAX_PROFILE_BACKUPS {
+                return Err(format!(
+                    "a profile lists at most {} backup gateways",
+                    porta_wire::profile::MAX_PROFILE_BACKUPS
+                ));
+            }
+            let relay = input.relay.trim().to_owned();
+            let gateways = std::iter::once(raw_server_url.as_str())
+                .chain(backup_servers.iter().map(String::as_str))
+                .filter(|server| !server.is_empty())
+                .map(parse_origin)
+                .collect::<Result<Vec<_>, _>>()?;
+            if !gateways.is_empty() || !relay.is_empty() {
+                crate::failover::relay_candidate(&gateways, Some(&relay))?;
+            }
+            (
+                raw_server_url,
+                backup_servers,
+                relay,
+                existing_profile
+                    .as_ref()
+                    .map_or_else(Vec::new, |p| p.relays.clone()),
+                existing_profile
+                    .as_ref()
+                    .map_or_else(Vec::new, |p| p.doh_urls.clone()),
+                existing_profile
+                    .as_ref()
+                    .map_or_else(Vec::new, |p| p.manifest_sources.clone()),
+                existing_profile
+                    .as_ref()
+                    .map_or_else(String::new, |p| p.manifest_key.clone()),
+                existing_profile
+                    .as_ref()
+                    .map_or_else(String::new, |p| p.manifest_secret.clone()),
+                existing_profile.as_ref().is_some_and(|p| p.bypass_china),
+                existing_profile
+                    .as_ref()
+                    .map_or_else(Vec::new, |p| p.exclude_routes.clone()),
+                existing_profile
+                    .as_ref()
+                    .map_or_else(String::new, |p| p.ws_path.clone()),
+                existing_profile
+                    .as_ref()
+                    .map_or_else(String::new, |p| p.tls_sni.clone()),
+                existing_profile
+                    .as_ref()
+                    .map_or_else(String::new, |p| p.thumbprint.clone()),
+                None,
+                None,
+            )
+        };
+        let effective_transport_str = if matches!(input.transport.trim(), "" | "auto") {
+            uri_transport.as_deref().unwrap_or("auto")
+        } else {
+            input.transport.trim()
+        };
+        let transport = Transport::parse_setting(effective_transport_str)?
+            .as_str()
+            .to_owned();
+        let browser = match input.browser.as_deref().map(str::trim) {
+            None => None,
+            Some("" | "auto") => Some(String::new()),
+            Some(browser) => Some(
+                browser
+                    .parse::<Browser>()
+                    .map_err(|error| error.to_string())?
+                    .as_str()
+                    .to_owned(),
+            ),
+        };
+        let raw_token = if input.token.trim().is_empty() {
+            uri_token.as_deref().unwrap_or("").trim().to_owned()
+        } else {
+            input.token.trim().to_owned()
+        };
+        let token = Zeroizing::new(raw_token);
         if !token.is_empty()
             && (token.len() > 512 || !token.bytes().all(|byte| byte.is_ascii_graphic()))
         {
@@ -502,6 +663,10 @@ impl Daemon {
             return Err("profile not found".to_owned());
         }
         let previous_token = index.map(|index| store.profiles[index].token.clone());
+        // An app that does not know the setting keeps the saved one.
+        let browser = browser
+            .or_else(|| index.map(|index| store.profiles[index].browser.clone()))
+            .unwrap_or_default();
         let token = if token.is_empty() {
             previous_token.ok_or_else(|| "token is required for a new profile".to_owned())?
         } else {
@@ -524,6 +689,17 @@ impl Daemon {
             allow_lan: input.allow_lan,
             connect_at_login: input.connect_at_login,
             relay,
+            relays,
+            doh_urls,
+            manifest_sources,
+            manifest_key,
+            manifest_secret,
+            bypass_china,
+            exclude_routes,
+            ws_path,
+            tls_sni,
+            thumbprint,
+            browser,
         };
         let previous_profiles = store.profiles.clone();
         if profile.connect_at_login {
@@ -618,9 +794,20 @@ impl Daemon {
             status.detail = "Establishing a secure tunnel...".to_owned();
             status.tone = "warning".to_owned();
             reset_connection(&mut status);
+            let target = if !profile.server_url.is_empty() {
+                profile.server_url.as_str()
+            } else if let Some(first) = profile
+                .manifest_sources
+                .iter()
+                .find(|s| !s.starts_with(porta_wire::manifest::INLINE_MANIFEST_PREFIX))
+            {
+                first.as_str()
+            } else {
+                "manifest"
+            };
             add_activity(
                 &mut status.activity,
-                &format!("Connecting {} to {}", profile.name, profile.server_url),
+                &format!("Connecting {} to {target}", profile.name),
             );
         }
         let daemon = Arc::clone(self);
@@ -637,21 +824,43 @@ impl Daemon {
             let daemon = Arc::clone(&self);
             move |event: Event| daemon.handle_event(event)
         };
+        let server_urls: Vec<String> = std::iter::once(profile.server_url.clone())
+            .chain(profile.backup_servers.iter().cloned())
+            .filter(|url| !url.trim().is_empty())
+            .collect();
+        let exclude_routes = match crate::tunnel::expand_client_exclude_routes(
+            &profile.exclude_routes,
+            profile.bypass_china,
+        ) {
+            Ok(routes) => routes,
+            Err(err) => {
+                let mut status = self.lock_status();
+                status.running = false;
+                status.connected = false;
+                status.disconnecting = false;
+                status.cancellation = None;
+                status.active_id.clear();
+                status.status = "Connection error".to_owned();
+                status.detail = err.clone();
+                status.tone = "error".to_owned();
+                add_activity(&mut status.activity, &format!("Connection failed: {err}"));
+                return;
+            }
+        };
         let result = client::run(
             client::Config {
-                server_urls: std::iter::once(profile.server_url.clone())
-                    .chain(profile.backup_servers.iter().cloned())
-                    .collect(),
+                server_urls,
                 token: profile.token.clone(),
-                transport: match profile.transport.as_str() {
-                    "h3" => Transport::Http3,
-                    "h2" => Transport::Http2,
-                    _ => Transport::Auto,
-                },
+                transport: Transport::parse_setting(&profile.transport).unwrap_or(Transport::Auto),
+                browser: self.browser(&profile),
                 interface_name: self.config.interface_name.clone(),
                 identity_path: self.config.identity_path.clone(),
                 ca_path: self.config.ca_path.clone(),
-                thumbprint: self.config.thumbprint.clone(),
+                thumbprint: self.config.thumbprint.clone().or_else(|| {
+                    (!profile.thumbprint.is_empty()).then(|| profile.thumbprint.clone())
+                }),
+                tls_sni: (!profile.tls_sni.is_empty()).then(|| profile.tls_sni.clone()),
+                ws_path: (!profile.ws_path.is_empty()).then(|| profile.ws_path.clone()),
                 insecure: false,
                 reconnect: true,
                 reconnect_max_delay: Duration::from_secs(30),
@@ -660,6 +869,18 @@ impl Daemon {
                 subnet_router: false,
                 allow_lan: profile.allow_lan,
                 relay: (!profile.relay.is_empty()).then(|| profile.relay.clone()),
+                relays: profile.relays.clone(),
+                doh_urls: profile.doh_urls.clone(),
+                manifest_sources: profile.manifest_sources.clone(),
+                manifest_key: (!profile.manifest_key.is_empty())
+                    .then(|| profile.manifest_key.clone()),
+                manifest_secret: (!profile.manifest_secret.is_empty())
+                    .then(|| profile.manifest_secret.clone()),
+                gateway_weights: Vec::new(),
+                gateway_transports: Vec::new(),
+                gateway_snis: Vec::new(),
+                gateway_ws_paths: Vec::new(),
+                exclude_routes,
                 hardware_key: self.config.hardware_key,
             },
             &cancellation,
@@ -709,11 +930,7 @@ impl Daemon {
         let mut status = self.lock_status();
         match event.state {
             State::Connected => {
-                let transport = match event.transport {
-                    Transport::Http3 => "h3",
-                    Transport::Http2 => "h2",
-                    Transport::Auto => "auto",
-                };
+                let transport = event.transport.as_str();
                 if !status.connected {
                     add_activity(&mut status.activity, &format!("Connected over {transport}"));
                 }
@@ -728,7 +945,15 @@ impl Daemon {
                         Transport::Http2 => {
                             format!("4-lane HTTP/2 fallback - encrypted - MTU {}", lease.mtu)
                         }
-                        Transport::Auto => format!("Encrypted tunnel active - MTU {}", lease.mtu),
+                        Transport::WebSocket => {
+                            format!(
+                                "WebSocket rescue tunnel - CDN-compatible - MTU {}",
+                                lease.mtu
+                            )
+                        }
+                        Transport::Auto | Transport::PreferHttp2 => {
+                            format!("Encrypted tunnel active - MTU {}", lease.mtu)
+                        }
                     };
                     status.address = match lease.ipv6() {
                         Some(ipv6) => format!("{} · {}", lease.address.addr(), ipv6.addr()),
@@ -867,6 +1092,11 @@ impl Daemon {
     }
 
     /// Starts a sign-in pause for the profile, whose end reconnects it.
+    /// The browser `profile`'s connections copy.
+    fn browser(&self, profile: &StoredProfile) -> Browser {
+        profile.browser.parse().unwrap_or(self.config.browser)
+    }
+
     fn start_sign_in(self: &Arc<Self>, id: &str) {
         let profile = self
             .lock_store()
@@ -875,11 +1105,11 @@ impl Daemon {
             .find(|profile| profile.id == id)
             .cloned();
         let Some(profile) = profile else { return };
-        let tls = match crate::tls::config(
-            self.config.ca_path.as_deref(),
-            self.config.thumbprint.as_deref(),
-            false,
-        ) {
+        let thumbprint =
+            self.config.thumbprint.as_deref().or_else(|| {
+                (!profile.thumbprint.is_empty()).then_some(profile.thumbprint.as_str())
+            });
+        let tls = match crate::tls::config(self.config.ca_path.as_deref(), thumbprint, false) {
             Ok(tls) => tls,
             Err(error) => {
                 self.log(&format!("Could not pause for network sign-in: {error}"));
@@ -905,11 +1135,30 @@ impl Daemon {
         }
         let daemon = Arc::clone(self);
         tokio::spawn(async move {
-            let gateways = std::iter::once(profile.server_url.clone())
-                .chain(profile.backup_servers.iter().cloned())
-                .collect::<Vec<_>>();
-            if !captive::wait_for_sign_in(&gateways, &tls, captive::SIGN_IN_PAUSE, &cancellation)
-                .await
+            let tls_sni = (!profile.tls_sni.is_empty()).then_some(profile.tls_sni.as_str());
+            let (targets, doh_urls) = captive::build_sign_in_targets(&captive::SignInProfile {
+                server_url: &profile.server_url,
+                backup_servers: &profile.backup_servers,
+                relay: (!profile.relay.is_empty()).then_some(profile.relay.as_str()),
+                relays: &profile.relays,
+                default_tls: &tls,
+                ca_path: daemon.config.ca_path.as_deref(),
+                tls_sni,
+                doh_urls: &profile.doh_urls,
+                manifest_sources: &profile.manifest_sources,
+                manifest_key: &profile.manifest_key,
+                manifest_secret: &profile.manifest_secret,
+                state_anchor: &daemon.config.network_state,
+            });
+            let browser = daemon.browser(&profile);
+            if !captive::wait_for_sign_in_targets(
+                &targets,
+                &doh_urls,
+                browser,
+                captive::SIGN_IN_PAUSE,
+                &cancellation,
+            )
+            .await
             {
                 return;
             }
@@ -1270,6 +1519,7 @@ mod tests {
                 group: None,
                 ca_path: None,
                 thumbprint: None,
+                browser: Browser::Firefox,
             };
             let cancellation = cancellation.clone();
             async move { run(config, &cancellation).await }
@@ -1344,6 +1594,31 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(snapshot["profiles"][0]["relay"], "203.0.113.7:9443");
+        assert_eq!(snapshot["profiles"][0]["browser"], "auto");
+        // A browser setting survives an app that does not send it.
+        for (browser, shown) in [
+            (Some("Chrome"), "chrome"),
+            (None, "chrome"),
+            (Some("auto"), "auto"),
+        ] {
+            let mut input = json!({"id": id, "name": "Work", "serverUrl": "https://vpn.example.com",
+                "relay": "203.0.113.7:9443"});
+            if let Some(browser) = browser {
+                input["browser"] = json!(browser);
+            }
+            let snapshot = request(&socket, &json!({"command": "save_profile", "input": input}))
+                .await
+                .unwrap();
+            assert_eq!(snapshot["profiles"][0]["browser"], shown);
+        }
+        let error = request(
+            &socket,
+            &json!({"command": "save_profile", "input": {"id": id, "name": "Work",
+                "serverUrl": "https://vpn.example.com", "browser": "safari"}}),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error, "browser must be auto, chrome, edge, or firefox");
         let error = request(
             &socket,
             &json!({"command": "save_profile", "input": {"id": id, "name": "Work",
@@ -1373,6 +1648,59 @@ mod tests {
             .await
             .unwrap();
         assert!(snapshot["profiles"].as_array().unwrap().is_empty());
+
+        // Manifest-only porta://profile URI import and subsequent edit preserve manifest settings.
+        let manifest_pub = porta_wire::manifest::encode_verifying_key(
+            p256::ecdsa::SigningKey::from_bytes((&[0x42_u8; 32]).into())
+                .unwrap()
+                .verifying_key(),
+        )
+        .unwrap();
+        let manifest_uri = format!(
+            "porta://profile?token=tok-manifest-123456&manifest=https://cdn.example.com/m.json&manifest_key={manifest_pub}&doh=auto&transport=prefer-h2"
+        );
+        let snapshot = request(
+            &socket,
+            &json!({"command": "save_profile", "input": {
+                "name": "Global",
+                "serverUrl": manifest_uri,
+                "transport": "auto",
+                "token": ""
+            }}),
+        )
+        .await
+        .unwrap();
+        let m_profile = &snapshot["profiles"][0];
+        assert_eq!(m_profile["name"], "Global");
+        assert_eq!(m_profile["serverUrl"], "");
+        assert_eq!(m_profile["transport"], "prefer-h2");
+        assert_eq!(
+            m_profile["manifestSources"],
+            json!(["https://cdn.example.com/m.json"])
+        );
+        let m_id = m_profile["id"].as_str().unwrap().to_owned();
+        let edited = request(
+            &socket,
+            &json!({"command": "save_profile", "input": {
+                "id": m_id,
+                "name": "Global",
+                "serverUrl": "",
+                "transport": "prefer-h2",
+                "allowLan": true,
+                "token": ""
+            }}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(edited["profiles"][0]["allowLan"], true);
+        assert_eq!(
+            edited["profiles"][0]["manifestSources"],
+            json!(["https://cdn.example.com/m.json"])
+        );
+        let _ = request(&socket, &json!({"command": "delete_profile", "id": m_id}))
+            .await
+            .unwrap();
+
         assert!(snapshot["activity"]
             .as_array()
             .unwrap()

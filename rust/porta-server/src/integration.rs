@@ -47,6 +47,12 @@ pub struct NativeAuthenticator {
     usage: Option<Arc<usage::Store>>,
     /// Native clients older than this are refused (`--min-client-version`).
     min_client_version: Option<(u64, u64, u64)>,
+    /// Optional federation client used on replicas to perform on-demand syncs
+    /// (preventing cold-boot 401s or stale-token propagation lag) and, when
+    /// `proxy_enrollment` is enabled, to proxy first-time device enrollments.
+    federation_client: Option<crate::ops::federation::FederationClient>,
+    proxy_enrollment: bool,
+    on_demand_sync_gate: Arc<tokio::sync::Mutex<Option<std::time::Instant>>>,
 }
 
 impl NativeAuthenticator {
@@ -56,6 +62,9 @@ impl NativeAuthenticator {
             abuse,
             usage: None,
             min_client_version: None,
+            federation_client: None,
+            proxy_enrollment: false,
+            on_demand_sync_gate: Arc::new(tokio::sync::Mutex::new(None)),
         })
     }
 
@@ -71,6 +80,50 @@ impl NativeAuthenticator {
             abuse,
             usage: Some(usage),
             min_client_version,
+            federation_client: None,
+            proxy_enrollment: false,
+            on_demand_sync_gate: Arc::new(tokio::sync::Mutex::new(None)),
+        })
+    }
+
+    /// Also proxies first-time device enrollments through `federation_proxy`
+    /// when a replica receives an unknown device.
+    pub fn with_federation_proxy(
+        registry: Arc<StateRegistry>,
+        abuse: Arc<AbuseGuard>,
+        usage: Arc<usage::Store>,
+        min_client_version: Option<(u64, u64, u64)>,
+        federation_proxy: Option<crate::ops::federation::FederationClient>,
+    ) -> Arc<Self> {
+        let proxy_enrollment = federation_proxy.is_some();
+        Self::with_federation(
+            registry,
+            abuse,
+            usage,
+            min_client_version,
+            federation_proxy,
+            proxy_enrollment,
+        )
+    }
+
+    /// Configures replica federation client for cold-boot / newly-created
+    /// token on-demand syncs and optional enrollment proxying.
+    pub fn with_federation(
+        registry: Arc<StateRegistry>,
+        abuse: Arc<AbuseGuard>,
+        usage: Arc<usage::Store>,
+        min_client_version: Option<(u64, u64, u64)>,
+        federation_client: Option<crate::ops::federation::FederationClient>,
+        proxy_enrollment: bool,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            registry,
+            abuse,
+            usage: Some(usage),
+            min_client_version,
+            federation_client,
+            proxy_enrollment,
+            on_demand_sync_gate: Arc::new(tokio::sync::Mutex::new(None)),
         })
     }
 
@@ -95,14 +148,22 @@ pub fn account_status(
     let Some(policy) = registry.account_policy(account_id) else {
         return AccountStatus::default();
     };
-    let quota_used_bytes = policy
-        .limits
-        .monthly_quota_bytes
-        .and(policy.usage_period.as_ref())
-        .zip(usage)
-        .map(|(period, usage)| {
-            account_usage_bytes(&usage.snapshot(), account_id).saturating_sub(period.baseline_bytes)
-        });
+    let snapshot = usage.map(usage::Store::snapshot);
+    let local_lifetime = snapshot
+        .as_ref()
+        .map(|snap| account_usage_bytes(snap, account_id));
+    let current_month = usage_month(time::OffsetDateTime::now_utc());
+    let quota_used_bytes = policy.limits.monthly_quota_bytes.and_then(|_| {
+        registry
+            .effective_federated_quota_used(account_id, local_lifetime, Some(&current_month))
+            .or_else(|| {
+                policy
+                    .usage_period
+                    .as_ref()
+                    .zip(local_lifetime)
+                    .map(|(period, local)| local.saturating_sub(period.baseline_bytes))
+            })
+    });
     AccountStatus {
         expires_at: policy
             .limits
@@ -122,6 +183,9 @@ impl Authenticator for NativeAuthenticator {
         let registry = self.registry.clone();
         let abuse = self.abuse.clone();
         let usage = self.usage.clone();
+        let federation_client = self.federation_client.clone();
+        let proxy_enrollment = self.proxy_enrollment;
+        let sync_gate = self.on_demand_sync_gate.clone();
         // Standard CONNECT-IP clients are not Porta apps and have no version.
         let outdated = !request.standard && self.outdated(request.client_version.as_deref());
         Box::pin(async move {
@@ -146,63 +210,169 @@ impl Authenticator for NativeAuthenticator {
             // Enrollment must publish its in-memory state even if the HTTP request
             // disappears while the registry's detached persistence task is running.
             let status_registry = registry.clone();
-            let session = tokio::spawn(async move {
+            let auth_outcome = tokio::spawn(async move {
+                let maybe_sync_once = |is_cold_boot: bool| {
+                    let federation_client = federation_client.clone();
+                    let sync_gate = sync_gate.clone();
+                    let registry = registry.clone();
+                    async move {
+                        let Some(fed) = federation_client else {
+                            return false;
+                        };
+                        let mut guard = sync_gate.lock().await;
+                        if is_cold_boot && registry.is_ready() {
+                            return true;
+                        }
+                        let min_interval = if is_cold_boot {
+                            std::time::Duration::from_secs(1)
+                        } else {
+                            std::time::Duration::from_secs(3)
+                        };
+                        if guard.is_some_and(|last| last.elapsed() < min_interval) {
+                            return false;
+                        }
+                        *guard = Some(std::time::Instant::now());
+                        fed.sync().await.is_ok()
+                    }
+                };
+
                 if request.standard {
-                    registry
+                    match registry
                         .authenticate_standard_session(&request.bearer_token)
                         .await
+                    {
+                        Err(StateRegistryError::ReplicaSyncing) => {
+                            if maybe_sync_once(true).await {
+                                registry
+                                    .authenticate_standard_session(&request.bearer_token)
+                                    .await
+                            } else {
+                                Err(StateRegistryError::ReplicaSyncing)
+                            }
+                        }
+                        Err(StateRegistryError::Unauthorized) if registry.is_replica() => {
+                            if maybe_sync_once(false).await {
+                                registry
+                                    .authenticate_standard_session(&request.bearer_token)
+                                    .await
+                            } else {
+                                Err(StateRegistryError::Unauthorized)
+                            }
+                        }
+                        other => other,
+                    }
                 } else {
-                    registry
+                    let mut first = registry
                         .authenticate_device_session(
                             &request.bearer_token,
                             &proof,
                             request.method.as_str(),
                             &request.path,
                         )
-                        .await
+                        .await;
+                    let sync_mode = match &first {
+                        Err(StateRegistryError::ReplicaSyncing) => Some(true),
+                        Err(StateRegistryError::Unauthorized) if registry.is_replica() => {
+                            Some(false)
+                        }
+                        _ => None,
+                    };
+                    let should_retry = match sync_mode {
+                        Some(cold_boot) => maybe_sync_once(cold_boot).await,
+                        None => false,
+                    };
+                    if should_retry {
+                        first = registry
+                            .authenticate_device_session(
+                                &request.bearer_token,
+                                &proof,
+                                request.method.as_str(),
+                                &request.path,
+                            )
+                            .await;
+                    }
+                    match first {
+                        Err(StateRegistryError::EnrollOnPrimary)
+                            if proxy_enrollment && federation_client.is_some() =>
+                        {
+                            let proxy = federation_client.expect("checked Some");
+                            proxy
+                                .enroll_device(
+                                    &request.bearer_token,
+                                    &proof,
+                                    request.method.as_str(),
+                                    &request.path,
+                                )
+                                .await?;
+                            registry
+                                .authenticate_device_session(
+                                    &request.bearer_token,
+                                    &proof,
+                                    request.method.as_str(),
+                                    &request.path,
+                                )
+                                .await
+                        }
+                        other => other,
+                    }
                 }
             })
             .await
             .map_err(|error| {
                 tracing::error!(%error, "native authentication task failed");
                 AuthenticationError::Unauthorized
-            })?
-            .map_err(|error| match error {
-                StateRegistryError::Expired => {
-                    AuthenticationError::Forbidden(DenialReason::AccountExpired)
-                }
-                StateRegistryError::QuotaExceeded => {
-                    AuthenticationError::Forbidden(DenialReason::QuotaExceeded)
-                }
-                StateRegistryError::DevicePending => {
-                    AuthenticationError::Forbidden(DenialReason::DevicePending)
-                }
-                StateRegistryError::EnrollmentClosed => {
-                    AuthenticationError::Forbidden(DenialReason::EnrollmentClosed)
-                }
-                StateRegistryError::DeviceDenied => {
-                    AuthenticationError::Forbidden(DenialReason::DeviceDenied)
-                }
-                StateRegistryError::StandardClientsDisabled => {
-                    AuthenticationError::Forbidden(DenialReason::StandardClientsDisabled)
-                }
-                StateRegistryError::HardwareRequired => {
-                    AuthenticationError::Forbidden(DenialReason::HardwareRequired)
-                }
-                // A client with several gateways moves on to the primary.
-                StateRegistryError::EnrollOnPrimary => AuthenticationError::Unavailable(
-                    "new devices enroll on the primary gateway first",
-                ),
-                StateRegistryError::Unauthorized
-                | StateRegistryError::Disabled
-                | StateRegistryError::DeviceLimit
-                | StateRegistryError::Draining
-                | StateRegistryError::InvalidDeviceProof => AuthenticationError::Unauthorized,
-                error => {
-                    tracing::error!(%error, "native authentication failed");
-                    AuthenticationError::Unauthorized
-                }
             })?;
+            let session = match auth_outcome {
+                Ok(session) => session,
+                Err(StateRegistryError::ReplicaSyncing) => {
+                    reservation.refund();
+                    return Err(AuthenticationError::Unavailable(
+                        "this replica gateway is still syncing accounts from the primary",
+                    ));
+                }
+                Err(StateRegistryError::EnrollOnPrimary) => {
+                    reservation.refund();
+                    return Err(AuthenticationError::Unavailable(
+                        "new devices enroll on the primary gateway first",
+                    ));
+                }
+                Err(error) => {
+                    return Err(match error {
+                        StateRegistryError::Expired => {
+                            AuthenticationError::Forbidden(DenialReason::AccountExpired)
+                        }
+                        StateRegistryError::QuotaExceeded => {
+                            AuthenticationError::Forbidden(DenialReason::QuotaExceeded)
+                        }
+                        StateRegistryError::DevicePending => {
+                            AuthenticationError::Forbidden(DenialReason::DevicePending)
+                        }
+                        StateRegistryError::EnrollmentClosed => {
+                            AuthenticationError::Forbidden(DenialReason::EnrollmentClosed)
+                        }
+                        StateRegistryError::DeviceDenied => {
+                            AuthenticationError::Forbidden(DenialReason::DeviceDenied)
+                        }
+                        StateRegistryError::StandardClientsDisabled => {
+                            AuthenticationError::Forbidden(DenialReason::StandardClientsDisabled)
+                        }
+                        StateRegistryError::HardwareRequired => {
+                            AuthenticationError::Forbidden(DenialReason::HardwareRequired)
+                        }
+                        StateRegistryError::Unauthorized
+                        | StateRegistryError::Disabled
+                        | StateRegistryError::DeviceLimit
+                        | StateRegistryError::Draining
+                        | StateRegistryError::InvalidDeviceProof => {
+                            AuthenticationError::Unauthorized
+                        }
+                        other => {
+                            tracing::error!(%other, "native authentication failed");
+                            AuthenticationError::Unauthorized
+                        }
+                    });
+                }
+            };
             reservation.refund();
             let account = account_status(
                 &status_registry,
@@ -511,10 +681,16 @@ impl AccountPolicyEnforcer {
                 continue;
             }
             let Some(quota) = policy.limits.monthly_quota_bytes else {
+                self.registry.set_federated_quota_used(&policy.id, None);
                 self.registry.set_quota_blocked(&policy.id, false).await;
                 continue;
             };
-            let total = account_usage_bytes(&snapshot, &policy.id);
+            let local_total = account_usage_bytes(&snapshot, &policy.id);
+            let total = if self.registry.is_replica() {
+                local_total
+            } else {
+                local_total.saturating_add(self.registry.replica_usage_bytes(&policy.id))
+            };
             let period = match policy.usage_period {
                 Some(period) if period.month == month => period,
                 _ => {
@@ -535,12 +711,36 @@ impl AccountPolicyEnforcer {
                 }
             };
             let used = total.saturating_sub(period.baseline_bytes);
-            let blocked = used >= quota;
+            let effective_used = if self.registry.is_replica() {
+                self.registry
+                    .effective_federated_quota_used(&policy.id, Some(local_total), Some(&month))
+                    .unwrap_or(used)
+                    .max(used)
+            } else {
+                self.registry
+                    .set_federated_quota_used(&policy.id, Some(used));
+                used
+            };
+            let blocked = effective_used >= quota
+                || (self.registry.is_replica()
+                    && self
+                        .registry
+                        .is_primary_quota_blocked_in_month(&policy.id, &month));
             if self.registry.set_quota_blocked(&policy.id, blocked).await {
                 if blocked {
-                    tracing::info!(account_id = %policy.id, used, quota, "monthly data quota exhausted; sessions ended");
+                    tracing::info!(
+                        account_id = %policy.id,
+                        used = effective_used,
+                        quota,
+                        "monthly data quota exhausted; sessions ended"
+                    );
                 } else {
-                    tracing::info!(account_id = %policy.id, used, quota, "account is within its monthly data quota again");
+                    tracing::info!(
+                        account_id = %policy.id,
+                        used = effective_used,
+                        quota,
+                        "account is within its monthly data quota again"
+                    );
                 }
             }
         }
@@ -890,12 +1090,14 @@ impl WebRegistry for WebRegistryAdapter {
             join_web_mutation(tokio::spawn(async move {
                 let period = UsagePeriod {
                     month: usage_month(time::OffsetDateTime::now_utc()),
-                    baseline_bytes: account_usage_bytes(&usage.snapshot(), &owned_id),
+                    baseline_bytes: account_usage_bytes(&usage.snapshot(), &owned_id)
+                        .saturating_add(registry.replica_usage_bytes(&owned_id)),
                 };
                 registry
                     .set_usage_period(&owned_id, period)
                     .await
                     .map_err(web_registry_error)?;
+                registry.set_federated_quota_used(&owned_id, Some(0));
                 registry.set_quota_blocked(&owned_id, false).await;
                 Ok(())
             }))
@@ -1205,6 +1407,8 @@ struct RouteContext {
     network: NetworkPolicy,
     /// The session's IPv6 address, when it has one.
     ipv6: Option<std::net::Ipv6Addr>,
+    /// Verified public peer IP of the tunnel client, when known.
+    client_ip: Option<IpAddr>,
 }
 
 /// Whether two sessions' devices may exchange traffic.
@@ -1598,11 +1802,13 @@ impl RouterAdapter {
         if !self.limiters.any_limited() {
             return true;
         }
-        let allowed = self
-            .uplink
-            .read()
-            .get(&lease)
-            .is_none_or(|limiter| limiter.allow(RateDirection::Uplink, bytes));
+        let account_allowed = !self.limiters.any_account_limited()
+            || self
+                .uplink
+                .read()
+                .get(&lease)
+                .is_none_or(|limiter| limiter.allow(RateDirection::Uplink, bytes));
+        let allowed = account_allowed && self.limiters.allow_node(bytes);
         if !allowed {
             self.limiters.record_drop();
         }
@@ -1625,7 +1831,12 @@ struct RouteHandle {
 
 impl RouteHandle {
     fn admit(&self, packet: &Bytes) -> bool {
-        if self.limiter.allow(RateDirection::Downlink, packet.len()) {
+        if !self.limiters.any_limited() {
+            return true;
+        }
+        if self.limiter.allow(RateDirection::Downlink, packet.len())
+            && self.limiters.allow_node(packet.len())
+        {
             return true;
         }
         self.limiters.record_drop();
@@ -1755,6 +1966,7 @@ impl PacketRouter for RouterAdapter {
                 device_id: request.device_id,
                 network: request.network,
                 ipv6: request.lease.ipv6.map(|ipv6| ipv6.address),
+                client_ip: request.client_ip,
             });
             contexts.write().insert(address, context.clone());
             router.set_subnets(address, &context.network.subnets);
@@ -1855,6 +2067,13 @@ impl PacketRouter for RouterAdapter {
 impl crate::dns::Directory for RouterAdapter {
     fn is_client(&self, address: Ipv4Addr) -> bool {
         self.contexts.read().contains_key(&address)
+    }
+
+    fn client_ip(&self, querier: Ipv4Addr) -> Option<IpAddr> {
+        self.contexts
+            .read()
+            .get(&querier)
+            .and_then(|ctx| ctx.client_ip)
     }
 
     fn resolve(&self, querier: Ipv4Addr, name: &str) -> Option<crate::dns::DeviceAddresses> {
@@ -2064,6 +2283,18 @@ impl Metrics for OperationalMetrics {
         OperationalMetrics::lane_collapsed(self);
     }
 
+    fn capacity_rejected(&self) {
+        OperationalMetrics::capacity_rejected(self);
+    }
+
+    fn websocket_connected(&self) {
+        OperationalMetrics::websocket_connected(self);
+    }
+
+    fn websocket_disconnected(&self) {
+        OperationalMetrics::websocket_disconnected(self);
+    }
+
     fn queue_drop(&self, _lane: i8, reason: QueueDrop) {
         OperationalMetrics::queue_drop(
             self,
@@ -2180,6 +2411,7 @@ mod tests {
                 account_id: "account".into(),
                 device_id: "device".into(),
                 network: Default::default(),
+                client_ip: None,
             })
             .await;
         assert!(matches!(stale, Err(RouteError::Conflict)));
@@ -2192,6 +2424,7 @@ mod tests {
                 account_id: "account".into(),
                 device_id: "device".into(),
                 network: Default::default(),
+                client_ip: None,
             })
             .await
             .unwrap();
@@ -2224,6 +2457,7 @@ mod tests {
             device_id: format!("{account_id}-device"),
             network,
             ipv6: None,
+            client_ip: None,
         })
     }
 
@@ -2730,6 +2964,7 @@ mod tests {
                         account_id: account.into(),
                         device_id: name.into(),
                         network: NetworkPolicy::default(),
+                        client_ip: None,
                     })
                     .await
                     .unwrap(),
@@ -2778,6 +3013,7 @@ mod tests {
                     ..NetworkPolicy::default()
                 },
                 ipv6: Some(a6),
+                client_ip: None,
             }),
         );
         assert_eq!(
@@ -2821,6 +3057,7 @@ mod tests {
                         account_id: "account".into(),
                         device_id: "device".into(),
                         network: NetworkPolicy::default(),
+                        client_ip: None,
                     })
                     .await
                     .unwrap(),
@@ -3086,6 +3323,7 @@ mod tests {
                 account_id: "account".into(),
                 device_id: "device".into(),
                 network: Default::default(),
+                client_ip: None,
             })
             .await
             .unwrap();

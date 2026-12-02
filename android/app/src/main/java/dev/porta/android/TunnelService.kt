@@ -23,6 +23,7 @@ import portamobile.Dialer
 import portamobile.NativeFailureKind
 import portamobile.Protector
 import portamobile.ProofProvider
+import portamobile.ResolvedEndpoint
 import portamobile.Session
 import portamobile.nativeFailureKind
 import java.io.FileInputStream
@@ -35,6 +36,7 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
+import org.json.JSONArray
 import org.json.JSONObject
 
 class TunnelService : VpnService() {
@@ -92,18 +94,56 @@ class TunnelService : VpnService() {
         val profileLabel = intent.getStringExtra(EXTRA_PROFILE_NAME).orEmpty()
         val backupServers = intent.getStringArrayExtra(EXTRA_BACKUP_SERVERS)
             ?.filter(::isHttpsOrigin)?.take(7).orEmpty()
-        if (!isHttpsOrigin(server) || !isValidToken(token)) {
+        val manifestUrls = intent.getStringArrayExtra(EXTRA_MANIFEST_URLS)
+            ?.map { it.trim() }
+            ?.filter { it.startsWith("https://") || it.startsWith("dns:") || it.startsWith("inline:") }
+            ?.take(16)
+            .orEmpty()
+        val manifestKey = intent.getStringExtra(EXTRA_MANIFEST_KEY)?.trim().orEmpty()
+        val manifestSecret = intent.getStringExtra(EXTRA_MANIFEST_SECRET).orEmpty()
+        val dohUrls = intent.getStringArrayExtra(EXTRA_DOH_URLS)
+            ?.map { it.trim() }
+            ?.filter { it == "auto" || it.startsWith("https://") }
+            ?.take(8)
+            .orEmpty()
+        val originRelays = intent.getStringArrayExtra(EXTRA_RELAYS)
+            ?.filter(::isOriginRelayMapping)
+            ?.take(16)
+            .orEmpty()
+        val hasManifest = manifestUrls.isNotEmpty() && manifestKey.isNotBlank()
+        if ((server.isEmpty() && !hasManifest) ||
+            (server.isNotEmpty() && !isHttpsOrigin(server)) ||
+            !isValidToken(token)
+        ) {
             logEvent("Connection rejected: invalid profile configuration")
             stopTunnel("Invalid tunnel configuration")
             return START_NOT_STICKY
         }
-        currentProfileId = profileId.ifBlank { server }
-        currentProfileName = profileLabel.ifBlank { profileName(server) }
+        val endpointLabel = server.ifEmpty { manifestUrls.firstOrNull().orEmpty() }
+        currentProfileId = profileId.ifBlank { endpointLabel }
+        currentProfileName = profileLabel.ifBlank {
+            if (server.isNotEmpty()) profileName(server) else "Porta"
+        }
         currentAllowLan = intent.getBooleanExtra(EXTRA_ALLOW_LAN, false)
         currentAppMode = AppMode.fromCode(intent.getStringExtra(EXTRA_APP_MODE))
         currentApps = intent.getStringArrayExtra(EXTRA_APPS)
             ?.filter(::isPackageName)?.take(MAX_PROFILE_APPS).orEmpty()
         currentRelay = intent.getStringExtra(EXTRA_RELAY)?.trim()?.takeIf(::isRelayAddress).orEmpty()
+        currentRelays = originRelays
+        currentManifestUrls = manifestUrls
+        currentManifestKey = manifestKey
+        currentManifestSecret = manifestSecret
+        currentDohUrls = dohUrls
+        currentTransport = normalizeProfileTransport(intent.getStringExtra(EXTRA_TRANSPORT))
+        currentWsPath = intent.getStringExtra(EXTRA_WS_PATH)?.trim()?.takeIf(::isWsPath).orEmpty()
+        currentTlsSni = normalizeTlsSni(intent.getStringExtra(EXTRA_TLS_SNI)?.trim().orEmpty()).orEmpty()
+        currentThumbprint = normalizeThumbprint(intent.getStringExtra(EXTRA_THUMBPRINT)?.trim().orEmpty()).orEmpty()
+        currentBypassChina = intent.getBooleanExtra(EXTRA_BYPASS_CHINA, false)
+        currentExcludeRoutes = intent.getStringArrayExtra(EXTRA_EXCLUDE_ROUTES)
+            ?.map { it.trim() }
+            ?.filter(::isExcludedPrefix)
+            ?.take(64)
+            .orEmpty()
         currentSessionId = runGeneration
         if (Build.VERSION.SDK_INT >= 34) {
             startForeground(NOTIFICATION_ID, notification("Connecting"), ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
@@ -129,12 +169,16 @@ class TunnelService : VpnService() {
                 "(${redactDiagnosticMessage(clientId, token)}; " +
                 if (deviceIdentity.hardwareBacked) "hardware-backed key)" else "Android Keystore key)",
         )
-        logEvent("Connecting ${currentProfileName} to ${redactDiagnosticMessage(server, token)}")
+        logEvent("Connecting ${currentProfileName} to ${redactDiagnosticMessage(endpointLabel, token)}")
 
         sendStatus("Connecting")
         startStats(runGeneration)
+        val initialServers = buildList {
+            if (server.isNotEmpty()) add(server)
+            addAll(backupServers)
+        }
         worker = Thread(
-            { runTunnel(listOf(server) + backupServers, token, deviceIdentity, runGeneration, startId) },
+            { runTunnel(initialServers, token, deviceIdentity, runGeneration, startId) },
             "porta-transport",
         ).also { it.start() }
         return START_NOT_STICKY
@@ -160,6 +204,7 @@ class TunnelService : VpnService() {
         var deviceIdentity = initialIdentity
         val clientId = deviceIdentity.id
         val backoff = ReconnectBackoff(clientId)
+        var lastAttemptNetwork: Network? = null
         var finalStatus = "Disconnected"
         var retainVpn = false
         try {
@@ -170,6 +215,11 @@ class TunnelService : VpnService() {
                     if (!waitForRetry("Waiting for a network", backoff.nextDelayMillis(), runGeneration)) break
                     continue
                 }
+                if (lastAttemptNetwork != null && lastAttemptNetwork != network) {
+                    runCatching { Portamobile.notifyNetworkChange() }
+                    backoff.reset()
+                }
+                lastAttemptNetwork = network
                 val attemptToken = synchronized(this) {
                     if (!isRunActive(runGeneration)) return
                     selectedNetwork.set(network)
@@ -236,6 +286,11 @@ class TunnelService : VpnService() {
                     clearConnectionDetails(attemptToken)
                     logEvent(finalStatus)
                     break
+                } catch (_: DrainMigrationRequested) {
+                    if (!isRunActive(runGeneration)) break
+                    clearConnectionDetails(attemptToken)
+                    backoff.reset()
+                    continue
                 } catch (error: Exception) {
                     if (!isRunActive(runGeneration)) break
                     logEvent("Connection interrupted: ${safeErrorMessage(error, token)}")
@@ -247,6 +302,11 @@ class TunnelService : VpnService() {
                     }
                     synchronized(this) {
                         if (isRunActive(runGeneration)) selectedNetwork.set(null)
+                    }
+                    if (networkChange.get() != null && preferredNetwork.get() != null) {
+                        runCatching { Portamobile.notifyNetworkChange() }
+                        backoff.reset()
+                        continue
                     }
                     if (!waitForRetry("Connection lost", backoff.nextDelayMillis(), runGeneration)) break
                 } finally {
@@ -278,8 +338,11 @@ class TunnelService : VpnService() {
         identity: AndroidDeviceIdentity,
         proofProvider: ProofProvider,
         protector: Protector,
+        tlsSni: String = "",
+        thumbprint: String = "",
+        dohUrls: List<String> = emptyList(),
     ): String? = try {
-        dialer.attest(server, token, remoteAddress, identity.attestation, proofProvider, protector)
+        dialer.attest(server, token, remoteAddress, identity.attestation, proofProvider, protector, tlsSni, thumbprint, dohUrls)
         getSharedPreferences(ATTESTATION_PREFERENCES, MODE_PRIVATE).edit()
             .putBoolean("${gatewayHost(server)}|${identity.id}", true)
             .apply()
@@ -302,43 +365,6 @@ class TunnelService : VpnService() {
     ) {
         val attemptStartedAt = System.nanoTime()
         if (!attemptActive.get()) throw IOException("Underlying network changed before connection")
-        var resolveFailure: Exception? = null
-        val relay = currentRelay
-        // A relay forwards to the profile's only gateway; every attempt
-        // dials it, never the gateway directly.
-        val resolved = if (relay.isNotEmpty()) {
-            logEvent("Dialing relay $relay for ${gatewayHost(servers.first())}")
-            listOf(GatewayCandidate(servers.first(), relay))
-        } else servers.flatMap { server ->
-            val host = gatewayHost(server)
-                ?: throw PermanentTunnelException("Gateway URL has no hostname")
-            try {
-                network.getAllByName(host).mapNotNull { it.hostAddress }.distinct()
-                    .map { GatewayCandidate(server, it) }
-            } catch (error: UnknownHostException) {
-                // Another gateway of the profile may still resolve.
-                resolveFailure = error
-                emptyList()
-            }
-        }
-        if (resolved.isEmpty()) {
-            throw IOException("Could not resolve the gateway on the underlying network", resolveFailure)
-        }
-        // Try the fastest gateway first; this app's sockets bypass the VPN.
-        val candidates = if (resolved.size > 1) {
-            val latencies = probeCandidates(resolved) { candidate ->
-                tcpConnectMillis(network.socketFactory.createSocket(), candidate.address, gatewayPort(candidate.server))
-            }
-            orderCandidates(resolved, latencies).also { ordered ->
-                logEvent("Gateway order: " + ordered.joinToString { candidate ->
-                    val latency = latencies[resolved.indexOf(candidate)]
-                    "${gatewayHost(candidate.server)} " + (latency?.let { "$it ms" } ?: "no answer")
-                })
-            }
-        } else {
-            resolved
-        }
-
         val protector = object : Protector {
             override fun prepare(fd: Int): String {
                 if (!this@TunnelService.protect(fd)) {
@@ -380,28 +406,235 @@ class TunnelService : VpnService() {
         var unavailable: Exception? = null
         var retryable: Exception? = null
         var connected = false
+        var connectedServerUrl = ""
+        var manifestRefreshBuilder: ((String) -> String)? = null
+        var manifestCacheWasEmpty = false
         try {
-            for (candidate in candidates) {
+            val relay = currentRelay
+            val useNativeResolver = currentManifestUrls.isNotEmpty() ||
+                currentDohUrls.isNotEmpty() ||
+                currentRelays.isNotEmpty() ||
+                currentTlsSni.isNotEmpty() ||
+                currentThumbprint.isNotEmpty()
+            var didDohRescue = useNativeResolver || relay.isNotEmpty()
+            val buildRescueConfig = {
+                val rescueCacheDir = filesDir.resolve("manifests").apply { mkdirs() }
+                JSONObject()
+                    .put("serverUrls", JSONArray(servers))
+                    .put("relays", JSONArray())
+                    .put("manifestSources", JSONArray())
+                    .put("manifestKey", "")
+                    .put("manifestSecret", "")
+                    .put("dohUrls", JSONArray(listOf("auto")))
+                    .put("thumbprint", currentThumbprint)
+                    .put("tlsSni", currentTlsSni)
+                    .put("wsPath", currentWsPath)
+                    .put("transport", currentTransport)
+                    .put("cacheDir", rescueCacheDir.absolutePath)
+                    .toString()
+            }
+            val endpoints: List<ResolvedEndpoint> = if (useNativeResolver) {
+                val combinedRelays = buildList {
+                    if (relay.isNotEmpty() && servers.size == 1) {
+                        add("${servers.first()}=$relay")
+                    }
+                    addAll(currentRelays)
+                }
+                val cacheDir = filesDir.resolve("manifests").apply { mkdirs() }
+                manifestCacheWasEmpty = cacheDir.listFiles().isNullOrEmpty()
+                val resolveConfig = JSONObject()
+                    .put("serverUrls", JSONArray(servers))
+                    .put("relays", JSONArray(combinedRelays))
+                    .put("manifestSources", JSONArray(currentManifestUrls))
+                    .put("manifestKey", currentManifestKey)
+                    .put("manifestSecret", currentManifestSecret)
+                    .put("dohUrls", JSONArray(currentDohUrls))
+                    .put("thumbprint", currentThumbprint)
+                    .put("tlsSni", currentTlsSni)
+                    .put("wsPath", currentWsPath)
+                    .put("transport", currentTransport)
+                    .put("cacheDir", cacheDir.absolutePath)
+                    .toString()
+                if (currentManifestUrls.isNotEmpty() && currentManifestKey.isNotBlank()) {
+                    manifestRefreshBuilder = { activeServer ->
+                        val gossipSources = manifestSourcesWithActiveGatewayGossip(
+                            currentManifestUrls,
+                            activeServer,
+                        )
+                        JSONObject(resolveConfig)
+                            .put("manifestSources", JSONArray(gossipSources))
+                            .put("skipProbes", true)
+                            .toString()
+                    }
+                }
+                dialer.resolveCandidates(resolveConfig, protector).also { ordered ->
+                    if (ordered.size > 1) {
+                        logEvent("Gateway order: " + ordered.joinToString { endpoint ->
+                            "${gatewayHost(endpoint.server) ?: endpoint.server} (${endpoint.remoteAddress})"
+                        })
+                    }
+                }
+            } else {
+                var resolveFailure: Exception? = null
+                var poisonedSystemDns = false
+                // A relay forwards to the profile's only gateway; every attempt
+                // dials it, never the gateway directly.
+                val resolved = if (relay.isNotEmpty()) {
+                    logEvent("Dialing relay $relay for ${gatewayHost(servers.first())}")
+                    listOf(GatewayCandidate(servers.first(), relay))
+                } else servers.flatMap { server ->
+                    val host = gatewayHost(server)
+                        ?: throw PermanentTunnelException("Gateway URL has no hostname")
+                    try {
+                        val raw = network.getAllByName(host)
+                        val usable = raw
+                            .filter { addr -> isUsableResolvedEndpoint(addr, host) }
+                            .mapNotNull { it.hostAddress }
+                            .distinct()
+                        if (raw.isNotEmpty() && usable.isEmpty()) {
+                            poisonedSystemDns = true
+                        }
+                        usable.map { GatewayCandidate(server, it) }
+                    } catch (error: UnknownHostException) {
+                        // Another gateway of the profile may still resolve.
+                        resolveFailure = error
+                        emptyList()
+                    }
+                }
+                if (resolved.isEmpty() && relay.isEmpty()) {
+                    didDohRescue = true
+                    try {
+                        dialer.resolveCandidates(buildRescueConfig(), protector)
+                    } catch (rescueError: Exception) {
+                        if (!poisonedSystemDns && resolveFailure != null) {
+                            throw IOException("Could not resolve the gateway on the underlying network", resolveFailure)
+                        }
+                        throw rescueError
+                    }
+                } else {
+                    if (resolved.isEmpty()) {
+                        throw IOException("Could not resolve the gateway on the underlying network", resolveFailure)
+                    }
+                    // Try the fastest gateway first; this app's sockets bypass the VPN.
+                    // Each measurement completes a browser's TLS handshake, as the tunnel does.
+                    val latencies: List<Long?>? = if (resolved.size > 1) {
+                        probeCandidates(resolved) { candidate ->
+                            Portamobile.probe(candidate.server, candidate.address, GATEWAY_PROBE_TIMEOUT_MILLIS, protector)
+                        }
+                    } else {
+                        null
+                    }
+                    val rescuedAfterProbe = if (latencies != null && latencies.all { it == null } && relay.isEmpty()) {
+                        didDohRescue = true
+                        runCatching { dialer.resolveCandidates(buildRescueConfig(), protector) }.getOrNull()
+                    } else {
+                        null
+                    }
+                    if (!rescuedAfterProbe.isNullOrEmpty()) {
+                        rescuedAfterProbe
+                    } else {
+                        val ordered = if (latencies != null) {
+                            orderCandidates(resolved, latencies).also { sorted ->
+                                logEvent("Gateway order: " + sorted.joinToString { candidate ->
+                                    val latency = latencies[resolved.indexOf(candidate)]
+                                    "${gatewayHost(candidate.server)} " + (latency?.let { "$it ms" } ?: "no answer")
+                                })
+                            }
+                        } else {
+                            resolved
+                        }
+                        ordered.map { item ->
+                            ResolvedEndpoint(
+                                server = item.server,
+                                remoteAddress = item.address,
+                                transport = currentTransport,
+                                thumbprint = currentThumbprint,
+                                sni = currentTlsSni,
+                                wsPath = currentWsPath,
+                            )
+                        }
+                    }
+                }
+            }
+
+            val candidateQueue = ArrayDeque(endpoints)
+            val attemptedEndpoints = HashSet<String>()
+            while (candidateQueue.isNotEmpty()) {
+                val candidate = candidateQueue.removeFirst()
+                val endpointKey = "${candidate.server}|${candidate.remoteAddress}"
+                if (!attemptedEndpoints.add(endpointKey)) continue
                 val server = candidate.server
-                val remoteAddress = candidate.address
+                val remoteAddress = candidate.remoteAddress
+                val candidateTransport = candidate.transport.ifEmpty { currentTransport }
+                val candidateThumbprint = candidate.thumbprint.ifEmpty { currentThumbprint }
+                val candidateSni = candidate.sni.ifEmpty { currentTlsSni }
+                val candidateWsPath = candidate.wsPath.ifEmpty { currentWsPath }
                 try {
                     if (!isRunActive(runGeneration)) throw InterruptedException("Tunnel stopped")
                     if (!attemptActive.get()) {
                         throw IOException("Underlying network changed during connection")
                     }
                     session = try {
-                        dialer.dial(server, token, remoteAddress, proofProvider, protector)
+                        dialer.dial(
+                            server,
+                            token,
+                            remoteAddress,
+                            proofProvider,
+                            protector,
+                            candidateTransport,
+                            candidateThumbprint,
+                            candidateSni,
+                            candidateWsPath,
+                            currentBypassChina,
+                            currentExcludeRoutes,
+                            currentDohUrls,
+                        )
                     } catch (error: Exception) {
                         if (accountDenialIn(error.message.orEmpty()) != AccountDenial.HARDWARE_REQUIRED) throw error
                         // Prove the key, then connect again.
                         if (deviceIdentity.attestation.isEmpty()) throw HardwareKeyUpgradeRequired()
-                        attestDevice(dialer, server, token, remoteAddress, deviceIdentity, proofProvider, protector)
-                            ?.let { failure -> throw PermanentTunnelException(failure) }
-                        dialer.dial(server, token, remoteAddress, proofProvider, protector)
+                        attestDevice(
+                            dialer,
+                            server,
+                            token,
+                            remoteAddress,
+                            deviceIdentity,
+                            proofProvider,
+                            protector,
+                            candidateSni,
+                            candidateThumbprint,
+                            currentDohUrls,
+                        )?.let { failure -> throw PermanentTunnelException(failure) }
+                        dialer.dial(
+                            server,
+                            token,
+                            remoteAddress,
+                            proofProvider,
+                            protector,
+                            candidateTransport,
+                            candidateThumbprint,
+                            candidateSni,
+                            candidateWsPath,
+                            currentBypassChina,
+                            currentExcludeRoutes,
+                            currentDohUrls,
+                        )
                     }
                     connected = true
+                    connectedServerUrl = server
                     if (deviceIdentity.attestation.isNotEmpty() && !attested(server, deviceIdentity.id)) {
-                        attestDevice(dialer, server, token, remoteAddress, deviceIdentity, proofProvider, protector)
+                        attestDevice(
+                            dialer,
+                            server,
+                            token,
+                            remoteAddress,
+                            deviceIdentity,
+                            proofProvider,
+                            protector,
+                            candidateSni,
+                            candidateThumbprint,
+                            currentDohUrls,
+                        )
                             ?.let { failure -> logEvent("Device key not verified: $failure") }
                     }
                     break
@@ -423,6 +656,17 @@ class TunnelService : VpnService() {
                         // Fail over to the next gateway or endpoint.
                         Portamobile.isRetryable(message) -> retryable = error
                         else -> throw PermanentTunnelException(message.ifBlank { "Native tunnel rejected" })
+                    }
+                    if (candidateQueue.isEmpty() && !didDohRescue) {
+                        didDohRescue = true
+                        val rescued = runCatching {
+                            dialer.resolveCandidates(buildRescueConfig(), protector)
+                        }.getOrNull().orEmpty()
+                        for (next in rescued) {
+                            if ("${next.server}|${next.remoteAddress}" !in attemptedEndpoints) {
+                                candidateQueue.addLast(next)
+                            }
+                        }
                     }
                 }
             }
@@ -473,6 +717,7 @@ class TunnelService : VpnService() {
             }
         }, "porta-native-upload")
 
+        val drainMigrating = AtomicBoolean(false)
         try {
             val address = "${activeSession.address()}/${activeSession.prefixLength()}"
             val address6 = activeSession.address6()
@@ -491,6 +736,7 @@ class TunnelService : VpnService() {
             val transport = when (val selected = activeSession.transport()) {
                 "h2" -> "multi-lane HTTP/2"
                 "h3" -> "HTTP/3 MASQUE"
+                "ws" -> "WebSocket"
                 else -> throw IOException("Native tunnel selected unknown transport: $selected")
             }
             val details = ConnectionTelemetry(
@@ -521,34 +767,101 @@ class TunnelService : VpnService() {
             formatConnectedEvents(details).forEach(::logEvent)
             updateConnectionStatus("Connected over $transport", runGeneration)
             sender.start()
-            var directPeers = ""
-            var directCheckedAt = System.nanoTime()
-            while (isRunActive(runGeneration) && attemptActive.get()) {
-                val now = System.nanoTime()
-                if (now - directCheckedAt >= DIRECT_PEERS_CHECK_NANOS) {
-                    directCheckedAt = now
-                    val current = activeSession.directPeers()
-                    if (current != directPeers) {
-                        directPeers = current
-                        logEvent(
-                            if (current.isEmpty()) "Direct paths: none; peers are reached through the gateway"
-                            else "Direct paths: ${current.replace(",", ", ")}"
-                        )
+            val manifestRefresher = manifestRefreshBuilder?.let { buildRefreshJson ->
+                val warmStart = manifestCacheWasEmpty
+                val activeServer = connectedServerUrl
+                val effectiveRefreshJson = buildRefreshJson(activeServer)
+                Thread({
+                    var firstPass = true
+                    while (isRunActive(runGeneration) && attemptActive.get()) {
+                        val waitMillis = if (firstPass && warmStart) {
+                            15_000L
+                        } else {
+                            MANIFEST_REFRESH_INTERVAL_MILLIS
+                        }
+                        firstPass = false
+                        try {
+                            Thread.sleep(waitMillis)
+                        } catch (_: InterruptedException) {
+                            break
+                        }
+                        if (!isRunActive(runGeneration) || !attemptActive.get()) break
+                        val refreshDialer = Portamobile.newDialer()
+                        val migrate = try {
+                            // Use a no-op Protector so sockets are NOT exempted via
+                            // VpnService.protect(fd) and therefore route inside the
+                            // active encrypted VPN tunnel.
+                            val refreshed = refreshDialer.resolveCandidates(effectiveRefreshJson, Protector { "" })
+                            shouldMigrateDrainingGateway(activeServer, refreshed)
+                        } catch (_: Exception) {
+                            false
+                        } finally {
+                            closeDialer(refreshDialer)
+                        }
+                        if (migrate) {
+                            val jitterMillis = java.util.concurrent.ThreadLocalRandom.current()
+                                .nextLong(5_000L, 25_001L)
+                            try {
+                                Thread.sleep(jitterMillis)
+                            } catch (_: InterruptedException) {
+                                break
+                            }
+                            if (!isRunActive(runGeneration) || !attemptActive.get()) break
+                            logEvent("Active gateway is draining; migrating to a healthy gateway")
+                            drainMigrating.set(true)
+                            attemptActive.set(false)
+                            runCatching { activeSession.close() }
+                            break
+                        }
                     }
-                }
-                val packet = try {
-                    activeSession.receive()
-                } catch (error: Exception) {
-                    throw classifyNativeSessionFailure(error, "Native tunnel receive stopped")
-                }
-                if (!isRunActive(runGeneration) || !attemptActive.get()) break
-                tunnelOutput.write(packet)
-                if (isRunActive(runGeneration)) {
-                    downloadedBytes.addAndGet(packet.size.toLong())
+                }, "porta-manifest-refresh").apply {
+                    isDaemon = true
+                    start()
                 }
             }
-            if (isRunActive(runGeneration)) throw IOException("Gateway closed the native tunnel")
+            try {
+                var directPeers = ""
+                var directCheckedAt = System.nanoTime()
+                while (isRunActive(runGeneration) && attemptActive.get()) {
+                    val now = System.nanoTime()
+                    if (now - directCheckedAt >= DIRECT_PEERS_CHECK_NANOS) {
+                        directCheckedAt = now
+                        val current = activeSession.directPeers()
+                        if (current != directPeers) {
+                            directPeers = current
+                            logEvent(
+                                if (current.isEmpty()) "Direct paths: none; peers are reached through the gateway"
+                                else "Direct paths: ${current.replace(",", ", ")}"
+                            )
+                        }
+                    }
+                    val packet = try {
+                        activeSession.receive()
+                    } catch (error: Exception) {
+                        if (drainMigrating.get() && isRunActive(runGeneration)) {
+                            throw DrainMigrationRequested()
+                        }
+                        throw classifyNativeSessionFailure(error, "Native tunnel receive stopped")
+                    }
+                    if (!isRunActive(runGeneration) || !attemptActive.get()) break
+                    tunnelOutput.write(packet)
+                    if (isRunActive(runGeneration)) {
+                        downloadedBytes.addAndGet(packet.size.toLong())
+                    }
+                }
+                if (drainMigrating.get() && isRunActive(runGeneration)) {
+                    throw DrainMigrationRequested()
+                }
+                if (isRunActive(runGeneration)) throw IOException("Gateway closed the native tunnel")
+            } finally {
+                manifestRefresher?.interrupt()
+            }
+        } catch (error: DrainMigrationRequested) {
+            if (isRunActive(runGeneration)) throw error
         } catch (error: Exception) {
+            if (drainMigrating.get() && isRunActive(runGeneration)) {
+                throw DrainMigrationRequested()
+            }
             val uploadError = senderError.get()
             if (uploadError != null) {
                 throw classifyNativeSessionFailure(uploadError, "Native tunnel upload stopped")
@@ -655,11 +968,18 @@ class TunnelService : VpnService() {
             .addAddress(configuration.address, configuration.prefix)
             .setBlocking(true)
         if (sourceAddress6 != null) builder.addAddress(configuration.address6, 128)
-        if (configuration.routing.isFullTunnel && configuration.localAccess) {
-            // Local network access routes everything except the local
-            // networks and the multicast and broadcast discovery uses.
-            val excluded = configuration.localNetworks + LOCAL_DISCOVERY
+        if (configuration.routing.isFullTunnel && (configuration.localAccess || configuration.routing.excludedRoutes.isNotEmpty())) {
+            // Local network access and full-tunnel excluded routes (such as
+            // --bypass-china) route everything except the excluded prefixes.
+            val excluded = buildList {
+                if (configuration.localAccess) {
+                    addAll(configuration.localNetworks)
+                    addAll(LOCAL_DISCOVERY)
+                }
+                addAll(configuration.routing.excludedRoutes)
+            }
             routesExcluding(ipv6 = false, excluded).forEach { builder.addRoute(it.address, it.prefixLength) }
+            if (configuration.dns.isNotBlank()) builder.addRoute(configuration.dns, 32)
             if (sourceAddress6 != null) {
                 routesExcluding(ipv6 = true, excluded).forEach { builder.addRoute(it.address, it.prefixLength) }
             }
@@ -1168,6 +1488,8 @@ class TunnelService : VpnService() {
             getString(R.string.notification_connected_transport, "HTTP/3")
         value.contains("HTTP/2") ->
             getString(R.string.notification_connected_transport, "HTTP/2")
+        value.contains("WebSocket") ->
+            getString(R.string.notification_connected_transport, "WebSocket")
         value.startsWith("Connected") ->
             getString(R.string.notification_connected)
         else -> value
@@ -1184,7 +1506,19 @@ class TunnelService : VpnService() {
         const val EXTRA_APP_MODE = "appMode"
         const val EXTRA_APPS = "apps"
         const val EXTRA_RELAY = "relay"
+        const val EXTRA_RELAYS = "relays"
+        const val EXTRA_MANIFEST_URLS = "manifestUrls"
+        const val EXTRA_MANIFEST_KEY = "manifestKey"
+        const val EXTRA_MANIFEST_SECRET = "manifestSecret"
+        const val EXTRA_DOH_URLS = "dohUrls"
+        const val EXTRA_TRANSPORT = "transport"
+        const val EXTRA_WS_PATH = "wsPath"
+        const val EXTRA_TLS_SNI = "tlsSni"
+        const val EXTRA_THUMBPRINT = "thumbprint"
+        const val EXTRA_BYPASS_CHINA = "bypassChina"
+        const val EXTRA_EXCLUDE_ROUTES = "excludeRoutes"
         private const val ATTESTATION_PREFERENCES = "porta-attestation"
+        private const val MANIFEST_REFRESH_INTERVAL_MILLIS = 30L * 60L * 1000L
 
         /** Multicast and broadcast that local discovery (mDNS, SSDP) uses. */
         private val LOCAL_DISCOVERY = listOf(
@@ -1207,6 +1541,17 @@ class TunnelService : VpnService() {
                 .putExtra(EXTRA_APP_MODE, profile.appMode.code)
                 .putExtra(EXTRA_APPS, profile.apps.toTypedArray())
                 .putExtra(EXTRA_RELAY, profile.relay)
+                .putExtra(EXTRA_RELAYS, profile.relays.toTypedArray())
+                .putExtra(EXTRA_MANIFEST_URLS, profile.manifestUrls.toTypedArray())
+                .putExtra(EXTRA_MANIFEST_KEY, profile.manifestKey)
+                .putExtra(EXTRA_MANIFEST_SECRET, profile.manifestSecret)
+                .putExtra(EXTRA_DOH_URLS, profile.dohUrls.toTypedArray())
+                .putExtra(EXTRA_TRANSPORT, profile.transport)
+                .putExtra(EXTRA_WS_PATH, profile.wsPath)
+                .putExtra(EXTRA_TLS_SNI, profile.tlsSni)
+                .putExtra(EXTRA_THUMBPRINT, profile.thumbprint)
+                .putExtra(EXTRA_BYPASS_CHINA, profile.bypassChina)
+                .putExtra(EXTRA_EXCLUDE_ROUTES, profile.excludeRoutes.toTypedArray())
         const val EXTRA_TOKEN = "token"
         const val EXTRA_PROFILE_ID = "profile_id"
         const val EXTRA_PROFILE_NAME = "profile_name"
@@ -1223,6 +1568,17 @@ class TunnelService : VpnService() {
         @Volatile private var currentAppMode = AppMode.ALL
         @Volatile private var currentApps = emptyList<String>()
         @Volatile private var currentRelay = ""
+        @Volatile private var currentRelays = emptyList<String>()
+        @Volatile private var currentManifestUrls = emptyList<String>()
+        @Volatile private var currentManifestKey = ""
+        @Volatile private var currentManifestSecret = ""
+        @Volatile private var currentDohUrls = emptyList<String>()
+        @Volatile private var currentTransport = "auto"
+        @Volatile private var currentWsPath = ""
+        @Volatile private var currentTlsSni = ""
+        @Volatile private var currentThumbprint = ""
+        @Volatile private var currentBypassChina = false
+        @Volatile private var currentExcludeRoutes = emptyList<String>()
         @Volatile private var currentSessionId = NO_SESSION
         @Volatile private var currentSnapshot = TrafficSnapshot()
         private val nextSessionId = AtomicLong()
@@ -1289,6 +1645,8 @@ class TunnelService : VpnService() {
         message: String,
         cause: Throwable? = null,
     ) : Exception(message, cause)
+
+    private class DrainMigrationRequested : Exception("Active gateway is draining")
 }
 
 internal data class TrafficSnapshot(
@@ -1378,3 +1736,44 @@ internal fun isAssignedIPv4Packet(packet: ByteArray, length: Int, sourceAddress:
     }
     return true
 }
+
+/**
+ * Inserts `<activeServer>/v1/manifest` into `manifestSources` right before any
+ * `inline:` cold-boot seeds so periodic in-tunnel refreshes can discover live
+ * P-256-signed updates and `weight = 0` drain signals directly from the
+ * connected gateway even when external CDN mirrors are unreachable.
+ */
+private fun normalizedHttpsOrigin(raw: String): String? {
+    val trimmed = raw.trim()
+    if (!trimmed.startsWith("https://", ignoreCase = true)) return null
+    val parsedUri = runCatching { URI(trimmed) }.getOrNull() ?: return null
+    if (!parsedUri.scheme.equals("https", ignoreCase = true)) return null
+    val host = parsedUri.host?.lowercase()?.takeIf { it.isNotBlank() } ?: return null
+    val portSuffix = if (parsedUri.port > 0 && parsedUri.port != 443) ":${parsedUri.port}" else ""
+    return "https://$host$portSuffix"
+}
+
+internal fun manifestSourcesWithActiveGatewayGossip(
+    sources: List<String>,
+    activeServer: String,
+): List<String> {
+    val activeOrigin = normalizedHttpsOrigin(activeServer) ?: return sources
+    if (sources.any { normalizedHttpsOrigin(it) == activeOrigin }) {
+        return sources
+    }
+    val gossip = "$activeOrigin/v1/manifest"
+    val merged = ArrayList<String>(sources.size + 1)
+    var inserted = false
+    for (src in sources) {
+        if (!inserted && src.trim().startsWith("inline:", ignoreCase = true)) {
+            merged += gossip
+            inserted = true
+        }
+        merged += src
+    }
+    if (!inserted) {
+        merged += gossip
+    }
+    return merged
+}
+

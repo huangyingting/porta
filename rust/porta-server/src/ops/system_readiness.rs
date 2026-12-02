@@ -34,6 +34,21 @@ pub struct SystemReadinessConfig {
     /// The gateway's IPv6 address and the IPv6 client pool, when clients
     /// get IPv6.
     pub ipv6: Option<(std::net::Ipv6Addr, ipnet::Ipv6Net)>,
+    /// Replica account-sync readiness check when running with `--federation-primary`.
+    pub replica: Option<ReplicaReadiness>,
+}
+
+#[derive(Clone)]
+pub struct ReplicaReadiness {
+    pub status: Arc<dyn Fn() -> std::result::Result<(), String> + Send + Sync>,
+}
+
+impl std::fmt::Debug for ReplicaReadiness {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ReplicaReadiness")
+            .finish_non_exhaustive()
+    }
 }
 
 /// Cascade relay state: client traffic is forwarded through `interface`
@@ -247,6 +262,13 @@ pub fn system_readiness(config: SystemReadinessConfig) -> Result<Readiness> {
                 let config = config.clone();
                 async move { check_upstream_route(&config, cancellation).await }
             }
+        }));
+    }
+
+    if let Some(replica) = config.replica.clone() {
+        checks.push(required_probe("federation_sync", move |_| {
+            let result = (replica.status)().map_err(|error| anyhow!(error));
+            async move { result }
         }));
     }
 
@@ -1334,6 +1356,7 @@ mod tests {
             upstream: None,
             exits: Vec::new(),
             ipv6: None,
+            replica: None,
         };
         assert!(validate_config(&base).is_ok());
         assert!(system_readiness(base.clone()).is_ok());
@@ -1376,6 +1399,7 @@ mod tests {
             }),
             exits: Vec::new(),
             ipv6: None,
+            replica: None,
         };
         let report = system_readiness(config).unwrap().check().await;
         assert_eq!(report.status, "not_ready");

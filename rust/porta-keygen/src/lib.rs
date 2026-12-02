@@ -3,11 +3,20 @@ use std::io::Write;
 use std::path::Path;
 use std::time::Duration;
 
+use aws_lc_rs::aead::{Aad, LessSafeKey, Nonce, UnboundKey, AES_256_GCM};
+use aws_lc_rs::hkdf::{KeyType, Salt, HKDF_SHA256};
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::Engine as _;
+use porta_wire::manifest::{
+    encode_dns_txt_records, sign_payload_with_extra_keys, EncryptedManifest, Manifest,
+    ManifestGateway, ENCRYPTED_MANIFEST_AAD, ENCRYPTED_MANIFEST_HKDF_INFO, MANIFEST_VERSION,
+};
 use rand::RngExt as _;
 use rcgen::{
     CertificateParams, DistinguishedName, DnType, ExtendedKeyUsagePurpose, KeyPair,
-    KeyUsagePurpose, SerialNumber, PKCS_ED25519,
+    KeyUsagePurpose, SerialNumber, PKCS_ECDSA_P256_SHA256, PKCS_ED25519,
 };
+use serde::Deserialize;
 use thiserror::Error;
 use time::OffsetDateTime;
 
@@ -48,6 +57,14 @@ pub enum GenerateError {
         #[source]
         source: std::io::Error,
     },
+    #[error("read {path}: {source}")]
+    Read {
+        path: String,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("manifest error: {0}")]
+    Manifest(String),
 }
 
 pub struct Options {
@@ -119,6 +136,224 @@ pub fn generate(
         return Err(error);
     }
     Ok(())
+}
+
+/// Generates an ECDSA P-256 manifest signing keypair: writes the PKCS#8 PEM
+/// private key to `private_key_path` (`0600`) and the base64url SPKI public
+/// key (`manifest_key`) to `public_key_path` (`0644`), returning the public
+/// key string.
+pub fn generate_manifest_keypair(
+    private_key_path: &Path,
+    public_key_path: &Path,
+) -> Result<String, GenerateError> {
+    if private_key_path.as_os_str().is_empty()
+        || public_key_path.as_os_str().is_empty()
+        || private_key_path == public_key_path
+    {
+        return Err(GenerateError::InvalidPaths);
+    }
+    let key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).map_err(GenerateError::GenerateKey)?;
+    let key_pem = key.serialize_pem();
+    let signing_key = porta_wire::manifest::parse_signing_key(&key_pem)
+        .expect("freshly generated P-256 PKCS#8 PEM is valid");
+    let public_b64 = porta_wire::manifest::encode_verifying_key(signing_key.verifying_key())
+        .expect("P-256 verifying key encodes as SPKI");
+    let public_line = format!("{public_b64}\n");
+    write_exclusive(public_key_path, 0o644, public_line.as_bytes())?;
+    if let Err(error) = write_exclusive(private_key_path, 0o600, key_pem.as_bytes()) {
+        let _ = fs::remove_file(public_key_path);
+        return Err(error);
+    }
+    Ok(public_b64)
+}
+
+#[derive(Deserialize)]
+struct UnsignedManifestInput {
+    #[serde(default)]
+    version: u8,
+    #[serde(default)]
+    sequence: u64,
+    #[serde(default)]
+    issued_at: i64,
+    #[serde(default)]
+    expires_at: i64,
+    gateways: Vec<ManifestGateway>,
+    #[serde(default)]
+    bootstrap_urls: Vec<String>,
+    #[serde(default)]
+    doh_urls: Vec<String>,
+}
+
+struct Aes256KeyLen;
+
+impl KeyType for Aes256KeyLen {
+    fn len(&self) -> usize {
+        32
+    }
+}
+
+pub struct SignManifestOptions<'a> {
+    pub input_path: &'a Path,
+    pub signing_key_path: &'a Path,
+    pub extra_signing_key_paths: &'a [std::path::PathBuf],
+    pub output_path: &'a Path,
+    pub secret_path: Option<&'a Path>,
+    pub dns_txt_output_path: Option<&'a Path>,
+    pub valid_for: Duration,
+}
+
+/// Signs (and optionally AES-256-GCM encrypts) a static gateway manifest JSON
+/// file for publishing to Cloudflare R2, GitHub Pages, jsDelivr, OSS/COS, or
+/// DNS `TXT` records (`porta-manifest=<base64url>`). Missing or zero
+/// `issued_at`, `sequence`, and `expires_at` fields are populated automatically
+/// from the current UTC timestamp and `valid_for`.
+pub fn sign_manifest_file(options: SignManifestOptions<'_>) -> Result<Manifest, GenerateError> {
+    let raw_input =
+        fs::read_to_string(options.input_path).map_err(|source| GenerateError::Read {
+            path: options.input_path.display().to_string(),
+            source,
+        })?;
+    let parsed: UnsignedManifestInput = serde_json::from_str(&raw_input)
+        .map_err(|err| GenerateError::Manifest(format!("parse unsigned manifest JSON: {err}")))?;
+    let key_pem =
+        fs::read_to_string(options.signing_key_path).map_err(|source| GenerateError::Read {
+            path: options.signing_key_path.display().to_string(),
+            source,
+        })?;
+    let signing_key = porta_wire::manifest::parse_signing_key(&key_pem)
+        .map_err(|err| GenerateError::Manifest(err.to_string()))?;
+    let mut extra_signing_keys = Vec::with_capacity(options.extra_signing_key_paths.len());
+    for extra_path in options.extra_signing_key_paths {
+        let extra_pem = fs::read_to_string(extra_path).map_err(|source| GenerateError::Read {
+            path: extra_path.display().to_string(),
+            source,
+        })?;
+        extra_signing_keys.push(
+            porta_wire::manifest::parse_signing_key(&extra_pem)
+                .map_err(|err| GenerateError::Manifest(err.to_string()))?,
+        );
+    }
+
+    let secret = match options.secret_path {
+        Some(path) => {
+            let text = fs::read_to_string(path).map_err(|source| GenerateError::Read {
+                path: path.display().to_string(),
+                source,
+            })?;
+            let trimmed = text.trim().to_owned();
+            if trimmed.len() < 12 {
+                return Err(GenerateError::Manifest(
+                    "manifest secret must be at least 12 characters".to_owned(),
+                ));
+            }
+            Some(trimmed)
+        }
+        None => None,
+    };
+
+    let now_unix = OffsetDateTime::now_utc().unix_timestamp();
+    let ttl_secs = if options.valid_for.is_zero() {
+        DEFAULT_VALIDITY.as_secs() as i64
+    } else {
+        options.valid_for.as_secs().max(60) as i64
+    };
+    let issued_at = if parsed.issued_at > 0 {
+        parsed.issued_at
+    } else {
+        now_unix
+    };
+    let sequence = if parsed.sequence > 0 {
+        parsed.sequence
+    } else {
+        now_unix.max(1) as u64
+    };
+    let expires_at = if parsed.expires_at > 0 {
+        parsed.expires_at
+    } else {
+        issued_at.saturating_add(ttl_secs)
+    };
+    let manifest = Manifest {
+        version: if parsed.version == 0 {
+            MANIFEST_VERSION
+        } else {
+            parsed.version
+        },
+        sequence,
+        issued_at,
+        expires_at,
+        gateways: parsed.gateways,
+        bootstrap_urls: parsed.bootstrap_urls,
+        doh_urls: parsed.doh_urls,
+    };
+    manifest
+        .validate(issued_at, None)
+        .map_err(|err| GenerateError::Manifest(err.to_string()))?;
+
+    let payload = serde_json::to_vec(&manifest)
+        .map_err(|err| GenerateError::Manifest(format!("serialize manifest: {err}")))?;
+    let signed = sign_payload_with_extra_keys(&signing_key, &extra_signing_keys, &payload)
+        .map_err(|err| GenerateError::Manifest(err.to_string()))?;
+    let signed_json = serde_json::to_vec(&signed)
+        .map_err(|err| GenerateError::Manifest(format!("serialize signed envelope: {err}")))?;
+
+    let mut document = if let Some(secret) = secret.as_deref() {
+        let mut nonce_bytes = [0_u8; 12];
+        rand::rng().fill(&mut nonce_bytes);
+        let prk = Salt::new(HKDF_SHA256, &nonce_bytes).extract(secret.as_bytes());
+        let okm = prk
+            .expand(&[ENCRYPTED_MANIFEST_HKDF_INFO], Aes256KeyLen)
+            .map_err(|_| GenerateError::Manifest("HKDF expand failed".to_owned()))?;
+        let mut key_bytes = [0_u8; 32];
+        okm.fill(&mut key_bytes)
+            .map_err(|_| GenerateError::Manifest("HKDF fill failed".to_owned()))?;
+        let unbound = UnboundKey::new(&AES_256_GCM, &key_bytes)
+            .map_err(|_| GenerateError::Manifest("AES-256-GCM key init failed".to_owned()))?;
+        let key = LessSafeKey::new(unbound);
+        let nonce = Nonce::try_assume_unique_for_key(&nonce_bytes)
+            .map_err(|_| GenerateError::Manifest("AES-256-GCM nonce failed".to_owned()))?;
+        let mut buffer = signed_json;
+        key.seal_in_place_append_tag(nonce, Aad::from(ENCRYPTED_MANIFEST_AAD), &mut buffer)
+            .map_err(|_| GenerateError::Manifest("AES-256-GCM encryption failed".to_owned()))?;
+        let encrypted = EncryptedManifest {
+            v: MANIFEST_VERSION,
+            nonce: URL_SAFE_NO_PAD.encode(nonce_bytes),
+            ciphertext: URL_SAFE_NO_PAD.encode(buffer),
+        };
+        serde_json::to_string(&encrypted).map_err(|err| {
+            GenerateError::Manifest(format!("serialize encrypted manifest: {err}"))
+        })?
+    } else {
+        String::from_utf8(signed_json)
+            .map_err(|err| GenerateError::Manifest(format!("UTF-8 manifest: {err}")))?
+    };
+
+    if let Some(txt_path) = options.dns_txt_output_path {
+        let txt_records = encode_dns_txt_records(&document)
+            .map_err(|err| GenerateError::Manifest(err.to_string()))?;
+        let mut txt_output = txt_records.join("\n");
+        txt_output.push('\n');
+        write_overwrite_atomic(txt_path, 0o644, txt_output.as_bytes())?;
+    }
+    document.push('\n');
+    write_overwrite_atomic(options.output_path, 0o644, document.as_bytes())?;
+    Ok(manifest)
+}
+
+fn write_overwrite_atomic(path: &Path, mode: u32, contents: &[u8]) -> Result<(), GenerateError> {
+    let mut nonce = [0_u8; 6];
+    rand::rng().fill(&mut nonce);
+    let temp = path.with_extension(format!(
+        "tmp-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        nonce[0], nonce[1], nonce[2], nonce[3], nonce[4], nonce[5]
+    ));
+    write_exclusive(&temp, mode, contents)?;
+    fs::rename(&temp, path).map_err(|source| {
+        let _ = fs::remove_file(&temp);
+        GenerateError::Write {
+            path: path.display().to_string(),
+            source,
+        }
+    })
 }
 
 fn write_exclusive(path: &Path, mode: u32, contents: &[u8]) -> Result<(), GenerateError> {
@@ -243,5 +478,76 @@ mod tests {
                 assert!(!certificate_path.exists());
             }
         }
+    }
+
+    #[test]
+    fn signs_and_encrypts_static_manifest_and_dns_txt_output() {
+        let dir = tempfile::tempdir().unwrap();
+        let priv_path = dir.path().join("manifest.key");
+        let pub_path = dir.path().join("manifest.pub");
+        let pub_key = generate_manifest_keypair(&priv_path, &pub_path).unwrap();
+
+        let unsigned_path = dir.path().join("unsigned.json");
+        fs::write(
+            &unsigned_path,
+            r#"{"gateways":[{"url":"https://hk1.example.com","region":"hk","weight":200,"transport":"prefer_h2"}]}"#,
+        )
+        .unwrap();
+
+        let extra_priv_path = dir.path().join("manifest-next.key");
+        let extra_pub_path = dir.path().join("manifest-next.pub");
+        let extra_pub_key = generate_manifest_keypair(&extra_priv_path, &extra_pub_path).unwrap();
+
+        let signed_out = dir.path().join("manifest.signed.json");
+        let txt_out = dir.path().join("manifest.txt");
+        let signed_manifest = sign_manifest_file(SignManifestOptions {
+            input_path: &unsigned_path,
+            signing_key_path: &priv_path,
+            extra_signing_key_paths: std::slice::from_ref(&extra_priv_path),
+            output_path: &signed_out,
+            secret_path: None,
+            dns_txt_output_path: Some(&txt_out),
+            valid_for: Duration::from_secs(7200),
+        })
+        .unwrap();
+        assert_eq!(signed_manifest.gateways.len(), 1);
+        let raw_signed = fs::read_to_string(&signed_out).unwrap();
+        let parsed_env: porta_wire::manifest::SignedManifest =
+            serde_json::from_str(&raw_signed).unwrap();
+        assert_eq!(parsed_env.signatures.len(), 1);
+        let payload = porta_wire::manifest::verify_signed_payload(&parsed_env, &pub_key).unwrap();
+        let payload_next =
+            porta_wire::manifest::verify_signed_payload(&parsed_env, &extra_pub_key).unwrap();
+        assert_eq!(payload, payload_next);
+        let decoded: Manifest = serde_json::from_slice(&payload).unwrap();
+        assert_eq!(decoded, signed_manifest);
+        let txt = fs::read_to_string(&txt_out).unwrap();
+        let txt_lines: Vec<String> = txt.lines().map(str::to_owned).collect();
+        assert!(!txt_lines.is_empty());
+        assert!(txt_lines
+            .iter()
+            .all(|line| line.len() <= porta_wire::manifest::MAX_DNS_TXT_CHARACTER_STRING));
+        let mut shuffled = txt_lines.clone();
+        shuffled.reverse();
+        let reassembled = porta_wire::manifest::extract_dns_txt_manifests(&shuffled);
+        assert_eq!(reassembled, vec![raw_signed.trim().to_owned()]);
+
+        let secret_path = dir.path().join("manifest.secret");
+        fs::write(&secret_path, "super-secret-manifest-seed-1234\n").unwrap();
+        let enc_out = dir.path().join("manifest.enc.json");
+        sign_manifest_file(SignManifestOptions {
+            input_path: &unsigned_path,
+            signing_key_path: &priv_path,
+            extra_signing_key_paths: &[],
+            output_path: &enc_out,
+            secret_path: Some(&secret_path),
+            dns_txt_output_path: None,
+            valid_for: Duration::from_secs(7200),
+        })
+        .unwrap();
+        let raw_enc = fs::read_to_string(&enc_out).unwrap();
+        let enc_env: EncryptedManifest = serde_json::from_str(&raw_enc).unwrap();
+        assert_eq!(enc_env.v, MANIFEST_VERSION);
+        assert!(!enc_env.ciphertext.is_empty());
     }
 }

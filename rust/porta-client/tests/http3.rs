@@ -65,6 +65,9 @@ fn test_pair_with_limits(
         token: "test-account-token".to_owned(),
         transport: Transport::Http3,
         tls: Arc::new(tls),
+        tls_sni: None,
+        ws_path: None,
+        doh_urls: Vec::new(),
         timeout: Duration::from_secs(3),
         dial_address: Some(address),
         proof: Arc::new(move |method: &str, path: &str| {
@@ -82,6 +85,7 @@ fn test_pair_with_limits(
         }),
         socket_protector: None,
         cancellation: CancellationToken::new(),
+        browser: porta_client::fingerprint::Browser::Chrome,
     };
     (server, config, proof_calls)
 }

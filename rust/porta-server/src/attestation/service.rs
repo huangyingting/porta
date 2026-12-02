@@ -22,6 +22,8 @@ pub struct AttestationService {
     registry: Arc<ClientRegistry>,
     android: Arc<AndroidVerifier>,
     tpm: Option<Arc<TpmVerifier>>,
+    federation_proxy: Option<crate::ops::federation::FederationClient>,
+    camouflage: bool,
 }
 
 impl AttestationService {
@@ -30,6 +32,8 @@ impl AttestationService {
             registry,
             android,
             tpm: None,
+            federation_proxy: None,
+            camouflage: false,
         }
     }
 
@@ -39,26 +43,61 @@ impl AttestationService {
         self
     }
 
+    /// Proxies attestation requests on a replica gateway to the primary.
+    pub fn with_federation_proxy(
+        mut self,
+        proxy: Option<crate::ops::federation::FederationClient>,
+    ) -> Self {
+        self.federation_proxy = proxy;
+        self
+    }
+
+    /// Cloaks unauthenticated or invalid-token/invalid-proof probes by
+    /// returning `None` so `--camouflage-upstream` handles them without
+    /// revealing `/v1/attestation` JSON error messages.
+    pub fn with_camouflage(mut self, camouflage: bool) -> Self {
+        self.camouflage = camouflage;
+        self
+    }
+
     /// Answers requests to the attestation endpoints, and nothing else.
     pub async fn handle(&self, request: &RequestContext) -> Option<Response> {
         if request.path != ATTESTATION_PATH && request.path != ATTESTATION_CHALLENGE_PATH {
             return None;
         }
         if request.method != "POST" {
+            if self.camouflage {
+                return None;
+            }
             let mut response = error(405, "use POST");
             response.set_header("Allow", "POST");
             return Some(response);
         }
-        Some(self.respond(request).await)
+        if self.camouflage && proof(request).is_none() {
+            return None;
+        }
+        if let Some(proxy) = &self.federation_proxy {
+            if self.registry.is_replica() {
+                let upstream_resp = proxy.proxy_attestation(request).await;
+                if self.camouflage && upstream_resp.status == 401 {
+                    return None;
+                }
+                return Some(upstream_resp);
+            }
+        }
+        self.respond(request).await
     }
 
-    async fn respond(&self, request: &RequestContext) -> Response {
+    async fn respond(&self, request: &RequestContext) -> Option<Response> {
         let token = request
             .header("authorization")
             .and_then(|value| value.strip_prefix("Bearer "))
             .unwrap_or_default();
         let Some(proof) = proof(request) else {
-            return error(401, "the request has no device proof");
+            if self.camouflage {
+                return None;
+            }
+            return Some(error(401, "the request has no device proof"));
         };
         let (account, device, key) = match self
             .registry
@@ -69,52 +108,57 @@ impl AttestationService {
             Err(RegistryError::DeviceDenied) => {
                 let mut response = error(403, "the administrator has not allowed this device");
                 response.set_header("X-Porta-Reason", "device-denied");
-                return response;
+                return Some(response);
             }
             Err(RegistryError::Unauthorized | RegistryError::Disabled) => {
-                return error(401, "the token or device proof is not valid")
+                if self.camouflage {
+                    return None;
+                }
+                return Some(error(401, "the token or device proof is not valid"));
             }
             Err(error_value) => {
                 tracing::warn!(error = %error_value, "device attestation could not authenticate");
-                return error(503, "the gateway cannot verify devices right now");
+                return Some(error(503, "the gateway cannot verify devices right now"));
             }
         };
         if request.path == ATTESTATION_CHALLENGE_PATH {
             let Some(tpm) = &self.tpm else {
-                return error(404, "this gateway does not verify TPM keys");
+                return Some(error(404, "this gateway does not verify TPM keys"));
             };
             let Ok(body) = serde_json::from_slice::<TpmChallengeRequest>(&request.body) else {
-                return error(400, "the TPM challenge request is malformed");
+                return Some(error(400, "the TPM challenge request is malformed"));
             };
-            return match tpm.challenge(&account, &device, &key, &body, OffsetDateTime::now_utc()) {
-                Ok(challenge) => {
-                    Response::json(200, serde_json::to_vec(&challenge).unwrap_or_default())
-                }
-                Err(reason) => {
-                    tracing::info!(account_id = %account, device_id = %device, %reason, "TPM verification refused");
-                    error(422, &reason.to_string())
-                }
-            };
+            return Some(
+                match tpm.challenge(&account, &device, &key, &body, OffsetDateTime::now_utc()) {
+                    Ok(challenge) => {
+                        Response::json(200, serde_json::to_vec(&challenge).unwrap_or_default())
+                    }
+                    Err(reason) => {
+                        tracing::info!(account_id = %account, device_id = %device, %reason, "TPM verification refused");
+                        error(422, &reason.to_string())
+                    }
+                },
+            );
         }
         let body = match serde_json::from_slice::<AttestationRequest>(&request.body) {
             Ok(body) => body,
-            Err(_) => return error(400, "the attestation request is malformed"),
+            Err(_) => return Some(error(400, "the attestation request is malformed")),
         };
         let result = match body {
             AttestationRequest::Android { certificates } => decode_certificates(&certificates)
                 .and_then(|chain| self.android.verify(&chain, &key, OffsetDateTime::now_utc())),
             AttestationRequest::Tpm { challenge, secret } => match &self.tpm {
                 Some(tpm) => tpm.answer(&account, &device, &challenge, &secret),
-                None => return error(404, "this gateway does not verify TPM keys"),
+                None => return Some(error(404, "this gateway does not verify TPM keys")),
             },
         };
-        match result {
+        Some(match result {
             Ok(result) => self.record(&account, &device, result).await,
             Err(reason) => {
                 tracing::info!(account_id = %account, device_id = %device, %reason, "device attestation refused");
                 error(422, &reason.to_string())
             }
-        }
+        })
     }
 
     async fn record(&self, account: &str, device: &str, result: AttestationResult) -> Response {

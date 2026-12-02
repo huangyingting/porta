@@ -1,142 +1,192 @@
 # Porta user manual
 
-Porta connects your computer or phone to your organisation's private network
-through a secure tunnel, and protects your traffic on untrusted networks such
-as hotel or café Wi-Fi. This manual is for the people who use Porta. If you
-run the gateway, see the [administrator guide](admin-guide.md) and
-[production deployment](deployment.md).
+Porta connects your computer, phone, or tablet to your organisation's private
+network and global internet exits through an encrypted tunnel, and protects
+your traffic on untrusted or restricted networks—from hotel and airport Wi-Fi
+to carrier networks with strict firewalls.
+
+This manual is for everyone who uses Porta day to day. If you run or manage a
+gateway, see the [administrator guide](admin-guide.md),
+[production deployment](deployment.md), and [architecture](architecture.md).
 
 - [What you need](#what-you-need)
 - [1. Get your access](#1-get-your-access)
+  - [With an access link or QR code](#with-an-access-link-or-qr-code)
+  - [With an access token or your organisation's account](#with-an-access-token-or-your-organisations-account)
+  - [The Downloads page](#the-downloads-page)
+  - [Single-profile setup links and QR codes](#single-profile-setup-links-and-qr-codes)
 - [2. Install and connect](#2-install-and-connect)
   - [Windows](#windows)
   - [Linux desktop app](#linux-desktop-app)
-  - [Linux command line](#linux-command-line)
+  - [Linux and Windows command line](#linux-and-windows-command-line)
   - [Android](#android)
-  - [macOS and iOS](#macos-and-ios)
+  - [iPhone and iPad (iOS and iPadOS)](#iphone-and-ipad-ios-and-ipados)
+  - [Mac (macOS)](#mac-macos)
+  - [Browser and app proxy without VPN](#browser-and-app-proxy-without-vpn)
 - [3. Profile options](#3-profile-options)
+  - [Choosing which apps use the tunnel (Android)](#choosing-which-apps-use-the-tunnel-android)
 - [4. Reading the connection screen](#4-reading-the-connection-screen)
-- [5. Hotel, airport and café Wi-Fi](#5-hotel-airport-and-café-wi-fi)
-- [6. Messages and what to do](#6-messages-and-what-to-do)
-- [7. Troubleshooting](#7-troubleshooting)
-- [8. Privacy and security](#8-privacy-and-security)
+- [5. Travelling, restricted networks, and Mainland China](#5-travelling-restricted-networks-and-mainland-china)
+- [6. Hotel, airport and café Wi-Fi](#6-hotel-airport-and-café-wi-fi)
+- [7. Messages and what to do](#7-messages-and-what-to-do)
+- [8. Troubleshooting](#8-troubleshooting)
+- [9. Privacy and security](#9-privacy-and-security)
 
 ## What you need
 
 Your administrator gives you one of these:
 
-- an **access link** or **access QR code**;
-- an **access token**, a long secret string, together with the gateway
-  address such as `https://vpn.example.com`;
-- permission to **sign in with your organisation's account**, such as your
-  work email.
+- an **access link** or **access QR code** that opens your personal Downloads
+  page directly;
+- a **`porta://profile?...` setup link** or **profile QR code** that configures
+  the app in one step;
+- an **access token** (a long secret string) together with a gateway address
+  such as `https://vpn.example.com`;
+- permission to **sign in with your organisation's account** (SSO), such as
+  your work email.
 
-Treat all of these like a password. Anyone who has them can use your account.
+Treat all of these like a password. Anyone who has them can enroll devices on
+your account up to your device limit.
 
 ## 1. Get your access
 
 ### With an access link or QR code
 
-Open the link, or scan the QR code with your phone's ordinary camera app. It
-opens your personal **Downloads** page directly, with no token to type.
+Open the access link in your browser, or scan the access QR code with your
+phone's ordinary camera app. It signs you straight into your personal
+**Downloads** page with nothing to type.
 
 ### With an access token or your organisation's account
 
-Open the gateway address in a browser. On the start page choose **Get
-access**, then either paste your token and choose **Continue**, or choose
-**Sign in with your organisation** and sign in as you normally do at work.
+Open the gateway address in a web browser. On the landing page choose **Get
+access**, then either paste your access token and choose **Continue**, or
+choose **Sign in with your organisation** and sign in with your work account.
 
 <img src="images/portal-access.png" alt="The Get access page with an access token field and a Sign in with your organisation button" width="720">
 
-Signing in with your organisation creates your account the first time. When
-you sign in again later, you get the same account, so devices you have
-already set up keep working.
+Signing in with your organisation creates your Porta account automatically the
+first time. Future sign-ins open the same account, so devices you have already
+set up keep working without changes.
 
 ### The Downloads page
 
-The Downloads page lists the Porta apps for every platform, with the
-gateway's address, and shows your account's limits under **Your access** if
-your administrator has set any. Its **Set up your profile** section holds
-everything the app needs:
+The Downloads page provides installers for your platform, displays your
+account's status and limits under **Your access** (such as expiry date,
+monthly data allowance, or speed limit), and gives you everything needed to
+set up Porta under **Set up your profile**:
 
-- a **profile QR code** for the Android app to scan;
-- **Copy setup**, for setting up Android on the same phone;
-- the **Server** address and your **Token**, under **Reveal token** and
-  **Copy token**, for typing into the desktop apps.
+- a **profile QR code** to scan from the Android or iPhone/iPad app;
+- **Copy setup**, which copies a complete `porta://profile?...` setup link you
+  can paste into **Porta on Windows, Linux, Android, iPhone/iPad, or Mac**;
+- the **Server** address and your **Token** (under **Reveal token** and **Copy
+  token**) if you prefer typing fields manually.
 
 ![The Downloads page with packages for Windows, Android and Linux and the profile setup section](images/portal-downloads.png)
 
 <img src="images/portal-downloads-phone.png" alt="The Downloads page on a phone" width="300" align="right">
 
-On a phone the page shows the same packages in a single column. Choose:
+On a phone the page adapts to a single column. Choose the package matching your
+device:
 
 | Device | Package |
 | --- | --- |
-| Windows PC | **Windows**, `porta-client-windows-amd64.zip` |
+| Windows PC (10 / 11, 64-bit) | **Windows**, `porta-client-windows-amd64.zip` (includes desktop app `porta.exe` and CLI `porta-cli.exe`) |
 | Most Android phones and tablets | **Android ARM64**, `porta-android-arm64-v8a.apk` |
 | Older 32-bit Android devices | **Android ARMv7**, `porta-android-armeabi-v7a.apk` |
-| Android emulators and x86-64 devices | **Android x86-64**, `porta-android-x86_64.apk` |
-| Linux PC with a desktop | **Linux desktop app**, `porta-desktop-linux-amd64.tar.gz` |
-| Linux server, or a terminal | **Linux command line client** for Intel/AMD or ARM |
+| Android emulators and x86-64 Chromebooks | **Android x86-64**, `porta-android-x86_64.apk` |
+| Linux PC with a desktop (x86-64) | **Linux desktop app**, `porta-desktop-linux-amd64.tar.gz` |
+| Linux server or terminal (x86-64 / ARM64) | **Linux command line client**, `porta-client-linux-amd64` or `porta-client-linux-arm64` |
+| iPhone, iPad, or Mac | Install **Porta** via your organisation's TestFlight / MDM / signed `.ipa` or `.app` distribution, then scan the QR code or use **Copy setup** |
 
-The links at the bottom of the page let you check each package against its
-published SHA-256 checksum before installing it.
+At the bottom of the Downloads page, **SHA256SUMS** lets you verify that your
+downloaded installer has not been modified in transit.
 
 <br clear="right">
+
+### Single-profile setup links and QR codes
+
+When your administrator deploys Porta across multiple countries or restricted
+regions, **Copy setup** and the **profile QR code** give you a **single
+profile** (`porta://profile?...`) that works everywhere without maintaining
+separate country profiles:
+
+- **Automatic best-gateway selection**: Porta fetches a cryptographically
+  signed gateway list in the background, measures connection latency and server
+  load across regions, and connects to the fastest healthy gateway.
+- **Automatic failover and maintenance drain**: If a server becomes busy,
+  unreachable, or enters maintenance, Porta moves to the next healthy gateway
+  automatically without dropping your protection.
+- **Built-in network settings**: If your administrator enabled encrypted
+  DNS-over-HTTPS, CDN WebSocket rescue, TLS hostname cloaking, or domestic
+  China split routing, the setup link carries all of those settings
+  automatically—no advanced checkboxes to configure by hand.
 
 ## 2. Install and connect
 
 ### Windows
 
-1. Extract `porta-client-windows-amd64.zip` to a folder you keep, such as
-   `C:\Program Files\Porta`. If you later use **Connect automatically**, the
-   app starts from this folder, so don't move it afterwards.
-2. Start `porta.exe` and allow it to make changes to your device. Porta needs
-   administrator rights to set up the tunnel. If Windows says the WebView2
-   Runtime is missing, install Microsoft's Evergreen WebView2 Runtime; it is
-   included with Windows 11 and current Windows 10.
-3. Choose **Add profile**.
+1. Extract `porta-client-windows-amd64.zip` into a permanent folder such as
+   `C:\Program Files\Porta`. Keep it in that folder if you plan to turn on
+   **Connect automatically** at sign-in.
+2. Open `porta.exe` and choose **Yes** when Windows asks for administrator
+   permission (required to configure the Wintun virtual adapter and Windows
+   Filtering Platform leak protection). Windows 11 and current Windows 10
+   already include Microsoft's WebView2 Runtime; install Evergreen WebView2 if
+   prompted on an older system.
+3. Click **+** (**Add profile**).
 
 <p>
 <img src="images/desktop-first-run.png" alt="Porta for Windows on first start, asking you to add your first profile" width="320">
-<img src="images/desktop-profile-editor.png" alt="The profile editor with name, gateway URL, backup gateways, relay address, access token and options" width="320">
+<img src="images/desktop-paste-setup.png" alt="One-step setup on Windows: pasting a porta://profile setup link directly into Gateway URL" width="320">
 </p>
 
-4. Enter a **Profile name** you will recognise, such as *Office*, the
-   **Gateway URL** from your Downloads page, and your **Access token**. Leave
-   the other fields empty unless your administrator asked you to fill them
-   in (see [Profile options](#3-profile-options)). Choose **Save**.
-5. Turn on the profile's switch to connect.
+4. Configure your profile using either **one-step paste** or **manual entry**:
+   - **Recommended — One-step paste**: Click **Copy setup** on your Downloads
+     page, enter a **Profile name** (for example *Global Edge*), and paste the
+     copied `porta://profile?...` link directly into **Gateway URL**. You can
+     leave **Access token** blank because the setup link already includes your
+     token, automatic gateway discovery, and routing settings. Click **Save**.
+   - **Manual entry**: Enter a **Profile name**, type the **Gateway URL**
+     (`https://vpn.example.com`), and paste your **Access token** into **Access
+     token**. Leave the optional fields blank unless your administrator gave
+     you specific values (see [Profile options](#3-profile-options)). Click
+     **Save**.
 
 <p>
+<img src="images/desktop-profile-editor.png" alt="The profile editor with manual gateway URL, backup gateways, relay address, access token and options" width="320">
 <img src="images/desktop-profiles.png" alt="Two saved profiles, Office and Travel, each with a switch" width="320">
-<img src="images/desktop-connected.png" alt="Porta connected over HTTP/3 with live traffic, address, duration and account limits" width="320">
 </p>
 
-The switch is the only control you need: turn it off to disconnect. Porta
-picks the fastest secure connection by itself, HTTP/3 where the network
-allows it and HTTP/2 where it doesn't.
+5. Flip the profile's switch on to connect, and flip it off to disconnect.
+   Porta automatically negotiates the fastest protocol the network supports:
+   **HTTP/3 MASQUE** first, **4-lane HTTP/2** when UDP is blocked, or
+   **WebSocket rescue** through CDNs and restrictive firewalls.
 
-Good to know:
-
-- **Closing the window keeps you connected.** Porta stays in the
-  notification area by the clock. Its menu opens the window, connects or
-  disconnects, shows the log, restores the network, or quits. **Quit**
-  disconnects first.
-- Choose the pencil next to a profile to edit it, or to delete it from the
-  editor. Disconnect first; editing is unavailable while connected. When
-  editing, leave **Access token** blank to keep the saved one.
-- Porta stores your tokens protected for your Windows account.
-- The **中** button in the header switches between English and Simplified
-  Chinese. At first Porta follows your Windows language.
-
+<p>
+<img src="images/desktop-connected.png" alt="Porta connected over HTTP/3 with live traffic, address, duration and account limits" width="320">
 <img src="images/desktop-connected-chinese.png" alt="Porta connected, shown in Simplified Chinese" width="320">
+</p>
+
+Good to know on Windows:
+
+- **Closing the window keeps your VPN connected.** Porta continues running in
+  the system tray by the clock. Right-click the tray icon to open the window,
+  connect or disconnect, view the log, restore the network, or **Quit** (which
+  cleanly disconnects first).
+- To edit or delete a profile, disconnect first and click the **pencil** icon
+  on the profile card. When editing an existing profile, leave **Access token**
+  blank to keep your saved token.
+- Your access token is encrypted for your Windows user account with Windows
+  DPAPI, and your device identity key is protected by your PC's **TPM 2.0**
+  security chip when available.
+- Click **中** / **EN** in the top bar at any time to switch between English
+  and Simplified Chinese.
 
 ### Linux desktop app
 
-The Linux desktop app looks and works like the Windows app. It runs on
-Ubuntu 22.04 or later, Debian 12 or later, and other distributions with GTK 3
-and WebKitGTK 4.1, on Intel and AMD (x86-64) computers.
+The Linux desktop app provides the exact same interface and one-step
+`porta://profile?...` import as Windows. It runs on Ubuntu 22.04+, Debian 12+,
+and other x86-64 distributions with GTK 3 and WebKitGTK 4.1:
 
 ```sh
 sudo apt-get install -y libwebkit2gtk-4.1-0 libgtk-3-0
@@ -144,23 +194,34 @@ tar -xzf porta-desktop-linux-amd64.tar.gz
 sudo ./porta-desktop/scripts/install-linux-desktop.sh
 ```
 
-The installer adds **Porta** to your applications menu and adds you to the
-`porta-client` group. **Sign out and back in once** before you start Porta,
-so that the group applies. Then add a profile and connect as on Windows.
+The installer registers the `porta-clientd` background service, adds **Porta**
+to your desktop launcher, and adds your user to the `porta-client` group.
+**Sign out of your desktop session and sign back in once** so the group
+membership takes effect, then open **Porta**, click **+**, paste your
+`porta://profile?...` setup link into **Gateway URL** (or enter the gateway and
+token manually), and toggle the switch on.
 
-The connection is run by a background service, so closing or quitting the
-window leaves you connected. Your profiles and tokens are kept by that
-service in a file only the administrator (root) can read. The tray icon
-needs a desktop with a status-notifier area; without one, closing the
-window quits the app but the tunnel stays up.
+Because the tunnel runs inside the `porta-clientd` system service, closing or
+quitting the window leaves your tunnel active. Profiles and tokens are stored
+by the service in a root-only file (`/var/lib/porta-client`).
 
-### Linux command line
+### Linux and Windows command line
 
-For servers and terminals, make the downloaded client executable and run it
-with your token. Type or paste the token when asked:
+For headless Linux servers, containers, SSH sessions, or scripted Windows
+workstations, you can connect from a terminal.
+
+On **Linux**, connect with a single-profile setup file (`chmod 0600`) or with a
+server URL and token:
 
 ```bash
 chmod +x porta-client-linux-amd64
+
+# Option A: Using a saved single-profile link from "Copy setup"
+install -m 0600 /dev/null ~/.porta-profile
+nano ~/.porta-profile   # paste your porta://profile?... link on one line
+sudo ./porta-client-linux-amd64 --profile-file ~/.porta-profile
+
+# Option B: Entering your token interactively for a gateway URL
 read -rsp "Client token: " PORTA_TOKEN && echo
 export PORTA_TOKEN
 sudo --preserve-env=PORTA_TOKEN ./porta-client-linux-amd64 \
@@ -168,39 +229,44 @@ sudo --preserve-env=PORTA_TOKEN ./porta-client-linux-amd64 \
 unset PORTA_TOKEN
 ```
 
-The client stays in the foreground and prints `connected address=...` once
-the tunnel is up. Press Ctrl+C to disconnect. It needs `iproute2`,
-`nftables` and `systemd-resolved`. To run it as a service that starts at
-boot, see the [client guide](clients.md#linux-cli).
+On **Windows** (in an Administrator PowerShell or Command Prompt, using
+`porta-cli.exe` from the Windows zip):
+
+```powershell
+.\porta-cli.exe --profile-file C:\Porta\my-profile.txt
+```
+
+The CLI prints `connected address=...` when the tunnel is live and keeps leak
+protection active until you press **Ctrl+C** to disconnect cleanly. Linux
+requires `iproute2`, `nftables`, and `systemd-resolved`. To run Linux as an
+unattended boot service, see the [client guide](clients.md#linux-cli).
 
 ### Android
 
-**Install the app.** Open your access link on the phone, or scan the access
-QR code with the camera, and download the Android package from the Downloads
-page. Open the downloaded file and allow your browser to install apps when
-Android asks. Porta needs Android 8.0 or newer.
-
-**Add your profile.** Open Porta and tap **+** or **Add profile**. Choose
-one of:
-
-- **Scan QR code**: scan the *profile QR code* on your Downloads page,
-  shown on another screen.
-- **Paste setup**: on the same phone, tap **Copy setup** on the Downloads
-  page first.
-- **Enter manually**: type the profile name, the gateway address and your
-  access token.
+1. **Install the app**: Open your access link on your phone (or scan the access
+   QR code with your camera), download **Android ARM64** (`.apk`) from the
+   Downloads page, open the downloaded file, and allow installation if Android
+   prompts. Requires Android 8.0 or newer.
+2. **Add your profile**: Open **Porta** and tap **+** (or **Add profile**),
+   then choose how to import your settings:
+   - **Scan QR code**: Point the camera at the **profile QR code** shown on
+     your Downloads page on another screen.
+   - **Paste setup**: On the same phone, tap **Copy setup** on your Downloads
+     page first, then tap **Paste setup** in Porta.
+   - **Enter manually**: Type a profile name, gateway URL, and access token.
 
 <p>
 <img src="images/android-add-profile.png" alt="The Add profile menu: Scan QR code, Paste setup, Enter manually" width="270">
 <img src="images/android-profile-editor.png" alt="The Android profile dialog with name, gateway, token, apps and options" width="270">
 </p>
 
-Check the gateway address and tap **Save**. Scanning or pasting creates a new
-profile but never connects by itself.
-
-**Connect.** Turn on the profile's switch. The first time, Android asks you
-to allow Porta to set up a VPN connection; tap **OK**. While Porta is
-connected, Android shows a key icon in the status bar.
+3. Review the imported profile (if your setup uses automatic multi-region
+   discovery, the gateway field shows that gateways are managed by your
+   manifest) and tap **Save**. Importing never starts a connection until you
+   ask it to.
+4. **Connect**: Turn on the profile's switch. On your first connection, Android
+   shows its standard **Connection request** prompt—tap **OK**. While
+   connected, Android displays a **VPN key icon** in the top status bar.
 
 <p>
 <img src="images/android-profiles.png" alt="The saved Office profile with its switch" width="270">
@@ -208,196 +274,361 @@ connected, Android shows a key icon in the status bar.
 <img src="images/android-connected.png" alt="Porta on Android, connected over HTTP/3 with live traffic" width="270">
 </p>
 
-Good to know:
+Good to know on Android:
 
-- **Swipe** a profile card at least halfway: **right to edit**, **left to
-  delete**. Disconnect it first.
-- **Log** shows what Porta has done, such as connection attempts, the
-  transport used and the address you received. Use **Copy log** to send it
-  to your administrator.
-- Porta follows your phone's language. On Android 13 and newer you can choose
-  English or Simplified Chinese for Porta alone in the system's app language
-  settings.
+- **Swipe** a profile card halfway **right to edit** or **left to delete**
+  (disconnect first).
+- Tap **Log** at the top to inspect connection events, active transport, and
+  assigned IP addresses, or tap **Copy log** to share diagnostics with your
+  administrator.
+- For continuous protection, open Android **Settings → Network & internet →
+  VPN → Porta** and turn on **Always-on VPN**. Only enable **Block connections
+  without VPN** if every app on your phone uses the tunnel (do not enable it if
+  you set certain apps to bypass the VPN or use domestic direct routing).
+- On Android 13+, you can switch Porta between English and Simplified Chinese
+  independently in Android's per-app language settings.
 
 <img src="images/android-log.png" alt="The Android connection log" width="270">
 
-### macOS and iOS
+### iPhone and iPad (iOS and iPadOS)
 
-There is no Porta app for Mac, iPhone or iPad yet.
+Porta for iPhone and iPad uses Apple's native Network Extension (`PortaKit`) to
+protect your device across Wi-Fi and 5G/LTE cellular networks, including
+IPv6-only mobile carriers.
+
+1. **Add your profile**: Open **Porta** and tap **+** in the top-right corner,
+   or open a `porta://profile?...` setup link directly:
+   - **Scan QR code**: Scan the **profile QR code** from your Downloads page.
+   - **Paste setup**: Tap **Copy setup** on your Downloads page in Safari, then
+     choose **Paste setup** in Porta.
+   - **Enter manually**: Enter a **Profile name**, **Gateway** URL, and
+     **Access token**.
+
+<p>
+<img src="images/ios-add-profile.png" alt="Adding a profile on iPhone after Paste setup, showing gateway managed by manifest, Keychain token storage, and options" width="270">
+<img src="images/ios-connected.png" alt="Porta on iPhone connected over HTTP/3 MASQUE with live throughput chart and Auto-discovered gateways" width="270">
+</p>
+
+2. When you import a single-profile setup link, **Gateway** automatically shows
+   **Managed by manifest (optional)** so your iPhone or iPad discovers the
+   lowest-latency regional server on its own. Choose whether to enable **Allow
+   local network** or **Connect automatically** (Apple VPN On-Demand), then tap
+   **Save**.
+3. **Connect**: Turn on the switch next to your profile. The first time you
+   connect, iOS asks *"Porta Would Like to Add VPN Configurations"*—tap
+   **Allow** and confirm with Face ID, Touch ID, or your passcode. While
+   connected, **VPN** appears in the iOS status bar.
+
+Good to know on iPhone and iPad:
+
+- **Swipe right** on a profile to **Edit**, or **swipe left** to **Delete**
+  (disconnect first).
+- Tap **Log** in the top-left corner to view combined app and tunnel events,
+  check your Device ID, **Copy log**, or **Clear** history.
+- Your access token is stored in the iOS **Keychain** shared only between Porta
+  and its packet-tunnel extension, and your device key is stored in the
+  **Secure Enclave** when supported by your device.
+- Porta follows your iPhone or iPad language (English and Simplified Chinese),
+  which you can also set per-app under **Settings → Apps → Porta → Language**.
+
+### Mac (macOS)
+
+Porta for Mac runs natively on Apple silicon and Intel Macs using macOS's
+system `NEPacketTunnelProvider` framework.
+
+1. Open **Porta** and click **+ Add profile** in the window toolbar (or open a
+   `porta://profile?...` link).
+2. Choose **Paste setup** after clicking **Copy setup** on your Downloads page,
+   or choose **Enter manually** to fill in **Profile name**, **Gateway**, and
+   **Access token**, then click **Save**.
+3. Turn on the profile's switch. On first use, macOS asks permission to add a
+   VPN configuration—click **Allow**.
+
+<img src="images/macos-connected.png" alt="Porta for Mac connected over HTTP/3 MASQUE with live throughput chart, Auto-discovered gateways, and multiple VPN profiles" width="640">
+
+Good to know on Mac:
+
+- **Control-click** (or right-click) any disconnected profile in the **VPN
+  profiles** list to **Edit** or **Delete** it.
+- Once saved, your Porta profile also appears in **System Settings → VPN**, so
+  you can connect, disconnect, or see status from the macOS menu bar even when
+  the Porta window is closed.
+- Click **Log** in the toolbar to inspect tunnel diagnostics or copy them for
+  your administrator.
+
+### Browser and app proxy without VPN
+
+If you are on a locked-down work computer, remote desktop, or container where
+you do not have administrator permission to install a system-wide VPN, every
+Porta gateway also acts as an authenticated **HTTPS forward proxy** over
+standard port 443 using your exact same access token:
+
+- **Browser extension (such as ZeroOmega / SwitchyOmega)**:
+  1. Create a new proxy profile with protocol **HTTPS**.
+  2. Set **Server** to your gateway hostname (for example `vpn.example.com`)
+     and **Port** to `443` (or your gateway's custom port).
+  3. Enter any label (such as `browser`) as **Username**, and paste your
+     **Access token** as **Password**.
+- **Command-line tools (`curl`, Git, package managers)**:
+  ```sh
+  curl --proxy https://vpn.example.com:443 \
+    --proxy-basic --proxy-user "device:$PORTA_TOKEN" \
+    https://ifconfig.me/
+  ```
+
+Note: Forward-proxy mode protects only apps configured to use that HTTPS proxy
+(HTTPS port 443 traffic) and counts toward your account's monthly data
+allowance under a single `forward-proxy` entry. For full-device UDP/TCP and DNS
+protection, use the Porta app.
 
 ## 3. Profile options
 
-All of these are optional. Change them only if you need them or your
-administrator tells you to.
+All options below are optional. When you import a profile with **Scan QR code**
+or **Paste setup**, Porta configures gateway discovery, DNS-over-HTTPS, and
+regional routing automatically.
 
-| Option | Where | What it does |
+| Option | Platforms | What it does |
 | --- | --- | --- |
-| **Backup gateways** | Windows, Linux, Android | Other gateways that share your account, one per line. Porta tries the fastest first and moves on if one is unavailable. |
-| **Relay address** | Windows, Linux, Android | An `IP:port` your administrator gives you when the gateway is reached through a relay, for example on networks that block it. Porta then always connects through the relay. You cannot also use backup gateways. |
-| **Allow local network** | Windows, Linux, Android | Keeps printers, file shares, casting and other devices on the network you're on reachable while everything else uses the tunnel. |
-| **Connect automatically** | Windows, Linux | Connects this profile when you sign in to Windows, or when the Linux computer starts. Only one profile can have it. |
-| **Reconnect after device restart** | Android | Connects this profile again after the phone restarts. |
-| **Apps** | Android | Chooses which apps use the tunnel. See below. |
+| **Gateway URL** | All | Your gateway (`https://vpn.example.com`), a pasted `porta://profile?...` setup link on Desktop, or left blank when **Managed by manifest** (`Auto-discovered gateways`) is active. |
+| **Backup gateways** | All | Additional gateways sharing your account (one per line or comma-separated). Porta probes reachable gateways and fails over automatically. |
+| **Relay address** | All | Optional `IP:port` (or `[IPv6]:port`) clean entry address given by your administrator when networks block direct access to the gateway hostname. Leave **Backup gateways** empty if entering a single manual relay. |
+| **Allow local network** | All | Keeps local printers, NAS file shares, AirPlay/Chromecast, and LAN devices reachable directly while internet traffic and all DNS queries still use the encrypted tunnel. |
+| **Connect automatically** | Windows, Linux, macOS, iOS | Starts this profile automatically at Windows sign-in, at Linux boot, or via Apple VPN On-Demand on Mac, iPhone, and iPad. Only one profile enables this at a time. |
+| **Reconnect after device restart** | Android | Reconnects this profile automatically when the phone or tablet boots. |
+| **Apps** | Android | Selects whether all apps, only chosen apps, or all apps except chosen ones use the tunnel. |
 
 ### Choosing which apps use the tunnel (Android)
 
-By default every app uses the tunnel. Tap **Apps** in the profile dialog to
-choose instead:
+By default every app on your phone uses the tunnel. Tap **Apps** inside the
+profile editor to customize per-app routing:
 
-- **Only chosen apps use the tunnel**: for example only your browser and work
-  email. Every other app uses your normal connection.
-- **Chosen apps bypass the tunnel**: for example a banking app that refuses
-  to work over a VPN.
+- **Only chosen apps use the tunnel**: Ideal when you only want specific work
+  or international apps routed through Porta while everything else uses your
+  normal mobile/Wi-Fi connection.
+- **Chosen apps bypass the tunnel**: Ideal for local banking, transit, or
+  delivery apps that require your local domestic IP address.
 
 <p>
 <img src="images/android-app-mode.png" alt="The Apps choice: all apps, only chosen apps, or chosen apps bypass the tunnel" width="270">
 <img src="images/android-choose-apps.png" alt="Choosing Chrome and Gmail from the list of apps" width="270">
 </p>
 
-Apps kept outside the tunnel are not protected by it. If you use this
-option, leave Android's **Block connections without VPN** setting off, since
-it would also block those apps.
+Apps excluded from the tunnel use your regular network directly. Leave
+Android's system **Block connections without VPN** toggle off whenever you
+exclude apps.
 
 ## 4. Reading the connection screen
 
-The **Connection** card tells you where you stand:
+<img src="images/desktop-manifest-ws.png" alt="Porta connected via WebSocket CDN rescue with Auto-discovered gateways, account allowance, and direct peer count" width="320" align="right">
 
-- **Connected** with the transport, for example *HTTP/3 MASQUE · fast and
-  resilient* or *4-lane HTTP/2 fallback*, and the tunnel's packet size (MTU).
-- *All traffic goes through the gateway* for a full tunnel, or *Split tunnel
-  · 2 networks via the gateway* when only your organisation's networks use the
-  tunnel.
-- Your **account limits**, if any: *Access until* a date, the data used this
-  month, or a speed limit. The line is highlighted when access ends within a
-  week or 90% of the monthly allowance is used.
+The **Connection** / **Status** card summarizes everything active on your
+session:
 
-**Real-time traffic** draws your download and upload speed, and the bottom
-row shows your tunnel address, how long you've been connected, and the data
-transferred. **Connecting** and **Reconnecting** mean Porta is setting up or
-restoring the tunnel, for example after you changed Wi-Fi networks. Your
-traffic stays blocked meanwhile rather than leaking outside the tunnel.
+- **Transport & MTU**:
+  - **HTTP/3 MASQUE** (`H3` badge): Fastest UDP/QUIC tunnel with zero
+    head-of-line blocking and instant Wi-Fi ↔ cellular roaming.
+  - **4-lane HTTP/2 fallback** (`H2` badge): Parallel encrypted TCP lanes used
+    automatically when a network blocks or throttles UDP.
+  - **WebSocket rescue · CDN-compatible** (`WS` badge): Standard HTTPS/CDN
+    WebSocket tunnel used automatically on strict firewalls or CDN-fronted
+    gateways when both UDP and direct HTTP/2 streaming are blocked.
+- **Gateway discovery**: Profiles backed by a signed global manifest show
+  **Auto-discovered gateways** (`自动发现网关` in Simplified Chinese). If the
+  gateway you are on drains for maintenance, Porta seamlessly migrates your
+  tunnel to another healthy server in the background.
+- **Routing & direct devices**:
+  - *All traffic goes through the gateway* (full tunnel), *Split tunnel · N
+    networks via the gateway* (organisation networks only), or *Domestic China
+    direct* when Mainland China local bypass is active on your profile.
+  - *N devices reached directly* appears when Porta establishes an encrypted
+    peer-to-peer shortcut directly to other authorised devices on your network
+    (also reachable by name under `<device>.porta.internal`).
+- **Account limits**: Shows your expiration date (*Access until …*), monthly
+  data usage (*88.0 GB of 500.0 GB used this month*), or speed cap (*Speed
+  limited to … Mbit/s*). Porta highlights this line in amber when fewer than 7
+  days remain or when 90% of your monthly allowance is used.
 
-## 5. Hotel, airport and café Wi-Fi
+**Real-time traffic** plots live download (green) and upload (blue) rates,
+alongside your assigned IPv4/IPv6 tunnel addresses, connected duration, and
+session transfer totals. During **Connecting** and **Reconnecting**, Porta
+holds traffic safely rather than allowing packets to leak outside the tunnel.
 
-Many public networks hold every connection until you accept their terms on a
-sign-in page. While Porta is connecting it blocks everything outside the
-tunnel, including that page. The desktop apps notice this and show **Network
-sign-in required**:
+<br clear="right">
+
+## 5. Travelling, restricted networks, and Mainland China
+
+Porta is engineered to work reliably across international borders, hotel
+firewalls, campus networks, and Mainland China ISPs without manual tweaking:
+
+- **One profile across countries**: Keep using your single **Auto-discovered
+  gateways** profile when travelling. Porta automatically probes available
+  regional gateways, avoids overloaded or blocked endpoints, and switches
+  between **HTTP/3 (`H3`)**, **HTTP/2 (`H2`)**, and **WebSocket (`WS`)** on its
+  own. If a carrier silently drops UDP packets shortly after connecting, Porta
+  detects the stall and switches to TCP automatically for the rest of your
+  session.
+- **Encrypted DNS and 5G IPv6-only networks**: Porta resolves gateway and
+  manifest hostnames over encrypted **DNS-over-HTTPS (DoH)** to prevent DNS
+  tampering, and automatically synthesizes IPv6 NAT64 addresses on IPv6-only
+  mobile data networks.
+- **Domestic China direct routing (`bypass_china`)**: When your administrator
+  includes China split routing in your setup link, domestic Mainland China
+  websites, banking, maps, ride-hailing, and streaming services connect
+  directly through your local ISP for low latency and domestic IP
+  compatibility—while international traffic and **all DNS queries** stay
+  encrypted through the Porta gateway (which resolves `.cn` and major domestic
+  services using privacy-truncated domestic DNS so local CDNs stay fast).
+- **Updating a setup link when blocked**: If your administrator publishes new
+  bootstrap mirrors or clean relay IPs, simply copy the updated
+  `porta://profile?...` link and import it again, or enter an emergency
+  `IP:port` **Relay address** provided by your administrator.
+
+## 6. Hotel, airport and café Wi-Fi
+
+Public Wi-Fi hotspots (hotels, airports, trains, cafés) often intercept
+connections until you sign in on a captive web page. Because Porta blocks
+unprotected traffic while connecting, the desktop app detects when a hotspot is
+holding the connection and offers **Network sign-in required**:
 
 <p>
 <img src="images/desktop-network-sign-in-required.png" alt="Network sign-in required, with a Sign in to network button" width="320">
 <img src="images/desktop-paused-for-sign-in.png" alt="Paused for network sign-in, with a countdown and a Reconnect now button" width="320">
 </p>
 
-1. Choose **Sign in to network**. Porta lifts its protection for up to five
+1. Click **Sign in to network**. Porta pauses leak protection for up to five
    minutes.
-2. Open any web page in your browser. The network's sign-in page appears;
-   sign in there.
-3. Porta reconnects by itself as soon as it can reach the gateway, or when
-   the five minutes are up. Choose **Reconnect now** if you're done sooner.
+2. Open any website in your browser, complete the hotel or airport Wi-Fi
+   sign-in page, and accept its terms.
+3. Porta reconnects automatically as soon as it can reach a gateway (or when
+   the five-minute timer ends). Click **Reconnect now** to resume protection
+   immediately.
 
-Your traffic is not protected by the tunnel during the pause, so don't use
-anything sensitive until Porta shows **Connected** again.
+Do not open sensitive work apps during the sign-in pause—wait until Porta shows
+**Connected** again.
 
-- **Android** shows the network's sign-in notification itself; tap it and
-  sign in. Porta connects once the network lets it through.
-- **Linux command line**: press Ctrl+C to stop the client, sign in, then
-  start it again.
+- **Android**: Tap Android's system *"Sign in to Wi-Fi network"* notification
+  and complete sign-in; Porta finishes connecting automatically afterwards.
+- **iPhone, iPad, and Mac**: If the hotspot sign-in sheet does not appear while
+  a profile is connecting, turn the profile switch off briefly, complete the
+  Wi-Fi sign-in sheet, and turn the profile switch back on.
+- **Command line**: Press **Ctrl+C**, complete Wi-Fi sign-in, then start the
+  CLI again.
 
-## 6. Messages and what to do
+## 7. Messages and what to do
 
 | Message | What it means | What to do |
 | --- | --- | --- |
-| *This device is waiting for administrator approval.* | Your account needs an administrator to approve each new device. | Ask your administrator to approve it, then connect again. |
-| *This account accepts no new devices.* | Your account is closed to new devices. | Ask your administrator to allow a new device. |
-| An error saying the gateway returned *HTTP 401* | The token is wrong or was replaced, the account is disabled, or the account has reached its device limit. | Check the token in the profile. If you sign in with your organisation, sign in to the portal again and copy the current token from your Downloads page. Otherwise, ask your administrator. |
-| *Your administrator has not allowed this device to connect.* | An administrator denied this device. | Contact your administrator. |
-| *This account has expired.* | Your access had an end date that has passed. | Ask your administrator to renew it. |
-| *This account has used its monthly data allowance.* | Your account has a monthly data limit. | Wait for the next month (counted in UTC), or ask your administrator to raise it. |
-| *This version of Porta is too old for the gateway.* | The gateway requires a newer app. | Install the latest version from your Downloads page. |
-| *This account accepts only devices whose key is protected by secure hardware…* | Your account requires a device with secure hardware, such as a TPM or the phone's security chip, and this device couldn't prove it has one. | Ask your administrator. Devices without such hardware can't use this account. |
-| **Network sign-in required** | The Wi-Fi network is holding the connection. | See [hotel Wi-Fi](#5-hotel-airport-and-café-wi-fi). |
-| **Network recovery available** | Porta kept its protection in place after an error. | Reconnect, or restore the network as described below. |
+| *This device is waiting for administrator approval.* | Your organisation approves new devices before their first connection. | Ask your administrator to approve your device (share your device name or Device ID from **Log** if asked), then toggle the switch on again. |
+| *This account accepts no new devices.* | New device enrollment is turned off on your account. | Ask your administrator to re-open enrollment or approve a slot for your device. |
+| Gateway returned *HTTP 401* / authentication failed | The access token was mistyped or rotated, your account was disabled, or your account's maximum device count is full. | Re-copy the setup link or token from your Downloads page (sign in with SSO if your organisation uses it), or ask your administrator to forget an old device you replaced. |
+| *Your administrator has not allowed this device to connect.* | This specific device was denied in the admin console. | Contact your administrator. |
+| *This account has expired.* | Your account's access end date has passed. | Ask your administrator to extend your account. |
+| *This account has used its monthly data allowance.* | Your account reached its monthly transfer quota across all your devices. | Allowance resets automatically on the 1st of next month (00:00 UTC), or ask your administrator to raise your quota. |
+| *This version of Porta is too old for the gateway.* | The gateway enforces a newer minimum client version. | Download and install the current Porta package from your Downloads page. |
+| *This account accepts only devices whose key is protected by secure hardware…* | Your account requires cryptographic hardware attestation (Windows TPM 2.0 or Android hardware/StrongBox keystore), and this device could not provide it. | Use a supported Windows PC with TPM 2.0 enabled or an Android device with hardware keystore, or ask your administrator about a separate account for Linux, Mac, or iOS devices. |
+| **Network sign-in required** | Local Wi-Fi is intercepting connections for a captive login page. | Follow [Hotel, airport and café Wi-Fi](#6-hotel-airport-and-café-wi-fi). |
+| **Network recovery available** | Porta kept its firewall kill-switch engaged after an unexpected stop so no traffic leaked. | Toggle your profile on to reconnect, or click **Restore network** to return to normal unencrypted internet. |
 
 <img src="images/desktop-hardware-required.png" alt="A connection error explaining that the account requires a hardware-protected device" width="320">
 
-## 7. Troubleshooting
+## 8. Troubleshooting
 
-### I have no internet after an error
+### I have no internet after an error or crash
 
-Porta never lets your traffic leak outside the tunnel, even after a crash or
-an error. That's deliberate, but it means you can be left with no internet.
-The status card shows **Network recovery available**:
+On Windows and Linux, Porta installs host firewall rules that block traffic
+outside the tunnel even if the tunnel drops unexpectedly, preventing accidental
+IP leaks. When that happens, the app displays **Network recovery available**:
 
-- To get protection back, turn the profile's switch on again.
-- To use the network without Porta, open the **Log** (the list icon in the
-  header) and choose **Restore network**, or choose **Restore network** in the
-  tray menu.
+- **To resume protected access**: Turn your profile's switch back on.
+- **To browse normally without Porta**: Open **Log** (the list icon in the top
+  bar) and click **Restore network**, or right-click the system tray icon and
+  choose **Restore network**.
 
 <p>
 <img src="images/desktop-recovery.png" alt="Network recovery available after an error" width="320">
 <img src="images/desktop-restore-network.png" alt="The connection log with Restore network, Export and Clear" width="320">
 </p>
 
-From a terminal, the same is done by:
+From a terminal, you can clear recovery rules directly:
 
-- Linux command line: `sudo ./porta-client-linux-amd64 --cleanup-network`;
-- Windows, in a terminal run as administrator: `porta-cli.exe
-  --cleanup-network`.
+- **Linux**: `sudo ./porta-client-linux-amd64 --cleanup-network`
+- **Windows (Administrator terminal)**: `porta-cli.exe --cleanup-network`
 
-On Android, turning the profile off restores the network.
+On **Android, iPhone, iPad, and Mac**, turning off the profile switch restores
+normal networking immediately (unless you manually enabled the OS-level *Block
+connections without VPN* setting in Android).
 
-### It connects, but slowly or not at all
+### It connects slowly, stalls, or keeps reconnecting
 
-- Check the log. **Log** in the header on Windows and Linux, **Log** at the
-  top on Android. It shows each attempt and why it failed.
-- Some networks block the UDP traffic that HTTP/3 uses. Porta then falls back
-  to HTTP/2 by itself; the connection card shows which one is in use.
-- Inside another VPN, Porta may not be able to use HTTP/3. Disconnect the
-  other VPN, or ask your administrator.
-- If your administrator gave you backup gateways or a relay address, add them
-  to the profile.
+- **Check the active transport**: Look at the Connection card. If a network
+  blocks UDP, Porta automatically switches from `H3` to `H2` or `WS` within a
+  few seconds.
+- **Disconnect other VPNs or proxy tools**: Running two VPNs or system proxy
+  tools at the same time creates routing loops and MTU fragmentation. Turn off
+  any other VPN client before connecting Porta.
+- **Refresh your single-profile setup**: If you are on a heavily filtered
+  network and an older static gateway URL is blocked, ask your administrator
+  for a manifest-backed `porta://profile?...` setup link or a clean **Relay
+  address** (`IP:port`).
+- **Inspect the Log**: Open **Log** in the app header to see which gateway
+  addresses and transports were tried and the exact reason an attempt failed.
 
-### A printer, file share or TV no longer works
+### Local printers, AirPlay, Chromecast, or NAS shares stop working
 
-Turn on **Allow local network** in the profile, then reconnect.
+Disconnect the profile, edit it, turn on **Allow local network**, save, and
+reconnect. Your local subnet stays directly reachable while internet traffic
+and DNS stay protected.
 
-### An app refuses to work over the VPN (Android)
+### A local banking or streaming app refuses to work over the VPN
 
-Edit the profile, choose **Apps**, then **Chosen apps bypass the tunnel**,
-and select the app.
+- On **Android**, edit the profile → **Apps** → **Chosen apps bypass the
+  tunnel**, and check that app.
+- In **Mainland China**, ask your administrator for a setup link with
+  `bypass_china=1` enabled so domestic Mainland services automatically use your
+  local connection across Windows, Linux, Android, iPhone/iPad, and Mac.
 
 ### "Certificate" or "untrusted" errors
 
-Check that the gateway address is exactly the one on your Downloads page.
-Don't connect if you can't explain the error: it can mean the network is
-intercepting your connection.
+Verify that your **Gateway URL** matches your Downloads page character for
+character. Never ignore an unexplained certificate error on public Wi-Fi—it
+indicates that a middlebox or attacker is intercepting the TLS connection.
 
-### Sending a log to your administrator
+### Sending connection logs to your administrator
 
-On Windows and Linux, open the **Log** and choose **Export**. On Windows the
-file is saved under `%APPDATA%\Porta\exports`. On Android, open **Log** and
-choose **Copy log**. Logs never contain your token, but they do contain
-addresses and your device name, so send them only to your administrator.
+- **Windows & Linux desktop**: Click the **Log** button in the top bar and
+  choose **Export** (saved on Windows under `%APPDATA%\Porta\exports`).
+- **Android, iPhone, iPad, & Mac**: Tap or click **Log** and choose **Copy
+  log**.
+
+Logs stay strictly on your device until you export or copy them. They **never**
+contain your secret access token, though they do include gateway addresses,
+timestamps, and your device name—share them only with your administrator.
 
 <img src="images/desktop-connection-log.png" alt="The desktop connection log" width="320">
 
-## 8. Privacy and security
+## 9. Privacy and security
 
-- **Your device has its own key.** On first use, Porta creates a key on your
-  device. Where the device has secure hardware, the key is kept in it: the
-  TPM on Windows, or Android's protected keystore. The key never leaves the
-  device. Your administrator sees your devices by their names, such as your
-  computer's name or phone model.
-- **Reinstalling makes a new device.** Uninstalling the Android app, clearing
-  its data or deleting Porta's identity file on a computer creates a new key,
-  which counts as a new device on your account. Deleting a profile doesn't
-  remove the device from your account; ask your administrator to forget
-  devices you no longer use.
-- **What your administrator can see:** your devices' names, when they
-  connected and from which address, how much data they used, and the tunnel
-  address each one received. Porta does not log the websites you visit. Your
-  traffic does pass through the gateway, though, as with any VPN.
-- **Keep your token, QR codes and copied setup private.** Anyone who has them
-  can use your account, up to its device limit. If you think one has leaked,
-  tell your administrator; rotating the token locks it out.
+- **Hardware-backed per-device identity**: The first time Porta runs, it
+  generates a unique cryptographic device key (`d-…`) that never leaves your
+  device—protected by **TPM 2.0** on Windows, **Android Keystore / StrongBox**
+  on Android, **Keychain / Secure Enclave** on iPhone, iPad, and Mac, and a
+  root-only key file on Linux. Your access token only enrolls that device key;
+  if an administrator revokes one lost laptop or phone, your other devices keep
+  working.
+- **Reinstalling creates a new device slot**: Uninstalling the mobile app,
+  wiping app data, or deleting Porta's local state directory generates a fresh
+  device key, which counts as a new device on your account. Deleting a profile
+  inside Porta keeps your device key intact. Ask your administrator to forget
+  old devices you have retired.
+- **What your administrator can and cannot see**: Administrators can see your
+  enrolled device names (such as PC hostname or phone model), connection times,
+  client source IP, assigned tunnel IPs, active transport (`H3`, `H2`, `WS`),
+  and total bytes transferred for quota accounting. Porta **does not** log
+  browsing history, DNS query logs per user, or packet contents—though, as with
+  any VPN, decrypted internet traffic exits through the gateway you connect to
+  (end-to-end HTTPS websites remain TLS-encrypted all the way to the website).
+- **Protect your setup credentials**: Keep your access token, QR codes, and
+  copied `porta://profile?...` links private. If you suspect one was shared
+  accidentally, ask your administrator to rotate your token—existing
+  unauthorized sessions are disconnected immediately.
+

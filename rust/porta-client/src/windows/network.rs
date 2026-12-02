@@ -32,6 +32,7 @@ const NATIVE_MTU_STATE_VERSION: i32 = 3;
 const MAX_STATE_SIZE: u64 = 1024 * 1024;
 const MAX_GUARD_FILTERS: usize = 128;
 const MAX_SPLIT_PREFIXES: usize = 65;
+const MAX_BYPASS_PREFIXES: usize = 576;
 const MAX_NRPT_DOMAINS: usize = 16;
 #[cfg(windows)]
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(20);
@@ -156,6 +157,15 @@ struct NetworkState {
     /// leak protection lets through outside the tunnel.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     local_networks: Vec<String>,
+    /// Full tunnel route exclusions (`--exclude-route`, `--bypass-china`, or
+    /// `x-porta-exclude-routes`): prefixes permitted outside the tunnel on
+    /// non-DNS ports without enabling LAN discovery.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    excluded_routes: Vec<String>,
+    /// Full-tunnel complement prefixes installed on the tunnel adapter when
+    /// `excluded_routes` is non-empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    tunnel_prefixes: Vec<String>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -172,6 +182,9 @@ struct GuardSpec {
     /// Full tunnel: private networks reachable outside the tunnel, except
     /// for DNS, together with link-local, multicast and broadcast.
     local_networks: Vec<IpNet>,
+    /// Full tunnel: excluded prefixes reachable outside the tunnel on non-DNS
+    /// ports without multicast/broadcast discovery.
+    excluded_routes: Vec<IpNet>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -292,6 +305,44 @@ impl NetworkManager {
                 .and_then(|luid| native_interface_mtu(luid, Family::Ipv6))
                 .is_ok()
         });
+        if routing.is_full_tunnel() {
+            let keep_v4: Vec<Ipv4Addr> = std::iter::once(lease.address.addr())
+                .chain(lease.dns)
+                .collect();
+            let excluded_v4 = routing.effective_exclusions_v4(&keep_v4);
+            let excluded_v6 = if address6.is_some() {
+                let keep_v6: Vec<Ipv6Addr> =
+                    lease.ipv6().map(|net| net.addr()).into_iter().collect();
+                routing.effective_exclusions_v6(&keep_v6)
+            } else {
+                Vec::new()
+            };
+            self.state.excluded_routes = excluded_v4
+                .iter()
+                .map(ToString::to_string)
+                .chain(excluded_v6.iter().map(ToString::to_string))
+                .collect();
+            self.state.tunnel_prefixes = if self.state.excluded_routes.is_empty() {
+                Vec::new()
+            } else {
+                let mut prefixes: Vec<String> =
+                    porta_wire::routes::full_tunnel_ipv4_prefixes(&excluded_v4)
+                        .into_iter()
+                        .map(|net| net.to_string())
+                        .collect();
+                if address6.is_some() {
+                    prefixes.extend(
+                        porta_wire::routes::full_tunnel_ipv6_prefixes(&excluded_v6)
+                            .into_iter()
+                            .map(|net| net.to_string()),
+                    );
+                }
+                prefixes
+            };
+        } else {
+            self.state.excluded_routes.clear();
+            self.state.tunnel_prefixes.clear();
+        }
         let mut split_prefixes = routing
             .routes
             .iter()
@@ -515,6 +566,7 @@ impl NetworkManager {
             split_prefixes: guarded,
             ipv6,
             local_networks: parse_split_prefixes(&self.state.local_networks)?,
+            excluded_routes: parse_bypass_prefixes(&self.state.excluded_routes)?,
         };
         replace_guard(&spec).map_err(|error| {
             NetworkError::Combined(format!(
@@ -951,6 +1003,8 @@ fn validate_state(state: &NetworkState) -> Result<(), NetworkError> {
         }
     }
     parse_split_prefixes(&state.split_prefixes)?;
+    parse_bypass_prefixes(&state.excluded_routes)?;
+    parse_bypass_prefixes(&state.tunnel_prefixes)?;
     if state.nrpt_domains.len() > MAX_NRPT_DOMAINS
         || state
             .nrpt_domains
@@ -1030,6 +1084,24 @@ fn parse_split_prefixes(values: &[String]) -> Result<Vec<IpNet>, NetworkError> {
                 .ok()
                 .filter(|prefix| prefix.prefix_len() > 0 && prefix.trunc() == *prefix)
                 .ok_or_else(|| NetworkError::Invalid("invalid split-tunnel prefix".to_owned()))
+        })
+        .collect()
+}
+
+fn parse_bypass_prefixes(values: &[String]) -> Result<Vec<IpNet>, NetworkError> {
+    if values.len() > MAX_BYPASS_PREFIXES {
+        return Err(NetworkError::Invalid(
+            "too many full-tunnel bypass prefixes".to_owned(),
+        ));
+    }
+    values
+        .iter()
+        .map(|value| {
+            value
+                .parse::<IpNet>()
+                .ok()
+                .filter(|prefix| prefix.prefix_len() > 0 && prefix.trunc() == *prefix)
+                .ok_or_else(|| NetworkError::Invalid("invalid bypass prefix".to_owned()))
         })
         .collect()
 }
@@ -1150,6 +1222,9 @@ fn guard_filters(spec: &GuardSpec) -> Vec<Filter> {
             if !spec.local_networks.is_empty() {
                 filters.push(local_network_permit(spec, kind, family, layer));
             }
+            if let Some(permit) = excluded_route_permit(spec, kind, family, layer) {
+                filters.push(permit);
+            }
             filters.push(Filter {
                 layer,
                 permit: false,
@@ -1198,6 +1273,39 @@ fn local_network_permit(spec: &GuardSpec, kind: &str, family: u8, layer: &'stati
         permit: true,
         conditions,
     }
+}
+
+/// Permits traffic to excluded full-tunnel prefixes of `family` outside the
+/// tunnel, except DNS (53) and DNS over TLS (853), without enabling LAN
+/// multicast or broadcast discovery.
+fn excluded_route_permit(
+    spec: &GuardSpec,
+    kind: &str,
+    family: u8,
+    layer: &'static str,
+) -> Option<Filter> {
+    let mut conditions: Vec<Condition> = spec
+        .excluded_routes
+        .iter()
+        .filter(|network| network.addr().is_ipv4() == (family == 4))
+        .copied()
+        .map(Condition::Address)
+        .collect();
+    if conditions.is_empty() {
+        return None;
+    }
+    if kind != "packet" {
+        conditions.extend([
+            Condition::RemotePortRange(0, 52),
+            Condition::RemotePortRange(54, 852),
+            Condition::RemotePortRange(854, u16::MAX),
+        ]);
+    }
+    Some(Filter {
+        layer,
+        permit: true,
+        conditions,
+    })
 }
 
 /// A split tunnel guards only the tunneled prefixes: traffic to them may
@@ -2570,6 +2678,8 @@ mod tests {
             nrpt_domains: Vec::new(),
             mtu6: None,
             local_networks: Vec::new(),
+            excluded_routes: Vec::new(),
+            tunnel_prefixes: Vec::new(),
         }
     }
 
@@ -2686,6 +2796,7 @@ mod tests {
             split_prefixes: Vec::new(),
             ipv6: false,
             local_networks: Vec::new(),
+            excluded_routes: Vec::new(),
         }
     }
 

@@ -88,3 +88,53 @@ groups:
           severity: warning
         annotations:
           summary: "{{ $labels.instance }}'s DNS upstreams fail {{ $value | humanizePercentage }} of forwarded queries"
+
+      - alert: PortaTunnelCapacityHigh
+        expr: porta_max_tunnels > 0 and (porta_active_tunnels / porta_max_tunnels) > 0.85
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $labels.instance }} is above 85% of --max-tunnels ({{ $value | humanizePercentage }}); scale out or rebalance manifest weights"
+
+      - alert: PortaTunnelCapacityRejections
+        expr: rate(porta_tunnel_capacity_rejections_total[5m]) > 0.1
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $labels.instance }} sheds {{ $value | humanize }} tunnel sessions per second at --max-tunnels"
+
+      - alert: PortaMonthlyBandwidthHigh
+        expr: porta_node_monthly_limit_bytes > 0 and (porta_node_monthly_transfer_bytes / porta_node_monthly_limit_bytes) > 0.85
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $labels.instance }} has used {{ $value | humanizePercentage }} of its --max-monthly-bytes transfer cap; manifest weight is draining"
+
+      - alert: PortaMonthlyBandwidthExhausted
+        expr: porta_node_monthly_limit_bytes > 0 and porta_node_monthly_transfer_bytes >= porta_node_monthly_limit_bytes
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "{{ $labels.instance }} reached --max-monthly-bytes and is shedding new tunnel sessions with HTTP 503"
+
+      - alert: PortaFederationReplicaStale
+        expr: porta_federation_replicas_stale > 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Primary {{ $labels.instance }} has {{ $value }} stale federated replica(s) missing live load telemetry"
+
+      - alert: PortaNodeEgressShapingActive
+        expr: porta_node_egress_limit_bps > 0 and rate(porta_node_egress_shaped_packets_total[5m]) > 25
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $labels.instance }} is shaping {{ $value | humanize }} packets/s at its --max-egress-mbps ceiling"
+
+

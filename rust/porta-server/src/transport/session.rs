@@ -435,6 +435,8 @@ pub struct RouteRequest {
     pub account_id: String,
     pub device_id: String,
     pub network: NetworkPolicy,
+    /// Verified public peer IP of the tunnel client, when known.
+    pub client_ip: Option<IpAddr>,
 }
 
 pub trait PacketSource: Send + Sync {
@@ -608,12 +610,112 @@ pub trait Metrics: Send + Sync {
     fn mtu_icmp_sent(&self) {}
     fn mtu_icmp_suppressed(&self) {}
     fn mtu_icmp_rate_limited(&self) {}
+    fn capacity_rejected(&self) {}
+    fn websocket_connected(&self) {}
+    fn websocket_disconnected(&self) {}
 }
 
 #[derive(Default)]
 pub struct NoopMetrics;
 
 impl Metrics for NoopMetrics {}
+
+pub type MonthlyTransferProvider = Arc<dyn Fn() -> u64 + Send + Sync>;
+
+/// Tracks active logical tunnels and optional node-wide monthly bandwidth caps
+/// (`--max-tunnels`, `--max-monthly-bytes`) so overloaded or exhausted gateways
+/// shed new sessions with `503 Service Unavailable` (`X-Porta-Reason:
+/// server-overloaded`) before allocating leases, while still allowing
+/// multi-lane HTTP/2 sessions of an already-admitted `lease_id` to attach their
+/// remaining lanes.
+#[derive(Clone, Default)]
+pub struct TunnelCapacity {
+    max_tunnels: Option<usize>,
+    max_monthly_bytes: Option<u64>,
+    monthly_transfer: Option<MonthlyTransferProvider>,
+    active: Arc<Mutex<HashMap<String, usize>>>,
+}
+
+pub struct TunnelCapacityPermit {
+    lease_id: String,
+    active: Arc<Mutex<HashMap<String, usize>>>,
+}
+
+impl Drop for TunnelCapacityPermit {
+    fn drop(&mut self) {
+        let mut active = self.active.lock();
+        if let Some(count) = active.get_mut(&self.lease_id) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                active.remove(&self.lease_id);
+            }
+        }
+    }
+}
+
+impl TunnelCapacity {
+    pub fn unlimited() -> Self {
+        Self::default()
+    }
+
+    pub fn limited(max_tunnels: usize) -> Self {
+        Self {
+            max_tunnels: Some(max_tunnels),
+            max_monthly_bytes: None,
+            monthly_transfer: None,
+            active: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    pub fn with_monthly_limit(
+        mut self,
+        max_monthly_bytes: Option<u64>,
+        provider: MonthlyTransferProvider,
+    ) -> Self {
+        self.max_monthly_bytes = max_monthly_bytes;
+        self.monthly_transfer = Some(provider);
+        self
+    }
+
+    pub fn max_tunnels(&self) -> Option<usize> {
+        self.max_tunnels
+    }
+
+    pub fn max_monthly_bytes(&self) -> Option<u64> {
+        self.max_monthly_bytes
+    }
+
+    pub fn monthly_transfer_bytes(&self) -> u64 {
+        self.monthly_transfer.as_ref().map_or(0, |f| f())
+    }
+
+    pub fn active_tunnels(&self) -> usize {
+        self.active.lock().len()
+    }
+
+    pub fn try_acquire(&self, lease_id: &str) -> Option<TunnelCapacityPermit> {
+        let mut active = self.active.lock();
+        if !active.contains_key(lease_id) {
+            if let Some(limit) = self.max_tunnels {
+                if active.len() >= limit {
+                    return None;
+                }
+            }
+            if let (Some(max_bytes), Some(provider)) =
+                (self.max_monthly_bytes, &self.monthly_transfer)
+            {
+                if provider() >= max_bytes {
+                    return None;
+                }
+            }
+        }
+        *active.entry(lease_id.to_owned()).or_insert(0) += 1;
+        Some(TunnelCapacityPermit {
+            lease_id: lease_id.to_owned(),
+            active: Arc::clone(&self.active),
+        })
+    }
+}
 
 #[derive(Clone)]
 pub struct Services {
@@ -624,6 +726,8 @@ pub struct Services {
     pub metrics: Arc<dyn Metrics>,
     /// Destinations clients route through the tunnel by default.
     pub routing: TunnelRouting,
+    /// Optional cap on concurrent logical tunnels (`--max-tunnels`).
+    pub capacity: TunnelCapacity,
     /// Ends every tunnel when the gateway stops, so that shutdown and
     /// in-place restarts need not wait for clients to disconnect.
     pub shutdown: CancellationToken,
@@ -635,6 +739,8 @@ pub struct Services {
 pub struct TunnelRouting {
     /// Empty means a full tunnel.
     pub routes: Vec<ipnet::IpNet>,
+    /// Prefixes bypassed outside a full tunnel (`--exclude-route`, `--bypass-china`).
+    pub exclude_routes: Vec<ipnet::IpNet>,
     /// With split routes: domains resolved by the tunnel DNS server.
     pub dns_domains: Vec<String>,
     /// Networks behind this client that the gateway routes to it.
@@ -645,6 +751,7 @@ pub struct TunnelRouting {
 }
 
 pub const HEADER_ROUTES: &str = "x-porta-routes";
+pub const HEADER_EXCLUDE_ROUTES: &str = porta_wire::routes::HEADER_EXCLUDE_ROUTES;
 /// The client's IPv6 address on HTTP/2; HTTP/3 assigns it in a capsule.
 pub const HEADER_ADDRESS6: &str = "x-porta-address6";
 pub const HEADER_DNS_DOMAINS: &str = "x-porta-dns-domains";
@@ -660,17 +767,56 @@ impl TunnelRouting {
     pub fn advertisement(&self) -> Vec<crate::wire::masque::Route> {
         let ipv6 = self.ipv6;
         let mut routes = if self.routes.is_empty() {
-            let mut routes = vec![crate::wire::masque::Route {
-                start: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
-                end: IpAddr::V4(Ipv4Addr::BROADCAST),
-                protocol: 0,
-            }];
-            if ipv6 {
-                routes.push(crate::wire::masque::Route {
-                    start: IpAddr::V6(Ipv6Addr::UNSPECIFIED),
-                    end: IpAddr::V6(Ipv6Addr::from(u128::MAX)),
+            let v4_excluded: Vec<ipnet::Ipv4Net> = self
+                .exclude_routes
+                .iter()
+                .filter_map(|net| match net {
+                    ipnet::IpNet::V4(v4) => Some(*v4),
+                    ipnet::IpNet::V6(_) => None,
+                })
+                .collect();
+            let mut routes = if v4_excluded.is_empty() {
+                vec![crate::wire::masque::Route {
+                    start: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+                    end: IpAddr::V4(Ipv4Addr::BROADCAST),
                     protocol: 0,
-                });
+                }]
+            } else {
+                porta_wire::routes::full_tunnel_ipv4_prefixes(&v4_excluded)
+                    .into_iter()
+                    .map(|net| crate::wire::masque::Route {
+                        start: IpAddr::V4(net.network()),
+                        end: IpAddr::V4(net.broadcast()),
+                        protocol: 0,
+                    })
+                    .collect()
+            };
+            if ipv6 {
+                let v6_excluded: Vec<ipnet::Ipv6Net> = self
+                    .exclude_routes
+                    .iter()
+                    .filter_map(|net| match net {
+                        ipnet::IpNet::V6(v6) => Some(*v6),
+                        ipnet::IpNet::V4(_) => None,
+                    })
+                    .collect();
+                if v6_excluded.is_empty() {
+                    routes.push(crate::wire::masque::Route {
+                        start: IpAddr::V6(Ipv6Addr::UNSPECIFIED),
+                        end: IpAddr::V6(Ipv6Addr::from(u128::MAX)),
+                        protocol: 0,
+                    });
+                } else {
+                    routes.extend(
+                        porta_wire::routes::full_tunnel_ipv6_prefixes(&v6_excluded)
+                            .into_iter()
+                            .map(|net| crate::wire::masque::Route {
+                                start: IpAddr::V6(net.network()),
+                                end: IpAddr::V6(net.broadcast()),
+                                protocol: 0,
+                            }),
+                    );
+                }
             }
             routes
         } else {
@@ -701,6 +847,20 @@ impl TunnelRouting {
                 headers.insert(HEADER_ROUTES, value);
             }
         }
+        if self.routes.is_empty() && !self.exclude_routes.is_empty() {
+            let excluded = self
+                .exclude_routes
+                .iter()
+                .filter(|route| self.ipv6 || matches!(route, ipnet::IpNet::V4(_)))
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(",");
+            if !excluded.is_empty() {
+                if let Ok(value) = http::HeaderValue::from_str(&excluded) {
+                    headers.insert(HEADER_EXCLUDE_ROUTES, value);
+                }
+            }
+        }
         if !self.dns_domains.is_empty() {
             if let Ok(value) = http::HeaderValue::from_str(&self.dns_domains.join(",")) {
                 headers.insert(HEADER_DNS_DOMAINS, value);
@@ -727,9 +887,14 @@ impl TunnelRouting {
         routing.subnets.clone_from(&network.subnets);
         routing.ipv6 = ipv6.is_some();
         match ipv6 {
-            None => routing
-                .routes
-                .retain(|route| matches!(route, ipnet::IpNet::V4(_))),
+            None => {
+                routing
+                    .routes
+                    .retain(|route| matches!(route, ipnet::IpNet::V4(_)));
+                routing
+                    .exclude_routes
+                    .retain(|route| matches!(route, ipnet::IpNet::V4(_)));
+            }
             Some(pool) => {
                 let pool = ipnet::IpNet::V6(pool.trunc());
                 if !routing.is_full_tunnel() && !routing.routes.contains(&pool) {
@@ -805,6 +970,13 @@ impl Services {
                 return Err(OpenSessionError::Unavailable(message));
             }
         };
+        let Some(capacity_permit) = self.capacity.try_acquire(&authenticated.identity.lease_id)
+        else {
+            self.metrics.capacity_rejected();
+            authenticated.cancellation.cancel();
+            authenticated.cleanup.close();
+            return Err(OpenSessionError::Unavailable("server-overloaded"));
+        };
         let lease_request = LeaseRequest {
             lease_id: authenticated.identity.lease_id.clone(),
             group_id: request.group_id.clone(),
@@ -836,6 +1008,7 @@ impl Services {
                 account_id: authenticated.identity.account_id.clone(),
                 device_id: proof.device_id.clone(),
                 network: authenticated.network.clone(),
+                client_ip: Some(peer.ip()),
             })
             .await
         {
@@ -907,6 +1080,7 @@ impl Services {
             counted_usage: usage,
             account: authenticated.account,
             routing,
+            capacity_permit: Mutex::new(Some(capacity_permit)),
             closed: AtomicBool::new(false),
         })
     }
@@ -932,6 +1106,7 @@ pub struct Session {
     counted_usage: Arc<CountedUsage>,
     pub account: AccountStatus,
     pub routing: TunnelRouting,
+    capacity_permit: Mutex<Option<TunnelCapacityPermit>>,
     closed: AtomicBool,
 }
 
@@ -966,6 +1141,7 @@ impl Session {
         self.auth_cancellation.cancel();
         self.route_cleanup.close();
         self.services.leases.release(&self.lease);
+        self.capacity_permit.lock().take();
         self.usage.close();
         self.auth_cleanup.close();
         self.services.metrics.disconnected();
@@ -1864,6 +2040,52 @@ mod tests {
             TunnelRouting::default().for_device(&policy, Some("fd66::2/64".parse().unwrap()));
         assert_eq!(full.advertisement().len(), 2);
         assert!(full.routes.is_empty());
+
+        let bypass = TunnelRouting {
+            exclude_routes: vec!["36.0.0.0/8".parse().unwrap(), "240e::/18".parse().unwrap()],
+            ..TunnelRouting::default()
+        };
+        let bypass_v4_only = bypass.for_device(&policy, None);
+        let mut bypass_headers = http::HeaderMap::new();
+        bypass_v4_only.set_headers(&mut bypass_headers);
+        assert_eq!(
+            bypass_headers
+                .get(HEADER_EXCLUDE_ROUTES)
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            "36.0.0.0/8"
+        );
+        let china_ip = IpAddr::V4("36.5.1.1".parse().unwrap());
+        assert!(!bypass_v4_only
+            .advertisement()
+            .iter()
+            .any(|route| route.start <= china_ip && china_ip <= route.end));
+        let bypass_dual = bypass.for_device(&policy, Some("fd66::2/64".parse().unwrap()));
+        let mut dual_headers = http::HeaderMap::new();
+        bypass_dual.set_headers(&mut dual_headers);
+        assert_eq!(
+            dual_headers
+                .get(HEADER_EXCLUDE_ROUTES)
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            "36.0.0.0/8,240e::/18"
+        );
+
+        // Monthly bandwidth cap sheds new distinct leases at 100% while allowing
+        // an already-admitted multi-lane lease_id to attach additional lanes.
+        let used = Arc::new(AtomicU64::new(900));
+        let used_ref = Arc::clone(&used);
+        let cap = TunnelCapacity::unlimited().with_monthly_limit(
+            Some(1_000),
+            Arc::new(move || used_ref.load(Ordering::Relaxed)),
+        );
+        let lane0 = cap.try_acquire("device-a").expect("below monthly cap");
+        used.store(1_000, Ordering::Relaxed);
+        assert!(cap.try_acquire("device-b").is_none());
+        assert!(cap.try_acquire("device-a").is_some());
+        drop(lane0);
 
         let mut lease = Lease {
             address: "10.66.0.2".parse().unwrap(),

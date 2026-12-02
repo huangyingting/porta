@@ -8,6 +8,53 @@ final class ProfileTests: XCTestCase {
         XCTAssertEqual(profile, Profile(server: "https://porta.example.com:8443", token: "example-not-a-secret", name: "My Phone"))
         let minimal = try Profile(setupLink: "porta://profile?token=t0ken&v=1&server=https%3A%2F%2Fvpn.example.com")
         XCTAssertNil(minimal.name)
+
+        let key = "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE" + String(repeating: "A", count: 86)
+        let enriched = try Profile(setupLink: "porta://profile?v=1&server=https%3A%2F%2Fhk.example.com&backup=https%3A%2F%2Fjp.example.com&manifest=https%3A%2F%2Fm.example.com%2Fv1%2Fmanifest&manifest=dns%3A_porta.example.com&manifest_key=\(key)&manifest_secret=s3cr3t&doh=auto&transport=prefer-h2&token=t0ken")
+        XCTAssertEqual(enriched.backupServers, ["https://jp.example.com"])
+        XCTAssertEqual(enriched.manifestUrls, ["https://m.example.com/v1/manifest", "dns:_porta.example.com"])
+        XCTAssertEqual(enriched.manifestPublicKey, key)
+        XCTAssertEqual(enriched.manifestSecret, "s3cr3t")
+        XCTAssertEqual(enriched.dohUrls, ["auto"])
+        XCTAssertEqual(enriched.transport, "prefer-h2")
+
+        let manifestOnly = try Profile(setupLink: "porta://profile?v=1&manifest=dns%3A_porta.china.example.com&manifest_key=\(key)&relay=https%3A%2F%2Fhk.example.com%3D203.0.113.7%3A443&relay=https%3A%2F%2Fjp.example.com%3D198.51.100.8%3A443&doh=auto&transport=ws&token=t0ken")
+        XCTAssertEqual(manifestOnly.server, "")
+        XCTAssertEqual(manifestOnly.relays, ["https://hk.example.com=203.0.113.7:443", "https://jp.example.com=198.51.100.8:443"])
+        XCTAssertEqual(manifestOnly.transport, "ws")
+
+        let key2 = "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE" + String(repeating: "B", count: 86)
+        let rotated = try Profile(setupLink: "porta://profile?v=1&manifest=dns%3A_porta.china.example.com&manifest_key=\(key)%2C\(key2)&ws_path=%2Fapi%2Fv2%2Frealtime&bypass_china=1&exclude=198.51.100.0%2F24&exclude=2001%3Adb8%3A%3A%2F32&token=t0ken")
+        XCTAssertEqual(rotated.manifestPublicKey, "\(key),\(key2)")
+        XCTAssertEqual(rotated.wsPath, "/api/v2/realtime")
+        XCTAssertTrue(rotated.bypassChina)
+        XCTAssertEqual(rotated.excludeRoutes, ["198.51.100.0/24", "2001:db8::/32"])
+
+        let inlineSeed = "inline:" + String(repeating: "H4sIAAAAAAAA", count: 80)
+        let inlineProfile = try Profile(setupLink: "porta://profile?v=1&manifest=\(inlineSeed)&manifest_key=\(key)&token=t0ken")
+        XCTAssertEqual(inlineProfile.server, "")
+        XCTAssertEqual(inlineProfile.manifestUrls, [inlineSeed])
+
+        let colonFp = "SHA256:" + Array(repeating: "AB", count: 32).joined(separator: ":")
+        let expectedFp = String(repeating: "ab", count: 32)
+        let cloaked = try Profile(
+            setupLink: "porta://profile?v=1&server=https%3A%2F%2F203.0.113.10%3A8443&sni=CDN.Example.COM.&thumbprint=\(colonFp.replacingOccurrences(of: ":", with: "%3A"))&token=t0ken"
+        )
+        XCTAssertEqual(cloaked.tlsSni, "cdn.example.com")
+        XCTAssertEqual(cloaked.thumbprint, expectedFp)
+
+        let sixteenBackups = (1...16)
+            .map { "backup=https%3A%2F%2Fgw\($0).example.com" }
+            .joined(separator: "&")
+        let maxBackupsProfile = try Profile(
+            setupLink: "porta://profile?v=1&server=https%3A%2F%2Fmain.example.com&token=t0ken&\(sixteenBackups)"
+        )
+        XCTAssertEqual(maxBackupsProfile.backupServers.count, 16)
+        XCTAssertThrowsError(
+            try Profile(
+                setupLink: "porta://profile?v=1&server=https%3A%2F%2Fmain.example.com&token=t0ken&\(sixteenBackups)&backup=https%3A%2F%2Fgw17.example.com"
+            )
+        )
     }
 
     func testRejectsMalformedSetupLinks() {
@@ -19,6 +66,13 @@ final class ProfileTests: XCTestCase {
             "porta://profile?v=1&server=https%3A%2F%2Fa.example&token=t&extra=1",
             "porta://profile?v=1&server=https%3A%2F%2Fa.example&token=has+space",
             "porta://profile?v=1&server=https%3A%2F%2Fa.example&token=%ZZ",
+            "porta://profile?v=1&server=https%3A%2F%2Fa.example&token=t&bypass_china=maybe",
+            "porta://profile?v=1&server=https%3A%2F%2Fa.example&token=t&ws_path=relative",
+            "porta://profile?v=1&server=https%3A%2F%2Fa.example&token=t&ws_path=%2Fv1%2F..%2Fws",
+            "porta://profile?v=1&server=https%3A%2F%2Fa.example&token=t&sni=203.0.113.10",
+            "porta://profile?v=1&server=https%3A%2F%2Fa.example&token=t&sni=-bad.example.com",
+            "porta://profile?v=1&server=https%3A%2F%2Fa.example&token=t&thumbprint=not-hex",
+            "porta://profile?v=1&server=https%3A%2F%2Fa.example&token=t&exclude=0.0.0.0%2F0",
             " porta://profile?v=1&server=https%3A%2F%2Fa.example&token=t",
             "https://profile?v=1&server=https%3A%2F%2Fa.example&token=t",
         ] {
@@ -43,14 +97,33 @@ final class ProfileTests: XCTestCase {
         XCTAssertEqual(settings.ipv6Settings?.includedRoutes?.map(\.destinationAddress), ["fd66::"])
         XCTAssertEqual(settings.dnsSettings?.matchDomains, ["corp.example"])
 
+        var splitNoV6 = split
+        splitNoV6.address6 = nil
+        let splitNoV6Settings = TunnelSettings.make(info: splitNoV6, remoteAddress: "192.0.2.1")
+        XCTAssertNil(splitNoV6Settings.ipv6Settings)
+
         var full = split
         full.fullTunnel = true
         full.routes = []
         full.address6 = nil
-        let fullSettings = TunnelSettings.make(info: full, remoteAddress: "192.0.2.1")
+        let fullSettings = TunnelSettings.make(info: full, remoteAddress: "[2001:db8::10]")
+        XCTAssertEqual(fullSettings.tunnelRemoteAddress, "2001:db8::10")
         XCTAssertEqual(fullSettings.ipv4Settings?.includedRoutes?.first?.destinationAddress, NEIPv4Route.default().destinationAddress)
-        XCTAssertNil(fullSettings.ipv6Settings)
+        XCTAssertEqual(fullSettings.ipv6Settings?.addresses, ["fd00::ffff:ffff:ffff:ffff"])
+        XCTAssertEqual(fullSettings.ipv6Settings?.includedRoutes?.first?.destinationAddress, NEIPv6Route.default().destinationAddress)
+        XCTAssertEqual(fullSettings.ipv6Settings?.excludedRoutes?.map(\.destinationAddress), ["2001:db8::10"])
         XCTAssertEqual(fullSettings.dnsSettings?.matchDomains, [""])
+
+        var chinaBypass = split
+        chinaBypass.fullTunnel = true
+        chinaBypass.routes = []
+        chinaBypass.address6 = nil
+        chinaBypass.excludeRoutes = ["36.0.0.0/10", "223.5.5.0/24"]
+        chinaBypass.excludeRoutes6 = ["240e::/18"]
+        let bypassSettings = TunnelSettings.make(info: chinaBypass, remoteAddress: "192.0.2.1")
+        XCTAssertEqual(bypassSettings.ipv4Settings?.excludedRoutes?.map(\.destinationAddress), ["36.0.0.0", "223.5.5.0"])
+        XCTAssertEqual(bypassSettings.ipv6Settings?.addresses, ["fd00::ffff:ffff:ffff:ffff"])
+        XCTAssertEqual(bypassSettings.ipv6Settings?.excludedRoutes?.map(\.destinationAddress), ["240e::"])
     }
 
     func testMasksAndKeyEncoding() {
@@ -108,5 +181,50 @@ final class ProfileTests: XCTestCase {
         )
         XCTAssertEqual(TunnelReport.decode(report.encoded()), report)
         XCTAssertNil(TunnelReport.decode(Data("not json".utf8)))
+    }
+
+    func testProactiveDrainMigrationRequiresDrainingActiveAndHealthyAlternative() throws {
+        let decoded = try JSONDecoder().decode(
+            [ResolvedCandidate].self,
+            from: Data("""
+            [
+              {"server":"https://jp1.porta-edge.io","remoteAddress":"198.51.100.20:443","transport":"auto","thumbprint":"","weight":100},
+              {"server":"https://hk1.porta-edge.io","remoteAddress":"198.51.100.10:443","transport":"auto","thumbprint":"","weight":0}
+            ]
+            """.utf8)
+        )
+        XCTAssertEqual(decoded[0].weight, 100)
+        XCTAssertEqual(decoded[1].weight, 0)
+        XCTAssertTrue(
+            ResolvedCandidate.shouldMigrateDrainingGateway(
+                activeServer: "https://HK1.porta-edge.io:443",
+                candidates: decoded
+            )
+        )
+        XCTAssertFalse(
+            ResolvedCandidate.shouldMigrateDrainingGateway(
+                activeServer: "https://jp1.porta-edge.io",
+                candidates: decoded
+            )
+        )
+        XCTAssertFalse(
+            ResolvedCandidate.shouldMigrateDrainingGateway(
+                activeServer: "https://hk1.porta-edge.io",
+                candidates: [decoded[1]]
+            )
+        )
+
+        let gossipSources = PortaPacketTunnelProvider.manifestSourcesWithActiveGatewayGossip(
+            ["https://cdn.example.com/m.json", "inline:eyJzZXF1ZW5jZSI6MX0"],
+            activeServer: "https://hk1.porta-edge.io/"
+        )
+        XCTAssertEqual(
+            gossipSources,
+            [
+                "https://cdn.example.com/m.json",
+                "https://hk1.porta-edge.io/v1/manifest",
+                "inline:eyJzZXF1ZW5jZSI6MX0",
+            ]
+        )
     }
 }

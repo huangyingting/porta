@@ -40,6 +40,8 @@ pub const PORTA_DENIED: i32 = -3;
 pub const PORTA_TRANSPORT_AUTO: u32 = 0;
 pub const PORTA_TRANSPORT_HTTP2: u32 = 2;
 pub const PORTA_TRANSPORT_HTTP3: u32 = 3;
+pub const PORTA_TRANSPORT_PREFER_HTTP2: u32 = 4;
+pub const PORTA_TRANSPORT_WEBSOCKET: u32 = 5;
 
 const MAX_SIGNATURE: usize = 128;
 
@@ -68,6 +70,16 @@ pub struct PortaConfig {
     pub ca_path: *const c_char,
     /// SHA-256 thumbprint the gateway certificate must match.
     pub thumbprint: *const c_char,
+    /// Optional TLS `ClientHello` SNI hostname override.
+    pub tls_sni: *const c_char,
+    /// Optional custom HTTP/1.1 WebSocket upgrade path (defaults to `/v1/ws`).
+    pub ws_path: *const c_char,
+    /// Optional comma-separated IPv4/IPv6 CIDRs bypassed outside a full tunnel.
+    pub exclude_routes: *const c_char,
+    /// Optional comma-separated HTTPS DoH resolver URLs or `auto`.
+    pub doh_urls: *const c_char,
+    /// Non-zero to bypass Mainland China domestic IPv4/IPv6 supernets.
+    pub bypass_china: u32,
     /// One of the `PORTA_TRANSPORT_` values.
     pub transport: u32,
     /// Connection deadline; zero means 15 seconds.
@@ -116,7 +128,18 @@ fn runtime() -> Result<&'static Runtime, String> {
     static RUNTIME: OnceLock<Result<Runtime, String>> = OnceLock::new();
     RUNTIME
         .get_or_init(|| {
+            let worker_threads = if cfg!(target_os = "ios") {
+                2
+            } else {
+                std::thread::available_parallelism()
+                    .map(|n| n.get().clamp(2, 4))
+                    .unwrap_or(2)
+            };
+            let max_blocking = if cfg!(target_os = "ios") { 4 } else { 8 };
             tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(worker_threads)
+                .max_blocking_threads(max_blocking)
+                .thread_stack_size(512 * 1024)
                 .enable_all()
                 .thread_name("porta")
                 .build()
@@ -375,10 +398,43 @@ unsafe fn connect(
     let token = required_string(config.token, "token").map_err(permanent)?;
     let ca_path = optional_string(config.ca_path, "CA path").map_err(permanent)?;
     let thumbprint = optional_string(config.thumbprint, "thumbprint").map_err(permanent)?;
+    let tls_sni = optional_string(config.tls_sni, "TLS SNI").map_err(permanent)?;
+    let ws_path = optional_string(config.ws_path, "WebSocket path").map_err(permanent)?;
+    let raw_exclude_csv =
+        optional_string(config.exclude_routes, "excluded routes").map_err(permanent)?;
+    let raw_doh_csv = optional_string(config.doh_urls, "DoH URLs").map_err(permanent)?;
+    let doh_specs: Vec<String> = raw_doh_csv
+        .as_deref()
+        .map(|csv| {
+            csv.split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+    let doh_urls = porta_client::doh::parse_doh_urls(&doh_specs)
+        .map_err(|error| permanent(error.to_string()))?;
+    let bypass_china = config.bypass_china != 0;
+    let raw_excludes: Vec<String> = raw_exclude_csv
+        .as_deref()
+        .map(|csv| {
+            csv.split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+    let client_excludes =
+        porta_client::tunnel::expand_client_exclude_routes(&raw_excludes, bypass_china)
+            .map_err(permanent)?;
     let transport = match config.transport {
         PORTA_TRANSPORT_AUTO => Transport::Auto,
         PORTA_TRANSPORT_HTTP2 => Transport::Http2,
         PORTA_TRANSPORT_HTTP3 => Transport::Http3,
+        PORTA_TRANSPORT_PREFER_HTTP2 => Transport::PreferHttp2,
+        PORTA_TRANSPORT_WEBSOCKET => Transport::WebSocket,
         _ => return Err(permanent("unknown transport".to_owned())),
     };
     let dial_address =
@@ -408,6 +464,9 @@ unsafe fn connect(
         token: token.clone(),
         transport,
         tls,
+        tls_sni,
+        ws_path,
+        doh_urls,
         timeout: Duration::from_millis(if config.timeout_ms == 0 {
             15_000
         } else {
@@ -420,11 +479,15 @@ unsafe fn connect(
         }),
         socket_protector: None,
         cancellation: cancellation.clone(),
+        browser: porta_client::fingerprint::Browser::platform_default(),
     };
     let runtime = runtime().map_err(permanent)?;
-    let connection = runtime
+    let mut connection = runtime
         .block_on(porta_client::tunnel::connect(client))
         .map_err(|error| classify(&error))?;
+    if !client_excludes.is_empty() {
+        connection.routing = connection.routing.with_exclusions(&client_excludes);
+    }
     Ok(PortaSession {
         connection: Arc::new(connection),
         cancellation,
@@ -452,25 +515,42 @@ pub unsafe extern "C" fn porta_session_info(
     let connection = &session.connection;
     let lease = connection.lease;
     let account = connection.account();
+    let keep_v4: Vec<std::net::Ipv4Addr> = std::iter::once(lease.address.addr())
+        .chain(lease.dns)
+        .collect();
+    let keep_v6: Vec<std::net::Ipv6Addr> = lease.ipv6().map(|net| net.addr()).into_iter().collect();
     let info = json!({
         "address": lease.address.to_string(),
         "gateway": lease.gateway.map(|gateway| gateway.to_string()),
         "address6": lease.ipv6().map(|address| address.to_string()),
         "dns": lease.dns.map(|dns| dns.to_string()),
         "mtu": lease.mtu,
-        "transport": match connection.transport {
-            Transport::Http3 => "h3",
-            Transport::Http2 => "h2",
-            Transport::Auto => "auto",
-        },
+        "transport": connection.transport.as_str(),
         "routes": connection.routing.routes.iter().map(ToString::to_string).collect::<Vec<_>>(),
         "routes6": if lease.ipv6().is_some() {
             connection.routing.routes6.iter().map(ToString::to_string).collect::<Vec<_>>()
         } else {
             Vec::new()
         },
+        "excludeRoutes": connection
+            .routing
+            .effective_exclusions_v4(&keep_v4)
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>(),
+        "excludeRoutes6": if lease.ipv6().is_some() || connection.routing.is_full_tunnel() {
+            connection
+                .routing
+                .effective_exclusions_v6(&keep_v6)
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        },
         "dnsDomains": connection.routing.dns_domains,
         "fullTunnel": connection.routing.is_full_tunnel(),
+        "remoteAddress": connection.remote_address.ip().to_string(),
         "account": {
             "expiresAt": account.expires_at,
             "quotaBytes": account.quota_bytes,
@@ -591,6 +671,167 @@ pub unsafe extern "C" fn porta_cancel(session: *const PortaSession) {
     if let Some(session) = session.as_ref() {
         session.cancellation.cancel();
     }
+}
+
+#[derive(Default)]
+struct ResolveConfigJson {
+    server_urls: Vec<String>,
+    relays: Vec<String>,
+    manifest_sources: Vec<String>,
+    manifest_key: String,
+    manifest_secret: String,
+    doh_urls: Vec<String>,
+    ca_path: String,
+    thumbprint: String,
+    tls_sni: String,
+    ws_path: String,
+    transport: String,
+    cache_dir: String,
+    skip_probes: bool,
+}
+
+impl ResolveConfigJson {
+    fn from_json(raw: &str) -> Result<Self, String> {
+        let value: serde_json::Value =
+            serde_json::from_str(raw).map_err(|err| format!("invalid resolve config: {err}"))?;
+        let obj = value
+            .as_object()
+            .ok_or_else(|| "resolve config must be a JSON object".to_owned())?;
+        let string_field = |key: &str| -> String {
+            obj.get(key)
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_owned()
+        };
+        let list_field = |key: &str| -> Vec<String> {
+            obj.get(key)
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str().map(str::to_owned))
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        let bool_field =
+            |key: &str| -> bool { obj.get(key).and_then(|v| v.as_bool()).unwrap_or(false) };
+        Ok(Self {
+            server_urls: list_field("serverUrls"),
+            relays: list_field("relays"),
+            manifest_sources: list_field("manifestSources"),
+            manifest_key: string_field("manifestKey"),
+            manifest_secret: string_field("manifestSecret"),
+            doh_urls: list_field("dohUrls"),
+            ca_path: string_field("caPath"),
+            thumbprint: string_field("thumbprint"),
+            tls_sni: string_field("tlsSni"),
+            ws_path: string_field("wsPath"),
+            transport: string_field("transport"),
+            cache_dir: string_field("cacheDir"),
+            skip_probes: bool_field("skipProbes"),
+        })
+    }
+}
+
+fn parse_transport_name(raw: &str) -> Result<Transport, String> {
+    match raw.trim() {
+        "" | "auto" => Ok(Transport::Auto),
+        "prefer-h2" | "prefer_h2" => Ok(Transport::PreferHttp2),
+        "h3" => Ok(Transport::Http3),
+        "h2" => Ok(Transport::Http2),
+        "ws" => Ok(Transport::WebSocket),
+        other => Err(format!("unknown transport {other:?}")),
+    }
+}
+
+/// Resolves signed/encrypted manifests, encrypted DoH (`A`/`AAAA`/`TXT`),
+/// browser-impersonated latency probing, and weighted gateway ordering.
+///
+/// # Safety
+///
+/// `config_json` must be a NUL-terminated UTF-8 JSON object; `status` must be
+/// writable or null; `error` must point to `error_capacity` writable bytes or
+/// be null. Free a non-null result with [`porta_string_free`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn porta_resolve_candidates(
+    config_json: *const c_char,
+    status: *mut i32,
+    error: *mut c_char,
+    error_capacity: usize,
+) -> *mut c_char {
+    let result: Result<std::ffi::CString, (i32, String)> = (|| {
+        let raw =
+            required_string(config_json, "resolve config").map_err(|msg| (PORTA_PERMANENT, msg))?;
+        let parsed = ResolveConfigJson::from_json(&raw).map_err(|msg| (PORTA_PERMANENT, msg))?;
+        let transport =
+            parse_transport_name(&parsed.transport).map_err(|msg| (PORTA_PERMANENT, msg))?;
+        let input = porta_client::failover::ResolveCandidatesInput {
+            server_urls: parsed.server_urls,
+            relays: parsed.relays,
+            manifest_sources: parsed.manifest_sources,
+            manifest_key: (!parsed.manifest_key.trim().is_empty()).then_some(parsed.manifest_key),
+            manifest_secret: (!parsed.manifest_secret.trim().is_empty())
+                .then_some(parsed.manifest_secret),
+            doh_urls: parsed.doh_urls,
+            ca_path: (!parsed.ca_path.trim().is_empty())
+                .then(|| std::path::PathBuf::from(parsed.ca_path.trim())),
+            thumbprint: (!parsed.thumbprint.trim().is_empty()).then_some(parsed.thumbprint),
+            tls_sni: (!parsed.tls_sni.trim().is_empty()).then_some(parsed.tls_sni),
+            ws_path: (!parsed.ws_path.trim().is_empty()).then_some(parsed.ws_path),
+            transport,
+            browser: porta_client::fingerprint::Browser::platform_default(),
+            cache_dir: (!parsed.cache_dir.trim().is_empty())
+                .then(|| std::path::PathBuf::from(parsed.cache_dir.trim())),
+            skip_probes: parsed.skip_probes,
+        };
+        let rt = runtime().map_err(|msg| (PORTA_PERMANENT, msg))?;
+        let cancellation = CancellationToken::new();
+        let resolved = rt
+            .block_on(porta_client::failover::resolve_profile_candidates(
+                &input,
+                None,
+                &cancellation,
+            ))
+            .map_err(|msg| (PORTA_RETRYABLE, msg))?;
+        let encoded =
+            serde_json::to_string(&resolved).map_err(|err| (PORTA_PERMANENT, err.to_string()))?;
+        std::ffi::CString::new(encoded).map_err(|err| (PORTA_PERMANENT, err.to_string()))
+    })();
+    match result {
+        Ok(value) => {
+            if !status.is_null() {
+                *status = PORTA_OK;
+            }
+            value.into_raw()
+        }
+        Err((code, message)) => {
+            if !status.is_null() {
+                *status = code;
+            }
+            write_error(error, error_capacity, &message);
+            std::ptr::null_mut()
+        }
+    }
+}
+
+/// Frees a heap string returned by [`porta_resolve_candidates`].
+///
+/// # Safety
+///
+/// `value` must come from [`porta_resolve_candidates`] or be null, and must
+/// not be used afterwards.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn porta_string_free(value: *mut c_char) {
+    if !value.is_null() {
+        drop(std::ffi::CString::from_raw(value));
+    }
+}
+
+/// Clears transient per-network DNS, NAT64, QUIC blackhole, and circuit-breaker
+/// state when the underlying physical interface changes.
+#[unsafe(no_mangle)]
+pub extern "C" fn porta_notify_network_change() {
+    porta_client::notify_network_change();
 }
 
 /// Closes the tunnel and frees the session. No other call on the session
@@ -726,5 +967,49 @@ mod tests {
             unsafe { CStr::from_ptr(small.as_ptr()) }.to_str().unwrap(),
             "é"
         );
+
+        let mut resolve_status = 0;
+        let resolved = unsafe {
+            porta_resolve_candidates(
+                std::ptr::null(),
+                &mut resolve_status,
+                error.as_mut_ptr(),
+                error.len(),
+            )
+        };
+        assert!(resolved.is_null());
+        assert_eq!(resolve_status, PORTA_PERMANENT);
+        unsafe { porta_string_free(std::ptr::null_mut()) };
+
+        let valid_cfg = std::ffi::CString::new(
+            serde_json::json!({
+                "serverUrls": ["https://gw.example.com"],
+                "relays": ["https://gw.example.com=203.0.113.10:8443"],
+                "transport": "ws",
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let resolved = unsafe {
+            porta_resolve_candidates(
+                valid_cfg.as_ptr(),
+                &mut resolve_status,
+                error.as_mut_ptr(),
+                error.len(),
+            )
+        };
+        assert!(!resolved.is_null());
+        assert_eq!(resolve_status, PORTA_OK);
+        let json_str = unsafe { CStr::from_ptr(resolved) }
+            .to_str()
+            .unwrap()
+            .to_owned();
+        unsafe { porta_string_free(resolved) };
+        let parsed: Vec<porta_client::failover::ResolvedCandidate> =
+            serde_json::from_str(&json_str).unwrap();
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].server, "https://gw.example.com");
+        assert_eq!(parsed[0].remote_address, "203.0.113.10:8443");
+        assert_eq!(parsed[0].transport, "ws");
     }
 }

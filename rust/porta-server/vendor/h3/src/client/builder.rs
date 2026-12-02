@@ -97,6 +97,12 @@ impl Builder {
         self
     }
 
+    /// Lays out the control stream exactly as `layout` says (Porta patch)
+    pub fn control_layout(&mut self, layout: crate::config::ControlLayout) -> &mut Self {
+        self.config.control_layout = Some(layout);
+        self
+    }
+
     /// Indicates that the client supports HTTP/3 datagrams
     ///
     /// See: <https://www.rfc-editor.org/rfc/rfc9297#section-2.1.1>
@@ -132,7 +138,7 @@ impl Builder {
             conn_state,
             max_field_section_size: self.config.settings.max_field_section_size,
             sender_count: Arc::new(AtomicUsize::new(1)),
-            send_grease_frame: self.config.send_grease,
+            send_grease_frame: self.config.send_grease && self.config.control_layout.is_none(),
             _buf: PhantomData,
         };
 

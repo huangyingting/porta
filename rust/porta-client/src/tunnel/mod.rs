@@ -3,8 +3,9 @@ mod h2;
 mod h2_queue;
 mod h3;
 mod peer;
+pub mod ws;
 
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
@@ -18,6 +19,8 @@ use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
 pub use error::{AccountDenial, ClientError};
+pub use h2::random_h2_chaff as h2_chaff_frame;
+pub(crate) use h2::tcp_socket_descriptor;
 pub use peer::{direct_summary, DirectPeer};
 
 pub const TUNNEL_PATH: &str = "/v1/tunnel";
@@ -30,8 +33,52 @@ pub const MASQUE_AUTH_PATH: &str = "/.well-known/masque/ip/*/*/";
 pub enum Transport {
     #[default]
     Auto,
+    /// Tries 4-lane HTTP/2 first (avoiding GFW UDP/443 QUIC blackhole delays),
+    /// then falls back to `/v1/ws` WebSocket or HTTP/3.
+    PreferHttp2,
     Http2,
     Http3,
+    /// Browser-impersonated TLS + RFC 6455 WebSocket (`/v1/ws`) for CDN edges
+    /// and HTTP/1.1-only networks.
+    WebSocket,
+}
+
+impl Transport {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::PreferHttp2 => "prefer-h2",
+            Self::Http2 => "h2",
+            Self::Http3 => "h3",
+            Self::WebSocket => "ws",
+        }
+    }
+
+    pub fn parse_setting(value: &str) -> Result<Self, String> {
+        match value.trim() {
+            "" | "auto" => Ok(Self::Auto),
+            "prefer-h2" | "prefer_h2" => Ok(Self::PreferHttp2),
+            "h2" => Ok(Self::Http2),
+            "h3" => Ok(Self::Http3),
+            "ws" | "websocket" => Ok(Self::WebSocket),
+            other => Err(format!(
+                "transport must be auto, prefer-h2, h2, h3, or ws (got {other:?})"
+            )),
+        }
+    }
+}
+
+impl From<porta_wire::manifest::ManifestTransport> for Transport {
+    fn from(value: porta_wire::manifest::ManifestTransport) -> Self {
+        use porta_wire::manifest::ManifestTransport;
+        match value {
+            ManifestTransport::Auto => Self::Auto,
+            ManifestTransport::PreferH2 => Self::PreferHttp2,
+            ManifestTransport::H3 => Self::Http3,
+            ManifestTransport::H2 => Self::Http2,
+            ManifestTransport::Ws => Self::WebSocket,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -95,11 +142,20 @@ pub struct ClientConfig {
     pub token: String,
     pub transport: Transport,
     pub tls: Arc<RustlsClientConfig>,
+    /// Optional TLS `ClientHello` SNI override (RFC 6066 DNS hostname) for SNI
+    /// cloaking; the server's X.509 certificate is still verified against `url`.
+    pub tls_sni: Option<String>,
+    /// Optional custom HTTP/1.1 WebSocket tunnel upgrade path (defaults to `/v1/ws`).
+    pub ws_path: Option<String>,
+    /// Optional RFC 8484 DNS-over-HTTPS resolver URLs used when `dial_address` is `None`.
+    pub doh_urls: Vec<url::Url>,
     pub timeout: Duration,
     pub dial_address: Option<SocketAddr>,
     pub proof: Arc<dyn ProofProvider>,
     pub socket_protector: Option<Arc<dyn SocketProtector>>,
     pub cancellation: CancellationToken,
+    /// The browser whose handshakes the connections copy.
+    pub browser: crate::fingerprint::Browser,
 }
 
 /// Account limits reported by the gateway when the tunnel was established.
@@ -145,6 +201,11 @@ pub struct Routing {
     pub routes: Vec<Ipv4Net>,
     /// IPv6 split-tunnel prefixes; they apply only with an IPv6 lease.
     pub routes6: Vec<Ipv6Net>,
+    /// IPv4 prefixes bypassed outside a full tunnel (`x-porta-exclude-routes`,
+    /// `--exclude-route`, `--bypass-china`).
+    pub exclude_routes: Vec<Ipv4Net>,
+    /// IPv6 prefixes bypassed outside a full tunnel when an IPv6 lease is active.
+    pub exclude_routes6: Vec<Ipv6Net>,
     pub dns_domains: Vec<String>,
     /// Networks behind this device that the gateway routes to it, when the
     /// device is a subnet router.
@@ -166,15 +227,72 @@ impl Routing {
 
     /// Whether `address` is sent through the tunnel.
     pub fn routes_address(&self, address: Ipv4Addr) -> bool {
-        self.is_full_tunnel() || self.routes.iter().any(|route| route.contains(&address))
+        if self.is_full_tunnel() {
+            !self
+                .exclude_routes
+                .iter()
+                .any(|route| route.contains(&address))
+        } else {
+            self.routes.iter().any(|route| route.contains(&address))
+        }
+    }
+
+    /// Merges client-configured full-tunnel exclusions (`--exclude-route`,
+    /// `--bypass-china`) with any exclusions advertised by the gateway.
+    pub fn with_exclusions(&self, extra: &[IpNet]) -> Self {
+        if !self.is_full_tunnel() || extra.is_empty() {
+            return self.clone();
+        }
+        let mut v4 = self.exclude_routes.clone();
+        let mut v6 = self.exclude_routes6.clone();
+        for prefix in extra {
+            match prefix.trunc() {
+                IpNet::V4(net) if net.prefix_len() > 0 => v4.push(net),
+                IpNet::V6(net) if net.prefix_len() > 0 => v6.push(net),
+                _ => {}
+            }
+        }
+        let mut merged = self.clone();
+        merged.exclude_routes = porta_wire::routes::normalize_ipv4_nets(&v4);
+        merged.exclude_routes6 = porta_wire::routes::normalize_ipv6_nets(&v6);
+        merged
+    }
+
+    /// Excluded IPv4 prefixes after punching out `keep` (such as the tunnel's
+    /// own IPv4 address and DNS resolver) so essential tunnel endpoints stay
+    /// inside the tunnel.
+    pub fn effective_exclusions_v4(&self, keep: &[Ipv4Addr]) -> Vec<Ipv4Net> {
+        if !self.is_full_tunnel() || self.exclude_routes.is_empty() {
+            return Vec::new();
+        }
+        let keep_nets: Vec<Ipv4Net> = keep
+            .iter()
+            .filter_map(|addr| Ipv4Net::new(*addr, 32).ok())
+            .collect();
+        porta_wire::routes::subtract_ipv4_prefixes(&self.exclude_routes, &keep_nets)
+    }
+
+    /// Excluded IPv6 prefixes after punching out `keep` (such as the tunnel's
+    /// own IPv6 address).
+    pub fn effective_exclusions_v6(&self, keep: &[Ipv6Addr]) -> Vec<Ipv6Net> {
+        if !self.is_full_tunnel() || self.exclude_routes6.is_empty() {
+            return Vec::new();
+        }
+        let keep_nets: Vec<Ipv6Net> = keep
+            .iter()
+            .filter_map(|addr| Ipv6Net::new(*addr, 128).ok())
+            .collect();
+        porta_wire::routes::subtract_ipv6_prefixes(&self.exclude_routes6, &keep_nets)
     }
 }
 
 pub const HEADER_ROUTES: &str = "x-porta-routes";
+pub const HEADER_EXCLUDE_ROUTES: &str = porta_wire::routes::HEADER_EXCLUDE_ROUTES;
 pub const HEADER_SUBNETS: &str = "x-porta-subnets";
 const MAX_SUBNETS: usize = 16;
 pub const HEADER_DNS_DOMAINS: &str = "x-porta-dns-domains";
 const MAX_ROUTES: usize = 64;
+const MAX_EXCLUDE_ROUTES: usize = porta_wire::routes::MAX_EXCLUDE_ROUTES;
 const MAX_DNS_DOMAINS: usize = 16;
 
 /// Reads split-tunnel routes. A malformed advertisement fails the tunnel
@@ -269,9 +387,45 @@ pub fn parse_routing(headers: &http::HeaderMap) -> Result<Routing, ClientError> 
             "gateway sent IPv6 routes without IPv4 split routes",
         ));
     }
+    let raw_excluded = prefixes(HEADER_EXCLUDE_ROUTES)?;
+    if raw_excluded.len() > MAX_EXCLUDE_ROUTES {
+        return Err(ClientError::permanent(
+            "gateway sent too many excluded routes",
+        ));
+    }
+    if !routes.is_empty() && !raw_excluded.is_empty() {
+        return Err(ClientError::permanent(
+            "gateway sent excluded routes with split routes",
+        ));
+    }
+    let mut exclude_routes = Vec::new();
+    let mut exclude_routes6 = Vec::new();
+    for route in raw_excluded {
+        if route.addr().is_unspecified()
+            || route.addr().is_loopback()
+            || route.addr().is_multicast()
+        {
+            return Err(ClientError::permanent(format!(
+                "gateway sent a non-routable excluded prefix {route}"
+            )));
+        }
+        match route {
+            IpNet::V4(v4) => exclude_routes.push(v4),
+            IpNet::V6(v6) => {
+                if v6.addr().is_unicast_link_local() {
+                    return Err(ClientError::permanent(format!(
+                        "gateway sent a link-local excluded prefix {v6}"
+                    )));
+                }
+                exclude_routes6.push(v6);
+            }
+        }
+    }
     Ok(Routing {
         routes,
         routes6,
+        exclude_routes: porta_wire::routes::normalize_ipv4_nets(&exclude_routes),
+        exclude_routes6: porta_wire::routes::normalize_ipv6_nets(&exclude_routes6),
         dns_domains,
         subnets,
     })
@@ -327,18 +481,141 @@ impl Drop for CancellationGuard {
     }
 }
 
+#[derive(Clone, Debug)]
+struct EndpointHealthTracker {
+    origin_url: String,
+    remote_address: SocketAddr,
+    transport: Transport,
+    connected_at: std::time::Instant,
+}
+
+/// Duration a tunnel session must stay alive before a subsequent drop is
+/// treated as a normal network blip rather than a broken/flapping endpoint.
+const STABLE_SESSION_WINDOW: Duration = Duration::from_secs(15);
+
+/// Maximum time `Transport::Auto` spends attempting QUIC/HTTP3 before falling
+/// back to TCP HTTP/2 or WebSocket when UDP/443 is silently dropped (e.g. GFW
+/// or restrictive enterprise Wi-Fi).
+const AUTO_H3_MAX_TIMEOUT: Duration = Duration::from_millis(2500);
+
+fn auto_h3_timeout(total: Duration) -> Duration {
+    let floor = Duration::from_millis(400).min(total);
+    (total / 5).max(floor).min(AUTO_H3_MAX_TIMEOUT).min(total)
+}
+
+fn fallback_step_timeout(total: Duration, divisor: u32) -> Duration {
+    let floor = Duration::from_millis(400).min(total);
+    (total / divisor).max(floor).min(total)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PeerCloseKind {
+    Unexpected,
+    Restarting,
+    ShuttingDown,
+}
+
 #[derive(Default)]
 struct FailureSignal {
     failed: AtomicBool,
     error: StdMutex<Option<ClientError>>,
     changed: Notify,
+    health: std::sync::OnceLock<EndpointHealthTracker>,
 }
 
 impl FailureSignal {
+    fn arm_health_tracker(
+        &self,
+        origin_url: String,
+        remote_address: SocketAddr,
+        transport: Transport,
+    ) {
+        let _ = self.health.set(EndpointHealthTracker {
+            origin_url,
+            remote_address,
+            transport,
+            connected_at: std::time::Instant::now(),
+        });
+    }
+
+    fn report_clean_close(&self) {
+        if self.failed.load(Ordering::Acquire) {
+            return;
+        }
+        if let Some(tracker) = self.health.get() {
+            let age = tracker.connected_at.elapsed();
+            if age >= STABLE_SESSION_WINDOW {
+                crate::failover::record_endpoint_success(
+                    &tracker.origin_url,
+                    Some(tracker.remote_address),
+                );
+            }
+            if tracker.transport == Transport::Http3
+                && age >= crate::failover::QUIC_BLACKHOLE_SESSION_WINDOW
+            {
+                crate::failover::clear_quic_blackhole(
+                    &tracker.origin_url,
+                    Some(tracker.remote_address),
+                );
+            }
+        }
+    }
+
     fn set(&self, error: ClientError) -> bool {
+        self.set_with_close(error, PeerCloseKind::Unexpected)
+    }
+
+    /// Records an in-place `SIGHUP` gateway restart (`QUIC APPLICATION_CLOSE(0)`
+    /// `"gateway restarting"`), waking the session reconnect loop without
+    /// penalizing the gateway's circuit breaker or demoting HTTP/3.
+    pub(crate) fn set_peer_drain(&self, error: ClientError) -> bool {
+        self.set_with_close(error, PeerCloseKind::Restarting)
+    }
+
+    /// Records a graceful gateway shutdown (`SIGTERM` `"server shutting down"`
+    /// or WebSocket `1000`/`1001` Going Away): keeps HTTP/3 healthy (not a UDP
+    /// blackhole), while penalizing this endpoint so multi-gateway clients
+    /// fail over immediately to a live peer instead of re-dialing the stopping node.
+    pub(crate) fn set_peer_shutdown(&self, error: ClientError) -> bool {
+        self.set_with_close(error, PeerCloseKind::ShuttingDown)
+    }
+
+    fn set_with_close(&self, error: ClientError, close: PeerCloseKind) -> bool {
         let mut current = self.error.lock().expect("tunnel failure lock poisoned");
         if current.is_some() {
             return false;
+        }
+        if !matches!(error, ClientError::Closed) {
+            if let Some(tracker) = self.health.get() {
+                let age = tracker.connected_at.elapsed();
+                let graceful_close = !matches!(close, PeerCloseKind::Unexpected);
+                if tracker.transport == Transport::Http3 {
+                    if !graceful_close && age < crate::failover::QUIC_BLACKHOLE_SESSION_WINDOW {
+                        crate::failover::record_quic_blackhole(
+                            &tracker.origin_url,
+                            Some(tracker.remote_address),
+                        );
+                    } else if age >= crate::failover::QUIC_BLACKHOLE_SESSION_WINDOW {
+                        crate::failover::clear_quic_blackhole(
+                            &tracker.origin_url,
+                            Some(tracker.remote_address),
+                        );
+                    }
+                }
+                if matches!(close, PeerCloseKind::ShuttingDown)
+                    || (!graceful_close && age < STABLE_SESSION_WINDOW)
+                {
+                    crate::failover::record_endpoint_failure(
+                        &tracker.origin_url,
+                        Some(tracker.remote_address),
+                    );
+                } else if age >= STABLE_SESSION_WINDOW {
+                    crate::failover::record_endpoint_success(
+                        &tracker.origin_url,
+                        Some(tracker.remote_address),
+                    );
+                }
+            }
         }
         *current = Some(error);
         self.failed.store(true, Ordering::Release);
@@ -358,15 +635,35 @@ impl FailureSignal {
     }
 
     async fn next(&self, inbound: &mut mpsc::Receiver<Inbound>) -> Result<Inbound, ClientError> {
+        if let Some(error) = self.current() {
+            if !error.is_retryable() && !matches!(error, ClientError::Closed) {
+                return Err(error);
+            }
+        }
+        if let Ok(value) = inbound.try_recv() {
+            return Ok(value);
+        }
         loop {
             let changed = self.changed.notified();
             if let Some(error) = self.current() {
+                if error.is_retryable() || matches!(error, ClientError::Closed) {
+                    if let Ok(value) = inbound.try_recv() {
+                        return Ok(value);
+                    }
+                }
                 return Err(error);
             }
             tokio::select! {
                 biased;
+                value = inbound.recv() => {
+                    if let Some(error) = self.current() {
+                        if !error.is_retryable() && !matches!(error, ClientError::Closed) {
+                            return Err(error);
+                        }
+                    }
+                    return value.ok_or_else(|| self.current().unwrap_or(ClientError::Closed));
+                }
                 _ = changed => {}
-                value = inbound.recv() => return value.ok_or(ClientError::Closed),
             }
         }
     }
@@ -384,6 +681,10 @@ enum Outbound {
     Capsule {
         capsule_type: u64,
         value: Bytes,
+        result: tokio::sync::oneshot::Sender<Result<(), ClientError>>,
+    },
+    CapsuleBatch {
+        encoded: Bytes,
         result: tokio::sync::oneshot::Sender<Result<(), ClientError>>,
     },
 }
@@ -485,6 +786,7 @@ impl Connection {
     }
 
     pub async fn close(&self) {
+        self.inner.failure.report_clean_close();
         if !self.inner.closed.swap(true, Ordering::AcqRel) {
             self.inner.cancellation.cancel();
             self.inner.tasks.close();
@@ -527,6 +829,70 @@ pub async fn tpm_challenge(
         .map_err(|_| ClientError::permanent("the gateway's challenge is malformed"))
 }
 
+/// Validates and normalizes client-side `--exclude-route` / `exclude=` CIDRs
+/// and expands Mainland China domestic supernets when `bypass_china` is set.
+pub fn expand_client_exclude_routes(
+    raw_cidrs: &[String],
+    bypass_china: bool,
+) -> Result<Vec<ipnet::IpNet>, String> {
+    let mut parsed = Vec::with_capacity(raw_cidrs.len());
+    for item in raw_cidrs {
+        let trimmed = item.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let net: ipnet::IpNet = trimmed
+            .parse()
+            .map_err(|_| format!("invalid excluded route CIDR {trimmed:?}"))?;
+        parsed.push(net);
+    }
+    expand_client_exclude_ipnets(&parsed, bypass_china)
+}
+
+/// Validates pre-parsed `IpNet` exclusions and optionally merges Mainland
+/// China domestic IPv4/IPv6 supernets.
+pub fn expand_client_exclude_ipnets(
+    raw: &[ipnet::IpNet],
+    bypass_china: bool,
+) -> Result<Vec<ipnet::IpNet>, String> {
+    let mut routes = Vec::with_capacity(raw.len());
+    for route in raw {
+        let normalized = route.trunc();
+        if normalized.prefix_len() == 0 {
+            return Err(format!(
+                "excluded route {normalized} excludes the entire address family"
+            ));
+        }
+        if normalized.addr().is_unspecified()
+            || normalized.addr().is_loopback()
+            || normalized.addr().is_multicast()
+        {
+            return Err(format!(
+                "excluded route {normalized} is not a routable unicast prefix"
+            ));
+        }
+        if let ipnet::IpNet::V6(v6) = normalized {
+            if v6.addr().is_unicast_link_local() {
+                return Err(format!(
+                    "excluded route {normalized} is not a routable unicast prefix"
+                ));
+            }
+        }
+        routes.push(normalized);
+    }
+    if bypass_china {
+        routes.extend(porta_wire::routes::china_domestic_cidrs());
+    }
+    let normalized = porta_wire::routes::normalize_ip_nets(&routes);
+    if normalized.len() > porta_wire::routes::MAX_EXCLUDE_ROUTES {
+        return Err(format!(
+            "at most {} excluded prefixes are supported",
+            porta_wire::routes::MAX_EXCLUDE_ROUTES
+        ));
+    }
+    Ok(normalized)
+}
+
 /// Parses where to dial instead of the gateway's resolved address, such as
 /// a relay that forwards TCP and UDP to the gateway unchanged: `IP:PORT`,
 /// `[IPv6]:PORT`, or a bare IP that uses `default_port`. The URL, TLS name
@@ -554,12 +920,133 @@ pub fn parse_dial_address(value: &str, default_port: u16) -> Result<SocketAddr, 
     Ok(SocketAddr::new(ip, address.port()))
 }
 
+/// Measures how long the gateway at `url` takes to accept a connection at
+/// `address`, shaping the connection as `browser`'s; see [`h2::measure`].
+pub async fn measure(
+    url: &url::Url,
+    address: SocketAddr,
+    tls: &Arc<RustlsClientConfig>,
+    browser: crate::fingerprint::Browser,
+    protector: Option<&Arc<dyn SocketProtector>>,
+    timeout: Duration,
+    cancellation: &CancellationToken,
+) -> Option<Duration> {
+    measure_with_sni(
+        url,
+        address,
+        tls,
+        None,
+        browser,
+        protector,
+        timeout,
+        cancellation,
+    )
+    .await
+}
+
+/// Like [`measure`], with an optional TLS `ClientHello` SNI override `tls_sni`
+/// so pre-connect latency probes match tunnel SNI cloaking.
+#[allow(clippy::too_many_arguments)]
+pub async fn measure_with_sni(
+    url: &url::Url,
+    address: SocketAddr,
+    tls: &Arc<RustlsClientConfig>,
+    tls_sni: Option<&str>,
+    browser: crate::fingerprint::Browser,
+    protector: Option<&Arc<dyn SocketProtector>>,
+    timeout: Duration,
+    cancellation: &CancellationToken,
+) -> Option<Duration> {
+    h2::measure(
+        url,
+        address,
+        tls,
+        tls_sni,
+        browser,
+        protector,
+        timeout,
+        cancellation,
+    )
+    .await
+}
+
+pub(crate) fn prepare_tls_and_sni(
+    base_tls: &RustlsClientConfig,
+    browser: crate::fingerprint::Browser,
+    quic: bool,
+    http1_only: bool,
+    url_host: &str,
+    tls_sni: Option<&str>,
+) -> Result<(RustlsClientConfig, String), ClientError> {
+    let mut tls = if http1_only {
+        browser.tls_http1(base_tls)
+    } else {
+        browser.tls(base_tls, quic)
+    };
+    let clean_host = url_host.trim().trim_matches(['[', ']']);
+    if let Some(raw_sni) = tls_sni.map(str::trim).filter(|s| !s.is_empty()) {
+        let normalized_sni = raw_sni.to_ascii_lowercase();
+        if !porta_wire::manifest::valid_tls_sni_host(&normalized_sni) {
+            return Err(ClientError::permanent(format!(
+                "TLS SNI override {raw_sni:?} must be a valid DNS hostname"
+            )));
+        }
+        crate::tls::override_verify_hostname(&mut tls, clean_host)
+            .map_err(|err| ClientError::permanent(err.to_string()))?;
+        Ok((tls, normalized_sni))
+    } else {
+        Ok((tls, clean_host.to_owned()))
+    }
+}
+
 /// Checks that the gateway at `url` answers with a certificate `tls`
 /// trusts, as it does once a captive network lets it through. It neither
 /// authenticates nor opens a tunnel.
 pub async fn probe(
     url: &str,
     tls: &Arc<RustlsClientConfig>,
+    browser: crate::fingerprint::Browser,
+    timeout: Duration,
+    cancellation: &CancellationToken,
+) -> Result<(), ClientError> {
+    probe_with_options(url, tls, None, None, browser, timeout, cancellation).await
+}
+
+/// Like [`probe`], supporting an optional TLS `ClientHello` SNI override
+/// (`tls_sni`) and anti-poisoning encrypted DoH resolvers (`doh_urls`).
+pub async fn probe_with_options(
+    url: &str,
+    tls: &Arc<RustlsClientConfig>,
+    tls_sni: Option<&str>,
+    doh_urls: Option<&[url::Url]>,
+    browser: crate::fingerprint::Browser,
+    timeout: Duration,
+    cancellation: &CancellationToken,
+) -> Result<(), ClientError> {
+    probe_with_dial_and_options(
+        url,
+        tls,
+        tls_sni,
+        &[],
+        doh_urls,
+        browser,
+        timeout,
+        cancellation,
+    )
+    .await
+}
+
+/// Like [`probe_with_options`], also accepting pinned clean-IP / BGP-relay
+/// `dial_addresses` (with NAT64 synthesis and multi-IP TLS fallback) before
+/// falling back to DoH or system DNS.
+#[allow(clippy::too_many_arguments)]
+pub async fn probe_with_dial_and_options(
+    url: &str,
+    tls: &Arc<RustlsClientConfig>,
+    tls_sni: Option<&str>,
+    dial_addresses: &[SocketAddr],
+    doh_urls: Option<&[url::Url]>,
+    browser: crate::fingerprint::Browser,
     timeout: Duration,
     cancellation: &CancellationToken,
 ) -> Result<(), ClientError> {
@@ -567,13 +1054,24 @@ pub async fn probe(
     if url.scheme() != "https" {
         return Err(ClientError::permanent("gateway URL must use https"));
     }
-    tokio::time::timeout(timeout, h2::probe(&url, tls, cancellation))
-        .await
-        .unwrap_or_else(|_| {
-            Err(ClientError::unavailable(
-                "the gateway did not answer in time",
-            ))
-        })
+    tokio::time::timeout(
+        timeout,
+        h2::probe(
+            &url,
+            tls,
+            tls_sni,
+            dial_addresses,
+            doh_urls,
+            browser,
+            cancellation,
+        ),
+    )
+    .await
+    .unwrap_or_else(|_| {
+        Err(ClientError::unavailable(
+            "the gateway did not answer in time",
+        ))
+    })
 }
 
 pub async fn connect(config: ClientConfig) -> Result<Connection, ClientError> {
@@ -591,14 +1089,153 @@ pub async fn connect(config: ClientConfig) -> Result<Connection, ClientError> {
     if config.timeout.is_zero() {
         config.timeout = Duration::from_secs(15);
     }
-    match config.transport {
+    let origin_url = config.url.clone();
+    let dial_address = config.dial_address;
+    let rescue_template = config.clone();
+
+    let mut result = connect_transport_cascade(config).await;
+    if let Err(ref first_err) = result {
+        if !rescue_template.cancellation.is_cancelled()
+            && rescue_template.doh_urls.is_empty()
+            && (first_err.is_transport_unavailable() || first_err.is_intercepted())
+        {
+            if let Ok(parsed_url) = url::Url::parse(&origin_url) {
+                let host = parsed_url
+                    .host_str()
+                    .unwrap_or_default()
+                    .trim_matches(['[', ']']);
+                let port = parsed_url.port_or_known_default().unwrap_or(443);
+                if !host.is_empty()
+                    && host.parse::<IpAddr>().is_err()
+                    && !crate::doh::is_local_or_reserved_domain(host)
+                    && dial_address
+                        .is_none_or(|addr| crate::doh::was_resolved_by_system_dns(host, addr.ip()))
+                {
+                    if let Ok(rescued_addrs) = crate::doh::rescue_host_via_doh_with_protector(
+                        &[],
+                        None,
+                        host,
+                        port,
+                        rescue_template.browser,
+                        rescue_template.socket_protector.as_ref(),
+                        &rescue_template.cancellation,
+                    )
+                    .await
+                    {
+                        let builtin_doh = crate::doh::builtin_doh_urls();
+                        for candidate_addr in rescued_addrs
+                            .into_iter()
+                            .filter(|addr| Some(*addr) != dial_address)
+                            .take(2)
+                        {
+                            let mut retry_cfg = rescue_template.clone();
+                            retry_cfg.dial_address = Some(candidate_addr);
+                            retry_cfg.doh_urls = builtin_doh.clone();
+                            match connect_transport_cascade(retry_cfg).await {
+                                Ok(conn) => {
+                                    result = Ok(conn);
+                                    break;
+                                }
+                                Err(ClientError::Closed) => {
+                                    result = Err(ClientError::Closed);
+                                    break;
+                                }
+                                Err(retry_err) => {
+                                    let permanent = retry_err.is_permanent();
+                                    result = Err(retry_err);
+                                    if permanent {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    match result {
+        Ok(connection) => {
+            crate::failover::record_verified_endpoint(&origin_url, connection.remote_address);
+            connection.inner.failure.arm_health_tracker(
+                origin_url,
+                connection.remote_address,
+                connection.transport,
+            );
+            Ok(connection)
+        }
+        Err(error) => {
+            if !error.is_permanent()
+                && !matches!(error, ClientError::Closed | ClientError::Intercepted(_))
+            {
+                crate::failover::record_endpoint_failure(&origin_url, dial_address);
+            }
+            Err(error)
+        }
+    }
+}
+
+async fn connect_transport_cascade(mut config: ClientConfig) -> Result<Connection, ClientError> {
+    let origin_url = config.url.clone();
+    let dial_address = config.dial_address;
+    let total_timeout = config.timeout;
+    let effective_transport = if config.transport == Transport::Auto
+        && crate::failover::is_quic_demoted(&origin_url, dial_address)
+    {
+        Transport::PreferHttp2
+    } else {
+        config.transport
+    };
+
+    match effective_transport {
         Transport::Http3 => h3::connect(config).await,
-        Transport::Auto => match h3::connect(config.clone()).await {
-            Ok(connection) => Ok(connection),
-            Err(error) if error.is_transport_unavailable() => h2::connect(config).await,
-            Err(error) => Err(error),
-        },
         Transport::Http2 => h2::connect(config).await,
+        Transport::WebSocket => ws::connect(config).await,
+        Transport::Auto => {
+            let started = std::time::Instant::now();
+            let mut h3_cfg = config.clone();
+            h3_cfg.timeout = auto_h3_timeout(total_timeout);
+            match h3::connect(h3_cfg).await {
+                Ok(connection) => Ok(connection),
+                Err(error) if error.is_transport_unavailable() => {
+                    let mut h2_cfg = config.clone();
+                    h2_cfg.timeout = fallback_step_timeout(total_timeout, 2);
+                    match h2::connect(h2_cfg).await {
+                        Ok(connection) => Ok(connection),
+                        Err(h2_err) if h2_err.is_transport_unavailable() => {
+                            let remaining = total_timeout.saturating_sub(started.elapsed());
+                            config.timeout = remaining.max(fallback_step_timeout(total_timeout, 3));
+                            ws::connect(config).await
+                        }
+                        Err(h2_err) => Err(h2_err),
+                    }
+                }
+                Err(error) => Err(error),
+            }
+        }
+        Transport::PreferHttp2 => {
+            let started = std::time::Instant::now();
+            let mut h2_cfg = config.clone();
+            h2_cfg.timeout = fallback_step_timeout(total_timeout, 2);
+            match h2::connect(h2_cfg).await {
+                Ok(connection) => Ok(connection),
+                Err(h2_err) if h2_err.is_transport_unavailable() => {
+                    let mut ws_cfg = config.clone();
+                    ws_cfg.timeout = fallback_step_timeout(total_timeout, 2);
+                    match ws::connect(ws_cfg).await {
+                        Ok(connection) => Ok(connection),
+                        Err(ws_err) if ws_err.is_transport_unavailable() => {
+                            let remaining = total_timeout.saturating_sub(started.elapsed());
+                            config.timeout = remaining.max(auto_h3_timeout(total_timeout));
+                            h3::connect(config).await
+                        }
+                        Err(ws_err) => Err(ws_err),
+                    }
+                }
+                Err(h2_err) => Err(h2_err),
+            }
+        }
     }
 }
 
@@ -655,6 +1292,34 @@ mod tests {
 
     #[test]
     fn dial_addresses_are_unicast_ips_with_ports() {
+        let origin = "https://sighup-drain-test.example.net:443";
+        let remote: SocketAddr = "198.51.100.77:443".parse().unwrap();
+        let signal = FailureSignal::default();
+        signal.arm_health_tracker(origin.to_owned(), remote, Transport::Http3);
+        assert!(signal.set_peer_drain(ClientError::retryable("gateway restarting")));
+        assert!(!crate::failover::is_quic_demoted(origin, Some(remote)));
+        assert_eq!(
+            crate::failover::endpoint_penalty(origin, remote),
+            Duration::ZERO
+        );
+
+        let shutdown_origin = "https://sigterm-shutdown-test.example.net:443";
+        let shutdown_remote: SocketAddr = "198.51.100.78:443".parse().unwrap();
+        let shutdown_signal = FailureSignal::default();
+        shutdown_signal.arm_health_tracker(
+            shutdown_origin.to_owned(),
+            shutdown_remote,
+            Transport::Http3,
+        );
+        assert!(shutdown_signal.set_peer_shutdown(ClientError::retryable("server shutting down")));
+        assert!(!crate::failover::is_quic_demoted(
+            shutdown_origin,
+            Some(shutdown_remote)
+        ));
+        assert!(
+            crate::failover::endpoint_penalty(shutdown_origin, shutdown_remote) > Duration::ZERO
+        );
+
         assert_eq!(
             parse_dial_address("203.0.113.7:9443", 8443).unwrap(),
             "203.0.113.7:9443".parse().unwrap()
@@ -833,6 +1498,53 @@ mod tests {
         assert!(parse_routing(&headers).is_err());
         headers.insert(HEADER_ROUTES, "10.0.0.0/8,::/0".parse().unwrap());
         assert!(parse_routing(&headers).is_err());
+
+        let mut headers = http::HeaderMap::new();
+        headers.insert(
+            HEADER_EXCLUDE_ROUTES,
+            "36.0.0.0/10, 223.5.5.0/24, 240e::/18".parse().unwrap(),
+        );
+        let excluded = parse_routing(&headers).unwrap();
+        assert!(excluded.is_full_tunnel());
+        assert!(!excluded.routes_address("36.1.2.3".parse().unwrap()));
+        assert!(excluded.routes_address("1.1.1.1".parse().unwrap()));
+        let with_dns_overlap = excluded.with_exclusions(&["223.5.5.0/24".parse().unwrap()]);
+        let effective = with_dns_overlap.effective_exclusions_v4(&["223.5.5.5".parse().unwrap()]);
+        assert!(!effective
+            .iter()
+            .any(|net| net.contains(&"223.5.5.5".parse::<Ipv4Addr>().unwrap())));
+        assert!(effective
+            .iter()
+            .any(|net| net.contains(&"223.5.5.6".parse::<Ipv4Addr>().unwrap())));
+        headers.insert(HEADER_ROUTES, "10.20.0.0/16".parse().unwrap());
+        assert!(parse_routing(&headers).is_err());
+    }
+
+    #[test]
+    fn auto_transport_caps_quic_blackhole_stall_and_scales_short_budgets() {
+        assert_eq!(
+            auto_h3_timeout(Duration::from_secs(15)),
+            Duration::from_millis(2500)
+        );
+        assert_eq!(
+            auto_h3_timeout(Duration::from_secs(20)),
+            Duration::from_millis(2500)
+        );
+        assert_eq!(
+            auto_h3_timeout(Duration::from_secs(5)),
+            Duration::from_secs(1)
+        );
+        assert_eq!(
+            auto_h3_timeout(Duration::from_millis(900)),
+            Duration::from_millis(400)
+        );
+        assert_eq!(
+            auto_h3_timeout(Duration::from_millis(150)),
+            Duration::from_millis(150)
+        );
+        let chaff = h2_chaff_frame(24);
+        assert!(!chaff.is_empty() && chaff.len() <= 48 && chaff.len().is_multiple_of(2));
+        assert!(chaff.iter().all(|&b| b == 0));
     }
 
     #[test]

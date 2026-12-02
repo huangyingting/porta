@@ -22,6 +22,13 @@ class TunnelRoutingTest {
         assertTrue(dns.usesTunnelDns)
         assertEquals(listOf("corp.example"), dns.dnsDomains)
         assertEquals("10.20.0.0/16", dns.routes.single().toString())
+
+        val chinaBypass = parseTunnelRouting("||36.0.0.0/10,223.5.5.0/24,240e::/18")!!
+        assertTrue(chinaBypass.isFullTunnel)
+        assertTrue(chinaBypass.usesTunnelDns)
+        assertEquals(3, chinaBypass.excludedRoutes.size)
+        assertEquals("240e::/18", chinaBypass.excludedRoutes.last().toString())
+        assertNull(parseTunnelRouting("10.20.0.0/16||36.0.0.0/10"))
     }
 
     @Test
@@ -65,6 +72,16 @@ class TunnelRoutingTest {
         assertTrue(routes6.all { it.isIPv6 })
         assertFalse(routes6.any { it.address.startsWith("fd12:3456:0:0") && it.prefixLength >= 64 })
         assertEquals(64, routes6.size)
+
+        // Unaligned host bits in excluded CIDRs (e.g. 192.168.1.42/24) mask cleanly without overflowing depth.
+        assertEquals(
+            routesExcluding(ipv6 = false, listOf(RoutePrefix("192.168.1.0", 24))),
+            routesExcluding(ipv6 = false, listOf(RoutePrefix("192.168.1.42", 24))),
+        )
+        // Large Mainland China bypass supernet list computes rapidly via subtree hole narrowing.
+        val bulkHoles = (1..150).map { idx -> RoutePrefix("36.${idx}.0.0", 16) }
+        val bulkRoutes = routesExcluding(ipv6 = false, bulkHoles)
+        assertTrue(bulkRoutes.isNotEmpty())
     }
 
     @Test

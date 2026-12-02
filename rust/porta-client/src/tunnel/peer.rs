@@ -13,6 +13,8 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use porta_wire::peer::{Fingerprint, Peer, PEER_ALPN, PEER_SERVER_NAME};
+
+use crate::fingerprint::Browser;
 use quinn::crypto::rustls::{QuicClientConfig, QuicServerConfig};
 use quinn::Endpoint;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
@@ -94,6 +96,11 @@ pub(super) struct Peers {
     provider: Arc<CryptoProvider>,
     identity: Identity,
     inbound: mpsc::Sender<Inbound>,
+    /// The browser whose QUIC handshake this side's connections copy.
+    browser: Browser,
+    /// What this side accepts: browser-shaped peers offer HTTP/3, older
+    /// clients the Porta ALPN.
+    server_alpn: Vec<Vec<u8>>,
 }
 
 impl Peers {
@@ -104,6 +111,32 @@ impl Peers {
         lease: Lease,
         routing: Routing,
         inbound: mpsc::Sender<Inbound>,
+        browser: Browser,
+        tasks: &TaskTracker,
+        cancellation: CancellationToken,
+    ) -> Result<(Arc<Self>, Fingerprint), ClientError> {
+        let server_alpn = vec![b"h3".to_vec(), PEER_ALPN.to_vec()];
+        Self::start_accepting(
+            endpoint,
+            lease,
+            routing,
+            inbound,
+            browser,
+            server_alpn,
+            tasks,
+            cancellation,
+        )
+    }
+
+    /// Starts as [`Self::start`] does, accepting the `server_alpn` protocols.
+    #[allow(clippy::too_many_arguments)]
+    fn start_accepting(
+        endpoint: Endpoint,
+        lease: Lease,
+        routing: Routing,
+        inbound: mpsc::Sender<Inbound>,
+        browser: Browser,
+        server_alpn: Vec<Vec<u8>>,
         tasks: &TaskTracker,
         cancellation: CancellationToken,
     ) -> Result<(Arc<Self>, Fingerprint), ClientError> {
@@ -119,6 +152,8 @@ impl Peers {
             provider: Arc::new(rustls::crypto::aws_lc_rs::default_provider()),
             identity,
             inbound,
+            browser,
+            server_alpn,
         });
         // Every incoming connection is accepted with a configuration
         // pinned to the peer expected at its address.
@@ -228,6 +263,8 @@ impl Peers {
     /// opening this side's NAT for its connections.
     async fn connect(self: Arc<Self>, endpoint: Endpoint, peer: Peer, token: CancellationToken) {
         let mut backoff = Duration::from_secs(1);
+        // A peer running an older client accepts only the Porta ALPN.
+        let mut legacy = false;
         while !token.is_cancelled() {
             if !self.dials(&peer) {
                 if let Some(link) = self.link(&peer) {
@@ -238,11 +275,14 @@ impl Peers {
                     continue;
                 }
             }
-            let attempt = self.client_config(peer.fingerprint).and_then(|config| {
-                endpoint
-                    .connect_with(config, peer.endpoint, PEER_SERVER_NAME)
-                    .map_err(ClientError::unavailable)
-            });
+            // Like a browser dialing an address, send no server name.
+            let attempt = self
+                .client_config(peer.fingerprint, legacy)
+                .and_then(|config| {
+                    endpoint
+                        .connect_with(config, peer.endpoint, &peer.endpoint.ip().to_string())
+                        .map_err(ClientError::unavailable)
+                });
             match attempt {
                 Ok(connecting) if self.dials(&peer) => {
                     // The handshake completes for this side before the peer
@@ -251,7 +291,13 @@ impl Peers {
                     let connected = tokio::select! {
                         _ = token.cancelled() => break,
                         result = tokio::time::timeout(CONNECT_TIMEOUT, async {
-                            let link = connecting.await.ok()?;
+                            let link = match connecting.await {
+                                Ok(link) => link,
+                                Err(error) => {
+                                    legacy |= !legacy && rejects_alpn(&error);
+                                    return None;
+                                }
+                            };
                             link.accept_uni().await.ok()?;
                             Some(link)
                         }) => result,
@@ -411,7 +457,13 @@ impl Peers {
         });
     }
 
-    fn client_config(&self, fingerprint: Fingerprint) -> Result<quinn::ClientConfig, ClientError> {
+    /// Connects as this side's browser would, or with the Porta ALPN and
+    /// quinn's own handshake to a `legacy` peer.
+    fn client_config(
+        &self,
+        fingerprint: Fingerprint,
+        legacy: bool,
+    ) -> Result<quinn::ClientConfig, ClientError> {
         let mut tls = rustls::ClientConfig::builder_with_provider(self.provider.clone())
             .with_protocol_versions(&[&rustls::version::TLS13])
             .map_err(ClientError::permanent)?
@@ -425,10 +477,29 @@ impl Peers {
                 self.identity.key.clone_key(),
             )
             .map_err(ClientError::permanent)?;
-        tls.alpn_protocols = vec![PEER_ALPN.to_vec()];
+        if legacy {
+            tls.alpn_protocols = vec![PEER_ALPN.to_vec()];
+            let crypto = QuicClientConfig::try_from(tls).map_err(ClientError::permanent)?;
+            let mut config = quinn::ClientConfig::new(Arc::new(crypto));
+            config.transport_config(transport());
+            return Ok(config);
+        }
+        let tls = self.browser.tls(&tls, true);
         let crypto = QuicClientConfig::try_from(tls).map_err(ClientError::permanent)?;
         let mut config = quinn::ClientConfig::new(Arc::new(crypto));
-        config.transport_config(transport());
+        let mut transport = quinn::TransportConfig::default();
+        self.browser.quic_client_with_idle(
+            &mut config,
+            &mut transport,
+            IDLE_TIMEOUT
+                .try_into()
+                .expect("the peer idle timeout is a valid QUIC timeout"),
+        );
+        transport
+            .keep_alive_interval(Some(KEEP_ALIVE))
+            .datagram_receive_buffer_size(Some(1 << 20))
+            .datagram_send_buffer_size(1 << 20);
+        config.transport_config(Arc::new(transport));
         Ok(config)
     }
 
@@ -449,7 +520,7 @@ impl Peers {
                 self.identity.key.clone_key(),
             )
             .map_err(ClientError::permanent)?;
-        tls.alpn_protocols = vec![PEER_ALPN.to_vec()];
+        tls.alpn_protocols.clone_from(&self.server_alpn);
         let crypto = QuicServerConfig::try_from(tls).map_err(ClientError::permanent)?;
         let mut config = quinn::ServerConfig::with_crypto(Arc::new(crypto));
         config.transport_config(transport());
@@ -488,6 +559,17 @@ fn transport() -> Arc<quinn::TransportConfig> {
     transport.datagram_receive_buffer_size(Some(1 << 20));
     transport.datagram_send_buffer_size(1 << 20);
     Arc::new(transport)
+}
+
+/// Whether `error` is a peer refusing every offered ALPN protocol, as an
+/// older client does for HTTP/3.
+fn rejects_alpn(error: &quinn::ConnectionError) -> bool {
+    const NO_APPLICATION_PROTOCOL: u8 = 120;
+    matches!(
+        error,
+        quinn::ConnectionError::ConnectionClosed(close)
+            if close.error_code == quinn::TransportErrorCode::crypto(NO_APPLICATION_PROTOCOL)
+    )
 }
 
 fn canonical(address: SocketAddr) -> SocketAddr {
@@ -615,10 +697,15 @@ mod tests {
         }
     }
 
-    fn device(address: &str) -> Device {
+    /// A device sharing its endpoint with a tunnel shaped as `browser`.
+    fn device(address: &str, browser: Browser) -> Device {
+        device_accepting(address, browser, vec![b"h3".to_vec(), PEER_ALPN.to_vec()])
+    }
+
+    fn device_accepting(address: &str, browser: Browser, server_alpn: Vec<Vec<u8>>) -> Device {
         let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
         let endpoint = Endpoint::new(
-            Default::default(),
+            browser.quic_endpoint(),
             None,
             socket,
             Arc::new(quinn::TokioRuntime),
@@ -628,7 +715,7 @@ mod tests {
         let (inbound_tx, inbound) = mpsc::channel(16);
         let tasks = TaskTracker::new();
         let cancellation = CancellationToken::new();
-        let (peers, fingerprint) = Peers::start(
+        let (peers, fingerprint) = Peers::start_accepting(
             endpoint,
             Lease {
                 address: format!("{address}/32").parse().unwrap(),
@@ -642,6 +729,8 @@ mod tests {
                 ..Routing::default()
             },
             inbound_tx,
+            browser,
+            server_alpn,
             &tasks,
             cancellation.clone(),
         )
@@ -699,8 +788,8 @@ mod tests {
 
     #[tokio::test]
     async fn listed_devices_connect_and_exchange_only_their_own_packets() {
-        let mut low = device("10.66.0.2");
-        let mut high = device("10.66.0.3");
+        let mut low = device("10.66.0.2", Browser::Firefox);
+        let mut high = device("10.66.0.3", Browser::Chrome);
         low.peers.update(vec![listing(&high, "10.66.0.3")]);
         high.peers.update(vec![listing(&low, "10.66.0.2")]);
         assert_eq!(
@@ -711,6 +800,23 @@ mod tests {
             }]
         );
         direct(&high).await;
+        // The dialing side offered HTTP/3 and no server name, like a browser.
+        let mut accepted = 0;
+        for device in [&low, &high] {
+            for link in device.peers.links.read().unwrap().values() {
+                if link.side() == quinn::Side::Server {
+                    accepted += 1;
+                    let handshake = link
+                        .handshake_data()
+                        .unwrap()
+                        .downcast::<quinn::crypto::rustls::HandshakeData>()
+                        .unwrap();
+                    assert_eq!(handshake.protocol.as_deref(), Some(&b"h3"[..]));
+                    assert_eq!(handshake.server_name, None);
+                }
+            }
+        }
+        assert!(accepted > 0, "one side accepted the path");
 
         let forward = packet("10.66.0.2", "10.66.0.3");
         assert!(low.peers.send("10.66.0.3".parse().unwrap(), &forward));
@@ -747,9 +853,65 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn devices_reach_peers_running_older_clients() {
+        // Older clients accept only the Porta ALPN, so a dialer falls back to it.
+        let legacy = || vec![PEER_ALPN.to_vec()];
+        let low = device_accepting("10.66.0.2", Browser::Firefox, legacy());
+        let mut high = device_accepting("10.66.0.3", Browser::Chrome, legacy());
+        low.peers.update(vec![listing(&high, "10.66.0.3")]);
+        high.peers.update(vec![listing(&low, "10.66.0.2")]);
+        tokio::time::timeout(Duration::from_secs(20), direct(&low))
+            .await
+            .expect("the path falls back to the Porta ALPN");
+        let forward = packet("10.66.0.2", "10.66.0.3");
+        assert!(low.peers.send("10.66.0.3".parse().unwrap(), &forward));
+        assert_eq!(next_packet(&mut high).await.unwrap(), forward);
+    }
+
+    #[tokio::test]
+    async fn dialers_send_their_browsers_quic_hello() {
+        for browser in Browser::ALL {
+            let device = device("10.66.0.2", browser);
+            let listener = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+            let endpoint = Endpoint::new(
+                browser.quic_endpoint(),
+                None,
+                socket,
+                Arc::new(quinn::TokioRuntime),
+            )
+            .unwrap();
+            let address = listener.local_addr().unwrap();
+            let _connecting = endpoint
+                .connect_with(
+                    device.peers.client_config([7; 32], false).unwrap(),
+                    address,
+                    &address.ip().to_string(),
+                )
+                .unwrap();
+            let mut datagrams = Vec::new();
+            let mut buffer = [0; 2048];
+            for _ in 0..2 {
+                let len = listener.recv(&mut buffer).await.unwrap();
+                datagrams.push(buffer[..len].to_vec());
+            }
+            let (types, parameters) = crate::fingerprint::tests::sent_quic_hello(&datagrams);
+            // A browser dialing an address sends no server name.
+            let mut expected = crate::fingerprint::tests::quic_extensions(browser);
+            expected.remove(&0x0000);
+            let sent: std::collections::BTreeSet<_> = types.into_iter().collect();
+            assert_eq!(sent, expected, "{browser}");
+            assert!(
+                parameters.contains(&(0x01, 30_000)),
+                "{browser} advertises the browser's idle timeout"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn a_device_without_the_listed_certificate_is_refused() {
-        let low = device("10.66.0.2");
-        let high = device("10.66.0.3");
+        let low = device("10.66.0.2", Browser::Chrome);
+        let high = device("10.66.0.3", Browser::Edge);
         let impostor = Peer {
             fingerprint: [0; 32],
             ..listing(&low, "10.66.0.2")

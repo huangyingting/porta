@@ -27,6 +27,8 @@ extern "C" {
 #define PORTA_TRANSPORT_AUTO 0
 #define PORTA_TRANSPORT_HTTP2 2
 #define PORTA_TRANSPORT_HTTP3 3
+#define PORTA_TRANSPORT_PREFER_HTTP2 4
+#define PORTA_TRANSPORT_WEBSOCKET 5
 
 typedef struct PortaIdentity PortaIdentity;
 typedef struct PortaSession PortaSession;
@@ -52,6 +54,16 @@ typedef struct PortaConfig {
   const char *ca_path;
   /* SHA-256 thumbprint the gateway certificate must match. */
   const char *thumbprint;
+  /* Optional TLS ClientHello SNI hostname override (DNS name). */
+  const char *tls_sni;
+  /* Optional custom HTTP/1.1 WebSocket upgrade path (defaults to "/v1/ws"). */
+  const char *ws_path;
+  /* Optional comma-separated IPv4/IPv6 CIDRs bypassed outside a full tunnel. */
+  const char *exclude_routes;
+  /* Optional comma-separated HTTPS DoH resolver URLs or "auto". */
+  const char *doh_urls;
+  /* Non-zero to bypass Mainland China domestic IPv4/IPv6 supernets. */
+  uint32_t bypass_china;
   /* One of the PORTA_TRANSPORT_ values. */
   uint32_t transport;
   /* Connection deadline; 0 means 15 seconds. */
@@ -118,6 +130,39 @@ void porta_cancel(const PortaSession *session);
 
 /* Closes and frees a session; no other call on it may run concurrently. */
 void porta_close(PortaSession *session);
+
+/*
+ * Resolves signed/encrypted gateway manifests, encrypted DoH (A/AAAA/TXT),
+ * browser-impersonated latency probing, and weighted gateway failover from a
+ * JSON configuration object:
+ *   {
+ *     "serverUrls": ["https://..."],
+ *     "relays": ["https://...=203.0.113.7:443"],
+ *     "manifestSources": ["https://...", "dns:_porta.example.com"],
+ *     "manifestKey": "...",
+ *     "manifestSecret": "...",
+ *     "dohUrls": ["auto"],
+ *     "caPath": "/optional/ca.pem",
+ *     "thumbprint": "",
+ *     "transport": "auto",
+ *     "cacheDir": "/optional/cache/dir"
+ *   }
+ * Returns a heap-allocated NUL-terminated JSON array of ordered endpoints
+ * (`[{"server","remoteAddress","transport","thumbprint"}]`) that the caller
+ * frees with porta_string_free(). Returns NULL and writes error on failure;
+ * status, if not NULL, receives PORTA_OK or the failure class.
+ */
+char *porta_resolve_candidates(const char *config_json, int32_t *status,
+                               char *error, size_t error_capacity);
+
+/* Frees a string returned by porta_resolve_candidates(); safe on NULL. */
+void porta_string_free(char *value);
+
+/*
+ * Clears transient per-network DNS, NAT64, QUIC blackhole, and circuit-breaker
+ * state after switching physical networks (such as Wi-Fi <-> cellular).
+ */
+void porta_notify_network_change(void);
 
 #ifdef __cplusplus
 }

@@ -19,7 +19,10 @@ resolver = "2"
 h3 = { path = "porta-server/vendor/h3" }
 
 [patch.crates-io]
+h2 = { path = "porta-server/vendor/h2" }
 hyper = { path = "porta-server/vendor/hyper" }
+quinn-proto = { path = "porta-server/vendor/quinn-proto" }
+rustls = { path = "porta-server/vendor/rustls" }
 
 [profile.release]
 codegen-units = 1

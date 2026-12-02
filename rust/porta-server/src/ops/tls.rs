@@ -63,6 +63,39 @@ pub fn certificate_not_after(certificate: &CertificateDer<'_>) -> Option<i64> {
     Some(parsed.validity().not_after.timestamp())
 }
 
+/// Extracts the first non-wildcard DNS name (or IP literal) from the leaf
+/// certificate at `certificate_path` so static-TLS gateways can determine
+/// their canonical public origin without requiring `--public-origin`.
+pub fn first_certificate_host(certificate_path: &std::path::Path) -> Option<String> {
+    use rustls::pki_types::pem::PemObject as _;
+    use x509_parser::extensions::GeneralName;
+
+    let leaf = CertificateDer::pem_file_iter(certificate_path)
+        .ok()?
+        .find_map(Result::ok)?;
+    let (_, parsed) = x509_parser::parse_x509_certificate(leaf.as_ref()).ok()?;
+    let san = parsed.subject_alternative_name().ok().flatten()?;
+    for name in &san.value.general_names {
+        if let GeneralName::DNSName(dns) = name {
+            let trimmed = dns.trim().trim_end_matches('.').to_ascii_lowercase();
+            if !trimmed.is_empty() && !trimmed.starts_with("*.") {
+                return Some(trimmed);
+            }
+        }
+    }
+    for name in &san.value.general_names {
+        if let GeneralName::IPAddress(raw) = name {
+            if let Ok(octets) = <[u8; 4]>::try_from(*raw) {
+                return Some(std::net::Ipv4Addr::from(octets).to_string());
+            }
+            if let Ok(octets) = <[u8; 16]>::try_from(*raw) {
+                return Some(format!("[{}]", std::net::Ipv6Addr::from(octets)));
+            }
+        }
+    }
+    None
+}
+
 /// Records the expiry of every certificate another resolver serves.
 #[derive(Debug)]
 pub struct ExpiryRecordingResolver {
@@ -84,6 +117,107 @@ impl ResolvesServerCert for ExpiryRecordingResolver {
     }
 }
 
+/// Checks whether a TLS ClientHello SNI hostname matches an exact domain or
+/// an RFC 6125 single-label wildcard (`*.example.com`).
+pub fn sni_matches_pattern(server_name: &str, pattern: &str) -> bool {
+    let name = server_name.trim().trim_end_matches('.');
+    let pat = pattern.trim().trim_end_matches('.');
+    if name.is_empty() || pat.is_empty() || name.parse::<std::net::IpAddr>().is_ok() {
+        return false;
+    }
+    if let Some(suffix_domain) = pat.strip_prefix("*.") {
+        if suffix_domain.is_empty() || !suffix_domain.contains('.') {
+            return false;
+        }
+        let dot_suffix = &pat[1..]; // ".example.com"
+        if name.len() <= dot_suffix.len() {
+            return false;
+        }
+        let split_idx = name.len() - dot_suffix.len();
+        if !name.is_char_boundary(split_idx) {
+            return false;
+        }
+        let (left_label, right_suffix) = name.split_at(split_idx);
+        !left_label.is_empty()
+            && !left_label.contains('.')
+            && right_suffix.eq_ignore_ascii_case(dot_suffix)
+    } else {
+        name.eq_ignore_ascii_case(pat)
+    }
+}
+
+/// Rejects bare-IP or wrong-SNI TLS/QUIC ClientHellos before sending any
+/// X.509 certificate, preventing active GFW / Censys / Shodan IP scans from
+/// discovering the gateway's domain name.
+#[derive(Debug)]
+pub struct SniFilterResolver {
+    inner: Arc<dyn ResolvesServerCert>,
+    allowed_patterns: Vec<String>,
+}
+
+impl SniFilterResolver {
+    pub fn new(inner: Arc<dyn ResolvesServerCert>, allowed_patterns: Vec<String>) -> Arc<Self> {
+        Arc::new(Self {
+            inner,
+            allowed_patterns,
+        })
+    }
+}
+
+impl ResolvesServerCert for SniFilterResolver {
+    fn resolve(&self, client_hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
+        if !self.allowed_patterns.is_empty() {
+            let sni = client_hello.server_name()?;
+            if !self
+                .allowed_patterns
+                .iter()
+                .any(|pattern| sni_matches_pattern(sni, pattern))
+            {
+                return None;
+            }
+        }
+        self.inner.resolve(client_hello)
+    }
+}
+
+/// Extracts DNS SAN patterns from `key`'s leaf certificate when the certificate
+/// covers DNS hostnames exclusively (no IP SANs) and is not a `localhost`-only
+/// development certificate, allowing static-TLS gateways to block bare-IP and
+/// wrong-SNI scanners automatically without requiring explicit `--tls-sni`.
+pub fn extract_dns_only_certificate_sans(key: &CertifiedKey) -> Vec<String> {
+    use x509_parser::extensions::GeneralName;
+
+    let Ok(leaf) = key.end_entity_cert() else {
+        return Vec::new();
+    };
+    let Ok((_, parsed)) = x509_parser::parse_x509_certificate(leaf.as_ref()) else {
+        return Vec::new();
+    };
+    let Some(san) = parsed.subject_alternative_name().ok().flatten() else {
+        return Vec::new();
+    };
+    let mut dns_names = Vec::new();
+    for name in &san.value.general_names {
+        match name {
+            GeneralName::IPAddress(_) => return Vec::new(),
+            GeneralName::DNSName(dns) => {
+                let normalized = dns.trim().trim_end_matches('.').to_ascii_lowercase();
+                if !normalized.is_empty() && !dns_names.contains(&normalized) {
+                    dns_names.push(normalized);
+                }
+            }
+            _ => {}
+        }
+    }
+    if dns_names
+        .iter()
+        .all(|name| name == "localhost" || name.ends_with(".localhost"))
+    {
+        return Vec::new();
+    }
+    dns_names
+}
+
 pub struct StaticCertificateResolver {
     certificate_path: PathBuf,
     private_key_path: PathBuf,
@@ -91,6 +225,8 @@ pub struct StaticCertificateResolver {
     current: ArcSwap<CertifiedKey>,
     digest: Mutex<[u8; 32]>,
     stamps: Mutex<FileStamps>,
+    allowed_sni: ArcSwap<Vec<String>>,
+    auto_derive_sni: bool,
 }
 
 impl fmt::Debug for StaticCertificateResolver {
@@ -103,10 +239,67 @@ impl fmt::Debug for StaticCertificateResolver {
     }
 }
 
+/// Builds a high-BDP QUIC server transport configuration using BBR congestion
+/// control and expanded flow-control / datagram buffers so 150–250ms trans-oceanic
+/// or GFW-degraded links maintain full throughput despite random packet loss.
+pub fn high_bdp_quic_transport_config() -> quinn::TransportConfig {
+    let mut transport = quinn::TransportConfig::default();
+    transport.congestion_controller_factory(Arc::new(quinn::congestion::BbrConfig::default()));
+    transport.receive_window(quinn::VarInt::from_u32(16 << 20));
+    transport.stream_receive_window(quinn::VarInt::from_u32(8 << 20));
+    transport.send_window(16 << 20);
+    transport.datagram_receive_buffer_size(Some(4 << 20));
+    transport.datagram_send_buffer_size(4 << 20);
+    transport.keep_alive_interval(Some(Duration::from_secs(20)));
+    if let Ok(idle) = quinn::IdleTimeout::try_from(Duration::from_secs(60)) {
+        transport.max_idle_timeout(Some(idle));
+    }
+    transport
+}
+
 impl StaticCertificateResolver {
     pub fn open(
         certificate_path: impl Into<PathBuf>,
         private_key_path: impl Into<PathBuf>,
+    ) -> Result<Arc<Self>> {
+        Self::open_with_sni(certificate_path, private_key_path, Vec::new())
+    }
+
+    pub fn open_with_sni(
+        certificate_path: impl Into<PathBuf>,
+        private_key_path: impl Into<PathBuf>,
+        allowed_sni: Vec<String>,
+    ) -> Result<Arc<Self>> {
+        Self::open_internal(certificate_path, private_key_path, allowed_sni, false)
+    }
+
+    /// Opens a static TLS certificate for a public gateway listener: uses
+    /// `explicit_sni` when provided, or automatically derives and hot-reloads
+    /// the SNI allowlist from DNS-only X.509 SubjectAltNames unless
+    /// `allow_any_sni` is set.
+    pub fn open_for_gateway(
+        certificate_path: impl Into<PathBuf>,
+        private_key_path: impl Into<PathBuf>,
+        explicit_sni: Vec<String>,
+        allow_any_sni: bool,
+    ) -> Result<Arc<Self>> {
+        if allow_any_sni {
+            return Self::open_internal(certificate_path, private_key_path, Vec::new(), false);
+        }
+        let auto_derive = explicit_sni.is_empty();
+        Self::open_internal(
+            certificate_path,
+            private_key_path,
+            explicit_sni,
+            auto_derive,
+        )
+    }
+
+    fn open_internal(
+        certificate_path: impl Into<PathBuf>,
+        private_key_path: impl Into<PathBuf>,
+        explicit_sni: Vec<String>,
+        auto_derive_sni: bool,
     ) -> Result<Arc<Self>> {
         let certificate_path = certificate_path.into();
         let private_key_path = private_key_path.into();
@@ -114,6 +307,18 @@ impl StaticCertificateResolver {
         let stamps = file_stamps(&certificate_path, &private_key_path)?;
         let expiry = Arc::new(CertificateExpiry::default());
         expiry.record(&loaded.key);
+        let initial_sni = if auto_derive_sni {
+            let derived = extract_dns_only_certificate_sans(&loaded.key);
+            if !derived.is_empty() {
+                tracing::info!(
+                    sni = ?derived,
+                    "enforcing TLS/QUIC SNI allowlist from X.509 certificate SANs"
+                );
+            }
+            derived
+        } else {
+            explicit_sni
+        };
         Ok(Arc::new(Self {
             certificate_path,
             private_key_path,
@@ -121,7 +326,13 @@ impl StaticCertificateResolver {
             current: ArcSwap::from(loaded.key),
             digest: Mutex::new(loaded.digest),
             stamps: Mutex::new(stamps),
+            allowed_sni: ArcSwap::from_pointee(initial_sni),
+            auto_derive_sni,
         }))
+    }
+
+    pub fn allowed_sni(&self) -> Vec<String> {
+        self.allowed_sni.load().as_ref().clone()
     }
 
     pub fn expiry(&self) -> Arc<CertificateExpiry> {
@@ -146,7 +357,9 @@ impl StaticCertificateResolver {
         config.alpn_protocols = vec![b"h3".to_vec()];
         let crypto =
             QuicServerConfig::try_from(config).context("build Quinn rustls configuration")?;
-        Ok(quinn::ServerConfig::with_crypto(Arc::new(crypto)))
+        let mut quinn_config = quinn::ServerConfig::with_crypto(Arc::new(crypto));
+        quinn_config.transport_config(Arc::new(high_bdp_quic_transport_config()));
+        Ok(quinn_config)
     }
 
     pub fn spawn_reload(
@@ -186,6 +399,10 @@ impl StaticCertificateResolver {
             return Ok(false);
         }
         self.expiry.record(&loaded.key);
+        if self.auto_derive_sni {
+            let derived = extract_dns_only_certificate_sans(&loaded.key);
+            self.allowed_sni.store(Arc::new(derived));
+        }
         self.current.store(loaded.key);
         *digest = loaded.digest;
         *self.stamps.lock().expect("TLS reload stamp mutex poisoned") = stamps;
@@ -195,7 +412,17 @@ impl StaticCertificateResolver {
 }
 
 impl ResolvesServerCert for StaticCertificateResolver {
-    fn resolve(&self, _client_hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
+    fn resolve(&self, client_hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
+        let allowed = self.allowed_sni.load();
+        if !allowed.is_empty() {
+            let sni = client_hello.server_name()?;
+            if !allowed
+                .iter()
+                .any(|pattern| sni_matches_pattern(sni, pattern))
+            {
+                return None;
+            }
+        }
         Some(self.current.load_full())
     }
 }
@@ -382,5 +609,108 @@ mod tests {
         replace(&certificate_path, "invalid certificate");
         assert!(resolver.reload_if_changed().is_err());
         assert_eq!(resolver.current.load().cert[0].as_ref(), second);
+    }
+
+    #[tokio::test]
+    async fn sni_cloaking_aborts_bare_ip_and_wrong_sni_handshakes_without_leaking_cert() {
+        assert!(sni_matches_pattern("gw1.example.com", "GW1.Example.Com."));
+        assert!(sni_matches_pattern("gw1.example.com", "*.example.com"));
+        assert!(!sni_matches_pattern("example.com", "*.example.com"));
+        assert!(!sni_matches_pattern("sub.gw1.example.com", "*.example.com"));
+        assert!(!sni_matches_pattern("127.0.0.1", "127.0.0.1"));
+
+        let directory = tempfile::tempdir().unwrap();
+        let certificate_path = directory.path().join("server.crt");
+        let private_key_path = directory.path().join("server.key");
+        let (certificate, private_key) = generate("gw1.example.com");
+        std::fs::write(&certificate_path, &certificate).unwrap();
+        std::fs::write(&private_key_path, &private_key).unwrap();
+
+        let resolver = StaticCertificateResolver::open_with_sni(
+            &certificate_path,
+            &private_key_path,
+            vec!["gw1.example.com".into(), "*.edge.example.com".into()],
+        )
+        .unwrap();
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(
+            resolver.server_config(vec![b"http/1.1".to_vec()]),
+        ));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accept_task = tokio::spawn(async move {
+            for _ in 0..3 {
+                let (tcp, _) = listener.accept().await.unwrap();
+                let acceptor = acceptor.clone();
+                tokio::spawn(async move {
+                    let _ = acceptor.accept(tcp).await;
+                });
+            }
+        });
+
+        let client_tls = porta_client::tls::config(None, None, true).unwrap();
+        let connector = tokio_rustls::TlsConnector::from(client_tls);
+
+        // 1. Bare IP handshake (no SNI extension) must fail with unrecognized_name alert.
+        let tcp_ip = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let ip_name = rustls::pki_types::ServerName::IpAddress(addr.ip().into());
+        assert!(connector.connect(ip_name, tcp_ip).await.is_err());
+
+        // 2. Wrong SNI hostname must fail before receiving any certificate.
+        let tcp_wrong = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let wrong_name = rustls::pki_types::ServerName::try_from("scanner.invalid").unwrap();
+        assert!(connector.connect(wrong_name, tcp_wrong).await.is_err());
+
+        // 3. Matching SNI (`gw1.example.com`) completes handshake cleanly.
+        let tcp_ok = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let ok_name = rustls::pki_types::ServerName::try_from("gw1.example.com").unwrap();
+        assert!(connector.connect(ok_name, tcp_ok).await.is_ok());
+
+        let _ = accept_task.await;
+    }
+
+    #[test]
+    fn open_for_gateway_auto_derives_and_hot_reloads_dns_only_certificate_sans() {
+        let directory = tempfile::tempdir().unwrap();
+        let cert_path = directory.path().join("gw.crt");
+        let key_path = directory.path().join("gw.key");
+
+        let (cert1, key1) = generate("jp1.example.com");
+        std::fs::write(&cert_path, cert1).unwrap();
+        std::fs::write(&key_path, key1).unwrap();
+        let resolver =
+            StaticCertificateResolver::open_for_gateway(&cert_path, &key_path, Vec::new(), false)
+                .unwrap();
+        assert_eq!(resolver.allowed_sni(), vec!["jp1.example.com".to_owned()]);
+
+        // Hot-reloading a renewed cert for a new domain updates the enforced SNI allowlist.
+        let (cert2, key2) = generate("sg1.example.com");
+        replace(&cert_path, cert2);
+        replace(&key_path, key2);
+        assert!(resolver.reload_if_changed().unwrap());
+        assert_eq!(resolver.allowed_sni(), vec!["sg1.example.com".to_owned()]);
+
+        // --allow-any-sni disables automatic SAN derivation.
+        let unrestricted =
+            StaticCertificateResolver::open_for_gateway(&cert_path, &key_path, Vec::new(), true)
+                .unwrap();
+        assert!(unrestricted.allowed_sni().is_empty());
+
+        // Certificates containing an IP SAN (e.g. 127.0.0.1) or localhost-only SAN
+        // stay unrestricted so IP-literal development/IP-only certs continue working.
+        let ip_cert =
+            rcgen::generate_simple_self_signed(vec!["gw.example.com".into(), "127.0.0.1".into()])
+                .unwrap();
+        let ip_cert_path = directory.path().join("ip.crt");
+        let ip_key_path = directory.path().join("ip.key");
+        std::fs::write(&ip_cert_path, ip_cert.cert.pem()).unwrap();
+        std::fs::write(&ip_key_path, ip_cert.signing_key.serialize_pem()).unwrap();
+        let ip_resolver = StaticCertificateResolver::open_for_gateway(
+            &ip_cert_path,
+            &ip_key_path,
+            Vec::new(),
+            false,
+        )
+        .unwrap();
+        assert!(ip_resolver.allowed_sni().is_empty());
     }
 }

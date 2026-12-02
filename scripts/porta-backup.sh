@@ -41,7 +41,8 @@ umask 077
 # (downloads, deploy rollback leftovers) is reproducible.
 state_entries() {
   local entry path
-  for entry in clients.json leases.json usage.json admins.json sso-users.json audit.log audit.log.* \
+  for entry in clients.json leases.json usage.json federation-usage.json replica.id \
+    admins.json sso-users.json audit.log audit.log.* \
     upstream-identity.json client-identity.json acme; do
     compgen -G "$state_directory/$entry" >/dev/null || continue
     for path in "$state_directory"/$entry; do
@@ -168,7 +169,7 @@ restore() {
   find "$config_directory" -mindepth 1 -delete
   cp -a "$directory/config/." "$config_directory/"
   cp -a "$directory/state/." "$state_directory/"
-  if id porta >/dev/null 2>&1; then
+  if [[ $EUID -eq 0 ]] && id porta >/dev/null 2>&1; then
     while IFS= read -r entry; do
       chown -R porta:porta "$state_directory/$entry"
     done < <(state_entries)

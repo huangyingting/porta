@@ -10,13 +10,37 @@ struct VPNProfile: Identifiable, Equatable {
     var server: String
     var backupServers: [String]
     var relayAddress: String
+    var relays: [String] = []
+    var manifestUrls: [String] = []
+    var manifestPublicKey: String = ""
+    var dohUrls: [String] = []
+    var transport: String = "auto"
+    var wsPath: String = ""
+    var tlsSni: String = ""
+    var thumbprint: String = ""
+    var bypassChina: Bool = false
+    var excludeRoutes: [String] = []
     var allowLocalNetwork: Bool
     var connectAutomatically: Bool
 
     /// The gateway as the profile list shows it, such as vpn.example.com:8443.
     var displayServer: String {
-        guard let components = URLComponents(string: server), let host = components.host else { return server }
-        return components.port.map { "\(host):\($0)" } ?? host
+        if !server.isEmpty, let components = URLComponents(string: server), let host = components.host {
+            return components.port.map { "\(host):\($0)" } ?? host
+        }
+        if let firstManifest = manifestUrls.first(where: { !$0.hasPrefix("inline:") }) {
+            if firstManifest.hasPrefix("dns:") {
+                return String(firstManifest.dropFirst(4))
+            }
+            if let components = URLComponents(string: firstManifest), let host = components.host {
+                return host
+            }
+            return firstManifest
+        }
+        if manifestUrls.contains(where: { $0.hasPrefix("inline:") }) {
+            return "Porta Fleet"
+        }
+        return server
     }
 
     var initial: String {
@@ -31,6 +55,17 @@ struct ProfileDraft: Identifiable, Equatable {
     var server = "https://"
     var backupServers = ""
     var relayAddress = ""
+    var relays: [String] = []
+    var manifestUrls: [String] = []
+    var manifestPublicKey = ""
+    var manifestSecret = ""
+    var dohUrls: [String] = []
+    var transport = "auto"
+    var wsPath = ""
+    var tlsSni = ""
+    var thumbprint = ""
+    var bypassChina = false
+    var excludeRoutes: [String] = []
     var token = ""
     var allowLocalNetwork = false
     var connectAutomatically = false
@@ -45,6 +80,16 @@ struct ProfileDraft: Identifiable, Equatable {
         server = profile.server
         backupServers = profile.backupServers.joined(separator: "\n")
         relayAddress = profile.relayAddress
+        relays = profile.relays
+        manifestUrls = profile.manifestUrls
+        manifestPublicKey = profile.manifestPublicKey
+        dohUrls = profile.dohUrls
+        transport = profile.transport
+        wsPath = profile.wsPath
+        tlsSni = profile.tlsSni
+        thumbprint = profile.thumbprint
+        bypassChina = profile.bypassChina
+        excludeRoutes = profile.excludeRoutes
         allowLocalNetwork = profile.allowLocalNetwork
         connectAutomatically = profile.connectAutomatically
     }
@@ -52,13 +97,50 @@ struct ProfileDraft: Identifiable, Equatable {
     /// A new profile from a setup link or profile QR code. It is not saved
     /// until the user reviews it.
     init(setup: Profile) {
-        name = setup.name ?? URLComponents(string: setup.server)?.host ?? ""
+        let fallbackName: String
+        if let host = URLComponents(string: setup.server)?.host, !host.isEmpty {
+            fallbackName = host
+        } else if let firstManifest = setup.manifestUrls.first(where: { !$0.hasPrefix("inline:") }) {
+            if firstManifest.hasPrefix("dns:") {
+                fallbackName = String(firstManifest.dropFirst(4)).replacingOccurrences(of: "_porta.", with: "")
+            } else {
+                fallbackName = URLComponents(string: firstManifest)?.host ?? "Porta"
+            }
+        } else if setup.manifestUrls.contains(where: { $0.hasPrefix("inline:") }) {
+            fallbackName = "Porta"
+        } else {
+            fallbackName = ""
+        }
+        name = setup.name ?? fallbackName
         server = setup.server
+        backupServers = setup.backupServers.joined(separator: "\n")
+        relayAddress = setup.relayAddress ?? ""
+        relays = setup.relays
+        manifestUrls = setup.manifestUrls
+        manifestPublicKey = setup.manifestPublicKey ?? ""
+        manifestSecret = setup.manifestSecret ?? ""
+        dohUrls = setup.dohUrls
+        transport = setup.transport ?? "auto"
+        wsPath = setup.wsPath ?? ""
+        tlsSni = setup.tlsSni ?? ""
+        thumbprint = setup.thumbprint ?? ""
+        bypassChina = setup.bypassChina
+        excludeRoutes = setup.excludeRoutes
         token = setup.token
     }
 
+    var hasManifest: Bool { !manifestUrls.isEmpty && !manifestPublicKey.isEmpty }
     var trimmedName: String { name.trimmingCharacters(in: .whitespacesAndNewlines) }
-    var trimmedServer: String { Self.origin(server) }
+    var trimmedServer: String {
+        let cleaned = Self.origin(server)
+        return (cleaned == "https:" || cleaned == "https://") && hasManifest ? "" : cleaned
+    }
+    var displayEndpoint: String {
+        if !trimmedServer.isEmpty { return trimmedServer }
+        if let first = manifestUrls.first(where: { !$0.hasPrefix("inline:") }) { return first }
+        if manifestUrls.contains(where: { $0.hasPrefix("inline:") }) { return "inline manifest" }
+        return "porta"
+    }
     var trimmedRelay: String { relayAddress.trimmingCharacters(in: .whitespacesAndNewlines) }
     var trimmedToken: String { token.trimmingCharacters(in: .whitespacesAndNewlines) }
     var backupList: [String] {
@@ -72,14 +154,15 @@ struct ProfileDraft: Identifiable, Equatable {
         if trimmedName.isEmpty || trimmedName.count > 80 {
             return String(localized: "Enter a profile name.")
         }
-        if !Profile.isHTTPSOrigin(trimmedServer) || backupList.contains(where: { !Profile.isHTTPSOrigin($0) }) {
+        let serverValid = (trimmedServer.isEmpty && hasManifest) || Profile.isHTTPSOrigin(trimmedServer)
+        if !serverValid || backupList.contains(where: { !Profile.isHTTPSOrigin($0) }) {
             return String(localized: "Enter the gateway as an HTTPS address, such as https://vpn.example.com.")
         }
         if !trimmedRelay.isEmpty {
             if !Self.isRelayAddress(trimmedRelay) {
                 return String(localized: "Enter the relay as an IP address and port, such as 203.0.113.7:8443.")
             }
-            if !backupList.isEmpty {
+            if !backupList.isEmpty || trimmedServer.isEmpty {
                 return String(localized: "A relay forwards to one gateway. Remove the backup gateways or the relay.")
             }
         }

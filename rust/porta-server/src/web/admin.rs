@@ -388,6 +388,9 @@ pub struct GatewayStatus {
     /// Split-tunnel prefixes advertised to clients; empty for a full tunnel.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub routes: Vec<String>,
+    /// Prefixes bypassed outside a full tunnel (`--exclude-route`, `--bypass-china`).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub exclude_routes: Vec<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub dns_domains: Vec<String>,
     /// IPv6 prefix of dual-stack clients (`--ipv6-pool`).
@@ -405,6 +408,15 @@ pub struct GatewayStatus {
     /// Account federation with other gateways.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub federation: Option<FederationInfo>,
+    /// Current UTC calendar month (`YYYY-MM`) for node-wide transfer tracking.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub monthly_transfer_period: Option<String>,
+    /// Node-wide transfer bytes (upload + download) recorded this UTC month.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub monthly_transfer_bytes: Option<u64>,
+    /// Configured `--max-monthly-bytes` ceiling, if set.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_monthly_bytes: Option<u64>,
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize)]

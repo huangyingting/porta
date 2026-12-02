@@ -46,10 +46,28 @@ int main(int argc, char **argv) {
     return 1;
   }
   printf("device %s\n", porta_identity_device_id(identity));
+  char resolve_cfg[1024];
+  snprintf(resolve_cfg, sizeof resolve_cfg,
+           "{\"serverUrls\":[\"%s\"],\"relays\":[\"%s=%s\"],\"caPath\":\"%s\"}",
+           argv[1], argv[1], argv[2], argv[3]);
+  int32_t resolve_status = 0;
+  char *candidates_json = porta_resolve_candidates(resolve_cfg, &resolve_status, error, sizeof error);
+  if (!candidates_json || resolve_status != PORTA_OK) {
+    fprintf(stderr, "resolve_candidates (status %d): %s\n", resolve_status, error);
+    porta_identity_free(identity);
+    return 1;
+  }
+  char resolved_remote[128] = {0};
+  if (json_string(candidates_json, "remoteAddress", resolved_remote, sizeof resolved_remote) != 0) {
+    porta_string_free(candidates_json);
+    porta_identity_free(identity);
+    return 1;
+  }
+  porta_string_free(candidates_json);
   PortaConfig config = {
       .server = argv[1],
       .token = getenv("PORTA_TOKEN"),
-      .remote_address = argv[2],
+      .remote_address = resolved_remote,
       .ca_path = argv[3],
       .thumbprint = NULL,
       .transport = PORTA_TRANSPORT_AUTO,

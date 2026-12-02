@@ -1,30 +1,42 @@
 # Porta architecture
 
-Porta is an authenticated IPv4 tunnel implementing MASQUE `CONNECT-IP` from
-RFC 9484 and the Capsule Protocol/HTTP Datagram conventions from RFC 9297. It
-is intended for remote access to networks that the operator owns or is
-authorized to administer. It does not attempt to impersonate a browser or hide
-its protocol fingerprint.
+Porta is an authenticated dual-stack (IPv4 and IPv6) VPN tunnel and HTTPS
+forward proxy implementing MASQUE `CONNECT-IP` from RFC 9484, the Capsule
+Protocol and HTTP Datagram conventions from RFC 9297, multi-lane HTTP/2
+streaming, and CDN-compatible RFC 6455 WebSocket rescue. It is built for
+high-throughput remote access, global multi-region load balancing from a single
+client profile, low cloud egress cost, and reliable operation across censored
+or QoS-throttled networks (including Mainland China). Native clients open
+connections with captured browser handshakes (see
+[Client handshakes](#client-handshakes)); network-level observability boundaries
+are detailed in the [threat model](threat-model.md#observable-properties).
+
+![Porta global production architecture across clients, censorship-bypass edge, keyless regional exit fleet, and federated control plane](images/architecture-global-topology.png)
 
 ## Data path
 
 ```text
-Linux TUN / Windows Wintun / Android VpnService
-                       |
-                  IP tunnel
-                       |
-          +------------+------------+
-          |                         |
-   HTTP/3 MASQUE Datagrams    multi-lane HTTP/2 framing
-   (capsules when needed)       (native fallback)
-          |                         |
-          +------------+------------+
-                       |
-                 Porta gateway
-                       |
-                   Linux TUN
-                       |
-            kernel routing + operator NAT
+Linux TUN / Windows Wintun / Android VpnService / Apple NEPacketTunnelProvider
+                                     |
+                           Dual-stack IP tunnel
+                                     |
+       +-----------------------------+-----------------------------+
+       |                             |                             |
+HTTP/3 MASQUE               multi-lane HTTP/2             RFC 6455 WebSocket
+  Datagrams                 (POST /v1/tunnel)          (GET /v1/ws CDN rescue)
+       |                             |                             |
+       +-----------------------------+-----------------------------+
+                                     |
+                    [optional transport or cascade relay]
+                                     |
+                               Porta gateway
+                         (camouflaged public port)
+                                     |
+                     built-in split DNS + peer router
+                                     |
+                                 Linux TUN
+                                     |
+                 kernel BBR + MSS clamping + operator NAT44/NAT66
 ```
 
 The standard MASQUE endpoint is the RFC 9484 default URI template expanded for an
@@ -32,18 +44,46 @@ unrestricted tunnel: `/.well-known/masque/ip/*/*/`. HTTP/2 and HTTP/3 requests
 use Extended CONNECT with `:protocol=connect-ip` and
 `Capsule-Protocol: ?1`.
 
-Native clients prefer that endpoint over HTTP/3. They wait for the server's
-`SETTINGS_ENABLE_CONNECT_PROTOCOL` permission before sending Extended CONNECT
-or generating its device proof. Their HTTP/2 fallback uses
-two-byte length-prefixed packets over independent `POST /v1/tunnel` streams
-instead of one ordered MASQUE stream, limiting a lost outer TCP segment to the
-flows assigned to one lane.
+Native clients support five transport selection modes:
+- `auto` (default): prefers HTTP/3 MASQUE with a bounded QUIC startup budget,
+  falling back to multi-lane HTTP/2 when UDP is blocked, and finally to RFC 6455
+  WebSocket (`GET /v1/ws` or custom `--ws-path`) when HTTP/3 and HTTP/2 are
+  blocked, throttled, or terminated by an intermediary CDN/WAF. If an
+  established HTTP/3 session goes silent within its first 45 seconds (a common
+  carrier/GFW post-handshake UDP blackhole), the client automatically demotes
+  HTTP/3 for 10 minutes and reconnects over TCP.
+- `prefer-h2`: opens multi-lane HTTP/2 first without sending initial UDP QUIC
+  packets (avoiding ISP/GFW QoS UDP throttling and port correlation), falling
+  back to WebSocket rescue or HTTP/3 if needed.
+- `h3`, `h2`, and `ws`: pin the connection to HTTP/3 MASQUE, multi-lane HTTP/2,
+  or HTTP/1.1 `Upgrade: websocket` respectively.
 
-The client sends an ADDRESS_REQUEST capsule for IPv4. The gateway responds with
-an ADDRESS_ASSIGN `/32` lease and a ROUTE_ADVERTISEMENT covering IPv4. HTTP/3
-IP packets use HTTP Datagrams whose first field is Context ID 0. HTTP/2, and
-HTTP/3 peers that do not negotiate Datagrams, carry the same Context-ID-plus-IP
-payload in RFC 9297 DATAGRAM capsules.
+Native HTTP/3 clients wait for the server's
+`SETTINGS_ENABLE_CONNECT_PROTOCOL` permission before sending Extended CONNECT
+or generating its device proof, send randomized RFC 9297 GREASE startup padding
+capsules to decorrelate inner handshake sizes, run QUIC BBR congestion control
+with 16 MiB windows and 4 MiB datagram buffers on both client and server while
+preserving exact browser `max_idle_timeout` (`30s`) wire parity, and race
+family-interleaved IPv6/IPv4 QUIC candidates with bounded per-IP handshake
+budgets and anti-DPI jittered (`9..=15s`) keepalives. Their HTTP/2 fallback uses
+two-byte length-prefixed packets over independent `POST /v1/tunnel` streams
+with 16 MiB stream/connection flow-control windows, randomized startup padding
+frames, and bidirectional idle watchdogs instead of one ordered MASQUE stream,
+limiting a lost outer TCP segment to the flows assigned to one lane. Their
+WebSocket rescue mode negotiates TLS with ALPN `http/1.1` only (preventing CDN
+HTTP/2 upgrade stripping), sends browser-shaped `Upgrade: websocket` headers to
+`/v1/ws` (or a stealth `--ws-path`), and carries one raw IPv4/IPv6 packet per
+binary WebSocket frame. Active probes without valid credentials receive the
+gateway's neutral HTML landing page (`200 OK`) or transparent reverse proxy to
+`--camouflage-upstream` across HTTP/1.1, HTTP/2, and HTTP/3 without leaking
+protocol banners or `Bearer` challenges.
+
+The client sends an `ADDRESS_REQUEST` capsule for IPv4 (and IPv6 when dual-stack
+is configured on the gateway). The gateway responds with `ADDRESS_ASSIGN` (`/32`
+IPv4 and `/128` IPv6 leases) and a `ROUTE_ADVERTISEMENT` covering IPv4 and IPv6
+prefixes. HTTP/3 IP packets use HTTP Datagrams whose first field is Context ID 0.
+HTTP/2 (`POST /v1/tunnel`), WebSocket (`GET /v1/ws`), and HTTP/3 peers that do
+not negotiate Datagrams carry IPv4 and IPv6 packets over reliable framed streams.
 
 The gateway enables assigned-source uplink processing before writing
 ADDRESS_ASSIGN: a QUIC peer can receive the lease and send its first datagram
@@ -57,6 +97,116 @@ optional `X-Porta-DNS` and `X-Porta-MTU` response extensions. Authentication use
 selection and reconnect replacement. The token identifies a client account,
 while the client ID identifies one enrolled device. Their combined identity
 prevents device-name collisions between accounts.
+
+## Global single-profile discovery and signed manifests
+
+To let users connect globally from a single static `porta://profile?...` setup
+link while operators add, drain, or re-IP regional servers without touching
+client devices, Porta implements decentralized signed gateway manifests
+(`porta_wire::manifest`):
+
+1. **Cryptographic envelope**: Each manifest lists regional gateway origins,
+   supported transports, optional clean-IP `dial_addresses`, per-gateway TLS
+   `sni`, SHA-256 X.509 leaf `thumbprint` pins, custom `ws_path`, custom
+   `doh_urls`, dynamic `weight` (`0..=1000`), and an `expires_at` timestamp.
+   Payloads are signed with an offline or primary-held ECDSA P-256 private key
+   and verified by clients against one or more comma-separated Base64URL SPKI
+   public keys (`manifest_key`, enabling zero-downtime key rotation). When
+   `manifest_secret` is configured, the signed manifest JSON is encrypted inside
+   an AES-256-GCM envelope (`v=1`) so intermediary CDNs, object stores, and DNS
+   resolvers cannot inspect gateway IPs or SNI targets.
+2. **Multi-channel bootstrap & blackout survival**: Clients accept any mix of:
+   - `https://...` URLs hosted on zero-egress static storage (Cloudflare R2,
+     S3, Pages, GitHub) or any gateway's `/v1/manifest` (or custom
+     `--manifest-path`), raced with a staggered Happy-Eyeballs delay (`250 ms`)
+     and conditional `ETag` / `gzip` support;
+   - `dns:<domain>` TXT records queried over encrypted RFC 8484 DoH, where
+     `porta-keygen` splits large fleet manifests into RFC 1035 `<=255`-byte
+     `porta-manifest-part=i/N:...` chunks that clients reassemble out of order;
+   - `inline:<base64|base64url>` signed/encrypted seed manifests embedded
+     directly inside the `porta://profile` URI (`--profile-inline-manifest`),
+     enabling zero-network-fetch day-1 connection even when all external
+     bootstrap domains are blocked;
+   - **In-tunnel gossip & 7-day `stale-if-error`**: Once connected, all 5 client
+     platforms refresh the manifest inside the encrypted tunnel (falling back to
+     `<active-gateway>/v1/manifest` gossip if external mirrors are unreachable)
+     and retain cryptographically verified manifests on disk for up to 7 days
+     during prolonged bootstrap blackouts.
+3. **Congestion-aware weighted load balancing & proactive drain**: Gateways
+   dynamically scale each node's advertised `weight` downward from its live
+   active-tunnel ratio (`--max-tunnels`), UTC calendar-month transfer ratio
+   (`--max-monthly-bytes`), and replica health. Clients probe bounded concurrent
+   regional candidates and rank reachable gateways by
+   `effective_rtt_ms = rtt_ms * 100 / weight` (with small random jitter to avoid
+   herd synchronization). When an operator sets a gateway's weight to `0` (or a
+   budget VPS hits 100% of `--max-monthly-bytes`), the node advertises
+   `weight = 0` and connected clients across Linux, Windows, Android, macOS, and
+   iOS proactively migrate to a positive-weight gateway in the background.
+
+## Anti-poisoning DNS-over-HTTPS, Happy Eyeballs v2, and NAT64
+
+Standard UDP/53 DNS in censored regions frequently suffers forged A/AAAA
+injection (returning bogon addresses, sinkholes, or unroutable public unicast
+IPs). `porta-client`'s resolver (`doh.rs`) hardens bootstrap and gateway dialing
+across all platforms:
+
+- **Multiplexed multi-ASN DoH racing**: Clients pool HTTP/2 connections across
+  multiple numeric-IP RFC 8484 DoH resolvers (`1.1.1.1`, `8.8.8.8`, `9.9.9.9`,
+  IPv6 equivalents, plus profile/manifest `doh_urls`), racing two resolvers with
+  a short stagger and placing timed-out endpoints into a 60-second cooldown.
+- **Anti-poisoning validation & fake-unicast rescue**: Answers containing
+  loopback, private, link-local, documentation, multicast, CGNAT, benchmark
+  (`198.18.0.0/15`), unspecified, or NAT64-embedded non-global IPv4 addresses
+  are discarded immediately. Even when system DNS is tried first and returns
+  plausible-looking forged global unicast IPs, if every resolved socket fails
+  TCP/TLS setup, the client automatically triggers a fresh DoH rescue pass and
+  redials verified DoH IPs before failing the gateway attempt.
+- **Happy Eyeballs v2 & NAT64 synthesis**: Clients interleave IPv6 and IPv4
+  candidates (`[v6, v4, v6, v4, ...]`) with a 250 ms RFC 8305 connection-attempt
+  delay. On IPv6-only mobile networks (such as 5G carriers), when an endpoint or
+  literal relay only has IPv4 addresses, the client discovers the carrier's
+  NAT64 prefix via RFC 7050 (`ipv4only.arpa`) or falls back to well-known
+  `64:ff9b::/96` (RFC 6052) to synthesize reachable IPv6 socket addresses.
+  Last-Known-Good (LKG) endpoint caches evict only the failed `(ip, port)` (and
+  its underlying NAT64 IPv4 pair) so alternate fallback ports on the same host
+  remain intact.
+
+## Active-probe stealth and TLS/SNI hardening
+
+Censorship firewalls follow suspicious cross-border TLS or QUIC flows with
+active probes across HTTP/1.1, HTTP/2, HTTP/3, WebSocket upgrades, and HTTP
+`CONNECT` from distributed scanner IPs. Porta hardens the public listener
+against both passive fingerprinting and active probing:
+
+- **Camouflage reverse proxy (`--camouflage-upstream`)**: Unauthenticated and
+  invalid-`Bearer` requests across HTTP/1.1, HTTP/2, and HTTP/3—including
+  unauthenticated `POST /v1/tunnel`, WebSocket upgrades without valid proof,
+  MASQUE Extended `CONNECT` without valid credentials, `/v1/device/attestation*`,
+  and `/federation/v1/*`—are reverse-proxied to a benign upstream website
+  without emitting `WWW-Authenticate: Bearer`, `405 Method Not Allowed`,
+  `409 Conflict`, or `X-Porta-*` headers. Upstream `Location` and
+  `Content-Location` redirects are rewritten to the gateway's host, `CDN-Loop`
+  prevents self-proxy recursion, concurrency is bounded to 16 upstream probes,
+  and public `GET`/`HEAD` decoy pages are micro-cached for 30 seconds.
+  Unauthenticated forward-proxy `CONNECT` requests return an empty RFC 9110
+  §9.3.6 `404 Not Found` (never `200`) so scanners never classify the gateway
+  as an open proxy.
+- **Post-authentication HTTP/3 resource acquisition**: In `transport/http3.rs`,
+  the server validates the client's `Bearer` token, protocol version, and ECDSA
+  device proof *before* claiming the connection's `tunnel_active` flag or H3
+  datagram reader, ensuring unauthenticated multi-stream probes on a single QUIC
+  connection receive uniform decoy responses with zero state-oracle leakage.
+- **SNI cloaking and leaf thumbprint pinning**: ACME and static-certificate
+  gateways automatically abort TLS/QUIC handshakes whose `ClientHello` SNI does
+  not match the configured certificate SANs (defeating bare-IP certificate
+  enumeration). Conversely, when an entry node or CDN relay uses SNI cloaking
+  (`--allow-any-sni` on the server, `sni=` + `thumbprint=` on the client), the
+  client places an innocuous hostname in `ClientHello` while cryptographically
+  pinning the gateway's SHA-256 X.509 leaf certificate SPKI/DER digest.
+- **Stealth URI relocation & portal hiding**: `--ws-path` and `--manifest-path`
+  relocate `/v1/ws` and `/v1/manifest` behind arbitrary CDN-cacheable paths, and
+  `--disable-public-portal` removes all bundled portal/admin HTML from the
+  public port while keeping administration on loopback `--admin-listen`.
 
 ### Stable per-connection MTU selection
 
@@ -170,13 +320,18 @@ writes do not contend on the usage store lock. Completed sessions request a
 short debounced persistence pass, active sessions are checkpointed
 periodically, and shutdown performs a final crash-safe flush before returning.
 
-## Gateway routing
+## Gateway routing, split-horizon DNS, and cost controls
 
 The gateway owns one TUN interface for all connected clients. It validates that
-the source address of every received IPv4 packet matches the authenticated
-lease before writing that packet to TUN. Packets read from TUN are dispatched
-by destination address. Duplicate client IDs replace the older session so that
-reconnects converge quickly.
+the source address of every received IPv4 or IPv6 packet matches the
+authenticated lease (or a subnet assigned to that device) before writing that
+packet to TUN, and clamps inner IPv4/IPv6 TCP `SYN` and `SYN+ACK` Maximum
+Segment Size (MSS) options to `session_mtu - 40` (IPv4) or `session_mtu - 60`
+(IPv6) both in user-space (`porta_wire::mss`) and in the host `nftables` forward
+chain so cross-border paths that drop ICMP/ICMPv6 PMTU feedback never stall TLS
+handshakes. Packets read from TUN are dispatched by destination address.
+Duplicate client IDs replace the older session so that reconnects converge
+quickly.
 
 Lease reservations remain identity-specific even when inactive. Persistence
 failures before file replacement roll back the tentative allocation. A
@@ -184,20 +339,66 @@ directory-sync failure after replacement instead retains the committed
 reservation and rejects the attempted lease, leaving it inactive until a
 successful retry rather than making its address available to another identity.
 
-Linux forwarding and NAT are deliberately outside the daemon. The supplied
-setup script makes these changes explicit and reversible. The daemon itself can
-run with only access to `/dev/net/tun` plus the configured TCP/UDP port.
-Traffic between clients never reaches the kernel: the router delivers a
-packet whose destination is another live lease, or a subnet routed to another
-device, directly to that session's queue, decrementing its TTL. Before that,
-it checks the source (the sender's lease or one of its subnets), whether the
-two devices are peers (same account, shared access group, or
-`--client-to-client`), and both accounts' allow and deny lists, whose rules
-may name protocols and ports for what the sender opens (`porta-server`'s
-`policy` module). Packets toward the exit are checked against the sender's
-lists; packets sourced from a
-subnet may only reach other clients. The kernel forward chain therefore drops
-all `porta0`-to-`porta0` traffic.
+Linux forwarding, NAT, and TCP BBR + `fq` + 16 MiB socket buffer tuning are
+managed by the supplied setup script (`scripts/setup-tun.sh` /
+`scripts/deploy.sh`), making host changes explicit and reversible. The daemon
+itself can run with only access to `/dev/net/tun` plus the configured TCP/UDP
+port, and supports zero-downtime `SIGHUP` `execve` upgrades by passing active
+listener sockets across the restart (`FD_CLOEXEC` cleared). Traffic between
+clients never reaches the kernel: the router delivers a packet whose destination
+is another live lease, or a subnet routed to another device, directly to that
+session's queue, decrementing its TTL/hop limit. Before that, it checks the
+source (the sender's lease or one of its subnets), whether the two devices are
+peers (same account, shared access group, or `--client-to-client`), and both
+accounts' allow and deny lists, whose rules may name protocols and ports for
+what the sender opens (`porta-server`'s `policy` module). Packets toward the
+exit are checked against the sender's lists; packets sourced from a subnet may
+only reach other clients. The kernel forward chain therefore drops all
+`porta0`-to-`porta0` traffic.
+
+### Built-in split-horizon DNS and Mainland China bypass
+
+When `--dns-resolver` is enabled, the gateway answers DNS queries addressed to
+its tunnel gateway IPs:
+- Peer device names under `porta.internal` resolve locally only for authorized
+  peers (`AAAA` alongside `A` on dual-stack gateways, `NODATA` when authorized
+  without that address family).
+- With `--dns-china-upstream IP[:PORT][,...]`, queries matching Mainland China
+  domains (`.cn`, `.xn--fiqs8s`, `.xn--fiqz9s`, and high-traffic domestic CDN /
+  platform suffixes) are forwarded to domestic resolvers with a privacy-truncated
+  RFC 7871 EDNS Client Subnet (`/24` IPv4, `/56` IPv6) derived from the client's
+  outer connection IP (`tunnel_peer_ip`), returning geographically optimal
+  domestic CDN edge IPs while global domains go to clean international upstreams
+  with zero ECS leakage.
+- Cache entries are partitioned by truncated ECS scope, bounded in memory, and
+  retained up to 1 hour past TTL for RFC 8767 `stale-if-error` fallback when all
+  upstreams time out or return `SERVFAIL` / `NOTIMP` / `REFUSED`. Truncated UDP
+  answers (`TC=1`) automatically retry over TCP, and oversized cached responses
+  are truncated cleanly per RFC 1035 / RFC 6891 (`fit_udp_or_truncate`) to fit
+  the client's advertised UDP payload size.
+- Full-tunnel clients configured with `--bypass-china` / `bypass_china=1` (or
+  gateway-pushed `X-Porta-Exclude-Routes` via `--bypass-china` /
+  `--exclude-route`) subtract 64 aggregated Mainland China IPv4 supernets (or
+  custom CIDRs) into exact non-overlapping routing prefixes and leak-guard allow
+  rules so domestic video and cloud traffic stay on the local ISP at zero VPN
+  bandwidth cost, while DNS itself remains fail-closed inside the encrypted
+  tunnel to prevent local ISP DNS poisoning.
+
+### Node capacity and cloud egress guardrails
+
+To let operators run predictable low-cost VPS fleets (or mix unmetered gateways
+with metered regional bursts) without surprise cloud bandwidth overage bills:
+- `--max-tunnels COUNT` caps distinct active client tunnel leases per node,
+  returning `503 Service Unavailable` + `Retry-After: 5` +
+  `X-Porta-Reason: server-overloaded` before device slot allocation so
+  single-profile clients fail over immediately while existing leases reconnecting
+  or opening additional HTTP/2 lanes keep their slot.
+- `--max-monthly-bytes BYTES` persists node-wide UTC calendar-month transfer
+  counters (`node-bandwidth.json`), tapers advertised manifest `weight` downward
+  above 70% utilization, and drains to `weight = 0` + `503` overload rejection
+  at 100% until the next UTC month boundary.
+- `--max-egress-mbps MBPS` shapes aggregate node downlink throughput with an
+  atomic lock-free token bucket (`porta_node_egress_shaped_packets_total`).
 
 With `--peer-to-peer`, the gateway also introduces peers so that they can
 skip it (`porta_wire::peer`). It sets `x-porta-peers: ?1` on HTTP/3
@@ -210,7 +411,10 @@ switching rules above, with its tunnel addresses, public address and
 fingerprint, resent whenever the list changes. Clients share the tunnel's
 UDP socket with their peer connections, so NATs map both to the address the
 gateway saw. Of each pair the lower tunnel address dials, over QUIC with
-ALPN `porta-peer/1` and mutual certificate pinning; the other side sends
+mutual certificate pinning and its tunnel's browser QUIC hello: ALPN `h3`, no
+server name, and the browser's transport parameters, while keeping its own
+eight-second idle timeout. A peer running an older client accepts only ALPN
+`porta-peer/1`, so a dialer refused HTTP/3 retries with it. The other side sends
 throwaway connection attempts of its own to open its NAT, accepts only from
 the address the gateway listed, and confirms the handshake by opening a
 stream, because a TLS client finishes before the server has checked its
@@ -236,6 +440,31 @@ caches only fully validated public DNS answers for 30 seconds, and rejects the
 whole answer set if any address is private or reserved. Downstream response
 writes are coalesced up to 128 KiB or two milliseconds before a protocol flush;
 the final partial buffer is flushed when the copy direction completes.
+
+## Multi-region federation and keyless edge replicas
+
+Multi-country deployments separate control-plane secrets from edge data-plane
+nodes (`federation.rs`):
+
+- **Primary control plane**: A small hidden primary holds account management,
+  SSO, audit logs, and the manifest ECDSA signing key (`--manifest-signing-key`),
+  and exposes `/federation/v1/*` authenticated by `PORTA_FEDERATION_TOKEN`.
+- **Keyless regional replicas**: Public edge gateways in Hong Kong, Tokyo,
+  Singapore, Frankfurt, or US West run with `--federation-primary` (plus
+  optional `--federation-backups` and `--federation-dials` clean-IP overrides).
+  Replicas sync account token hashes, device keys, policies, global quota usage,
+  and pre-signed manifests (`GET /federation/v1/state` / `/registry` /
+  `/manifest`) using conditional `If-None-Match` (`304 Not Modified`) and `gzip`
+  compression, persisting mirrored state and `mirrored-manifest.json` on disk so
+  restarts during a primary outage continue serving both tunnels and
+  `/v1/manifest` without holding any signing private key.
+- **Global quota convergence & enrollment proxying**: Replicas push local usage
+  deltas via `POST /federation/v1/usage` and enforce
+  `global_quota_used_bytes + local_unsynced_delta >= monthly_quota_bytes` in
+  real time across active sessions. With `--federation-proxy-enrollment`,
+  replicas proxy first-time device enrollment (`POST /federation/v1/enroll`) and
+  Android / TPM hardware attestation (`POST /federation/v1/attestation`) to the
+  primary so client profiles never need the primary's address.
 
 ## Device identity and attestation
 
@@ -317,10 +546,17 @@ kernel fragmentation or ICMP Fragmentation Needed treatment.
 
 The upstream connection reconnects with exponential backoff up to 30 seconds;
 authentication and protocol rejections retry every 30 seconds so that fixing
-the token or enrollment on the next hop recovers without a restart. While it
-is down, policy routing still selects `porta-up0` and the daemon drops what it
-reads, so traffic never falls back to the relay's physical route. The relay's
-own traffic, including its tunnel to the next hop, is not policy-routed.
+the token or enrollment on the next hop recovers without a restart. Relays
+additionally accept static failover lists (`--upstream-backups`) and signed
+exit-fleet manifests (`--upstream-manifest` + `--upstream-manifest-key` +
+optional `--upstream-manifest-secret`), plus per-exit transport, clean-IP dial,
+SNI, and thumbprint pins on `--exit NAME=URL[+transport=...+dial=...+sni=...]`.
+When an exit gateway advertises `weight = 0` in the upstream manifest, the
+cascade relay proactively drains `porta-up0` onto a healthy positive-weight exit
+without dropping downstream client sessions. While the upstream is down, policy
+routing still selects `porta-up0` and the daemon drops what it reads, so traffic
+never falls back to the relay's physical route. The relay's own traffic,
+including its tunnel to the next hop, is not policy-routed.
 
 ## Transport relays
 
@@ -333,14 +569,17 @@ gateway unchanged. It holds no tokens or keys and sees only TLS and QUIC.
 client --TLS/QUIC to the gateway's name--> relay IP:port --NAT--> gateway
 ```
 
-A profile with a relay address keeps the gateway's URL. The client dials the
-relay for every attempt and reconnect, over HTTP/3 and HTTP/2, while still
-sending the gateway's name and verifying its certificate. A relay can
-therefore pass traffic along but cannot impersonate the gateway. The client
-never falls back to dialing the gateway directly, and its leak guard exempts
-only the relay endpoint. A relay reaches one gateway, so a relayed profile
-has no backup gateways. The gateway sees every relayed client at the relay's
-address, so per-address limits apply to the relay as a whole.
+A profile with relay overrides keeps the gateway URLs: either a single `relay`
+(`IP:PORT`) for one gateway or repeatable `ORIGIN=IP:PORT` mappings (`relays`)
+for multi-gateway and manifest-driven profiles. The client dials the mapped
+relay address for every attempt and reconnect across HTTP/3, HTTP/2, and
+WebSocket while still sending the gateway's TLS SNI (or configured cloaked SNI)
+and verifying the gateway's certificate or pinned leaf thumbprint. A relay can
+therefore pass traffic along cleanly (for example, a domestic BGP/CN2 entry host
+forwarding to a low-cost overseas exit) but cannot impersonate the gateway. The
+client never falls back to dialing a relay-mapped gateway directly, and its leak
+guard exempts only the active dial endpoints. The gateway sees relayed clients
+at the relay's address, so per-address limits apply to the relay as a whole.
 
 ## Transport behavior
 
@@ -384,47 +623,162 @@ tunnel.
 Every awaited client transport close drains its workers, including concurrent
 calls and retries after an earlier close future was cancelled.
 
+## Client handshakes
+
+Every native client opens its gateway connections the way a browser does, from
+values captured from the browsers' own connections on Linux: Chrome 158,
+Edge 158 or Firefox 161. The profiles live in `rust/porta-client/src/fingerprint`
+and drive opt-in hooks in the vendored `rustls`, `quinn-proto`, `h2` and `h3`
+crates.
+
+The gateway connections, the latency probes that order a profile's gateways,
+captive-network checks, and the dialing side of direct peer paths all use the
+profile. A client copies the browser most common on its platform: Edge on Windows,
+Firefox on Linux, and Chrome on Android, macOS and iOS. `--browser chrome`,
+`edge` or `firefox` overrides it for the command-line clients, and a saved
+profile's `browser` setting overrides it for the Linux and Windows desktop
+apps; desktop apps that do not know the setting keep the saved value when they
+save a profile. A cascade relay dials its upstream gateway with its platform's
+browser.
+
+**Chrome and Edge** share Chromium's handshakes; Edge leaves out Chrome's Trust
+Anchor IDs.
+
+- **TLS over TCP:** 16 cipher suites, groups (X25519MLKEM768, X25519, P-256,
+  P-384) and key shares, ML-DSA-first signature algorithms, Brotli
+  certificate compression, ALPS, signed certificate timestamps, renegotiation
+  info, Trust Anchor IDs (Chrome) and a GREASE Encrypted Client Hello, with
+  GREASE in every list. The extensions are shuffled for each connection
+  between a leading and a trailing GREASE extension, and ALPN offers `h2` and
+  `http/1.1`.
+- **TLS over QUIC:** a smaller hello: three TLS 1.3 suites, no GREASE, its own
+  signature algorithms, shuffled extensions.
+- **QUIC:** 1250-byte Initial datagrams, an 8-byte destination connection ID
+  and empty source connection IDs, Chromium's transport parameters (windows,
+  stream limits, a 30-second idle timeout, `version_information` with a
+  GREASE version, `google_connection_options`, a GREASE parameter) in
+  shuffled order, Initial packet numbers from 1, and chaos protection: the
+  ClientHello's start and end in the first packet and its middle in the
+  second, each cut into CRYPTO frames mixed with PING frames and padding.
+  Unanswered Initials are probed after 300 ms, then 600 ms and 1200 ms later,
+  one packet at a time after a skipped packet number.
+- **HTTP/2:** SETTINGS `1:65536;2:0;4:6291456;6:262144`, a connection
+  WINDOW_UPDATE of 15663105, and HEADERS frames with pseudo-headers in the
+  order `:method`, `:authority`, `:scheme`, `:path` and an exclusive
+  dependency on the root with weight 256.
+- **HTTP/3:** a control stream with SETTINGS
+  `1:65536;6:262144;7:100;51:1` and a GREASE setting, followed by a GREASE
+  frame, with the QPACK streams left unopened; requests send `:authority`
+  before `:scheme`. That request order follows curl-impersonate's Chrome
+  profile; the rest was confirmed against Chrome's and Edge's own
+  connections.
+
+**Firefox** uses NSS for TLS and neqo for QUIC.
+
+- **TLS over TCP:** 15 cipher suites in Firefox's order, no GREASE, and one
+  fixed extension order. Its groups add P-521, its three key shares add
+  P-256, and it offers delegated credentials, a record size limit, zlib,
+  Brotli and zstd certificate compression, and a GREASE Encrypted Client
+  Hello with a 240-byte payload.
+- **TLS over QUIC:** three TLS 1.3 suites and shuffled extensions, with the
+  transport parameters and Encrypted Client Hello last.
+- **QUIC:** 1252-byte datagrams in which a single Initial packet is followed
+  by zero padding, a destination connection ID of 8 to 20 bytes (8 more than
+  half the time), 3-byte source connection IDs, a random first packet number
+  that is mostly below 32, and SNI slicing: the first packet carries the
+  ClientHello cut at the middle of its server name, the part after the cut
+  first, and the second packet carries the rest. Transport parameters go in
+  ascending order without GREASE, and include separate windows for the
+  streams each side opens, `reset_stream_at` and the current `min_ack_delay`
+  codepoint. Both Initial packets are resent on each probe timeout.
+- **HTTP/2:** SETTINGS `1:65536;2:0;4:131072;5:16384`, a connection
+  WINDOW_UPDATE of 12517377, and requests from stream 3 with pseudo-headers in
+  the order `:method`, `:path`, `:authority`, `:scheme`, a weight of 42, and a
+  stream WINDOW_UPDATE that grows the window to 12 MiB.
+- **HTTP/3:** SETTINGS `1:65536;7:20` with draft WebTransport off, both HTTP/3
+  Datagram codepoints and Extended CONNECT, then a GREASE frame with an empty
+  payload, and the QPACK encoder and decoder streams opened at once.
+
+Firefox's P-256 key share is a real key exchange that rustls completes if a
+server prefers P-256. One deviation is deliberate: Firefox also lists QUIC
+version 2 in `version_information`, and a server that negotiates compatible
+versions then switches to it, which quinn does not speak. Porta's Firefox
+profile lists only version 1 and a GREASE version.
+
+The clients advertise QPACK tables they never use, as the browsers do, which is
+safe with Porta gateways because their encoder never references one. Every
+random choice for a hello, including GREASE values, the extension order and the
+GREASE Encrypted Client Hello, comes from a generator keyed by a process secret
+and the hello's client random, so a second hello after a HelloRetryRequest
+repeats the first one's choices.
+
+Tests in `fingerprint/tests.rs` check each browser's wire output against its
+captured profile, including real handshakes, HelloRetryRequests, decrypted
+QUIC Initials and their probes, and the HTTP/2 and HTTP/3 connection
+openings. [Development](development.md#browser-profiles) explains how to
+capture newer browsers and compare Porta with them.
+
 ## Platform clients
 
-- Linux configures the TUN, endpoint escape and full- or split-tunnel routes,
-  and systemd-resolved per-link DNS through an exclusively locked recovery
-  journal. A split tunnel's guard blocks only the advertised prefixes outside
-  the tunnel.
-  An owned nftables OUTPUT guard remains installed during reconnect and cleanup
-  removes it last. This covers host traffic, not containers or forwarded traffic.
-- Windows calls the official Wintun API through a pinned DLL whose SHA-256 is
-  verified before loading. The desktop client configures addresses, DNS and
-  routes through an embedded PowerShell helper delivered over standard input,
-  not a user-writable script file.
+- **Linux** (desktop app + `porta-client` CLI) configures the TUN, endpoint
+  escape, full- or split-tunnel routes (including subtracted `--bypass-china` /
+  `--exclude-route` prefixes), and `systemd-resolved` per-link DNS through an
+  exclusively locked recovery journal. A split tunnel's guard blocks only the
+  advertised prefixes outside the tunnel. An owned `nftables` `OUTPUT` guard
+  remains installed during reconnect and cleanup removes it last. This covers
+  host traffic, not containers or forwarded traffic.
+- **Windows** (desktop app + `porta-client.exe` CLI) calls the official Wintun
+  API through a pinned DLL whose SHA-256 is verified before loading. The desktop
+  client configures addresses, DNS, and routes through an embedded PowerShell
+  helper delivered over standard input, not a user-writable script file.
   Persistent native WFP filters provide atomic fail-closed protection in an
-  owned sublayer without overriding unrelated firewall blocks. The CLI retains
-  the same automatic lifecycle by default; `--manual-network` delegates all
-  network configuration and leak protection to the operator. The helper
-  explicitly sets the Windows IP-interface MTU: Wintun's buffer MTU does not
-  configure the OS network stack. MTU/DNS/routes are journaled for retryable
-  recovery under administrator-only, high-integrity ProgramData storage that
-  rejects reparse points and hard links. A strict directory probe excludes
-  preexisting writers until ownership, ACLs and integrity are secured. Lifetime
-  guards permit child-file updates but deny renaming the protected directories.
-  Rust journal updates use same-directory atomic renames; a failed rename
-  leaves the prior recovery journal intact. Guarded reconnects revalidate the
-  adapter before restoring its exemption.
-- Android uses `VpnService` with the shared native Rust transport. The UDP
-  socket is protected from the VPN routing loop and bound to Android's selected
-  underlying network. Four-lane HTTP/2 remains an automatic fallback.
-  Distribution uses stripped per-ABI APKs so each device downloads only one
-  Rust library while retaining the complete HTTP/3 implementation.
-  Named server profiles and their tokens are stored locally, with tokens
-  encrypted by Android Keystore.
+  owned sublayer (including explicit bypass filters for local-network or
+  Mainland China excluded prefixes while keeping UDP/TCP 53 inside the tunnel)
+  without overriding unrelated firewall blocks. The CLI retains the same
+  automatic lifecycle by default; `--manual-network` delegates all network
+  configuration and leak protection to the operator. The helper explicitly sets
+  the Windows IP-interface MTU: Wintun's buffer MTU does not configure the OS
+  network stack. MTU/DNS/routes are journaled for retryable recovery under
+  administrator-only, high-integrity ProgramData storage that rejects reparse
+  points and hard links. A strict directory probe excludes preexisting writers
+  until ownership, ACLs and integrity are secured. Lifetime guards permit
+  child-file updates but deny renaming the protected directories. Rust journal
+  updates use same-directory atomic renames; a failed rename leaves the prior
+  recovery journal intact. Guarded reconnects revalidate the adapter before
+  restoring its exemption.
+- **Android** (`VpnService` + JNI `porta-android`) binds its outer UDP and TCP
+  sockets to Android's active underlying network to prevent routing loops,
+  supports HTTP/3 MASQUE, multi-lane HTTP/2, and RFC 6455 WebSocket rescue,
+  evaluates signed/encrypted gateway manifests and DoH anti-poisoning in native
+  Rust, and applies per-app split tunneling plus Mainland China / custom CIDR
+  route subtraction inside `VpnService.Builder`. Distribution uses stripped
+  per-ABI APKs so each device downloads only one Rust library. Profile tokens
+  and non-exportable `d-...` ECDSA P-256 keys live in Android Keystore (with
+  automatic TEE/StrongBox Key Attestation when required by the gateway).
+- **macOS and iOS (`PortaKit` + `porta-apple` C FFI)** run inside an Apple
+  `NEPacketTunnelProvider` system/app extension (`apple/`). `PortaTunnelAdapter`
+  bridges `NEPacketTunnelFlow` packet batches to the shared Rust transport over
+  a zero-copy C ABI (`porta_tunnel_*`), storing account tokens and `d-...`
+  device identities in the shared App Group Keychain (with Secure Enclave
+  protection where supported). Full tunnels enable `includeAllNetworks` for
+  OS-enforced fail-closed leak protection, install an explicit IPv6 blackhole
+  shield when connected to an IPv4-only full-tunnel gateway so dual-stack apps
+  never leak over physical IPv6, subtract LAN or Mainland China
+  `excludedRoutes` while pinning `NEDNSSettings` (`matchDomains = [""]`) inside
+  the tunnel, and converge cleanly between full-tunnel and split-tunnel gateway
+  reconfigurations across reconnects and VPN On-Demand transitions.
 
-Desktop clients default to automatic HTTP/3 selection with HTTP/2 fallback only
-for transport unavailability, never authentication, certificate, or protocol
-rejection. Protected reconnects prepare a cached numeric endpoint before dialing
-while preserving URL authority and TLS identity. Lease/address/MTU changes
-reconfigure networking under the guard; native TUN replacement joins workers
-and discards stale queued packets when replacement is required. Initial DNS and authenticated bootstrap are
-outside the guard. Recovery journals allow crash restart without physical DNS,
-but cannot discover previously unknown hostname addresses while protected.
+All five native client platforms default to automatic HTTP/3 selection with
+multi-lane HTTP/2 and WebSocket (`GET /v1/ws`) fallback only for transport
+unavailability or mid-session UDP blackholes, never authentication, certificate,
+or protocol rejection. Protected reconnects prepare a cached numeric endpoint
+before dialing while preserving URL authority and TLS identity. Lease, address,
+route, or MTU changes reconfigure networking under the guard; native TUN
+replacement joins workers and discards stale queued packets when replacement is
+required. Initial DNS and authenticated bootstrap are outside the guard.
+Recovery journals allow crash restart without physical DNS, while background
+in-tunnel manifest refreshes keep regional endpoint caches fresh across IP
+rotations.
 
 ## Captive network sign-in
 
@@ -445,21 +799,30 @@ service for the pause with the `sign_in_network` control command. Traffic
 during the pause is not protected by the tunnel. Android and Apple platforms
 detect captive networks themselves and show the sign-in page outside the VPN.
 
-## Native HTTP/2 fallback
+## Native HTTP/2 and WebSocket fallbacks
 
-The native fallback uses the private media type
-`application/x-porta-packets` and two-byte length-prefixed IPv4 packets over
-`POST /v1/tunnel`. Clients declare two through four lanes and use independent
-HTTP/2 transports so each lane has its own TCP congestion and loss domain.
-Lane zero prioritizes DNS, ICMP, TCP acknowledgements, and small control
-datagrams. Other flows are pinned across the healthy data lanes. Startup
-requires the control lane and one data lane; remaining lanes can join later,
-and an interrupted lane reconnects without tearing down healthy siblings.
+When UDP/QUIC is blocked or throttled, native clients use two TCP-based
+transports:
 
-This reduces, but cannot eliminate, TCP head-of-line blocking or TCP-over-TCP
-congestion effects. A reverse proxy that multiplexes logical lanes onto one
-backend HTTP/2 connection restores a shared loss domain; the gateway detects
-and reports that condition.
+1. **Multi-lane HTTP/2 (`POST /v1/tunnel`)**: Uses the private media type
+   `application/x-porta-packets` and two-byte length-prefixed IPv4/IPv6 packets.
+   Clients declare two through four lanes and open independent TCP+TLS HTTP/2
+   connections (16 MiB stream/connection flow-control windows, randomized
+   startup padding frames, and bidirectional idle watchdogs) so each lane has
+   its own TCP congestion and loss domain. Lane zero prioritizes DNS, ICMP, TCP
+   acknowledgements, and small control datagrams. Other flows are pinned across
+   the healthy data lanes. Startup requires the control lane and one data lane;
+   remaining lanes can join later, and an interrupted lane reconnects without
+   tearing down healthy siblings. A reverse proxy that multiplexes logical lanes
+   onto one backend HTTP/2 connection restores a shared loss domain; the gateway
+   detects and reports that condition.
+2. **RFC 6455 WebSocket rescue (`GET /v1/ws` or `--ws-path`)**: Negotiates TLS
+   with ALPN `http/1.1` only so CDNs and L7 proxies preserve `Connection:
+   Upgrade` / `Upgrade: websocket` semantics end-to-end, authenticates with the
+   same `Bearer` token + ECDSA P-256 device proof headers (receiving interface
+   configuration in the `101 Switching Protocols` `X-Porta-*` headers), and
+   transmits one raw IPv4 or IPv6 packet per binary WebSocket frame with bounded
+   client-masked framing and clean RFC 6455 §5.5.1 `Close` handshakes.
 
 ## Roadmap
 

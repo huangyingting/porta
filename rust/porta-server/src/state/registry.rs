@@ -75,6 +75,8 @@ pub enum RegistryError {
     ReadOnly,
     #[error("new devices enroll on the primary gateway first")]
     EnrollOnPrimary,
+    #[error("this replica gateway is still syncing accounts from the primary")]
+    ReplicaSyncing,
     #[error("this account accepts only devices whose key is verified to be in secure hardware")]
     HardwareRequired,
 }
@@ -329,10 +331,14 @@ pub struct DeviceNetwork {
     pub subnets: Vec<Ipv4Net>,
 }
 
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 pub struct RegistryFile {
     pub version: u32,
     pub clients: Vec<ClientRecord>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub quota_blocked: Vec<String>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub quota_used_bytes: std::collections::BTreeMap<String, u64>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
@@ -457,6 +463,11 @@ struct RegistryState {
     metadata_dirty: bool,
     metadata_version: u64,
     quota_blocked: HashSet<String>,
+    primary_quota_blocked: HashSet<String>,
+    federated_quota_used: std::collections::BTreeMap<String, u64>,
+    federated_quota_months: HashMap<String, String>,
+    replica_synced_local_bytes: HashMap<String, u64>,
+    replica_usage: HashMap<String, HashMap<String, u64>>,
 }
 
 struct PersistenceState {
@@ -478,6 +489,9 @@ struct RegistryInner {
     metadata_worker: Mutex<Option<JoinHandle<()>>>,
     /// Accounts are mirrored from a primary gateway and read-only here.
     replica: AtomicBool,
+    /// Set once a replica has either loaded non-empty accounts from disk or
+    /// completed at least one sync from the primary gateway.
+    replica_synced: AtomicBool,
 }
 
 /// Sessions a replica sync ended because their access was revoked.
@@ -613,6 +627,7 @@ impl ClientRegistry {
                 metadata_stop: CancellationToken::new(),
                 metadata_worker: Mutex::new(None),
                 replica: AtomicBool::new(false),
+                replica_synced: AtomicBool::new(true),
             }),
         };
 
@@ -635,6 +650,7 @@ impl ClientRegistry {
             let mut data = serde_json::to_vec_pretty(&RegistryFile {
                 version: REGISTRY_VERSION,
                 clients: Vec::new(),
+                ..RegistryFile::default()
             })?;
             data.push(b'\n');
             if let Some(parent) = path.parent() {
@@ -652,12 +668,36 @@ impl ClientRegistry {
             file.sync_all()?;
         }
         let registry = Self::open(path, "").await?;
+        let has_cached_accounts = !registry.inner.state.lock().clients.is_empty();
+        registry
+            .inner
+            .replica_synced
+            .store(has_cached_accounts, Ordering::Release);
         registry.inner.replica.store(true, Ordering::Release);
         Ok(registry)
     }
 
     pub fn is_replica(&self) -> bool {
         self.inner.replica.load(Ordering::Acquire)
+    }
+
+    /// True on primary/standalone gateways, and on replicas once cached
+    /// accounts exist on disk or the first primary sync has succeeded.
+    pub fn is_ready(&self) -> bool {
+        !self.is_replica() || self.inner.replica_synced.load(Ordering::Acquire)
+    }
+
+    fn lookup_client_index(
+        &self,
+        state: &RegistryState,
+        token: &str,
+    ) -> Result<usize, RegistryError> {
+        match client_index_for_token(state, token) {
+            Err(RegistryError::Unauthorized) if !self.is_ready() => {
+                Err(RegistryError::ReplicaSyncing)
+            }
+            other => other,
+        }
     }
 
     fn ensure_writable(&self) -> Result<(), RegistryError> {
@@ -670,9 +710,14 @@ impl ClientRegistry {
 
     /// Every account, as the primary serves it to replicas.
     pub fn export(&self) -> RegistryFile {
+        let state = self.inner.state.lock();
+        let mut quota_blocked = state.quota_blocked.iter().cloned().collect::<Vec<_>>();
+        quota_blocked.sort();
         RegistryFile {
             version: REGISTRY_VERSION,
-            clients: self.inner.state.lock().clients.clone(),
+            clients: state.clients.clone(),
+            quota_blocked,
+            quota_used_bytes: state.federated_quota_used.clone(),
         }
     }
 
@@ -682,6 +727,19 @@ impl ClientRegistry {
     pub async fn replace_from_primary(
         &self,
         file: RegistryFile,
+    ) -> Result<ReplicaSync, RegistryError> {
+        self.replace_from_primary_with_usage(file, None, None).await
+    }
+
+    /// Replaces a replica's accounts with the primary's while recording the
+    /// local lifetime traffic baseline already accounted for in
+    /// `file.quota_used_bytes` so unsynced local traffic can be added without
+    /// double-counting.
+    pub async fn replace_from_primary_with_usage(
+        &self,
+        file: RegistryFile,
+        pushed_local: Option<&HashMap<String, u64>>,
+        current_local: Option<&HashMap<String, u64>>,
     ) -> Result<ReplicaSync, RegistryError> {
         if file.version != REGISTRY_VERSION {
             return Err(RegistryError::UnsupportedVersion(file.version));
@@ -697,6 +755,61 @@ impl ClientRegistry {
         self.ensure_open()?;
         let _mutation = self.inner.mutations.lock().await;
         self.ensure_open()?;
+        let primary_months: HashMap<String, String> = file
+            .clients
+            .iter()
+            .filter_map(|client| {
+                client
+                    .usage_period
+                    .as_ref()
+                    .map(|period| (client.id.clone(), period.month.clone()))
+            })
+            .collect();
+        let incoming_blocked: HashSet<String> = file.quota_blocked.into_iter().collect();
+        let (newly_blocked, unblocked) = {
+            let mut state = self.inner.state.lock();
+            state.federated_quota_used = file.quota_used_bytes;
+            state.federated_quota_months = primary_months;
+            if let Some(pushed) = pushed_local {
+                let tracked_ids: Vec<String> = state.federated_quota_used.keys().cloned().collect();
+                for id in tracked_ids {
+                    state
+                        .replica_synced_local_bytes
+                        .insert(id.clone(), pushed.get(&id).copied().unwrap_or(0));
+                }
+                for (id, bytes) in pushed {
+                    state.replica_synced_local_bytes.insert(id.clone(), *bytes);
+                }
+            } else if let Some(current) = current_local {
+                let tracked_ids: Vec<String> = state.federated_quota_used.keys().cloned().collect();
+                for id in tracked_ids {
+                    state
+                        .replica_synced_local_bytes
+                        .entry(id.clone())
+                        .or_insert_with(|| current.get(&id).copied().unwrap_or(0));
+                }
+            }
+            let previous_primary =
+                std::mem::replace(&mut state.primary_quota_blocked, incoming_blocked.clone());
+            let newly_blocked = incoming_blocked
+                .difference(&previous_primary)
+                .cloned()
+                .collect::<Vec<_>>();
+            let unblocked = previous_primary
+                .difference(&incoming_blocked)
+                .cloned()
+                .collect::<Vec<_>>();
+            (newly_blocked, unblocked)
+        };
+        let mut quota_ended_accounts = 0_usize;
+        for account_id in newly_blocked {
+            if self.set_quota_blocked(&account_id, true).await {
+                quota_ended_accounts += 1;
+            }
+        }
+        for account_id in unblocked {
+            self.set_quota_blocked(&account_id, false).await;
+        }
         let (candidate, previous) = {
             let state = self.inner.state.lock();
             let previous = state.clients.clone();
@@ -710,8 +823,10 @@ impl ClientRegistry {
             (candidate, previous)
         };
         if candidate == previous {
+            self.inner.replica_synced.store(true, Ordering::Release);
             return Ok(ReplicaSync {
                 clients: candidate.len(),
+                ended_accounts: quota_ended_accounts,
                 ..ReplicaSync::default()
             });
         }
@@ -721,8 +836,10 @@ impl ClientRegistry {
             state.clients.clone_from(&candidate);
             rebuild_token_index(&mut state);
         }
+        self.inner.replica_synced.store(true, Ordering::Release);
         let mut sync = ReplicaSync {
             clients: candidate.len(),
+            ended_accounts: quota_ended_accounts,
             ..ReplicaSync::default()
         };
         for old in &previous {
@@ -762,16 +879,50 @@ impl ClientRegistry {
     }
 
     fn list_with_optional_usage(&self, snapshot: Option<&usage::Snapshot>) -> Vec<ClientSummary> {
+        let is_replica = self.is_replica();
+        let now_utc = OffsetDateTime::now_utc();
+        let current_month = format!("{:04}-{:02}", now_utc.year(), u8::from(now_utc.month()));
         let state = self.inner.state.lock();
         let mut summaries = state
             .clients
             .iter()
             .map(|client| {
+                let effective_fed_used =
+                    state
+                        .federated_quota_used
+                        .get(&client.id)
+                        .and_then(|&base| {
+                            if is_replica {
+                                if state
+                                    .federated_quota_months
+                                    .get(&client.id)
+                                    .is_some_and(|m| m != &current_month)
+                                {
+                                    return None;
+                                }
+                                if let Some(snap) = snapshot {
+                                    let local_now = snap
+                                        .clients
+                                        .get(&client.id)
+                                        .map_or(0, |c| c.bytes_uploaded + c.bytes_downloaded);
+                                    let synced_local = state
+                                        .replica_synced_local_bytes
+                                        .get(&client.id)
+                                        .copied()
+                                        .unwrap_or(0);
+                                    return Some(
+                                        base.saturating_add(local_now.saturating_sub(synced_local)),
+                                    );
+                                }
+                            }
+                            Some(base)
+                        });
                 summarize_client(
                     client,
                     &self.inner.sessions,
                     snapshot,
                     state.quota_blocked.contains(&client.id),
+                    effective_fed_used,
                 )
             })
             .collect::<Vec<_>>();
@@ -781,7 +932,8 @@ impl ClientRegistry {
 
     pub fn authenticate_portal(&self, token: &str) -> Result<PortalIdentity, RegistryError> {
         let state = self.inner.state.lock();
-        let client = client_for_token(&state, token)?;
+        let idx = self.lookup_client_index(&state, token)?;
+        let client = &state.clients[idx];
         Ok(PortalIdentity {
             id: client.id.clone(),
             name: client.name.clone(),
@@ -843,7 +995,7 @@ impl ClientRegistry {
         rebuild_token_index(&mut state);
         drop(state);
         Ok((
-            summarize_client(&client, &self.inner.sessions, None, false),
+            summarize_client(&client, &self.inner.sessions, None, false, None),
             token,
         ))
     }
@@ -911,6 +1063,7 @@ impl ClientRegistry {
             &self.inner.sessions,
             None,
             state.quota_blocked.contains(id),
+            state.federated_quota_used.get(id).copied(),
         ))
     }
 
@@ -969,6 +1122,7 @@ impl ClientRegistry {
             &self.inner.sessions,
             None,
             state.quota_blocked.contains(id),
+            state.federated_quota_used.get(id).copied(),
         ))
     }
 
@@ -1205,6 +1359,7 @@ impl ClientRegistry {
         self.persist_clients(&candidate).await?;
         let mut state = self.inner.state.lock();
         let blocked = state.quota_blocked.contains(id);
+        let fed_used = state.federated_quota_used.get(id).copied();
         if change(&mut state.clients).is_err() {
             // Memory changed since the snapshot; keep it consistent with disk.
             if let Some(persisted) = candidate.into_iter().find(|client| client.id == id) {
@@ -1212,7 +1367,7 @@ impl ClientRegistry {
             }
         }
         let client = find_client_mut(&mut state, id)?;
-        let summary = summarize_client(client, &self.inner.sessions, None, blocked);
+        let summary = summarize_client(client, &self.inner.sessions, None, blocked, fed_used);
         drop(state);
         Ok(summary)
     }
@@ -1394,6 +1549,143 @@ impl ClientRegistry {
             self.end_sessions(id).await;
         }
         changed
+    }
+
+    /// Whether the primary gateway currently blocks this account's quota.
+    pub fn is_primary_quota_blocked(&self, id: &str) -> bool {
+        self.inner.state.lock().primary_quota_blocked.contains(id)
+    }
+
+    /// Whether the primary gateway blocks this account's quota in `current_month`.
+    /// When the UTC month rolls over before the primary has synced the new
+    /// period, stale blocks from the prior month are ignored.
+    pub fn is_primary_quota_blocked_in_month(&self, id: &str, current_month: &str) -> bool {
+        let state = self.inner.state.lock();
+        if state
+            .federated_quota_months
+            .get(id)
+            .is_some_and(|month| month != current_month)
+        {
+            return false;
+        }
+        state.primary_quota_blocked.contains(id)
+    }
+
+    /// Records the global monthly quota usage computed on the primary.
+    pub fn set_federated_quota_used(&self, id: &str, used: Option<u64>) {
+        let mut state = self.inner.state.lock();
+        match used {
+            Some(bytes) => {
+                state.federated_quota_used.insert(id.to_owned(), bytes);
+            }
+            None => {
+                state.federated_quota_used.remove(id);
+                state.federated_quota_months.remove(id);
+            }
+        }
+    }
+
+    pub fn federated_quota_used(&self, id: &str) -> Option<u64> {
+        self.inner
+            .state
+            .lock()
+            .federated_quota_used
+            .get(id)
+            .copied()
+    }
+
+    /// Returns global monthly quota usage for `id`, combining the primary's
+    /// last synced global total with any local traffic accumulated on this
+    /// replica since that sync (`local_lifetime_bytes - synced_local_bytes`).
+    pub fn effective_federated_quota_used(
+        &self,
+        id: &str,
+        local_lifetime_bytes: Option<u64>,
+        current_month: Option<&str>,
+    ) -> Option<u64> {
+        let is_replica = self.is_replica();
+        let state = self.inner.state.lock();
+        let base = state.federated_quota_used.get(id).copied()?;
+        if is_replica {
+            if let (Some(cur_month), Some(fed_month)) =
+                (current_month, state.federated_quota_months.get(id))
+            {
+                if cur_month != fed_month {
+                    return None;
+                }
+            }
+            if let Some(local_now) = local_lifetime_bytes {
+                let synced_local = state
+                    .replica_synced_local_bytes
+                    .get(id)
+                    .copied()
+                    .unwrap_or(0);
+                return Some(base.saturating_add(local_now.saturating_sub(synced_local)));
+            }
+        }
+        Some(base)
+    }
+
+    /// Records a replica gateway's lifetime per-account traffic totals so the
+    /// primary can enforce global quotas across all gateways.
+    pub fn record_replica_usage(&self, replica_id: &str, accounts: HashMap<String, u64>) {
+        if replica_id.is_empty() || replica_id.len() > 64 {
+            return;
+        }
+        let mut state = self.inner.state.lock();
+        if !state.replica_usage.contains_key(replica_id) && state.replica_usage.len() >= 256 {
+            return;
+        }
+        let known: HashSet<String> = state.clients.iter().map(|c| c.id.clone()).collect();
+        let entry = state
+            .replica_usage
+            .entry(replica_id.to_owned())
+            .or_default();
+        entry.retain(|id, _| known.contains(id));
+        for (account_id, bytes) in accounts {
+            if known.contains(&account_id) {
+                let current = entry.entry(account_id).or_insert(0);
+                // Monotonic per replica so transient lags never wind usage backwards.
+                *current = (*current).max(bytes);
+            }
+        }
+    }
+
+    /// Restores persisted replica lifetime usage snapshots at primary startup.
+    pub fn restore_replica_usage(&self, snapshot: HashMap<String, HashMap<String, u64>>) {
+        let mut state = self.inner.state.lock();
+        state.replica_usage = snapshot;
+    }
+
+    /// Exports current replica lifetime usage snapshots for persistence.
+    pub fn replica_usage_snapshot(&self) -> HashMap<String, HashMap<String, u64>> {
+        self.inner.state.lock().replica_usage.clone()
+    }
+
+    /// Sum of lifetime IP bytes reported by all replicas for `account_id`.
+    pub fn replica_usage_bytes(&self, account_id: &str) -> u64 {
+        let state = self.inner.state.lock();
+        state
+            .replica_usage
+            .values()
+            .filter_map(|accounts| accounts.get(account_id).copied())
+            .fold(0_u64, u64::saturating_add)
+    }
+
+    /// Enrolls a device on the primary gateway on behalf of a replica without
+    /// leaving an active tunnel session open on the primary.
+    pub async fn enroll_from_replica(
+        &self,
+        token: &str,
+        proof: &device_auth::Proof,
+        method: &str,
+        path: &str,
+    ) -> Result<(), RegistryError> {
+        let session = self
+            .authenticate_device_session(token, proof, method, path)
+            .await?;
+        drop(session);
+        Ok(())
     }
 
     /// Ends every VPN and proxy session of an account that must stop now.
@@ -1600,7 +1892,7 @@ impl ClientRegistry {
         let attempt_epoch = attempt.epoch;
         {
             let state = self.inner.state.lock();
-            client_for_token(&state, token)?;
+            self.lookup_client_index(&state, token)?;
         }
 
         let verified = device_auth::verify(proof, token, method, path, OffsetDateTime::now_utc())
@@ -1610,7 +1902,7 @@ impl ClientRegistry {
         {
             let mut state = self.inner.state.lock();
             self.ensure_open()?;
-            let client_index = client_index_for_token(&state, token)?;
+            let client_index = self.lookup_client_index(&state, token)?;
             let account_id = state.clients[client_index].id.clone();
             let key = DeviceKey::new(&account_id, &proof.device_id);
             if authentication_blocked(&state, &account_id, &key, attempt_epoch) {
@@ -1650,7 +1942,7 @@ impl ClientRegistry {
         self.ensure_open()?;
         let (account_id, candidate, existing_index, is_new) = {
             let mut state = self.inner.state.lock();
-            let client_index = client_index_for_token(&state, token)?;
+            let client_index = self.lookup_client_index(&state, token)?;
             let account_id = state.clients[client_index].id.clone();
             let key = DeviceKey::new(&account_id, &proof.device_id);
             if authentication_blocked(&state, &account_id, &key, attempt_epoch) {
@@ -1828,7 +2120,7 @@ impl ClientRegistry {
         {
             let mut state = self.inner.state.lock();
             self.ensure_open()?;
-            let client_index = client_index_for_token(&state, token)?;
+            let client_index = self.lookup_client_index(&state, token)?;
             if state.clients[client_index].require_hardware {
                 return Err(RegistryError::HardwareRequired);
             }
@@ -1869,7 +2161,7 @@ impl ClientRegistry {
         self.ensure_open()?;
         let (account_id, candidate) = {
             let state = self.inner.state.lock();
-            let client_index = client_index_for_token(&state, token)?;
+            let client_index = self.lookup_client_index(&state, token)?;
             if state.clients[client_index].require_hardware {
                 return Err(RegistryError::HardwareRequired);
             }
@@ -2077,6 +2369,7 @@ impl ClientRegistry {
         let mut data = serde_json::to_vec_pretty(&RegistryFile {
             version: REGISTRY_VERSION,
             clients: clients.to_vec(),
+            ..RegistryFile::default()
         })?;
         data.push(b'\n');
 
@@ -2157,6 +2450,7 @@ fn client_index_for_token(state: &RegistryState, token: &str) -> Result<usize, R
     Ok(index)
 }
 
+#[cfg(test)]
 fn client_for_token<'a>(
     state: &'a RegistryState,
     token: &str,
@@ -2405,6 +2699,7 @@ fn summarize_client(
     sessions: &LiveSessions,
     snapshot: Option<&usage::Snapshot>,
     quota_blocked: bool,
+    federated_quota_used: Option<u64>,
 ) -> ClientSummary {
     let mut devices = client.devices.clone();
     devices.sort_by_key(|device| std::cmp::Reverse(device.last_seen));
@@ -2471,10 +2766,12 @@ fn summarize_client(
             })
             .collect(),
         quota_used_bytes: client.limits.monthly_quota_bytes.and_then(|_| {
-            let period = client.usage_period.as_ref()?;
-            snapshot.map(|_| {
-                (client_usage.bytes_uploaded + client_usage.bytes_downloaded)
-                    .saturating_sub(period.baseline_bytes)
+            federated_quota_used.or_else(|| {
+                let period = client.usage_period.as_ref()?;
+                snapshot.map(|_| {
+                    (client_usage.bytes_uploaded + client_usage.bytes_downloaded)
+                        .saturating_sub(period.baseline_bytes)
+                })
             })
         }),
         status: if !client.enabled {
@@ -3131,6 +3428,7 @@ mod tests {
                 standard_clients: false,
                 require_hardware: false,
             }],
+            ..RegistryFile::default()
         };
         tokio::fs::write(&path, serde_json::to_vec(&file).unwrap())
             .await
@@ -3370,11 +3668,17 @@ mod tests {
         let path = directory.path().join("replica").join("clients.json");
         let replica = ClientRegistry::open_replica(&path).await.unwrap();
         assert!(replica.is_replica() && replica.list().is_empty());
+        assert!(!replica.is_ready());
+        assert!(matches!(
+            enroll(&replica, &laptop, 100).await,
+            Err(RegistryError::ReplicaSyncing)
+        ));
         let sync = replica
             .replace_from_primary(primary.export())
             .await
             .unwrap();
         assert_eq!(sync.clients, 1);
+        assert!(replica.is_ready());
 
         // Known devices connect; new devices and changes go to the primary.
         let session = enroll(&replica, &laptop, 2).await.unwrap();
@@ -3431,6 +3735,7 @@ mod tests {
         // The mirrored copy survives a restart without the primary.
         replica.close().await.unwrap();
         let replica = ClientRegistry::open_replica(&path).await.unwrap();
+        assert!(replica.is_ready());
         assert_eq!(replica.list()[0].id, account);
         replica.close().await.unwrap();
         primary.close().await.unwrap();

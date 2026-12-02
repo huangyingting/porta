@@ -54,9 +54,24 @@ dependencies = [
 
 [[package]]
 name = "alloc-no-stdlib"
+version = "2.0.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cc7bb162ec39d46ab1ca8c77bf72e890535becd1751bb45f64c597edb4c8c6b3"
+
+[[package]]
+name = "alloc-no-stdlib"
 version = "3.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2fb6cfd47bf496ff64095c20eaba0c201404ee38714d4142fcfa1dc334fcc7a"
+
+[[package]]
+name = "alloc-stdlib"
+version = "0.2.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0e76a019e91224d279006ff972f1e984179a6e9feb050adba6ce8274aef23195"
+dependencies = [
+ "alloc-no-stdlib 2.0.4",
+]
 
 [[package]]
 name = "alloc-stdlib"
@@ -64,7 +79,7 @@ version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0b5c1865780388bfa186411ab5f247819487fc4864c6e9c3106611fa347586e1"
 dependencies = [
- "alloc-no-stdlib",
+ "alloc-no-stdlib 3.0.0",
 ]
 
 [[package]]
@@ -538,13 +553,34 @@ dependencies = [
 
 [[package]]
 name = "brotli"
+version = "8.0.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5cc91aac060a7a1e25823bdccbfb6af1875b88f17c6daac97894eed8207166b3"
+dependencies = [
+ "alloc-no-stdlib 2.0.4",
+ "alloc-stdlib 0.2.4",
+ "brotli-decompressor 5.0.3",
+]
+
+[[package]]
+name = "brotli"
 version = "9.1.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9071f285ed78f04f37d675abaaef5de7689e2f30a216c8dc6795465d81910a13"
 dependencies = [
- "alloc-no-stdlib",
- "alloc-stdlib",
- "brotli-decompressor",
+ "alloc-no-stdlib 3.0.0",
+ "alloc-stdlib 0.3.0",
+ "brotli-decompressor 6.3.2",
+]
+
+[[package]]
+name = "brotli-decompressor"
+version = "5.0.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3a32acac15fe1967bc3986b2a6347dffc965602354ea6f450ad07e8bfd253583"
+dependencies = [
+ "alloc-no-stdlib 2.0.4",
+ "alloc-stdlib 0.2.4",
 ]
 
 [[package]]
@@ -553,8 +589,8 @@ version = "6.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cc031cd87c6529082b0b65c604e86af0ed7744841b17ccfe60b1e31fa606179e"
 dependencies = [
- "alloc-no-stdlib",
- "alloc-stdlib",
+ "alloc-no-stdlib 3.0.0",
+ "alloc-stdlib 0.3.0",
 ]
 
 [[package]]
@@ -1978,8 +2014,6 @@ dependencies = [
 [[package]]
 name = "h2"
 version = "0.4.20"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7d29020232d6aa3fb1daca64c1127cf662cf97f254ae16c18c05b8ab635fc118"
 dependencies = [
  "atomic-waker",
  "bytes",
@@ -3568,7 +3602,7 @@ dependencies = [
 
 [[package]]
 name = "porta-android"
-version = "0.1.44"
+version = "0.1.45"
 dependencies = [
  "base64 0.23.1",
  "jni 0.22.4",
@@ -3585,7 +3619,7 @@ dependencies = [
 
 [[package]]
 name = "porta-apple"
-version = "0.1.44"
+version = "0.1.45"
 dependencies = [
  "base64 0.23.1",
  "p256",
@@ -3601,13 +3635,15 @@ dependencies = [
 
 [[package]]
 name = "porta-client-rust"
-version = "0.1.44"
+version = "0.1.45"
 dependencies = [
  "async-trait",
+ "aws-lc-rs",
  "base64 0.23.1",
  "bytes",
  "chrono",
  "clap",
+ "flate2",
  "fs2",
  "futures-util",
  "h2",
@@ -3621,6 +3657,7 @@ dependencies = [
  "p256",
  "porta-wire",
  "quinn",
+ "quinn-proto",
  "rand",
  "rcgen 0.14.10",
  "rustls",
@@ -3628,6 +3665,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "socket2",
  "subtle",
  "tempfile",
  "thiserror 2.0.21",
@@ -3643,12 +3681,16 @@ dependencies = [
 
 [[package]]
 name = "porta-keygen"
-version = "0.1.44"
+version = "0.1.45"
 dependencies = [
+ "aws-lc-rs",
+ "base64 0.23.1",
  "clap",
  "porta-wire",
  "rand",
  "rcgen 0.14.10",
+ "serde",
+ "serde_json",
  "tempfile",
  "thiserror 2.0.21",
  "time",
@@ -3657,7 +3699,7 @@ dependencies = [
 
 [[package]]
 name = "porta-linux"
-version = "0.1.44"
+version = "0.1.45"
 dependencies = [
  "libc",
  "serde_json",
@@ -3668,7 +3710,7 @@ dependencies = [
 
 [[package]]
 name = "porta-loadgen"
-version = "0.1.44"
+version = "0.1.45"
 dependencies = [
  "anyhow",
  "p256",
@@ -3682,7 +3724,7 @@ dependencies = [
 
 [[package]]
 name = "porta-server-rust"
-version = "0.1.44"
+version = "0.1.45"
 dependencies = [
  "aes-gcm",
  "anyhow",
@@ -3736,7 +3778,7 @@ dependencies = [
 
 [[package]]
 name = "porta-windows"
-version = "0.1.44"
+version = "0.1.45"
 dependencies = [
  "chrono",
  "porta-client-rust",
@@ -3753,7 +3795,7 @@ dependencies = [
 
 [[package]]
 name = "porta-windows-package"
-version = "0.1.44"
+version = "0.1.45"
 dependencies = [
  "tempfile",
  "zip",
@@ -3761,7 +3803,7 @@ dependencies = [
 
 [[package]]
 name = "porta-wire"
-version = "0.1.44"
+version = "0.1.45"
 dependencies = [
  "base64 0.23.1",
  "hex",
@@ -3939,8 +3981,6 @@ dependencies = [
 [[package]]
 name = "quinn-proto"
 version = "0.11.19"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0e750cca55fe4f0439a15d0bb529da9651e79993e8e72c61a899a36d462befbe"
 dependencies = [
  "aws-lc-rs",
  "bytes",
@@ -4227,16 +4267,17 @@ dependencies = [
 [[package]]
 name = "rustls"
 version = "0.23.46"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "48e13bd8c0e9365c43cfa5c9e8f9ad49d3c8444926c9aac819e0e4dc503c8fdf"
 dependencies = [
  "aws-lc-rs",
+ "brotli 8.0.4",
+ "brotli-decompressor 5.0.3",
  "log",
  "once_cell",
  "rustls-pki-types",
  "rustls-webpki",
  "subtle",
  "zeroize",
+ "zlib-rs",
 ]
 
 [[package]]
@@ -5130,7 +5171,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c5dc6caab4da5646f57648f39b794bae118f0dd4a4305eeb8c892966171f4852"
 dependencies = [
  "base64 0.23.1",
- "brotli",
+ "brotli 9.1.3",
  "ico",
  "json-patch",
  "plist",
@@ -5237,7 +5278,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "28d1d33d4453c5df0bf1672dbc7ada69d8ed74f56a4316d964a4aa73d4ecd3ad"
 dependencies = [
  "anyhow",
- "brotli",
+ "brotli 9.1.3",
  "cargo_metadata",
  "ctor",
  "dom_query 0.28.0",

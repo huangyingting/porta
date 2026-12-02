@@ -27,6 +27,7 @@ use porta_wire::mtu::{
 use porta_wire::peer::{self, CAPSULE_PEERS, CAPSULE_PEER_OFFER, PEERS_HEADER};
 use quinn::crypto::rustls::QuicClientConfig;
 use quinn::{ClientConfig as QuinnClientConfig, Endpoint};
+use rand::RngExt as _;
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::{timeout, timeout_at, Instant};
 use tokio_util::sync::CancellationToken;
@@ -43,9 +44,69 @@ const CAPSULE_PROTOCOL_HEADER: &str = "capsule-protocol";
 const MTU_BUDGET: Duration = Duration::from_millis(750);
 const MTU_ATTEMPT: Duration = Duration::from_millis(150);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+const PER_CANDIDATE_QUIC_BUDGET: Duration = Duration::from_secs(4);
+const QUIC_KEEPALIVE_MIN_MS: u64 = 9_000;
+const QUIC_KEEPALIVE_MAX_MS: u64 = 15_000;
 const DATAGRAM_RACE_RETRIES: usize = 2;
 const REQUEST_ID: u64 = 1;
 const REQUEST_ID6: u64 = 2;
+
+pub(super) fn interleave_quic_candidates(addresses: &[SocketAddr]) -> Vec<SocketAddr> {
+    let mut v6 = VecDeque::new();
+    let mut v4 = VecDeque::new();
+    let mut deduped = Vec::with_capacity(addresses.len());
+    for &addr in addresses {
+        if deduped.contains(&addr) {
+            continue;
+        }
+        deduped.push(addr);
+        match addr {
+            SocketAddr::V6(_) => v6.push_back(addr),
+            SocketAddr::V4(_) => v4.push_back(addr),
+        }
+    }
+    if v6.is_empty() || v4.is_empty() {
+        return deduped;
+    }
+    let prefer_v6 = matches!(deduped.first(), Some(SocketAddr::V6(_)));
+    let mut out = Vec::with_capacity(deduped.len());
+    let mut next_v6 = prefer_v6;
+    while !v6.is_empty() || !v4.is_empty() {
+        if next_v6 {
+            if let Some(addr) = v6.pop_front() {
+                out.push(addr);
+            } else if let Some(addr) = v4.pop_front() {
+                out.push(addr);
+            }
+        } else if let Some(addr) = v4.pop_front() {
+            out.push(addr);
+        } else if let Some(addr) = v6.pop_front() {
+            out.push(addr);
+        }
+        next_v6 = !next_v6;
+    }
+    out
+}
+
+pub(super) fn candidate_quic_deadline(
+    now: Instant,
+    overall_deadline: Instant,
+    remaining_after_this: usize,
+) -> Instant {
+    if remaining_after_this == 0 || now >= overall_deadline {
+        return overall_deadline;
+    }
+    let remaining = overall_deadline.saturating_duration_since(now);
+    let total_candidates =
+        u32::try_from(remaining_after_this.saturating_add(1)).unwrap_or(u32::MAX);
+    let fair_share = remaining / total_candidates.max(1);
+    let budget = fair_share.max(PER_CANDIDATE_QUIC_BUDGET).min(remaining);
+    (now + budget).min(overall_deadline)
+}
+
+pub(super) fn jittered_quic_keepalive_interval() -> Duration {
+    Duration::from_millis(rand::rng().random_range(QUIC_KEEPALIVE_MIN_MS..=QUIC_KEEPALIVE_MAX_MS))
+}
 
 pub(super) async fn connect(config: ClientConfig) -> Result<Connection, ClientError> {
     let deadline = Instant::now() + config.timeout;
@@ -63,11 +124,20 @@ pub(super) async fn connect(config: ClientConfig) -> Result<Connection, ClientEr
     } else {
         tokio::select! {
             _ = config.cancellation.cancelled() => return Err(ClientError::Closed),
-            result = timeout_at(deadline, tokio::net::lookup_host((host.as_str(), port))) => {
+            result = timeout_at(
+                deadline,
+                crate::doh::resolve_host_resilient_with_protector(
+                    &config.doh_urls,
+                    &host,
+                    port,
+                    None,
+                    config.browser,
+                    config.socket_protector.as_ref(),
+                    &config.cancellation,
+                ),
+            ) => {
                 result
-                    .map_err(|_| ClientError::unavailable("HTTP/3 establishment timed out"))?
-                    .map_err(ClientError::unavailable)?
-                    .collect::<Vec<_>>()
+                    .map_err(|_| ClientError::unavailable("HTTP/3 establishment timed out"))??
             }
         }
     };
@@ -77,9 +147,24 @@ pub(super) async fn connect(config: ClientConfig) -> Result<Connection, ClientEr
         ));
     }
 
+    let ordered = interleave_quic_candidates(&addresses);
+    let total = ordered.len();
     let mut last_error = None;
-    for remote_address in addresses {
-        match connect_address(&config, &parsed, &host, remote_address, deadline).await {
+    for (idx, candidate) in ordered.into_iter().enumerate() {
+        if Instant::now() >= deadline {
+            break;
+        }
+        let remote_address = match candidate {
+            SocketAddr::V4(v4)
+                if crate::doh::ipv4_route_unavailable(v4, config.socket_protector.as_ref()) =>
+            {
+                crate::doh::synthesize_nat64_socket_addr(v4, &config.cancellation).await
+            }
+            other => other,
+        };
+        let attempt_deadline =
+            candidate_quic_deadline(Instant::now(), deadline, total.saturating_sub(idx + 1));
+        match connect_address(&config, &parsed, &host, remote_address, attempt_deadline).await {
             Ok(connection) => return Ok(connection),
             Err(error) if error.is_transport_unavailable() => last_error = Some(error),
             Err(error) => return Err(error),
@@ -109,31 +194,43 @@ async fn connect_address(
         protector.prepare(socket_descriptor(&socket))?;
     }
     let mut endpoint = Endpoint::new(
-        Default::default(),
+        config.browser.quic_endpoint(),
         None,
         socket,
         Arc::new(quinn::TokioRuntime),
     )
     .map_err(ClientError::unavailable)?;
-    let mut tls = (*config.tls).clone();
-    tls.alpn_protocols = vec![b"h3".to_vec()];
+    let (tls, wire_sni) = super::prepare_tls_and_sni(
+        &config.tls,
+        config.browser,
+        true,
+        false,
+        host,
+        config.tls_sni.as_deref(),
+    )?;
     let crypto = QuicClientConfig::try_from(tls)
         .map_err(|error| ClientError::permanent(format!("configure QUIC TLS: {error}")))?;
     let mut quinn_config = QuinnClientConfig::new(Arc::new(crypto));
     let mut transport = quinn::TransportConfig::default();
-    transport.max_idle_timeout(Some(
-        Duration::from_secs(60)
-            .try_into()
-            .expect("60 seconds is a valid QUIC timeout"),
-    ));
-    transport.keep_alive_interval(Some(Duration::from_secs(20)));
-    transport.datagram_receive_buffer_size(Some(1 << 20));
-    transport.datagram_send_buffer_size(1 << 20);
+    if let Ok(idle_timeout) = quinn::IdleTimeout::try_from(Duration::from_secs(24)) {
+        config
+            .browser
+            .quic_client_with_idle(&mut quinn_config, &mut transport, idle_timeout);
+    } else {
+        config
+            .browser
+            .quic_client(&mut quinn_config, &mut transport);
+    }
+    transport.congestion_controller_factory(Arc::new(quinn::congestion::BbrConfig::default()));
+    transport.send_window(16 << 20);
+    transport.keep_alive_interval(Some(jittered_quic_keepalive_interval()));
+    transport.datagram_receive_buffer_size(Some(4 << 20));
+    transport.datagram_send_buffer_size(4 << 20);
     quinn_config.transport_config(Arc::new(transport));
     endpoint.set_default_client_config(quinn_config);
 
     let connecting = endpoint
-        .connect(remote_address, host)
+        .connect(remote_address, &wire_sni)
         .map_err(ClientError::unavailable)?;
     let quic = tokio::select! {
         _ = cancellation.cancelled() => return Err(ClientError::Closed),
@@ -151,10 +248,7 @@ async fn connect_address(
 
     let h3_connection = h3_quinn::Connection::new(quic.clone());
     let mut builder = h3::client::builder();
-    builder
-        .enable_extended_connect(true)
-        .enable_datagram(true)
-        .max_field_section_size(16 << 10);
+    config.browser.h3_client(&mut builder);
     let (mut driver, mut requests) = tokio::select! {
         _ = cancellation.cancelled() => return Err(ClientError::Closed),
         result = timeout_at(deadline, builder.build::<_, _, Bytes>(h3_connection)) => {
@@ -184,6 +278,7 @@ async fn connect_address(
                 .body(())
                 .map_err(ClientError::permanent)?;
             request.extensions_mut().insert(Protocol::CONNECT_IP);
+            config.browser.h3_headers(&mut request);
             apply_headers(&mut request, config)?;
             requests.send_request(request).await.map_err(ClientError::unavailable)
         }) => {
@@ -198,13 +293,15 @@ async fn connect_address(
     let driver_cancellation = cancellation.clone();
     let driver_inbound = inbound_tx.clone();
     let driver_failure = failure.clone();
+    let driver_quic = quic.clone();
     tasks.spawn(async move {
         let error = poll_fn(|context| driver.poll_close(context)).await;
         if !driver_cancellation.is_cancelled() {
-            report_failure(
+            report_quic_failure(
                 &driver_inbound,
                 &driver_failure,
                 &driver_cancellation,
+                driver_quic.close_reason(),
                 ClientError::retryable(format!("HTTP/3 connection stopped: {error}")),
             );
         }
@@ -254,10 +351,12 @@ async fn connect_address(
             let reader_cancellation = cancellation.clone();
             let reader_inbound = inbound_tx.clone();
             let reader_failure = failure.clone();
+            let reader_quic = quic.clone();
             tasks.spawn(run_reader(
                 receive_stream,
                 datagram_reader,
                 stream_id,
+                reader_quic,
                 reader_cancellation,
                 reader_inbound,
                 reader_failure,
@@ -296,11 +395,12 @@ async fn connect_address(
                 },
             ])
             .map_err(ClientError::permanent)?;
-            send_capsule(
+            let startup_capsules = encode_startup_address_request(&address_request)
+                .map_err(ClientError::permanent)?;
+            send_capsule_batch(
                 &outbound_tx,
                 &failure,
-                CAPSULE_ADDRESS_REQUEST,
-                Bytes::from(address_request),
+                Bytes::from(startup_capsules),
             )
             .await?;
             let assignment = wait_for_address(config.timeout, &mut inbound_rx, &failure).await?;
@@ -344,6 +444,7 @@ async fn connect_address(
             lease,
             routing.clone(),
             inbound_tx.clone(),
+            config.browser,
             &tasks,
             cancellation.clone(),
         ) {
@@ -412,12 +513,15 @@ async fn wait_for_peer_settings(
     duration: Duration,
 ) -> Result<(), ClientError> {
     timeout(duration, async {
+        let mut backoff_ms = 1_u64;
         while !state.settings_received() {
             tokio::select! {
                 _ = cancellation.cancelled() => {
                     return Err(ClientError::Closed);
                 }
-                _ = tokio::time::sleep(Duration::from_millis(1)) => {}
+                _ = tokio::time::sleep(Duration::from_millis(backoff_ms)) => {
+                    backoff_ms = (backoff_ms * 2).min(16);
+                }
             }
         }
         Ok(())
@@ -509,7 +613,9 @@ fn validate_response(response: &http::Response<()>) -> Result<(), ClientError> {
             None => format!("gateway returned HTTP {status}"),
         };
         return match status {
-            StatusCode::NOT_FOUND
+            StatusCode::BAD_REQUEST
+            | StatusCode::FORBIDDEN
+            | StatusCode::NOT_FOUND
             | StatusCode::METHOD_NOT_ALLOWED
             | StatusCode::MISDIRECTED_REQUEST
             | StatusCode::NOT_IMPLEMENTED
@@ -522,13 +628,10 @@ fn validate_response(response: &http::Response<()>) -> Result<(), ClientError> {
             {
                 Err(ClientError::Refused(detail))
             }
-            StatusCode::REQUEST_TIMEOUT
-            | StatusCode::TOO_EARLY
-            | StatusCode::TOO_MANY_REQUESTS
-            | StatusCode::INTERNAL_SERVER_ERROR
-            | StatusCode::BAD_GATEWAY
-            | StatusCode::SERVICE_UNAVAILABLE
-            | StatusCode::GATEWAY_TIMEOUT => Err(ClientError::retryable(detail)),
+            StatusCode::REQUEST_TIMEOUT | StatusCode::TOO_EARLY | StatusCode::TOO_MANY_REQUESTS => {
+                Err(ClientError::retryable(detail))
+            }
+            s if s.is_server_error() => Err(ClientError::retryable(detail)),
             _ => Err(ClientError::permanent(detail)),
         };
     }
@@ -766,6 +869,28 @@ async fn send_capsule(
     .await
 }
 
+async fn send_capsule_batch(
+    outbound: &mpsc::Sender<Outbound>,
+    failure: &FailureSignal,
+    encoded: Bytes,
+) -> Result<(), ClientError> {
+    send_outbound(outbound, failure, |result| Outbound::CapsuleBatch {
+        encoded,
+        result,
+    })
+    .await
+}
+
+fn encode_startup_address_request(address_request: &[u8]) -> Result<Vec<u8>, MasqueError> {
+    let mut entropy = [0_u8; masque::STARTUP_GREASE_ENTROPY_LEN];
+    rand::rng().fill(&mut entropy);
+    let mut buffer = Vec::with_capacity(address_request.len() + 336);
+    let mut encoder = masque::Encoder::new(&mut buffer);
+    masque::write_startup_grease_capsules(&mut encoder, &entropy)?;
+    encoder.write(CAPSULE_ADDRESS_REQUEST, address_request)?;
+    Ok(buffer)
+}
+
 struct WriterSignals {
     cancellation: CancellationToken,
     inbound: mpsc::Sender<Inbound>,
@@ -788,7 +913,22 @@ trait WriterTransport: Send {
         capsule_type: u64,
         value: Bytes,
     ) -> impl Future<Output = Result<(), ClientError>> + Send;
+    fn send_capsule_batch(
+        &mut self,
+        encoded: Bytes,
+    ) -> impl Future<Output = Result<(), ClientError>> + Send {
+        async move {
+            let mut buffer = BytesMut::from(encoded.as_ref());
+            while let Some((capsule_type, value)) = take_capsule(&mut buffer)? {
+                self.send_capsule(capsule_type, value).await?;
+            }
+            Ok(())
+        }
+    }
     fn stop(&mut self);
+    fn close_reason(&self) -> Option<quinn::ConnectionError> {
+        None
+    }
 }
 
 struct H3Writer<S, B: Buf, H: h3_datagram::quic_traits::SendDatagram<B>> {
@@ -828,8 +968,19 @@ where
         send_capsule_data(&mut self.stream, capsule_type, &value).await
     }
 
+    async fn send_capsule_batch(&mut self, encoded: Bytes) -> Result<(), ClientError> {
+        self.stream
+            .send_data(encoded.into())
+            .await
+            .map_err(ClientError::retryable)
+    }
+
     fn stop(&mut self) {
         self.stream.stop_stream(h3::error::Code::H3_NO_ERROR);
+    }
+
+    fn close_reason(&self) -> Option<quinn::ConnectionError> {
+        self.quic.close_reason()
     }
 }
 
@@ -1155,12 +1306,19 @@ async fn run_writer(
                 let _ = result.send(sent);
                 failed
             }
+            Outbound::CapsuleBatch { encoded, result } => {
+                let sent = bounded_write(&signals, transport.send_capsule_batch(encoded)).await;
+                let failed = sent.as_ref().err().cloned();
+                let _ = result.send(sent);
+                failed
+            }
         };
         if let Some(error) = failure {
-            report_failure(
+            report_quic_failure(
                 &signals.inbound,
                 &signals.failures,
                 &signals.cancellation,
+                transport.close_reason(),
                 error,
             );
             break;
@@ -1192,6 +1350,7 @@ async fn run_reader<S, B, H>(
     mut stream: h3::client::RequestStream<S, B>,
     mut datagrams: h3_datagram::datagram_handler::DatagramReader<H>,
     stream_id: h3::quic::StreamId,
+    quic: quinn::Connection,
     cancellation: CancellationToken,
     inbound: mpsc::Sender<Inbound>,
     failure: Arc<FailureSignal>,
@@ -1240,14 +1399,21 @@ async fn run_reader<S, B, H>(
                                 "HTTP/3 response stream ended",
                             )
                         };
-                        report_failure(&inbound, &failure, &cancellation, error);
-                        break;
-                    }
-                    Err(error) => {
-                        report_failure(
+                        report_quic_failure(
                             &inbound,
                             &failure,
                             &cancellation,
+                            quic.close_reason(),
+                            error,
+                        );
+                        break;
+                    }
+                    Err(error) => {
+                        report_quic_failure(
+                            &inbound,
+                            &failure,
+                            &cancellation,
+                            quic.close_reason(),
                             ClientError::retryable(error),
                         );
                         break;
@@ -1295,10 +1461,11 @@ async fn run_reader<S, B, H>(
                     }
                     Ok(_) => {}
                     Err(error) => {
-                        report_failure(
+                        report_quic_failure(
                             &inbound,
                             &failure,
                             &cancellation,
+                            quic.close_reason(),
                             ClientError::retryable(error),
                         );
                         break;
@@ -1440,6 +1607,47 @@ fn report_failure(
     cancellation.cancel();
 }
 
+fn report_quic_failure(
+    inbound: &mpsc::Sender<Inbound>,
+    failure: &FailureSignal,
+    cancellation: &CancellationToken,
+    close_reason: Option<quinn::ConnectionError>,
+    error: ClientError,
+) {
+    let recorded = match classify_peer_quic_close(&error, close_reason.as_ref()) {
+        super::PeerCloseKind::Restarting => failure.set_peer_drain(error.clone()),
+        super::PeerCloseKind::ShuttingDown => failure.set_peer_shutdown(error.clone()),
+        super::PeerCloseKind::Unexpected => failure.set(error.clone()),
+    };
+    if recorded {
+        let _ = inbound.try_send(Inbound::Failure(error));
+    }
+    cancellation.cancel();
+}
+
+fn classify_peer_quic_close(
+    error: &ClientError,
+    reason: Option<&quinn::ConnectionError>,
+) -> super::PeerCloseKind {
+    if !matches!(error, ClientError::Retryable(_)) {
+        return super::PeerCloseKind::Unexpected;
+    }
+    match reason {
+        Some(quinn::ConnectionError::ApplicationClosed(close))
+            if u64::from(close.error_code) == 0
+                && close.reason.as_ref() == b"gateway restarting" =>
+        {
+            super::PeerCloseKind::Restarting
+        }
+        Some(quinn::ConnectionError::ApplicationClosed(close))
+            if matches!(u64::from(close.error_code), 0 | 0x100) =>
+        {
+            super::PeerCloseKind::ShuttingDown
+        }
+        _ => super::PeerCloseKind::Unexpected,
+    }
+}
+
 fn header<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
     headers.get(name).and_then(|value| value.to_str().ok())
 }
@@ -1451,7 +1659,12 @@ fn classify_quic_connection(error: quinn::ConnectionError) -> ClientError {
         {
             ClientError::permanent(format!("QUIC TLS handshake failed: {error}"))
         }
-        quinn::ConnectionError::ApplicationClosed(_) => ClientError::permanent(error),
+        quinn::ConnectionError::ApplicationClosed(close)
+            if matches!(u64::from(close.error_code), 0 | 0x100) =>
+        {
+            ClientError::retryable(error)
+        }
+        quinn::ConnectionError::ApplicationClosed(_) => ClientError::unavailable(error),
         _ => ClientError::unavailable(error),
     }
 }
@@ -2209,6 +2422,8 @@ mod tests {
     #[test]
     fn response_statuses_only_allow_safe_automatic_fallbacks() {
         for status in [
+            StatusCode::BAD_REQUEST,
+            StatusCode::FORBIDDEN,
             StatusCode::NOT_FOUND,
             StatusCode::METHOD_NOT_ALLOWED,
             StatusCode::MISDIRECTED_REQUEST,
@@ -2224,6 +2439,14 @@ mod tests {
                 .unwrap_err()
                 .is_transport_unavailable()
         );
+        // Structured account/device denials on 403 must still remain permanent Denied errors.
+        assert!(matches!(
+            validate_response(&response(
+                StatusCode::FORBIDDEN,
+                &[(super::super::REASON_HEADER, "quota-exceeded")],
+            )),
+            Err(ClientError::Denied { .. })
+        ));
 
         let version_mismatch = response(
             StatusCode::UPGRADE_REQUIRED,
@@ -2242,6 +2465,10 @@ mod tests {
             StatusCode::BAD_GATEWAY,
             StatusCode::SERVICE_UNAVAILABLE,
             StatusCode::GATEWAY_TIMEOUT,
+            StatusCode::from_u16(521).unwrap(),
+            StatusCode::from_u16(522).unwrap(),
+            StatusCode::from_u16(524).unwrap(),
+            StatusCode::from_u16(530).unwrap(),
         ] {
             assert!(validate_response(&response(status, &[]))
                 .unwrap_err()
@@ -2540,5 +2767,136 @@ mod tests {
             Err(ClientError::Permanent(message)) if message == "malformed HTTP/3 capsule"
         ));
         assert!(cancellation.is_cancelled());
+    }
+
+    #[test]
+    fn graceful_quic_application_close_distinguishes_restart_from_shutdown() {
+        let restart_close = quinn::ConnectionError::ApplicationClosed(quinn::ApplicationClose {
+            error_code: 0_u32.into(),
+            reason: Bytes::from_static(b"gateway restarting"),
+        });
+        let restart_err = classify_quic_connection(restart_close.clone());
+        assert!(matches!(restart_err, ClientError::Retryable(_)));
+        assert_eq!(
+            classify_peer_quic_close(&restart_err, Some(&restart_close)),
+            super::super::PeerCloseKind::Restarting
+        );
+
+        let shutdown_close = quinn::ConnectionError::ApplicationClosed(quinn::ApplicationClose {
+            error_code: 0_u32.into(),
+            reason: Bytes::from_static(b"server shutting down"),
+        });
+        let shutdown_err = classify_quic_connection(shutdown_close.clone());
+        assert!(matches!(shutdown_err, ClientError::Retryable(_)));
+        assert_eq!(
+            classify_peer_quic_close(&shutdown_err, Some(&shutdown_close)),
+            super::super::PeerCloseKind::ShuttingDown
+        );
+
+        let h3_no_error = quinn::ConnectionError::ApplicationClosed(quinn::ApplicationClose {
+            error_code: 0x100_u32.into(),
+            reason: Bytes::new(),
+        });
+        let h3_err = classify_quic_connection(h3_no_error.clone());
+        assert!(matches!(h3_err, ClientError::Retryable(_)));
+        assert_eq!(
+            classify_peer_quic_close(&h3_err, Some(&h3_no_error)),
+            super::super::PeerCloseKind::ShuttingDown
+        );
+
+        let overloaded = quinn::ConnectionError::ApplicationClosed(quinn::ApplicationClose {
+            error_code: 0x107_u32.into(),
+            reason: Bytes::from_static(b"excessive load"),
+        });
+        let overloaded_err = classify_quic_connection(overloaded.clone());
+        assert!(matches!(
+            overloaded_err,
+            ClientError::TransportUnavailable(_)
+        ));
+        assert_eq!(
+            classify_peer_quic_close(&overloaded_err, Some(&overloaded)),
+            super::super::PeerCloseKind::Unexpected
+        );
+    }
+
+    #[test]
+    fn quic_candidates_interleave_families_bound_per_ip_budget_and_jitter_keepalive() {
+        let a_v6_1: SocketAddr = "[2001:db8::1]:443".parse().unwrap();
+        let a_v6_2: SocketAddr = "[2001:db8::2]:443".parse().unwrap();
+        let a_v4_1: SocketAddr = "198.51.100.1:443".parse().unwrap();
+        let a_v4_2: SocketAddr = "198.51.100.2:443".parse().unwrap();
+
+        let ordered = interleave_quic_candidates(&[a_v6_1, a_v6_2, a_v6_1, a_v4_1, a_v4_2]);
+        assert_eq!(ordered, vec![a_v6_1, a_v4_1, a_v6_2, a_v4_2]);
+
+        let now = Instant::now();
+        let overall = now + Duration::from_secs(15);
+        // With 2 backup candidates remaining, candidate #1 gets 5s (fair share > 4s floor),
+        // leaving 10s for the remaining candidates instead of consuming all 15s!
+        assert_eq!(
+            candidate_quic_deadline(now, overall, 2),
+            now + Duration::from_secs(5)
+        );
+        // With 4 backup candidates on a 12s budget (fair share = 2.4s), floor is 4s.
+        assert_eq!(
+            candidate_quic_deadline(now, now + Duration::from_secs(12), 4),
+            now + Duration::from_secs(4)
+        );
+        // Final candidate gets the entire remaining deadline.
+        assert_eq!(candidate_quic_deadline(now, overall, 0), overall);
+
+        let mut distinct = std::collections::HashSet::new();
+        for _ in 0..32 {
+            let ka = jittered_quic_keepalive_interval();
+            assert!(
+                ka >= Duration::from_millis(QUIC_KEEPALIVE_MIN_MS)
+                    && ka <= Duration::from_millis(QUIC_KEEPALIVE_MAX_MS)
+            );
+            distinct.insert(ka.as_millis());
+        }
+        assert!(
+            distinct.len() > 4,
+            "keepalive interval must be randomized across connections to avoid fixed-period UDP beacons"
+        );
+    }
+
+    #[test]
+    fn startup_address_request_batches_rfc9297_grease_capsules_and_varies_wire_length() {
+        let request = masque::encode_address_request(&[
+            Address {
+                request_id: REQUEST_ID,
+                prefix: "0.0.0.0/32".parse().unwrap(),
+            },
+            Address {
+                request_id: REQUEST_ID6,
+                prefix: "::/128".parse().unwrap(),
+            },
+        ])
+        .unwrap();
+        let mut distinct_lengths = std::collections::HashSet::new();
+        for _ in 0..16 {
+            let batch = encode_startup_address_request(&request).unwrap();
+            distinct_lengths.insert(batch.len());
+            let mut buffer = BytesMut::from(batch.as_slice());
+            let mut grease_count = 0_usize;
+            let mut saw_address_request = false;
+            while let Some((kind, value)) = take_capsule(&mut buffer).unwrap() {
+                if masque::is_grease_capsule_type(kind) {
+                    assert!(!saw_address_request);
+                    assert!((16..=96).contains(&value.len()));
+                    grease_count += 1;
+                } else {
+                    assert_eq!(kind, CAPSULE_ADDRESS_REQUEST);
+                    assert_eq!(value.as_ref(), request.as_slice());
+                    saw_address_request = true;
+                }
+            }
+            assert!((1..=3).contains(&grease_count));
+            assert!(saw_address_request);
+        }
+        assert!(
+            distinct_lengths.len() > 2,
+            "startup capsule batch must randomize packet size to defeat fixed-length DPI classifiers"
+        );
     }
 }

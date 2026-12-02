@@ -299,8 +299,25 @@ Deploy from the exit backwards:
    ```
 
    Use `--upstream-token-file /root/exit.token` instead of the environment if
-   preferred, and `--upstream-ca /path/ca.pem` when the next hop uses a
-   private CA. Upgrades reuse the saved token from `/etc/porta/porta.env`.
+   preferred, `--upstream-ca /path/ca.pem` when the next hop uses a private CA,
+   `--upstream-transport MODE` (`auto`, `prefer-h2`, `h3`, `h2`, or `ws`),
+   `--upstream-dial IP[:PORT]` to dial a clean IP or Cloudflare Anycast address
+   directly while preserving the exit's TLS SNI and `Host`,
+   `--upstream-thumbprint HEX` to pin its SHA-256 leaf certificate,
+   `--upstream-backups SPEC[,...]` (`--upstream-backup` on the daemon, with
+   optional `+transport=MODE+dial=IP:PORT+thumbprint=HEX` per target) to fail
+   over immediately across backup exit gateways when a next hop goes down or
+   flaps, `--upstream-doh URL_OR_AUTO[,...]` to resolve next-hop hostnames over
+   encrypted RFC 8484 DNS-over-HTTPS (enabled automatically with built-in `"auto"`
+   resolvers for internet exit domains), or `--upstream-manifest SOURCE[,...]
+   --upstream-manifest-key BASE64URL_SPKI[,...]` (accepting HTTPS URLs,
+   `dns:DOMAIN` TXT records, and `inline:<base64|base64url>` cold-boot seeds,
+   plus comma-separated SPKI keys for zero-downtime key rotation and optional
+   `--upstream-manifest-secret-file PATH` or `PORTA_UPSTREAM_MANIFEST_SECRET`)
+   so entry relays dynamically discover, deterministically shard across, and
+   proactively drain off `weight=0` exit gateways from a signed exit-fleet
+   manifest—even without a static `--upstream` origin. Upgrades reuse the saved
+   options and secrets from `/etc/porta/porta.env`.
 4. Repeat for each earlier hop, pointing it at the next one.
 
 Clients connect to the first relay exactly as they would to any gateway. Every
@@ -416,25 +433,192 @@ sudo PORTA_FEDERATION_TOKEN=... ./scripts/deploy.sh --domain us.example.com \
 ```
 
 The daemon options are `PORTA_FEDERATION_TOKEN` and, on replicas,
-`--federation-primary URL` and `--federation-ca PATH` (`deploy.sh` passes
-`--upstream-ca` for a privately signed primary). The primary serves its
-accounts to replicas at `GET /federation/v1/registry` on its public
-listener, only to the federation token. Replicas poll every 15 seconds and
-keep the last copy, so they keep working while the primary is down:
+`--federation-primary URL`, repeatable `--federation-backup URL`
+(`deploy.sh --federation-backups`), repeatable `--federation-dial
+[HOST=]IP[:PORT]` (`deploy.sh --federation-dials`, to reach the primary over a
+clean IP or WireGuard/private IP without relying on local DNS),
+`--federation-ca PATH` (`deploy.sh` passes `--upstream-ca` for a privately
+signed primary), and `--federation-proxy-enrollment`. The primary serves its
+accounts and global usage totals to replicas at `GET /federation/v1/registry`
+on its public listener, only to the federation token. Replicas poll and push
+local usage (`POST /federation/v1/usage`, identified by
+`/var/lib/porta/replica.id`) every 15 seconds (automatically failing over across
+`--federation-backup` origins when the primary is unreachable, and pushing a
+final usage snapshot on clean `SIGTERM` shutdown) and keep the last registry
+copy, so they keep working while the primary is down:
 
 - Accounts are read-only on a replica; the admin page says so and changes
   are refused. Manage accounts on the primary.
-- A device that a replica does not know yet is refused with a retryable
-  `503`, so the client tries the next gateway; it enrolls on the primary and
-  can use the replicas once they have synced.
-- Disabling an account, rotating its token, or denying or forgetting a
-  device on the primary ends the matching sessions on every replica at the
-  next sync.
-- Leases, usage statistics and monthly quotas are counted per gateway.
+- With `--federation-proxy-enrollment`, replicas proxy first-time device
+  enrollment (`POST /federation/v1/enroll`) and hardware attestation
+  (`POST /federation/v1/attestation`) to the primary transparently, so the
+  primary does not need to appear in public client profiles. Without it, a
+  device that a replica does not know yet is refused with a retryable `503` so
+  the client tries the next gateway.
+- Cold-booting replicas without a cached registry report a required
+  `federation_sync` readiness component on `/readyz`, trigger an immediate
+  coalesced sync when a client arrives early (or when a newly created account
+  token has not polled yet), and return a retryable `503` without consuming
+  abuse-guard budget until the first account sync succeeds.
+- Disabling an account, rotating its token, denying or forgetting a device, or
+  exhausting an account's global monthly quota across all federated gateways
+  ends the matching sessions on every replica (replicas also combine synced
+  global quota baselines with unsynced local traffic every 5 seconds without
+  double-counting, so monthly account caps stay enforced even between 15-second
+  polls or while the primary is unreachable).
+- Leases are allocated per gateway; monthly data quotas are enforced globally
+  across the primary and all replicas.
 
 `deploy.sh --disable-federation` stops a primary from serving replicas and
-forgets the token. Client profiles then list every gateway; see
-[Multi-gateway profiles](clients.md#multi-gateway-profiles).
+forgets the token.
+
+### Dynamic single-profile manifests and global load balancing
+
+Instead of hard-coding gateway lists into client profiles, operators can sign
+and optionally encrypt a dynamic gateway manifest (`GET /v1/manifest`, or a
+custom stealth path via `--manifest-path`) and embed its bootstrap parameters
+into the single `porta://profile` URI on `/portal/downloads` (`deploy.sh
+--generate-manifest-key --encrypt-manifest` can generate both the P-256 signing
+key and the AES-256-GCM manifest secret automatically on first deployment):
+
+```sh
+porta-keygen --manifest-signing-key ./manifest.key --manifest-public-key ./manifest.pub
+read -rsp "Manifest secret (optional): " PORTA_MANIFEST_SECRET && echo
+export PORTA_MANIFEST_SECRET
+sudo --preserve-env=PORTA_MANIFEST_SECRET ./scripts/deploy.sh \
+  --domain hk.example.com \
+  --max-tunnels 200 \
+  --manifest-signing-key ./manifest.key \
+  --manifest-gateways "https://hk.example.com+region=hk+weight=100+transport=prefer-h2,https://jp.example.com+region=jp+weight=100+transport=prefer-h2,https://cdn-rescue.example.com+region=us+weight=25+transport=ws" \
+  --manifest-bootstrap-urls "https://manifest.example.com/manifest.json,dns:_porta.example.com" \
+  --manifest-doh-urls "https://1.1.1.1/dns-query,https://9.9.9.9/dns-query" \
+  --profile-transport prefer-h2 \
+  --profile-doh auto
+```
+
+- `--max-tunnels COUNT` and `--max-monthly-bytes BYTES` (accepting suffixes
+  such as `1TB` or `2000GiB`, tracked per UTC calendar month in `usage.json`)
+  shed excess distinct native tunnel leases with `503` (`server-overloaded`) so
+  clients immediately select the next healthy gateway by RTT and `weight`—a
+  critical cost guardrail on cloud VPS plans with 1–4 TB monthly transfer caps
+  that charge steep per-GB overages. When `GET /v1/manifest` is enabled on a
+  gateway, its own advertised `weight` scales down automatically above 70% of
+  `--max-tunnels` or 80% of `--max-monthly-bytes`, dropping to `0`
+  (drain/standby mode) at 100% of either ceiling or whenever a required
+  `--upstream` cascade relay disconnects, steering new clients away before they
+  encounter a `503`. Set `weight=0` explicitly in any gateway spec to place a
+  node in manual drain/standby mode.
+- Zero-downtime manifest key rotation: attach `--manifest-extra-signing-key
+  ./manifest-next.key` on `porta-server`, `deploy.sh`, or `porta-keygen
+  --sign-manifest` to dual-sign manifests with both the retiring and incoming
+  P-256 keys while portal `porta://profile` links embed comma-separated
+  `manifest_key=K_new,K_old` SPKI pins. Once clients have refreshed, promote the
+  new key to `--manifest-signing-key` and clear `--manifest-extra-signing-key=`
+  without re-importing profiles.
+- Offline manifest signing and DNS TXT publishing require no running origin at
+  all: edit an unsigned `GatewayManifest` JSON file (including per-gateway
+  `dial` IPs, `transport`, `weight`, and optional SHA-256 `thumbprint` pins) and
+  sign/encrypt it locally for Cloudflare R2/Pages, GitHub, S3, or `dns:` TXT
+  records (automatically split into RFC 1035 `<=255`-byte `porta-manifest-part=i/N:...`
+  TXT records and reassembled out-of-order by clients regardless of fleet size):
+  ```sh
+  porta-keygen \
+    --manifest-signing-key ./manifest.key \
+    --sign-manifest ./manifest.unsigned.json \
+    --manifest-secret-file ./manifest.secret \
+    --manifest-output ./manifest.signed.json \
+    --manifest-dns-txt _porta.example.com
+  ```
+- For GFW/censorship resilience, cost control, and cross-border throughput:
+  - `deploy.sh` raises QUIC UDP and high-BDP TCP socket buffer ceilings to
+    16 MiB, enables Linux TCP BBR + `fq` pacing, disables TCP
+    slow-start-after-idle, and enables RFC 4821 blackhole PMTU probing
+    (`/etc/sysctl.d/99-porta-quic.conf`, `/etc/sysctl.d/99-porta-bbr.conf`, and
+    `/etc/sysctl.d/99-porta-tcp.conf`), and clamps forwarded IPv4/IPv6 TCP SYN
+    MSS in both `nftables` (`server-up.sh`) and user-space H3/H2/WS packet paths
+    so sub-1500 tunnel MTUs never stall TLS downloads behind ICMP-blocking
+    middleboxes.
+  - Federated replicas sync `/federation/v1/state` with conditional SHA-256
+    `ETag` (`304 Not Modified`) and bounded `gzip` compression—eliminating idle
+    control-plane transfer costs and cutting active registry sync egress by over
+    90%—and report their live tunnel capacity, monthly transfer ratios, and
+    health (`--public-origin` or inferred from TLS certificates) to
+    the primary so `GET /v1/manifest` dynamically scales down overloaded,
+    bandwidth-draining, or unhealthy gateways across the entire global fleet
+    (served with `ETag`, `Cache-Control`, and `CDN-Cache-Control` /
+    `Surrogate-Control` `stale-if-error=86400` for zero-cost CDN edge offload
+    even during 24-hour origin maintenance), and replicas automatically mirror the primary's pre-signed /
+    AES-256-GCM encrypted manifest snapshot over `/federation/v1/manifest`
+    (`ETag` / `304`) and atomically persist a cryptographically re-verified
+    `mirrored-manifest.json` sidecar across cold restarts so every edge replica
+    can serve `/v1/manifest` (or `--manifest-path`), `--manifest-export-path`,
+    and `--profile-inline-manifest` URIs with **zero private signing keys**
+    stored on replica VPSes even if the primary is temporarily unreachable.
+  - `--max-egress-mbps MBPS` (`PORTA_MAX_EGRESS_MBPS`) polices aggregate
+    node-wide egress bandwidth on budget cloud VPSes before provider port-cap
+    suspensions or 95th-percentile overage charges trigger, while `AbuseGuard`
+    buckets non-loopback IPv6 clients by `/64` prefix and evicts idle shard
+    entries via LRU so IPv6 subnet rotation cannot bypass authentication limits.
+  - `--manifest-export-path PATH` (`PORTA_MANIFEST_EXPORT_PATH`, supported on
+    both signing primaries and keyless `--federation-primary` replicas) atomically
+    exports `0644` raw `.json` and pre-compressed `.json.gz` manifest snapshots
+    on startup and every refresh for zero-egress sync (`rclone` / `aws s3 cp`)
+    to Cloudflare R2, S3, Backblaze B2, or a static CDN root.
+  - `--dns-china-upstreams auto` (`--dns-china-upstream`) pairs with
+    `--dns-resolver` (backed by an ECS-scope-aware `/24` & `/56` bounded
+    positive/negative DNS response cache, 1-hour RFC 8767 `stale-if-error`
+    upstream outage rescue, and 30s dead-upstream cooldowns) and
+    `--bypass-china` (covering APNIC Mainland China IPv4 & dual-stack IPv6 ISP,
+    cloud, CDN, and education supernets) to route domestic Mainland China
+    domains (`.cn` and major Mainland services) to domestic resolvers with
+    privacy-truncated RFC 7871 `/24` & `/56` EDNS0 Client Subnet (ECS) options
+    so Mainland CDNs return nearby domestic edge IPs instead of overseas nodes.
+  - `--camouflage-upstream URL` (`PORTA_CAMOUFLAGE_UPSTREAM`) reverse-proxies
+    all unauthenticated and bogus-`Bearer` web and active-probing requests
+    across HTTP/1.1, HTTP/2, and HTTP/3—including unauthenticated or invalid-token
+    `POST /v1/tunnel`, WebSocket upgrades, MASQUE Extended `CONNECT`,
+    `/v1/devices/attest*`, and `/federation/v1/*`, while rewriting upstream
+    `Location`/`Content-Location` redirects, guarding `CDN-Loop` self-recursion,
+    micro-caching public decoy responses for 30s, bounding concurrent upstream
+    probes to 16, and withholding bundled assets—to
+    a live benign website without leaking protocol banners, `X-Porta-*` headers,
+    or `Bearer` challenges; `--disable-public-portal`
+    (`PORTA_DISABLE_PUBLIC_PORTAL`) hides public landing/portal/admin HTML on
+    port 443 while keeping management on loopback `--admin-port`; static X.509
+    certificates automatically reject mismatched TLS/QUIC SNI probes unless
+    opted out via `--allow-any-sni` (`PORTA_ALLOW_ANY_SNI`) for SNI-cloaked
+    thumbprint-pinned relays; `--ws-path PATH` (`--profile-ws-path`,
+    `--upstream-ws-path`, or `+ws_path=PATH` per gateway) and `--manifest-path
+    PATH` relocate `/v1/ws` and `/v1/manifest` behind arbitrary CDN-friendly URI
+    paths so default endpoints fall through to the decoy site; and
+    `--manifest-gateways` / `--upstream-tls-sni` / `+sni=HOST` cloak TLS
+    `ClientHello` SNI hostnames across censored borders while verifying the
+    gateway's true X.509 certificate.
+- When the federated control-plane primary should not carry client tunnel
+  traffic itself, pass `--profile-manifest-only` (`deploy.sh
+  --profile-manifest-only`) so portal `porta://profile` links and QR codes omit
+  `server=` and bootstrap exclusively from signed manifests, and add
+  `--profile-inline-manifest` (`PORTA_PROFILE_INLINE_MANIFEST`) to embed a
+  signed/encrypted `inline:<base64url>` seed manifest directly into setup links
+  so cold-boot clients connect immediately with zero external manifest or DNS
+  fetches even if every bootstrap mirror is blocked on day 1; `--profile-relays
+  [ORIGIN=]IP:PORT[,...]` (`--profile-relay`), `--profile-tls-sni HOST`,
+  `--profile-thumbprint SHA256_HEX`, `--profile-bypass-china`, and
+  `--profile-exclude-routes CIDR[,...]` (`--profile-exclude-route`) embed
+  clean-IP dial overrides, TLS `ClientHello` SNI cloaking, leaf-certificate
+  SHA-256 pinning, and split-bypass rules directly into generated setup
+  links.
+- Clear saved manifest or profile settings on later upgrades with
+  `--manifest-signing-key=`, `--manifest-path=`, `--manifest-export-path=`,
+  `--upstream-manifest=`, `--max-tunnels=`, `--max-monthly-bytes=`,
+  `--max-egress-mbps=`, `--public-origin=`, `--camouflage-upstream=`,
+  `--disable-public-portal=false`, `--allow-any-sni=false`, `--ws-path=`,
+  `--dns-china-upstreams=`, `--profile-backup-servers=`,
+  `--profile-transport=`, `--profile-doh=`, `--profile-manifest-only=false`,
+  `--profile-inline-manifest=false`, `--profile-relays=`,
+  `--profile-bypass-china=false`, `--profile-exclude-routes=`,
+  `--profile-ws-path=`, `--profile-tls-sni=`, and `--profile-thumbprint=`. See
+  [Multi-gateway and decentralized profiles](clients.md#multi-gateway-and-decentralized-profiles).
 
 ## Exit selection
 
@@ -448,14 +632,20 @@ sudo PORTA_UPSTREAM_TOKEN=... PORTA_EXIT_TOKEN_US=... ./scripts/deploy.sh \
   --upstream https://eu.example.com --exits us=https://us.example.com --local-exit
 ```
 
-The daemon options are `--exit NAME=URL` (repeatable, at most 8) with the
-client token in `PORTA_EXIT_TOKEN_<NAME>` (upper case, `-` as `_`), and
-`--local-exit`. All next hops share `--upstream-ca`, `--upstream-transport`
-and the gateway's upstream device key, which each next hop enrolls like any
-other device. Exit *i* uses the TUN `porta-up<i>` and routing table
-`10066+i`; `server-up.sh` takes the matching `--exit-interface` and
-`--local-exit` options. Without `--upstream`, traffic exits locally by
-default and `local` is selectable next to the named exits.
+The daemon options are `--exit NAME=URL[+transport=MODE+dial=IP:PORT+sni=HOST+thumbprint=HEX]`
+(repeatable, at most 8; `;` or `|` delimiters are also accepted on the daemon
+CLI) with the client token in `PORTA_EXIT_TOKEN_<NAME>` (upper case, `-` as
+`_`), and `--local-exit`. Cascade relays with `--upstream` and
+`--upstream-backups` concurrently probe ready next hops by TLS handshake RTT
+(with a small preference for the primary next hop), cloak cross-border TLS SNI
+with `--upstream-tls-sni` or per-target `sni=HOST`, and automatically probe and
+fail back from backup exits once the primary next hop recovers. Unless overridden per exit, all next hops inherit
+`--upstream-ca`, `--upstream-transport`, `--upstream-thumbprint`, and the
+gateway's upstream device key, which each next hop enrolls like any other
+device. Exit *i* uses the TUN `porta-up<i>` and routing table `10066+i`;
+`server-up.sh` takes the matching `--exit-interface` and `--local-exit`
+options. Without `--upstream`, traffic exits locally by default and `local` is
+selectable next to the named exits.
 
 Pick an account's exit in the admin page's **Network access** section or set
 `exit` with `PUT /api/clients/{id}/access`. The gateway installs a policy
@@ -479,6 +669,13 @@ the gateway with `--dns`. Other host services, such as SSH or databases
 listening on all addresses, are unreachable from the tunnel. Add
 `--client-host-access` to allow clients to reach every host service, for
 example to administer the gateway over the tunnel; metadata remains blocked.
+
+To protect low-cost cloud egress IPs from spam blacklisting and provider
+suspension, `scripts/server-up.sh` drops outbound client TCP traffic to SMTP
+ports `25`, `465`, and `587` (IPv4 and IPv6) by default. Pass `--allow-smtp`
+(`deploy.sh --allow-smtp`, reverted with `--allow-smtp=false`) only on dedicated
+gateways where outbound mail submission is explicitly intended and permitted by
+your hosting provider.
 
 ## Client-to-client traffic and access policy
 
@@ -628,6 +825,15 @@ it reconnects, and everything else is unaffected. DNS behaves per platform:
 The admin page shows a **Split tunnel** banner listing the advertised routes,
 and every client shows whether its connection is a full or split tunnel.
 
+For the inverse policy—keeping a full tunnel for international traffic while
+routing specific domestic networks directly via the local ISP to save cross-border
+relay bandwidth and latency—pass `--exclude-routes CIDR[,CIDR...]` (`porta-server
+--exclude-route CIDR`) or `--bypass-china` (which advertises curated Mainland
+China domestic IPv4/IPv6 supernets via `x-porta-exclude-routes` and subtracts
+them from HTTP/3 `ROUTE_ADVERTISEMENT` prefixes while keeping tunnel DNS
+fail-closed inside the tunnel). Clear them with `--exclude-routes=` and
+`--bypass-china=false`.
+
 ## IPv6 (dual stack)
 
 Clients are IPv4-only by default: full tunnels block IPv6 so it cannot leak
@@ -713,8 +919,12 @@ openssl dgst -sha256 -verify release-public-key.pem \
 grep ' porta-android-arm64-v8a.apk$' SHA256SUMS | sha256sum -c -
 ```
 
-Only the listed release filenames are served. There is no directory listing,
-and unauthenticated requests retain the neutral landing behavior.
+Only the listed release filenames are served. When `--download-base-url URL`
+(`deploy.sh --download-base-url https://downloads.example.com/porta`, cleared
+with `--download-base-url=`) is configured, authenticated `/download/<artifact>`
+requests return `302 Found` to `<URL>/<artifact>` (for example on zero-egress
+Cloudflare R2) instead of consuming gateway bandwidth. There is no directory
+listing, and unauthenticated requests retain the neutral landing behavior.
 Authenticated GitHub release downloads remain available as an operator
 fallback.
 
@@ -820,21 +1030,32 @@ For direct manual server runs, pass `--landing-page=false` to replace the landin
 page with normal API 404 responses. Use `--admin-listen` to change or disable
 the loopback health, readiness, metrics, and API listener.
 
-## Reverse proxies
+## Reverse proxies and SNI cloaking
 
 The deployment script deliberately does not edit or reload reverse-proxy
 configuration. When another service owns port 443, deploy Porta with
 `--port 8443`. A reverse proxy may forward HTTP/2 requests to that TLS listener
 for the native multi-lane fallback if it supports unbuffered duplex streaming.
-Add `--trust-proxy-headers` when the proxy connects from loopback so
-authentication limits use each forwarded client address. Porta ignores those
-headers from non-loopback peers. The proxy must replace or safely append
-`X-Forwarded-For`; it must also preserve independent backend TCP connections
-for the logical lanes. Multiplexing them onto one upstream HTTP/2 connection
-defeats most of their loss isolation. Porta logs this condition and increments
-`porta_http2_collapsed_lane_groups_total`. Configure an HTTP/1.1 upstream or
-connect clients directly when the metric increases. Native MASQUE clients
-should use `https://vpn.example.com:8443` directly so UDP traffic reaches Porta.
+Add `--trust-proxy-headers` when the proxy connects from loopback, or
+`--trusted-proxies cloudflare` / `--trusted-proxies CIDR[,...]` (daemon option
+`--trusted-proxy`, repeatable) when fronting an edge with Cloudflare or a
+non-loopback reverse proxy, so authentication rate limits and audit logs extract
+each real client IP from `CF-Connecting-IP` or the rightmost untrusted hop in
+`X-Forwarded-For` while ignoring headers from untrusted peers. The proxy must
+replace or safely append `X-Forwarded-For`; it must also preserve independent
+backend TCP connections for the logical lanes. Multiplexing them onto one
+upstream HTTP/2 connection defeats most of their loss isolation. Porta logs this
+condition and increments `porta_http2_collapsed_lane_groups_total`. Configure an
+HTTP/1.1 upstream or connect clients directly when the metric increases. Native
+MASQUE clients should use `https://vpn.example.com:8443` directly so UDP traffic
+reaches Porta.
+
+To defeat bare-IP and wrong-hostname censorship scanners from harvesting your
+gateway domain out of an X.509 certificate, ACME deployments automatically
+reject TLS and QUIC handshakes whose `ClientHello` SNI does not match
+`--domain`. On static-certificate deployments (`--cert` / `--key`), pass
+`--tls-sni vpn.example.com,*.edge.example.com` (cleared with `--tls-sni=`) to
+abort non-matching or SNI-less handshakes before sending any server certificate.
 
 ## Firewall
 

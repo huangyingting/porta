@@ -95,12 +95,24 @@ final class ProfileStore: ObservableObject {
               let options = protocolConfiguration.providerConfiguration,
               let id = options["profileID"] as? String
         else { return nil }
+        let rawOrigin = (options["serverOrigin"] as? String) ?? protocolConfiguration.serverAddress ?? ""
+        let server = Profile.isHTTPSOrigin(rawOrigin) ? rawOrigin : ""
         return VPNProfile(
             id: id,
             name: manager.localizedDescription ?? "Porta",
-            server: protocolConfiguration.serverAddress ?? "",
+            server: server,
             backupServers: options["backupServers"] as? [String] ?? [],
             relayAddress: options["relayAddress"] as? String ?? "",
+            relays: options["relays"] as? [String] ?? [],
+            manifestUrls: options["manifestUrls"] as? [String] ?? [],
+            manifestPublicKey: options["manifestPublicKey"] as? String ?? "",
+            dohUrls: options["dohUrls"] as? [String] ?? [],
+            transport: options["transport"] as? String ?? "auto",
+            wsPath: options["wsPath"] as? String ?? "",
+            tlsSni: options["tlsSni"] as? String ?? "",
+            thumbprint: options["thumbprint"] as? String ?? "",
+            bypassChina: options["bypassChina"] as? Bool ?? false,
+            excludeRoutes: options["excludeRoutes"] as? [String] ?? [],
             allowLocalNetwork: protocolConfiguration.excludeLocalNetworks,
             connectAutomatically: options["connectAutomatically"] as? Bool ?? false
         )
@@ -114,7 +126,7 @@ final class ProfileStore: ObservableObject {
         let previous = manager.protocolConfiguration as? NETunnelProviderProtocol
         let configuration = NETunnelProviderProtocol()
         configuration.providerBundleIdentifier = tunnelBundleID
-        configuration.serverAddress = draft.trimmedServer
+        configuration.serverAddress = draft.displayEndpoint
         if draft.trimmedToken.isEmpty, let reference = previous?.passwordReference {
             configuration.passwordReference = reference
         } else {
@@ -125,18 +137,45 @@ final class ProfileStore: ObservableObject {
         let fullTunnel = previous?.providerConfiguration?["fullTunnel"] as? Bool ?? true
         var options: [String: Any] = [
             "profileID": id,
+            "serverOrigin": draft.trimmedServer,
             "backupServers": draft.backupList,
-            "transport": "auto",
+            "transport": draft.transport.isEmpty ? "auto" : draft.transport,
             "identityTag": Self.identityTag,
             "connectAutomatically": draft.connectAutomatically,
             "fullTunnel": fullTunnel,
         ]
         if let group = Self.keychainGroup { options["accessGroup"] = group }
         if !draft.trimmedRelay.isEmpty { options["relayAddress"] = draft.trimmedRelay }
+        if !draft.relays.isEmpty { options["relays"] = draft.relays }
+        if !draft.manifestUrls.isEmpty { options["manifestUrls"] = draft.manifestUrls }
+        if !draft.manifestPublicKey.isEmpty { options["manifestPublicKey"] = draft.manifestPublicKey }
+        if !draft.dohUrls.isEmpty { options["dohUrls"] = draft.dohUrls }
+        if Profile.isWsPath(draft.wsPath) { options["wsPath"] = draft.wsPath }
+        if let sni = Profile.normalizeTlsSni(draft.tlsSni.trimmingCharacters(in: .whitespacesAndNewlines)) {
+            options["tlsSni"] = sni
+        }
+        if let tp = Profile.normalizeThumbprint(draft.thumbprint.trimmingCharacters(in: .whitespacesAndNewlines)) {
+            options["thumbprint"] = tp
+        }
+        if draft.bypassChina { options["bypassChina"] = true }
+        if !draft.excludeRoutes.isEmpty { options["excludeRoutes"] = draft.excludeRoutes }
+        if !draft.manifestSecret.isEmpty {
+            options["manifestSecretReference"] = try TokenStore.save(
+                token: draft.manifestSecret,
+                profileID: "\(id)#manifestSecret",
+                accessGroup: Self.keychainGroup
+            )
+        } else if let existingSecretRef = previous?.providerConfiguration?["manifestSecretReference"] as? Data,
+                  !draft.manifestUrls.isEmpty
+        {
+            options["manifestSecretReference"] = existingSecretRef
+        }
         configuration.providerConfiguration = options
-        // A full tunnel fails closed: nothing leaves outside it, even while
-        // it reconnects. Split tunnels route only the gateway's networks.
-        configuration.includeAllNetworks = fullTunnel
+        // A pure full tunnel fails closed: nothing leaves outside it, even while
+        // it reconnects. When China bypass or custom excluded routes are active,
+        // disable socket-level `includeAllNetworks` so Darwin honors `excludedRoutes`.
+        let hasBypassRoutes = draft.bypassChina || !draft.excludeRoutes.isEmpty
+        configuration.includeAllNetworks = fullTunnel && !hasBypassRoutes
         configuration.excludeLocalNetworks = draft.allowLocalNetwork
         manager.protocolConfiguration = configuration
         manager.localizedDescription = draft.trimmedName
@@ -169,6 +208,7 @@ final class ProfileStore: ObservableObject {
         do {
             try await manager.removeFromPreferences()
             TokenStore.delete(profileID: profile.id, accessGroup: Self.keychainGroup)
+            TokenStore.delete(profileID: "\(profile.id)#manifestSecret", accessGroup: Self.keychainGroup)
             failures[profile.id] = nil
             record("Deleted profile \(profile.name)")
         } catch {
@@ -194,7 +234,7 @@ final class ProfileStore: ObservableObject {
             try await manager.saveToPreferences()
             try await manager.loadFromPreferences()
             try manager.connection.startVPNTunnel()
-            record("Connecting \(profile.name) to \(profile.server)")
+            record("Connecting \(profile.name) to \(profile.displayServer)")
         } catch {
             failures[profile.id] = error.localizedDescription
             record("Could not start \(profile.name): \(error.localizedDescription)")
@@ -289,20 +329,22 @@ final class ProfileStore: ObservableObject {
         samples.append(TrafficSample(id: sampleIndex, download: downloadRate, upload: uploadRate))
         if samples.count > 60 { samples.removeFirst(samples.count - 60) }
         if let info = report.info {
-            adjustRouting(profileID: profileID, fullTunnel: info.fullTunnel)
+            let hasBypassRoutes = !info.excludeRoutes.isEmpty || !info.excludeRoutes6.isEmpty
+            adjustRouting(profileID: profileID, fullTunnel: info.fullTunnel, hasBypassRoutes: hasBypassRoutes)
         }
     }
 
     /// A configuration that includes all networks sends everything into the
-    /// tunnel, which a split-tunnel gateway does not route; the system only
-    /// reads the setting when the tunnel starts, so it reconnects once.
-    private func adjustRouting(profileID: String, fullTunnel: Bool) {
+    /// tunnel, which a split-tunnel or route-excluding gateway does not want;
+    /// the system only reads the setting when the tunnel starts, so it reconnects once.
+    private func adjustRouting(profileID: String, fullTunnel: Bool, hasBypassRoutes: Bool) {
+        let shouldIncludeAll = fullTunnel && !hasBypassRoutes
         guard let manager = managers[profileID],
               let configuration = manager.protocolConfiguration as? NETunnelProviderProtocol,
-              configuration.includeAllNetworks != fullTunnel,
+              configuration.includeAllNetworks != shouldIncludeAll,
               restartAfterStop == nil
         else { return }
-        configuration.includeAllNetworks = fullTunnel
+        configuration.includeAllNetworks = shouldIncludeAll
         var options = configuration.providerConfiguration ?? [:]
         options["fullTunnel"] = fullTunnel
         configuration.providerConfiguration = options

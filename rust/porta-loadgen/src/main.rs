@@ -402,11 +402,15 @@ async fn connect_all(
                 token: BENCHMARK_TOKEN.to_owned(),
                 transport,
                 tls,
+                tls_sni: None,
+                ws_path: None,
+                doh_urls: Vec::new(),
                 timeout: Duration::from_secs(10),
                 dial_address: None,
                 proof,
                 socket_protector: None,
                 cancellation: connection_cancellation,
+                browser: porta_client::fingerprint::Browser::platform_default(),
             };
             (index, tunnel::connect(config).await)
         });
@@ -475,20 +479,11 @@ async fn close_connections(connections: impl Iterator<Item = Connection>) {
 }
 
 fn parse_transport(value: &str) -> Result<Transport> {
-    match value {
-        "h2" => Ok(Transport::Http2),
-        "h3" => Ok(Transport::Http3),
-        "auto" => Ok(Transport::Auto),
-        _ => bail!("unknown transport {value:?}"),
-    }
+    Transport::parse_setting(value).map_err(|err| anyhow::anyhow!(err))
 }
 
 fn transport_name(transport: Transport) -> &'static str {
-    match transport {
-        Transport::Http2 => "h2",
-        Transport::Http3 => "h3",
-        Transport::Auto => "auto",
-    }
+    transport.as_str()
 }
 
 async fn run_worker(

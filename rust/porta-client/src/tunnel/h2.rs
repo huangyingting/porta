@@ -26,6 +26,8 @@ use tokio_util::sync::CancellationToken;
 use tokio_util::task::{AbortOnDropHandle, TaskTracker};
 use url::Url;
 
+use crate::fingerprint::Browser;
+
 use super::h2_queue::{EnqueueError, UploadQueue};
 use super::{
     valid_unicast, CancellationGuard, ClientConfig, ClientError, Connection, ConnectionInner,
@@ -42,6 +44,28 @@ const NO_FLOW_INDEX: u16 = u16::MAX;
 const _: () = assert!(FLOW_LIMIT < NO_FLOW_INDEX as usize);
 const RETRY_INITIAL: Duration = Duration::from_millis(100);
 const RETRY_MAXIMUM: Duration = Duration::from_secs(2);
+const LANE_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(25);
+const LANE_IDLE_TIMEOUT: Duration = Duration::from_secs(95);
+const STARTUP_CHAFF_BATCHES: usize = 16;
+const SMALL_BATCH_THRESHOLD: usize = 600;
+static ZERO_FRAME_CHAFF: [u8; 512] = [0_u8; 512];
+
+/// Returns `1..=max_frames` coalesced zero-length frame headers (`[0, 0]`,
+/// skipped by Porta v2 decoders) with zero heap allocation.
+pub fn random_h2_chaff(max_frames: usize) -> Bytes {
+    random_h2_chaff_range(1, max_frames)
+}
+
+fn random_h2_chaff_range(min_frames: usize, max_frames: usize) -> Bytes {
+    let cap = ZERO_FRAME_CHAFF.len() / 2;
+    let low = min_frames.clamp(1, cap);
+    let high = max_frames.clamp(low, cap);
+    let mut seed = [0_u8; 2];
+    rand::rng().fill_bytes(&mut seed);
+    let span = high - low + 1;
+    let count = low + (usize::from(u16::from_le_bytes(seed)) % span);
+    Bytes::from_static(&ZERO_FRAME_CHAFF[..count * 2])
+}
 
 #[derive(Clone, Copy)]
 struct FlowEntry {
@@ -374,11 +398,13 @@ async fn run_lane(group: Arc<Group>, lane: Arc<Lane>) {
         let connection = match connection {
             Ok(connection) => connection,
             Err(error) => {
-                // A refusal before the group is up means another gateway
-                // should be tried now rather than after the setup timeout.
-                let refused_setup = matches!(error, ClientError::Refused(_))
-                    && !group.established.load(Ordering::Acquire);
-                if error.is_permanent() || refused_setup {
+                // A refusal or deterministic HTTP/2 proxy rejection before the
+                // group is up means WebSocket fallback or another gateway
+                // should be tried immediately rather than after setup timeout.
+                let fast_setup_abort = !group.established.load(Ordering::Acquire)
+                    && (matches!(error, ClientError::Refused(_))
+                        || is_deterministic_h2_unsupported(&error));
+                if error.is_permanent() || fast_setup_abort {
                     group.fail(error);
                     return;
                 }
@@ -440,15 +466,23 @@ async fn establish_lane(group: &Group, index: usize) -> Result<LaneConnection, C
         host,
         port,
         group.config.dial_address,
+        &group.config.doh_urls,
+        group.config.browser,
         group.config.socket_protector.as_ref(),
         &group.cancellation,
     )
     .await?;
     tcp.set_nodelay(true).map_err(ClientError::unavailable)?;
 
-    let mut tls = (*group.config.tls).clone();
-    tls.alpn_protocols = vec![b"h2".to_vec()];
-    let server_name = ServerName::try_from(host.to_owned())
+    let (tls, wire_sni) = super::prepare_tls_and_sni(
+        &group.config.tls,
+        group.config.browser,
+        false,
+        false,
+        host,
+        group.config.tls_sni.as_deref(),
+    )?;
+    let server_name = ServerName::try_from(wire_sni)
         .map_err(|_| ClientError::permanent("gateway hostname is invalid for TLS"))?;
     let stream = TlsConnector::from(Arc::new(tls))
         .connect(server_name, tcp)
@@ -458,7 +492,11 @@ async fn establish_lane(group: &Group, index: usize) -> Result<LaneConnection, C
         return Err(ClientError::unavailable("gateway did not negotiate HTTP/2"));
     }
 
-    let (requests, connection) = ::h2::client::handshake(stream)
+    let (requests, connection) = group
+        .config
+        .browser
+        .h2_client()
+        .handshake(stream)
         .await
         .map_err(classify_h2_startup)?;
     let driver = AbortOnDropHandle::new(tokio::spawn(connection));
@@ -523,10 +561,11 @@ fn lane_request(group: &Group, index: usize) -> Result<Request<()>, ClientError>
         .proof
         .proof(Method::POST.as_str(), TUNNEL_PATH)?;
     insert_proof(request.headers_mut(), proof)?;
+    group.config.browser.h2_headers(&mut request);
     Ok(request)
 }
 
-fn insert_proof(
+pub(super) fn insert_proof(
     headers: &mut HeaderMap,
     proof: porta_wire::device_auth::Proof,
 ) -> Result<(), ClientError> {
@@ -574,62 +613,79 @@ pub(super) async fn post_signed(
             &host,
             port,
             config.dial_address,
+            &config.doh_urls,
+            config.browser,
             config.socket_protector.as_ref(),
             &config.cancellation,
         )
         .await?;
-        let mut tls = (*config.tls).clone();
-        tls.alpn_protocols = vec![b"h2".to_vec()];
-        let server_name = ServerName::try_from(host)
+        let prefer_http1 = matches!(config.transport, super::Transport::WebSocket);
+        let (tls, wire_sni) = super::prepare_tls_and_sni(
+            &config.tls,
+            config.browser,
+            false,
+            prefer_http1,
+            &host,
+            config.tls_sni.as_deref(),
+        )?;
+        let server_name = ServerName::try_from(wire_sni)
             .map_err(|_| ClientError::permanent("gateway hostname is invalid for TLS"))?;
         let stream = TlsConnector::from(Arc::new(tls))
             .connect(server_name, tcp)
             .await
             .map_err(classify_tls_error)?;
-        let (requests, connection) = ::h2::client::handshake(stream)
-            .await
-            .map_err(classify_h2_startup)?;
-        let _driver = AbortOnDropHandle::new(tokio::spawn(connection));
-        let mut requests = requests.ready().await.map_err(classify_h2_startup)?;
-        let mut request = Request::builder()
-            .method(Method::POST)
-            .uri(endpoint.as_str())
-            .header(http::header::CONTENT_TYPE, "application/json")
-            .header(
-                http::header::AUTHORIZATION,
-                format!("Bearer {}", config.token),
-            )
-            .header(super::HEADER_CLIENT_VERSION, crate::VERSION.trim_ascii())
-            .body(())
-            .map_err(ClientError::permanent)?;
-        insert_proof(
-            request.headers_mut(),
-            config.proof.proof(Method::POST.as_str(), path)?,
-        )?;
-        let (response, mut sender) = requests
-            .send_request(request, false)
-            .map_err(ClientError::retryable)?;
-        sender
-            .send_data(Bytes::from(body), true)
-            .map_err(ClientError::retryable)?;
-        let response = response.await.map_err(ClientError::retryable)?;
-        let status = response.status();
-        let reason = response
-            .headers()
-            .get(crate::tunnel::REASON_HEADER)
-            .and_then(|value| value.to_str().ok())
-            .map(str::to_owned);
-        let mut stream = response.into_body();
-        let mut received = BytesMut::new();
-        while let Some(chunk) = stream.data().await {
-            let chunk = chunk.map_err(ClientError::retryable)?;
-            let _ = stream.flow_control().release_capacity(chunk.len());
-            if received.len() + chunk.len() > MAX_RESPONSE_BODY {
-                return Err(ClientError::permanent("the gateway's answer is too large"));
+        let (status, reason, received) = if stream.get_ref().1.alpn_protocol() == Some(b"h2") {
+            let (requests, connection) = config
+                .browser
+                .h2_client()
+                .handshake(stream)
+                .await
+                .map_err(classify_h2_startup)?;
+            let _driver = AbortOnDropHandle::new(tokio::spawn(connection));
+            let mut requests = requests.ready().await.map_err(classify_h2_startup)?;
+            let mut request = Request::builder()
+                .method(Method::POST)
+                .uri(endpoint.as_str())
+                .header(http::header::CONTENT_TYPE, "application/json")
+                .header(
+                    http::header::AUTHORIZATION,
+                    format!("Bearer {}", config.token),
+                )
+                .header(super::HEADER_CLIENT_VERSION, crate::VERSION.trim_ascii())
+                .body(())
+                .map_err(ClientError::permanent)?;
+            insert_proof(
+                request.headers_mut(),
+                config.proof.proof(Method::POST.as_str(), path)?,
+            )?;
+            config.browser.h2_headers(&mut request);
+            let (response, mut sender) = requests
+                .send_request(request, false)
+                .map_err(ClientError::retryable)?;
+            sender
+                .send_data(Bytes::from(body), true)
+                .map_err(ClientError::retryable)?;
+            let response = response.await.map_err(ClientError::retryable)?;
+            let status = response.status();
+            let reason = response
+                .headers()
+                .get(crate::tunnel::REASON_HEADER)
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_owned);
+            let mut stream = response.into_body();
+            let mut received = BytesMut::new();
+            while let Some(chunk) = stream.data().await {
+                let chunk = chunk.map_err(ClientError::retryable)?;
+                let _ = stream.flow_control().release_capacity(chunk.len());
+                if received.len() + chunk.len() > MAX_RESPONSE_BODY {
+                    return Err(ClientError::permanent("the gateway's answer is too large"));
+                }
+                received.extend_from_slice(&chunk);
             }
-            received.extend_from_slice(&chunk);
-        }
-        let received = received.freeze();
+            (status, reason, received.freeze())
+        } else {
+            post_signed_http1(stream, &endpoint, &host, port, path, config, &body).await?
+        };
         if status == StatusCode::OK {
             return Ok(received);
         }
@@ -655,65 +711,280 @@ pub(super) async fn post_signed(
     }
 }
 
-async fn dial_tcp(
+/// HTTP/1.1 fallback for [`post_signed`] when the gateway sits behind a
+/// WebSocket-only CDN edge or HTTP/1.1 reverse proxy whose TLS ALPN negotiates
+/// `http/1.1` instead of `h2`.
+async fn post_signed_http1<S>(
+    mut stream: S,
+    endpoint: &Url,
+    host: &str,
+    port: u16,
+    proof_path: &str,
+    config: &ClientConfig,
+    body: &[u8],
+) -> Result<(StatusCode, Option<String>, Bytes), ClientError>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    let auth_value = HeaderValue::from_str(&format!("Bearer {}", config.token))
+        .map_err(|_| ClientError::permanent("account token contains an invalid HTTP header"))?;
+    let mut proof_headers = HeaderMap::new();
+    insert_proof(
+        &mut proof_headers,
+        config.proof.proof(Method::POST.as_str(), proof_path)?,
+    )?;
+
+    let host_bracketed = if host.contains(':') {
+        format!("[{host}]")
+    } else {
+        host.to_owned()
+    };
+    let host_header = if port == 443 {
+        host_bracketed
+    } else {
+        format!("{host_bracketed}:{port}")
+    };
+    let mut target = endpoint.path().to_owned();
+    if target.is_empty() {
+        target.push('/');
+    }
+    if let Some(q) = endpoint.query() {
+        target.push('?');
+        target.push_str(q);
+    }
+
+    let mut wire = Vec::with_capacity(512 + body.len());
+    wire.extend_from_slice(
+        format!(
+            "POST {target} HTTP/1.1\r\nHost: {host_header}\r\nUser-Agent: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nAuthorization: {}\r\n{}: {}\r\n",
+            config.browser.user_agent(),
+            body.len(),
+            auth_value.to_str().unwrap_or_default(),
+            super::HEADER_CLIENT_VERSION,
+            crate::VERSION.trim_ascii(),
+        )
+        .as_bytes(),
+    );
+    for (name, value) in &proof_headers {
+        if let Ok(val_str) = value.to_str() {
+            wire.extend_from_slice(name.as_str().as_bytes());
+            wire.extend_from_slice(b": ");
+            wire.extend_from_slice(val_str.as_bytes());
+            wire.extend_from_slice(b"\r\n");
+        }
+    }
+    wire.extend_from_slice(b"Connection: close\r\n\r\n");
+    wire.extend_from_slice(body);
+
+    stream
+        .write_all(&wire)
+        .await
+        .map_err(ClientError::retryable)?;
+    stream.flush().await.map_err(ClientError::retryable)?;
+
+    const MAX_HTTP1_HEADER_BYTES: usize = 16 << 10;
+    let mut raw = Vec::with_capacity(4096);
+    let mut scratch = [0_u8; 4096];
+    let header_end = loop {
+        if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos;
+        }
+        if raw.len() > MAX_HTTP1_HEADER_BYTES {
+            return Err(ClientError::permanent(
+                "the gateway returned oversized HTTP/1.1 headers",
+            ));
+        }
+        let n = stream
+            .read(&mut scratch)
+            .await
+            .map_err(ClientError::retryable)?;
+        if n == 0 {
+            return Err(ClientError::retryable(
+                "the gateway closed the HTTP/1.1 connection before responding",
+            ));
+        }
+        raw.extend_from_slice(&scratch[..n]);
+    };
+
+    let header_text = std::str::from_utf8(&raw[..header_end])
+        .map_err(|_| ClientError::permanent("the gateway returned non-UTF-8 HTTP/1.1 headers"))?;
+    let mut lines = header_text.split("\r\n");
+    let status_line = lines
+        .next()
+        .ok_or_else(|| ClientError::permanent("missing HTTP/1.1 status line"))?;
+    let status_code = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|code| code.parse::<u16>().ok())
+        .and_then(|code| StatusCode::from_u16(code).ok())
+        .ok_or_else(|| ClientError::permanent("invalid HTTP/1.1 status line"))?;
+
+    let mut reason = None;
+    let mut content_length: Option<usize> = None;
+    let mut chunked = false;
+    for line in lines {
+        let Some((name, val)) = line.split_once(':') else {
+            continue;
+        };
+        let name_lc = name.trim().to_ascii_lowercase();
+        let val_trimmed = val.trim();
+        if name_lc == crate::tunnel::REASON_HEADER {
+            reason = Some(val_trimmed.to_owned());
+        } else if name_lc == "content-length" {
+            content_length = val_trimmed.parse::<usize>().ok();
+        } else if name_lc == "transfer-encoding"
+            && val_trimmed
+                .split(',')
+                .any(|tok| tok.trim().eq_ignore_ascii_case("chunked"))
+        {
+            chunked = true;
+        }
+    }
+
+    if let Some(len) = content_length {
+        if len > MAX_RESPONSE_BODY {
+            return Err(ClientError::permanent("the gateway's answer is too large"));
+        }
+    }
+
+    let mut remainder = raw.split_off(header_end + 4);
+    let body_bytes = if chunked {
+        loop {
+            match try_decode_http1_chunked(&remainder)? {
+                Some(decoded) => break Bytes::from(decoded),
+                None => {
+                    if remainder.len() > MAX_RESPONSE_BODY + 4096 {
+                        return Err(ClientError::permanent("the gateway's answer is too large"));
+                    }
+                    let n = stream
+                        .read(&mut scratch)
+                        .await
+                        .map_err(ClientError::retryable)?;
+                    if n == 0 {
+                        return Err(ClientError::retryable(
+                            "truncated HTTP/1.1 chunked response from gateway",
+                        ));
+                    }
+                    remainder.extend_from_slice(&scratch[..n]);
+                }
+            }
+        }
+    } else if let Some(expected) = content_length {
+        while remainder.len() < expected {
+            let n = stream
+                .read(&mut scratch)
+                .await
+                .map_err(ClientError::retryable)?;
+            if n == 0 {
+                return Err(ClientError::retryable(
+                    "truncated HTTP/1.1 response body from gateway",
+                ));
+            }
+            if remainder.len() + n > MAX_RESPONSE_BODY {
+                return Err(ClientError::permanent("the gateway's answer is too large"));
+            }
+            remainder.extend_from_slice(&scratch[..n]);
+        }
+        remainder.truncate(expected);
+        Bytes::from(remainder)
+    } else {
+        loop {
+            let n = stream
+                .read(&mut scratch)
+                .await
+                .map_err(ClientError::retryable)?;
+            if n == 0 {
+                break;
+            }
+            if remainder.len() + n > MAX_RESPONSE_BODY {
+                return Err(ClientError::permanent("the gateway's answer is too large"));
+            }
+            remainder.extend_from_slice(&scratch[..n]);
+        }
+        Bytes::from(remainder)
+    };
+
+    Ok((status_code, reason, body_bytes))
+}
+
+fn try_decode_http1_chunked(buf: &[u8]) -> Result<Option<Vec<u8>>, ClientError> {
+    let mut pos = 0usize;
+    let mut out = Vec::new();
+    loop {
+        let Some(rel_end) = buf[pos..].windows(2).position(|w| w == b"\r\n") else {
+            return Ok(None);
+        };
+        let line = std::str::from_utf8(&buf[pos..pos + rel_end])
+            .map_err(|_| ClientError::permanent("invalid HTTP/1.1 chunk header"))?;
+        let hex_part = line.split(';').next().unwrap_or_default().trim();
+        let size = usize::from_str_radix(hex_part, 16)
+            .map_err(|_| ClientError::permanent("invalid HTTP/1.1 chunk size"))?;
+        pos += rel_end + 2;
+        if size == 0 {
+            if buf.len() < pos + 2 {
+                return Ok(None);
+            }
+            return Ok(Some(out));
+        }
+        if out.len().saturating_add(size) > MAX_RESPONSE_BODY {
+            return Err(ClientError::permanent("the gateway's answer is too large"));
+        }
+        if buf.len() < pos + size + 2 {
+            return Ok(None);
+        }
+        if &buf[pos + size..pos + size + 2] != b"\r\n" {
+            return Err(ClientError::permanent("corrupt HTTP/1.1 chunk terminator"));
+        }
+        out.extend_from_slice(&buf[pos..pos + size]);
+        pos += size + 2;
+    }
+}
+
+pub(super) async fn dial_tcp(
     host: &str,
     port: u16,
     pinned: Option<SocketAddr>,
+    doh_urls: &[Url],
+    browser: Browser,
     protector: Option<&Arc<dyn super::SocketProtector>>,
     cancellation: &CancellationToken,
 ) -> Result<(TcpStream, SocketAddr), ClientError> {
     let addresses = if let Some(address) = pinned {
         vec![address]
     } else {
-        tokio::net::lookup_host((host, port))
-            .await
-            .map_err(ClientError::unavailable)?
-            .collect::<Vec<_>>()
+        crate::doh::resolve_host_resilient_with_protector(
+            doh_urls,
+            host,
+            port,
+            None,
+            browser,
+            protector,
+            cancellation,
+        )
+        .await?
     };
     if addresses.is_empty() {
         return Err(ClientError::unavailable(
             "gateway hostname resolved to no addresses",
         ));
     }
-    let mut last_error = None;
-    for address in addresses {
-        let socket = match address {
-            SocketAddr::V4(_) => TcpSocket::new_v4(),
-            SocketAddr::V6(_) => TcpSocket::new_v6(),
-        }
-        .map_err(ClientError::unavailable)?;
-        if let Some(protector) = protector {
-            protector.prepare(tcp_socket_descriptor(&socket))?;
-        }
-        let connected = tokio::select! {
-            _ = cancellation.cancelled() => return Err(ClientError::Closed),
-            result = socket.connect(address) => result,
-        };
-        match connected {
-            Ok(stream) => return Ok((stream, address)),
-            Err(error) => last_error = Some(error),
-        }
-
-        #[cfg(unix)]
-        fn tcp_socket_descriptor(socket: &TcpSocket) -> i64 {
-            i64::from(socket.as_raw_fd())
-        }
-
-        #[cfg(windows)]
-        fn tcp_socket_descriptor(socket: &TcpSocket) -> i64 {
-            socket.as_raw_socket() as i64
-        }
-    }
-    Err(ClientError::unavailable(
-        last_error.expect("at least one TCP address was attempted"),
-    ))
+    crate::doh::connect_tcp_with_nat64_fallback(&addresses, protector, cancellation).await
 }
 
 /// Completes a TLS handshake with the gateway, verifying its certificate,
-/// without opening a tunnel.
+/// without opening a tunnel. Supports pinned clean-IP `dial_addresses`,
+/// optional TLS `ClientHello` SNI cloaking (`tls_sni`), and anti-poisoning
+/// encrypted DoH resolution (`doh_urls`).
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn probe(
     url: &Url,
     tls: &Arc<rustls::ClientConfig>,
+    tls_sni: Option<&str>,
+    dial_addresses: &[SocketAddr],
+    doh_urls: Option<&[Url]>,
+    browser: Browser,
     cancellation: &CancellationToken,
 ) -> Result<(), ClientError> {
     let host = url
@@ -723,25 +994,138 @@ pub(super) async fn probe(
     let port = url
         .port_or_known_default()
         .ok_or_else(|| ClientError::permanent("gateway URL has no port"))?;
-    let (tcp, _) = dial_tcp(host, port, None, None, cancellation).await?;
-    let mut tls = (**tls).clone();
-    tls.alpn_protocols = vec![b"h2".to_vec()];
-    let server_name = ServerName::try_from(host.to_owned())
+    let (tls_cfg, sni_host) =
+        super::prepare_tls_and_sni(tls, browser, false, false, host, tls_sni)?;
+    let server_name = ServerName::try_from(sni_host)
         .map_err(|_| ClientError::permanent("gateway hostname is invalid for TLS"))?;
+    let connector = TlsConnector::from(Arc::new(tls_cfg));
+
+    if !dial_addresses.is_empty() {
+        let mut remaining = crate::doh::interleave_address_families(dial_addresses);
+        for _ in 0..4 {
+            if remaining.is_empty() {
+                break;
+            }
+            let Ok((tcp, dialed)) =
+                crate::doh::connect_tcp_with_nat64_fallback(&remaining, None, cancellation).await
+            else {
+                break;
+            };
+            let handshake = tokio::select! {
+                _ = cancellation.cancelled() => return Err(ClientError::Closed),
+                result = connector.connect(server_name.clone(), tcp) => result,
+            };
+            match handshake {
+                Ok(_) => return Ok(()),
+                Err(err) => {
+                    let mapped = classify_tls_error(err);
+                    if !mapped.is_retryable() && !mapped.is_intercepted() {
+                        return Err(mapped);
+                    }
+                    remaining.retain(|cand| !crate::doh::matches_dialed_or_nat64(*cand, dialed));
+                }
+            }
+        }
+    }
+
+    let effective_doh = doh_urls.filter(|urls| !urls.is_empty());
+    let (tcp, _) = if let Some(doh) = effective_doh {
+        let bootstrap_tls = crate::tls::config(None, None, false)
+            .map_err(|err| ClientError::permanent(err.to_string()))?;
+        let addresses = crate::doh::resolve_host_resilient_with_protector(
+            doh,
+            host,
+            port,
+            Some(&bootstrap_tls),
+            browser,
+            None,
+            cancellation,
+        )
+        .await?;
+        if addresses.is_empty() {
+            return Err(ClientError::unavailable(
+                "gateway hostname resolved to no addresses",
+            ));
+        }
+        crate::doh::connect_tcp_with_nat64_fallback(&addresses, None, cancellation).await?
+    } else {
+        dial_tcp(host, port, None, &[], browser, None, cancellation).await?
+    };
     tokio::select! {
         _ = cancellation.cancelled() => Err(ClientError::Closed),
-        result = TlsConnector::from(Arc::new(tls)).connect(server_name, tcp) => {
+        result = connector.connect(server_name, tcp) => {
             result.map(drop).map_err(classify_tls_error)
         }
     }
 }
 
-fn classify_tls_error(error: std::io::Error) -> ClientError {
-    if error
+/// Measures how long the gateway at `url` takes to accept a TCP connection
+/// at `address`, then completes a TLS handshake there as `browser` would
+/// before closing, so the measurement looks like a browser's preconnect.
+/// Returns `None` if the connection was not accepted within `limit`, which
+/// also bounds the handshake.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn measure(
+    url: &Url,
+    address: SocketAddr,
+    tls: &Arc<rustls::ClientConfig>,
+    tls_sni: Option<&str>,
+    browser: Browser,
+    protector: Option<&Arc<dyn super::SocketProtector>>,
+    limit: Duration,
+    cancellation: &CancellationToken,
+) -> Option<Duration> {
+    let deadline = Instant::now() + limit;
+    let host = url.host_str()?.trim_matches(['[', ']']).to_owned();
+    let (tls_cfg, wire_sni) =
+        super::prepare_tls_and_sni(tls, browser, false, false, &host, tls_sni).ok()?;
+    let server_name = ServerName::try_from(wire_sni).ok()?;
+    let socket = match address {
+        SocketAddr::V4(_) => TcpSocket::new_v4(),
+        SocketAddr::V6(_) => TcpSocket::new_v6(),
+    }
+    .ok()?;
+    if let Some(protector) = protector {
+        protector.prepare(tcp_socket_descriptor(&socket)).ok()?;
+    }
+    let started = Instant::now();
+    let tcp = tokio::select! {
+        _ = cancellation.cancelled() => return None,
+        result = tokio::time::timeout_at(deadline, socket.connect(address)) => result.ok()?.ok()?,
+    };
+    let latency = started.elapsed();
+    let _ = tcp.set_nodelay(true);
+    // The handshake only shapes the connection; its outcome does not change
+    // the measurement.
+    let handshake = TlsConnector::from(Arc::new(tls_cfg)).connect(server_name, tcp);
+    tokio::select! {
+        _ = cancellation.cancelled() => {}
+        _ = tokio::time::timeout_at(deadline, handshake) => {}
+    }
+    Some(latency)
+}
+
+#[cfg(unix)]
+pub(crate) fn tcp_socket_descriptor(socket: &TcpSocket) -> i64 {
+    i64::from(socket.as_raw_fd())
+}
+
+#[cfg(windows)]
+pub(crate) fn tcp_socket_descriptor(socket: &TcpSocket) -> i64 {
+    socket.as_raw_socket() as i64
+}
+
+pub(super) fn classify_tls_error(error: std::io::Error) -> ClientError {
+    if let Some(tls_err) = error
         .get_ref()
         .and_then(|cause| cause.downcast_ref::<rustls::Error>())
-        .is_some()
     {
+        if matches!(
+            tls_err,
+            rustls::Error::AlertReceived(rustls::AlertDescription::NoApplicationProtocol)
+        ) {
+            return ClientError::unavailable(error);
+        }
         ClientError::Intercepted(error.to_string())
     } else {
         ClientError::unavailable(error)
@@ -751,11 +1135,36 @@ fn classify_tls_error(error: std::io::Error) -> ClientError {
 fn classify_h2_startup(error: ::h2::Error) -> ClientError {
     if matches!(error.reason(), Some(::h2::Reason::NO_ERROR)) {
         ClientError::retryable(error)
-    } else if error.is_io() || matches!(error.reason(), Some(::h2::Reason::REFUSED_STREAM)) {
+    } else if error.is_io()
+        || matches!(
+            error.reason(),
+            Some(
+                ::h2::Reason::REFUSED_STREAM
+                    | ::h2::Reason::HTTP_1_1_REQUIRED
+                    | ::h2::Reason::PROTOCOL_ERROR
+                    | ::h2::Reason::INTERNAL_ERROR
+                    | ::h2::Reason::CANCEL
+                    | ::h2::Reason::ENHANCE_YOUR_CALM
+                    | ::h2::Reason::CONNECT_ERROR
+            )
+        )
+    {
         ClientError::unavailable(error)
     } else {
         ClientError::permanent(error)
     }
+}
+
+fn is_deterministic_h2_unsupported(error: &ClientError) -> bool {
+    let ClientError::TransportUnavailable(detail) = error else {
+        return false;
+    };
+    detail.contains("did not negotiate HTTP/2")
+        || detail.contains("NoApplicationProtocol")
+        || detail.contains("gateway returned HTTP ")
+        || detail.contains("HTTP_1_1_REQUIRED")
+        || detail.contains("PROTOCOL_ERROR")
+        || detail.contains("REFUSED_STREAM")
 }
 
 fn validate_response(
@@ -779,8 +1188,12 @@ fn validate_response(
             None => format!("gateway returned HTTP {status}"),
         };
         return match status {
-            StatusCode::NOT_FOUND
+            StatusCode::BAD_REQUEST
+            | StatusCode::FORBIDDEN
+            | StatusCode::NOT_FOUND
             | StatusCode::METHOD_NOT_ALLOWED
+            | StatusCode::LENGTH_REQUIRED
+            | StatusCode::UNSUPPORTED_MEDIA_TYPE
             | StatusCode::MISDIRECTED_REQUEST
             | StatusCode::NOT_IMPLEMENTED
             | StatusCode::HTTP_VERSION_NOT_SUPPORTED => Err(ClientError::unavailable(detail)),
@@ -792,13 +1205,10 @@ fn validate_response(
             {
                 Err(ClientError::Refused(detail))
             }
-            StatusCode::REQUEST_TIMEOUT
-            | StatusCode::TOO_EARLY
-            | StatusCode::TOO_MANY_REQUESTS
-            | StatusCode::INTERNAL_SERVER_ERROR
-            | StatusCode::BAD_GATEWAY
-            | StatusCode::SERVICE_UNAVAILABLE
-            | StatusCode::GATEWAY_TIMEOUT => Err(ClientError::retryable(detail)),
+            StatusCode::REQUEST_TIMEOUT | StatusCode::TOO_EARLY | StatusCode::TOO_MANY_REQUESTS => {
+                Err(ClientError::retryable(detail))
+            }
+            s if s.is_server_error() => Err(ClientError::retryable(detail)),
             _ => Err(ClientError::permanent(detail)),
         };
     }
@@ -833,7 +1243,7 @@ fn validate_response(
     Ok(())
 }
 
-fn lease_from_headers(headers: &HeaderMap) -> Result<Lease, ClientError> {
+pub(super) fn lease_from_headers(headers: &HeaderMap) -> Result<Lease, ClientError> {
     let address = header(headers, "x-porta-address")
         .ok_or_else(|| ClientError::permanent("gateway returned no IPv4 tunnel address"))?
         .parse::<Ipv4Net>()
@@ -940,25 +1350,38 @@ async fn upload_lane(
     lane: &Lane,
     sender: &mut ::h2::SendStream<Bytes>,
 ) -> Result<(), ClientError> {
+    let mut chaff_remaining = STARTUP_CHAFF_BATCHES;
     loop {
-        let Some(batch) = lane
-            .upload
-            .take_batch(
+        let wait_interval = super::ws::jitter_keepalive(LANE_KEEPALIVE_INTERVAL);
+        let batch = match timeout(
+            wait_interval,
+            lane.upload.take_batch(
                 &group.cancellation,
                 UPLOAD_BATCH_PACKETS,
                 UPLOAD_BATCH_BYTES,
-            )
-            .await
-        else {
-            return Err(ClientError::Closed);
+            ),
+        )
+        .await
+        {
+            Ok(Some(batch)) => batch,
+            Ok(None) => return Err(ClientError::Closed),
+            Err(_) => {
+                send_h2_data(sender, random_h2_chaff(24), &group.cancellation).await?;
+                continue;
+            }
         };
         let mut framed =
-            Vec::with_capacity(batch.iter().map(|packet| packet.len() + 2).sum::<usize>());
+            Vec::with_capacity(batch.iter().map(|packet| packet.len() + 2).sum::<usize>() + 512);
         for packet in batch {
             let size = u16::try_from(packet.len())
                 .map_err(|_| ClientError::permanent("packet exceeds HTTP/2 frame size"))?;
             framed.extend_from_slice(&size.to_be_bytes());
             framed.extend_from_slice(&packet);
+        }
+        if chaff_remaining > 0 && framed.len() < SMALL_BATCH_THRESHOLD {
+            chaff_remaining -= 1;
+            let chaff = random_h2_chaff_range(8, 256);
+            framed.extend_from_slice(&chaff);
         }
         send_h2_data(sender, Bytes::from(framed), &group.cancellation).await?;
     }
@@ -1006,7 +1429,10 @@ async fn download_lane(
     loop {
         let data = tokio::select! {
             _ = group.cancellation.cancelled() => return Err(ClientError::Closed),
-            data = receiver.data() => data,
+            result = timeout(LANE_IDLE_TIMEOUT, receiver.data()) => match result {
+                Ok(data) => data,
+                Err(_) => return Err(ClientError::retryable("HTTP/2 lane timed out waiting for gateway keepalive")),
+            },
         };
         let Some(data) = data else {
             return Err(ClientError::retryable(if framed.is_empty() {
@@ -1067,7 +1493,7 @@ async fn dispatch_outbound(group: Arc<Group>, mut outbound: mpsc::Receiver<Outbo
                     "invalid outbound operation for HTTP/2",
                 )));
             }
-            Outbound::Capsule { result, .. } => {
+            Outbound::Capsule { result, .. } | Outbound::CapsuleBatch { result, .. } => {
                 let _ = result.send(Err(ClientError::permanent(
                     "invalid outbound operation for HTTP/2",
                 )));
@@ -1382,6 +1808,9 @@ mod tests {
                     token: "test".to_owned(),
                     transport: Transport::Http2,
                     tls: Arc::new(tls),
+                    tls_sni: None,
+                    ws_path: None,
+                    doh_urls: Vec::new(),
                     timeout: Duration::from_secs(1),
                     dial_address: None,
                     proof: Arc::new(|_: &str, _: &str| {
@@ -1389,6 +1818,7 @@ mod tests {
                     }),
                     socket_protector: None,
                     cancellation: CancellationToken::new(),
+                    browser: crate::fingerprint::Browser::Chrome,
                 },
                 endpoint: Url::parse("https://porta.test/v1/tunnel").unwrap(),
                 session: "test".to_owned(),
@@ -1477,6 +1907,10 @@ mod tests {
         ));
         assert!(matches!(
             classify_h2_startup(::h2::Error::from(::h2::Reason::PROTOCOL_ERROR)),
+            ClientError::TransportUnavailable(_)
+        ));
+        assert!(matches!(
+            classify_h2_startup(::h2::Error::from(::h2::Reason::FRAME_SIZE_ERROR)),
             ClientError::Permanent(_)
         ));
     }
@@ -1586,5 +2020,110 @@ mod tests {
         for lane in [&group.lanes[0], &group.lanes[2], &group.lanes[3]] {
             assert_eq!(lane.upload.queued_bytes_at(Instant::now()), 0);
         }
+    }
+
+    #[tokio::test]
+    async fn post_signed_falls_back_to_http1_for_websocket_and_http1_only_edges() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let certified =
+            rcgen::generate_simple_self_signed(vec!["ws-edge.porta.test".to_owned()]).unwrap();
+        let cert_der = rustls::pki_types::CertificateDer::from(certified.cert.der().to_vec());
+        let key_der =
+            rustls::pki_types::PrivateKeyDer::try_from(certified.signing_key.serialize_der())
+                .unwrap();
+        let mut server_tls = rustls::ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert_der.clone()], key_der)
+            .unwrap();
+        // Advertise ONLY http/1.1 (simulating a WebSocket/HTTP1.1-only reverse proxy or CDN edge).
+        server_tls.alpn_protocols = vec![b"http/1.1".to_vec()];
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server_tls));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        tokio::spawn(async move {
+            for idx in 0..2 {
+                let Ok((tcp, _)) = listener.accept().await else {
+                    break;
+                };
+                let Ok(mut tls_stream) = acceptor.accept(tcp).await else {
+                    break;
+                };
+                let mut buf = vec![0_u8; 4096];
+                let n = tls_stream.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                assert!(req.starts_with("POST /v1/attest HTTP/1.1\r\n"));
+                assert!(req
+                    .to_ascii_lowercase()
+                    .contains("authorization: bearer tok-ws-123"));
+                assert!(req
+                    .to_ascii_lowercase()
+                    .contains("x-porta-client-id: d-test123"));
+                let resp = if idx == 0 {
+                    let payload = r#"{"attested":true,"mode":"http1-cl"}"#;
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                        payload.len(),
+                    )
+                } else {
+                    let payload = r#"{"attested":true,"mode":"http1-chunked"}"#;
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{:x}\r\n{payload}\r\n0\r\n\r\n",
+                        payload.len(),
+                    )
+                };
+                let _ = tls_stream.write_all(resp.as_bytes()).await;
+                let _ = tls_stream.shutdown().await;
+            }
+        });
+
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(cert_der).unwrap();
+        let client_tls = Arc::new(
+            rustls::ClientConfig::builder()
+                .with_root_certificates(roots)
+                .with_no_client_auth(),
+        );
+        let mk_proof = || {
+            Ok(porta_wire::device_auth::Proof {
+                device_id: "d-test123".to_owned(),
+                name: "TestPhone".to_owned(),
+                public_key: "pk-test".to_owned(),
+                timestamp: "1700000000".to_owned(),
+                nonce: "nonce-1".to_owned(),
+                signature: "sig-1".to_owned(),
+            })
+        };
+
+        // 1) Explicit Transport::WebSocket offers http/1.1 ALPN immediately and succeeds.
+        let ws_cfg = ClientConfig {
+            url: format!("https://ws-edge.porta.test:{}", addr.port()),
+            token: "tok-ws-123".to_owned(),
+            transport: Transport::WebSocket,
+            tls: client_tls.clone(),
+            tls_sni: None,
+            ws_path: Some("/ws-custom".to_owned()),
+            doh_urls: Vec::new(),
+            timeout: Duration::from_secs(5),
+            dial_address: Some(addr),
+            proof: Arc::new(move |_: &str, _: &str| mk_proof()),
+            socket_protector: None,
+            cancellation: CancellationToken::new(),
+            browser: crate::fingerprint::Browser::Chrome,
+        };
+        let out1 = post_signed(&ws_cfg, "/v1/attest", br#"{"hello":1}"#.to_vec())
+            .await
+            .expect("WebSocket transport attestation should succeed over HTTP/1.1");
+        assert_eq!(&out1[..], br#"{"attested":true,"mode":"http1-cl"}"#);
+
+        // 2) Transport::Auto against an http/1.1-only edge also falls back cleanly (chunked body).
+        let mut auto_cfg = ws_cfg;
+        auto_cfg.transport = Transport::Auto;
+        let out2 = post_signed(&auto_cfg, "/v1/attest", br#"{"hello":2}"#.to_vec())
+            .await
+            .expect("Auto transport should fall back to HTTP/1.1 when edge ALPN selects http/1.1");
+        assert_eq!(&out2[..], br#"{"attested":true,"mode":"http1-chunked"}"#);
     }
 }

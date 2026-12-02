@@ -1,9 +1,9 @@
 # Client guide
 
 Porta releases provide Linux CLI clients, a Linux desktop app, a Windows
-desktop and CLI package, and per-architecture Android APKs. The deployed
-browser portal mirrors the matching release artifacts so end users do not
-need GitHub access.
+desktop and CLI package, per-architecture Android APKs, and native macOS and
+iOS apps built on [`PortaKit`](../apple/README.md). The deployed browser portal
+mirrors the matching release artifacts so end users do not need GitHub access.
 
 ## Get a client
 
@@ -35,6 +35,7 @@ key, fingerprint ID, and readable name; the private key is never uploaded.
 | Linux | `/var/lib/porta/client-identity.json` for root, or the user's config directory; mode `0600`. With `--hardware-key`, the key is in the TPM and the file holds only its TPM-wrapped blob | System hostname |
 | Windows desktop and CLI | In the TPM for new installs, with `%ProgramData%\Porta\client-identity.json` holding its TPM-wrapped blob; otherwise in that file, protected with machine-bound Windows DPAPI | Windows computer name |
 | Android | Non-exportable Android Keystore alias `porta-device-auth-v2`, generated with key attestation; StrongBox is preferred when available. Installs from before attestation keep `porta-device-auth-v1` until an account requires a hardware-protected key | `Settings.Global.DEVICE_NAME`, falling back to `Build.MODEL` |
+| macOS and iOS (`PortaKit`) | Shared App Group Keychain item (`d-...` ECDSA P-256 key, Secure Enclave protected where available) shared with the `NEPacketTunnelProvider` extension | Mac host name or iOS device model name |
 
 Names keep their case and ASCII letters, digits, dots, underscores, and hyphens.
 Each run of other characters, including spaces, becomes one hyphen. Leading and
@@ -84,19 +85,95 @@ same limits under **Your access**. Fail-closed protection behaves as for any
 other permanent rejection: disconnect, or run `--cleanup-network` on Linux, to
 use the network without the tunnel.
 
-## Multi-gateway profiles
+## Multi-gateway and decentralized profiles
 
-A profile can list several gateways that share accounts (see
-[federation](deployment.md#several-gateways-for-one-account-federation)).
-Linux and Windows CLIs take `--server` more than once; the Windows app and
-Android take **Backup gateways**, one per line. Before connecting, clients
-measure how quickly each gateway endpoint accepts a TCP connection and try
-the fastest first; on any retryable failure, including a replica that does
-not know the device yet, they move to the next endpoint. Fail-closed
-protection stays on while they fail over: only the profile's gateway endpoints are
-reachable outside the tunnel. While protection is active the order is not
-re-measured and DNS is unavailable, so failover uses the endpoints resolved
-when the client started.
+A single profile (`porta://profile?...`, including decentralized manifest-only
+URIs that omit `server=`) can list backup gateways directly or subscribe to a
+signed, optionally AES-256-GCM encrypted gateway manifest (`GET /v1/manifest`,
+a static mirror on R2/GitHub/Pages, a `dns:<domain>` TXT record resolved over
+RFC 8484 DNS-over-HTTPS, or an embedded zero-network `inline:<base64url>` seed
+manifest that rescues cold-boot first connections even if all bootstrap mirrors
+are blocked and then refreshes in-tunnel once connected) so endpoints, weights,
+per-gateway `thumbprint` pins, dial IPs, and transports can rotate centrally
+without re-importing profiles (see
+[federation and global load balancing](deployment.md#several-gateways-for-one-account-federation)).
+
+Both Linux and Windows CLIs accept `--profile-file` (`PORTA_PROFILE`),
+repeatable `--server`, `--transport` (`auto`, `prefer-h2`, `h3`, `h2`, `ws`),
+`--ws-path PATH` (`PORTA_WS_PATH`, default `/v1/ws`), repeatable `--manifest`,
+`--manifest-key`, `--manifest-secret-file` (`PORTA_MANIFEST_SECRET`), repeatable
+`--doh` (`auto` races staggered multi-ASN IPv4 and IPv6 numeric-IP resolvers
+including `1.0.0.1`, `9.9.9.9`, `223.5.5.5`, `119.29.29.29`, and `1.1.1.1` with
+`250ms` Happy-Eyeballs delay, pools and multiplexes `A` + `AAAA` queries over
+shared HTTP/2 sessions across lookups, retries alternate IPs on TLS resets, cools down
+unreachable/poisoned resolvers for 90s without penalizing slower peers, and filters sinkholed/bogon responses,
+including NAT64-embedded bogons), `--tls-sni HOST` (`PORTA_TLS_SNI`),
+`--thumbprint SHA256_HEX` (`PORTA_THUMBPRINT`), repeatable `--relay ORIGIN=IP:PORT` mappings,
+repeatable `--exclude-route CIDR`, and `--bypass-china` (to bypass Mainland
+China domestic prefixes locally in full-tunnel mode while keeping DNS protected
+inside the tunnel—including IPv6 leak-shielding on IPv4-only gateways across
+macOS and iOS). Linux and Windows desktop apps, Android, and Apple clients
+support the same fields in saved profiles and `porta://profile` setup links
+(`sni=HOST` and `thumbprint=SHA256_HEX`).
+
+Before connecting, clients resolve hostnames via DoH when configured (caching
+positive answers in memory, serving 24-hour RFC 8767 `stale-if-error` DNS records
+and a persistent 7-day Last-Known-Good (`porta-lkg-endpoints.json`) verified
+endpoint cache during total DNS/DoH blackouts, rejecting private, CGNAT,
+`198.18.0.0/15` fake-IP, ULA, NAT64-embedded bogons, and other sinkhole answers
+for public hosts, automatically rescuing over built-in encrypted DoH resolvers
+whenever local UDP/53 DNS is dropped, returns bogons, or returns GFW-forged
+routable unicast IPs whose TLS certificate or TCP handshake fails, racing dual-stack TCP
+targets via RFC 8305 Happy Eyeballs v2 (`250ms` family-interleaved stagger) while
+synthesizing RFC 7050 / RFC 6052 NAT64 IPv6 targets on IPv6-only mobile networks
+such as China Mobile/Unicom/Telecom 5G when a gateway or `dial=` IP is IPv4-only,
+or using manifest-supplied clean dial IPs directly without DNS),
+probe candidates with a browser-impersonated TLS preconnect, and score healthy
+gateways by RTT and manifest weight (`effective_rtt_ms = rtt_ms * 100 / weight`,
+plus jitter within near-ties) to spread load across regions while preferring
+nearby nodes (`weight=0` keeps a gateway in standby/drain behind positive-weight
+nodes, `manifest_key` accepts comma-separated SPKI keys during key rotation,
+bounded concurrent DoH lookups + jittered TLS latency probes avoid burst
+fingerprints across large fleets, and congestion-cushioned RTT scoring smoothly
+steers new sessions away from heavily loaded nodes before `503` shedding).
+Manifest entries and `porta://profile` imports are forward-compatible with newer
+gateway releases and support per-gateway and profile-level `tls_sni` (`sni=HOST`),
+`thumbprint` (`thumbprint=SHA256_HEX`), and `ws_path`
+(`ws_path=/custom/path`), `bypass_china`, and `exclude_routes` across Linux,
+Windows, macOS, iOS, and Android, while TPM / Android Keystore hardware
+attestation automatically falls back to HTTP/1.1 when behind WebSocket-only CDN
+edges. In `auto` and `prefer-h2` modes, QUIC
+handshakes cap at 2.5 seconds and CDN/reverse-proxy HTTP/2 body-streaming or
+ALPN rejections (`RST_STREAM`, `411`/`415`, or TLS `no_application_protocol`)
+automatically rescue to HTTP/1.1 WebSocket (`ws`); if a QUIC session establishes
+and is then throttled or dropped mid-session (<45s) by an ISP QoS policer, the
+client automatically demotes that endpoint to TCP HTTP/2 for 10 minutes (while
+ignoring clean `SIGHUP` zero-downtime server restarts), mobile Wi-Fi <-> 5G
+roaming invalidates stale NAT64/QUIC/cooldown state immediately, startup
+inner-TLS bursts are padded with randomized chaff frames up to 512 bytes, and
+endpoints that reject or rapidly drop sessions (<15s) enter an automatic
+cooldown penalty so a low-RTT broken CDN edge or post-handshake GFW reset never
+traps reconnects on one gateway. If the original manifest URLs are later blocked
+after a cached manifest expires, clients race up to 4 HTTPS/`dns:` manifest
+mirrors in staggered parallel (`350ms` delay, retrying alternate Anycast/IPv6
+IPs on TLS `ClientHello` resets, falling back to verified LKG manifest IPs during
+DNS blackouts, and negotiating `Accept-Encoding: gzip`),
+fall back to a verified 7-day `stale-if-error` cached manifest if every live
+mirror is blackholed (never downgrading to unverified plaintext endpoints), use
+verified manifest gateways (including SNI-cloaked targets over built-in DoH)
+during captive-portal sign-in recovery even on manifest-only profiles, and once
+connected on Linux, Windows, Android, or Apple they periodically refresh and
+weight-order the manifest inside the encrypted tunnel—including authenticated
+`<active-gateway>/v1/manifest` gossip fallback—with zero external TLS
+probing (`skip_probes`) so rotated gateways, clean IPs, `weight=0` drains, and
+pins take effect silently before the next reconnect. Bidirectional
+jittered keepalive frames (`9..=15s` on QUIC BBR, plus HTTP/2 & WebSocket), OS TCP keepalive + `TCP_USER_TIMEOUT`, high-BDP
+HTTP/2 adaptive receive windows, and idle-read watchdogs on HTTP/3 (~24s),
+HTTP/2, and WebSocket tunnels detect silent cross-border blackholes or NAT drops
+and fail over cleanly. When a gateway returns `503` (`server-overloaded` from
+`--max-tunnels` or `--max-monthly-bytes`, or an unknown device on a non-proxying
+replica), clients immediately fail over to the next candidate without waiting
+for backoff, keeping fail-closed leak protection on throughout.
 
 ## Hardware-protected keys
 
@@ -503,7 +580,10 @@ thumbprint changes at renewal.
 
 The default `--transport auto` tries HTTP/3 MASQUE and falls back to HTTP/2
 packet streams when the transport is unavailable. Explicit `--transport h3` and
-`--transport h2` disable automatic selection. Authentication, certificate,
+`--transport h2` disable automatic selection. Connections copy the handshakes
+of the platform's most common browser, Edge on Windows and Firefox on Linux;
+`--browser chrome`, `edge` or `firefox` picks another (see
+[Client handshakes](architecture.md#client-handshakes)). Authentication, certificate,
 wire-version, malformed-control, and invalid-lease failures never justify
 downgrading. A lease-assignment timeout is retryable without downgrading.
 

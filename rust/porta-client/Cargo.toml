@@ -1,6 +1,6 @@
 [package]
 name = "porta-client-rust"
-version = "0.1.44"
+version = "0.1.45"
 edition = "2021"
 publish = false
 
@@ -13,9 +13,11 @@ name = "porta-client"
 path = "src/main.rs"
 
 [dependencies]
+aws-lc-rs = { version = "1.19.0", default-features = false, features = ["aws-lc-sys", "prebuilt-nasm"] }
 base64 = "0.23.1"
 bytes = "1.12.1"
 clap = { version = "4.5.53", features = ["derive"] }
+flate2 = "1.1.11"
 futures-util = "0.3.31"
 h2 = "0.4.12"
 h3 = { git = "https://github.com/hyperium/h3.git", rev = "1f3d5295833ad454343f25d55633fb6bee1027b2" }
@@ -28,9 +30,10 @@ libc = "0.2.178"
 p256 = { version = "0.14.0", features = ["ecdsa", "getrandom", "pkcs8"] }
 porta-wire = { path = "../porta-wire" }
 quinn = { version = "0.11.9", default-features = false, features = ["bloom", "runtime-tokio", "rustls-aws-lc-rs"] }
+quinn-proto = { version = "0.11.19", default-features = false }
 rand = "0.10.4"
 rcgen = { version = "0.14.5", features = ["aws_lc_rs"] }
-rustls = "0.23.35"
+rustls = { version = "0.23.35", features = ["brotli", "zlib"] }
 # Exactly 0.7.0: later releases stop bundling the Android verifier AAR that
 # android/app/build.gradle.kts loads from the crate, fetching it from a
 # GitHub-hosted Maven repository at build time instead.
@@ -38,6 +41,7 @@ rustls-platform-verifier = "=0.7.0"
 serde = { version = "1.0.228", features = ["derive"] }
 serde_json = "1.0.145"
 sha2 = "0.10.9"
+socket2 = "0.6.1"
 subtle = "2.6.1"
 thiserror = "2.0.17"
 time = { version = "0.3.44", features = ["formatting"] }

@@ -17,14 +17,74 @@ public struct SessionInfo: Codable, Equatable {
     public var address6: String?
     public var dns: String?
     public var mtu: Int
-    /// `h3` or `h2`.
+    /// `h3`, `h2` or `ws`.
     public var transport: String
     /// Split-tunnel prefixes; empty for a full tunnel.
     public var routes: [String]
     public var routes6: [String]
+    /// Full-tunnel prefixes bypassed outside the tunnel (`x-porta-exclude-routes`).
+    public var excludeRoutes: [String]
+    public var excludeRoutes6: [String]
     public var dnsDomains: [String]
     public var fullTunnel: Bool
+    /// Verified outer gateway IP dialed by the connected session.
+    public var remoteAddress: String?
     public var account: Account
+
+    public init(
+        address: String,
+        gateway: String?,
+        address6: String?,
+        dns: String?,
+        mtu: Int,
+        transport: String,
+        routes: [String],
+        routes6: [String],
+        excludeRoutes: [String] = [],
+        excludeRoutes6: [String] = [],
+        dnsDomains: [String],
+        fullTunnel: Bool,
+        remoteAddress: String? = nil,
+        account: Account
+    ) {
+        self.address = address
+        self.gateway = gateway
+        self.address6 = address6
+        self.dns = dns
+        self.mtu = mtu
+        self.transport = transport
+        self.routes = routes
+        self.routes6 = routes6
+        self.excludeRoutes = excludeRoutes
+        self.excludeRoutes6 = excludeRoutes6
+        self.dnsDomains = dnsDomains
+        self.fullTunnel = fullTunnel
+        self.remoteAddress = remoteAddress
+        self.account = account
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case address, gateway, address6, dns, mtu, transport, routes, routes6
+        case excludeRoutes, excludeRoutes6, dnsDomains, fullTunnel, remoteAddress, account
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        address = try container.decode(String.self, forKey: .address)
+        gateway = try container.decodeIfPresent(String.self, forKey: .gateway)
+        address6 = try container.decodeIfPresent(String.self, forKey: .address6)
+        dns = try container.decodeIfPresent(String.self, forKey: .dns)
+        mtu = try container.decode(Int.self, forKey: .mtu)
+        transport = try container.decode(String.self, forKey: .transport)
+        routes = try container.decode([String].self, forKey: .routes)
+        routes6 = try container.decode([String].self, forKey: .routes6)
+        excludeRoutes = try container.decodeIfPresent([String].self, forKey: .excludeRoutes) ?? []
+        excludeRoutes6 = try container.decodeIfPresent([String].self, forKey: .excludeRoutes6) ?? []
+        dnsDomains = try container.decode([String].self, forKey: .dnsDomains)
+        fullTunnel = try container.decode(Bool.self, forKey: .fullTunnel)
+        remoteAddress = try container.decodeIfPresent(String.self, forKey: .remoteAddress)
+        account = try container.decode(Account.self, forKey: .account)
+    }
 }
 
 /// Which protocol carries the tunnel.
@@ -32,6 +92,108 @@ public enum TunnelTransport: UInt32 {
     case automatic = 0
     case http2 = 2
     case http3 = 3
+    case preferHttp2 = 4
+    case webSocket = 5
+
+    public static func from(code: String?) -> TunnelTransport {
+        switch code {
+        case "h3": return .http3
+        case "h2": return .http2
+        case "prefer-h2", "prefer_h2": return .preferHttp2
+        case "ws": return .webSocket
+        default: return .automatic
+        }
+    }
+}
+
+/// An ordered gateway endpoint resolved from manifests, DoH, latency probes, and weights.
+public struct ResolvedCandidate: Codable, Equatable {
+    public var server: String
+    public var remoteAddress: String
+    public var transport: String
+    public var thumbprint: String
+    public var sni: String
+    public var wsPath: String
+    public var weight: UInt16
+
+    private enum CodingKeys: String, CodingKey {
+        case server, remoteAddress, transport, thumbprint, sni, wsPath, weight
+    }
+
+    public init(
+        server: String,
+        remoteAddress: String,
+        transport: String,
+        thumbprint: String,
+        sni: String = "",
+        wsPath: String = "",
+        weight: UInt16 = 100
+    ) {
+        self.server = server
+        self.remoteAddress = remoteAddress
+        self.transport = transport
+        self.thumbprint = thumbprint
+        self.sni = sni
+        self.wsPath = wsPath
+        self.weight = weight
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        server = try container.decode(String.self, forKey: .server)
+        remoteAddress = try container.decode(String.self, forKey: .remoteAddress)
+        transport = try container.decode(String.self, forKey: .transport)
+        thumbprint = try container.decode(String.self, forKey: .thumbprint)
+        sni = try container.decodeIfPresent(String.self, forKey: .sni) ?? ""
+        wsPath = try container.decodeIfPresent(String.self, forKey: .wsPath) ?? ""
+        weight = try container.decodeIfPresent(UInt16.self, forKey: .weight) ?? 100
+    }
+
+    public static func shouldMigrateDrainingGateway(
+        activeServer: String,
+        candidates: [ResolvedCandidate]
+    ) -> Bool {
+        guard !activeServer.isEmpty else { return false }
+        let activeKey = normalizedOriginKey(activeServer)
+        let activeHealthy = candidates.contains { candidate in
+            normalizedOriginKey(candidate.server) == activeKey && candidate.weight > 0
+        }
+        if activeHealthy { return false }
+        return candidates.contains { candidate in
+            normalizedOriginKey(candidate.server) != activeKey && candidate.weight > 0
+        }
+    }
+
+    private static func normalizedOriginKey(_ raw: String) -> String {
+        guard let components = URLComponents(string: raw),
+              let scheme = components.scheme?.lowercased(),
+              let host = components.host?.lowercased()
+        else {
+            return raw.trimmingCharacters(in: CharacterSet(charactersIn: "/")).lowercased()
+        }
+        let defaultPort = (scheme == "https") ? 443 : ((scheme == "http") ? 80 : nil)
+        let port = components.port ?? defaultPort
+        if let port {
+            return "\(scheme)://\(host):\(port)"
+        }
+        return "\(scheme)://\(host)"
+    }
+}
+
+private struct ResolveCandidatesRequest: Encodable {
+    var serverUrls: [String]
+    var relays: [String]
+    var manifestSources: [String]
+    var manifestKey: String
+    var manifestSecret: String
+    var dohUrls: [String]
+    var caPath: String
+    var thumbprint: String
+    var tlsSni: String
+    var wsPath: String
+    var transport: String
+    var cacheDir: String
+    var skipProbes: Bool
 }
 
 /// A connected tunnel. `send` and `receive` may run on different threads;
@@ -42,6 +204,56 @@ public final class TunnelSession {
     private let identity: DeviceIdentity
     public let info: SessionInfo
 
+    /// Resolves signed/encrypted manifests, encrypted DoH, browser-impersonated
+    /// latency probing, and weighted gateway ordering through the Rust core.
+    public static func resolveCandidates(
+        serverUrls: [String],
+        relays: [String] = [],
+        manifestSources: [String] = [],
+        manifestKey: String? = nil,
+        manifestSecret: String? = nil,
+        dohUrls: [String] = [],
+        caPath: String? = nil,
+        thumbprint: String? = nil,
+        tlsSni: String? = nil,
+        wsPath: String? = nil,
+        transport: String = "auto",
+        cacheDir: String? = nil,
+        skipProbes: Bool = false
+    ) throws -> [ResolvedCandidate] {
+        let payload = ResolveCandidatesRequest(
+            serverUrls: serverUrls,
+            relays: relays,
+            manifestSources: manifestSources,
+            manifestKey: manifestKey ?? "",
+            manifestSecret: manifestSecret ?? "",
+            dohUrls: dohUrls,
+            caPath: caPath ?? "",
+            thumbprint: thumbprint ?? "",
+            tlsSni: tlsSni ?? "",
+            wsPath: wsPath ?? "",
+            transport: transport,
+            cacheDir: cacheDir ?? "",
+            skipProbes: skipProbes
+        )
+        let encoded = try JSONEncoder().encode(payload)
+        guard let jsonString = String(data: encoded, encoding: .utf8) else {
+            throw PortaError.permanent("could not encode resolve configuration")
+        }
+        var status: Int32 = 0
+        let (rawPointer, message) = withErrorBuffer { error, capacity in
+            jsonString.withCString { cJson in
+                porta_resolve_candidates(cJson, &status, error, capacity)
+            }
+        }
+        guard let rawPointer else {
+            throw PortaError(status: status, message: message)
+        }
+        defer { porta_string_free(rawPointer) }
+        let responseJson = String(cString: rawPointer)
+        return try JSONDecoder().decode([ResolvedCandidate].self, from: Data(responseJson.utf8))
+    }
+
     /// Connects, blocking until the tunnel is up or fails.
     public static func connect(
         server: String,
@@ -50,10 +262,17 @@ public final class TunnelSession {
         remoteAddress: String? = nil,
         caPath: String? = nil,
         thumbprint: String? = nil,
+        tlsSni: String? = nil,
+        wsPath: String? = nil,
+        excludeRoutes: [String] = [],
+        dohUrls: [String] = [],
+        bypassChina: Bool = false,
         transport: TunnelTransport = .automatic,
         timeout: TimeInterval = 15
     ) throws -> TunnelSession {
-        let strings = [server, token, remoteAddress, caPath, thumbprint].map { value in
+        let joinedExcludes: String? = excludeRoutes.isEmpty ? nil : excludeRoutes.joined(separator: ",")
+        let joinedDoh: String? = dohUrls.isEmpty ? nil : dohUrls.joined(separator: ",")
+        let strings = [server, token, remoteAddress, caPath, thumbprint, tlsSni, wsPath, joinedExcludes, joinedDoh].map { value in
             value.map { strdup($0) } ?? nil
         }
         defer { strings.forEach { free($0) } }
@@ -63,6 +282,11 @@ public final class TunnelSession {
             remote_address: strings[2],
             ca_path: strings[3],
             thumbprint: strings[4],
+            tls_sni: strings[5],
+            ws_path: strings[6],
+            exclude_routes: strings[7],
+            doh_urls: strings[8],
+            bypass_china: bypassChina ? 1 : 0,
             transport: transport.rawValue,
             timeout_ms: UInt32(max(1, timeout * 1000))
         )
@@ -128,5 +352,11 @@ public final class TunnelSession {
     /// Ends the tunnel; blocked and later calls fail.
     public func cancel() {
         porta_cancel(handle)
+    }
+
+    /// Clears transient per-network DNS, NAT64, QUIC blackhole, and endpoint
+    /// penalty caches after a physical network handoff (Wi-Fi <-> cellular).
+    public static func notifyNetworkChange() {
+        porta_notify_network_change()
     }
 }
