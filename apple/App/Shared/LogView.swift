@@ -6,6 +6,14 @@ struct LogView: View {
     @EnvironmentObject private var store: ProfileStore
     @Environment(\.dismiss) private var dismiss
     @State private var copied = false
+    @State private var filterText = ""
+
+    private var filteredEntries: [LogEntry] {
+        let entries = store.combinedLog.reversed()
+        let query = filterText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !query.isEmpty else { return Array(entries) }
+        return entries.filter { $0.message.localizedCaseInsensitiveContains(query) }
+    }
 
     var body: some View {
         NavigationStack {
@@ -18,17 +26,18 @@ struct LogView: View {
                     }
                 }
                 Section {
-                    if store.combinedLog.isEmpty {
-                        Text("No connection events yet.")
+                    if filteredEntries.isEmpty {
+                        Text(filterText.isEmpty ? LocalizedStringKey("No connection events yet.") : "No matching events.")
                             .foregroundStyle(.secondary)
                     }
-                    ForEach(store.combinedLog.reversed()) { entry in
+                    ForEach(filteredEntries) { entry in
                         VStack(alignment: .leading, spacing: 2) {
                             Text(entry.time.formatted(date: .numeric, time: .standard))
                                 .font(.caption.monospacedDigit())
                                 .foregroundStyle(.secondary)
                             Text(entry.message)
                                 .font(.callout)
+                                .foregroundStyle(color(for: entry.message))
                                 .textSelection(.enabled)
                         }
                     }
@@ -36,6 +45,7 @@ struct LogView: View {
                     Text("The log stays on this device. It contains addresses and the device name, so share it only with your administrator.")
                 }
             }
+            .searchable(text: $filterText, prompt: Text("Filter events"))
             .navigationTitle("Connection log")
             #if os(iOS)
             .navigationBarTitleDisplayMode(.inline)
@@ -58,6 +68,24 @@ struct LogView: View {
         #if os(macOS)
         .frame(minWidth: 520, minHeight: 480)
         #endif
+    }
+
+    private func color(for message: String) -> Color {
+        let lower = message.lowercased()
+        if lower.contains("failed") || lower.contains("error") || lower.contains("denied")
+            || lower.contains("rejected") || lower.contains("could not")
+        {
+            return .red
+        }
+        if lower.contains("reconnect") || lower.contains("lost") || lower.contains("timeout")
+            || lower.contains("waiting")
+        {
+            return .orange
+        }
+        if lower.contains(": connected") {
+            return .accentColor
+        }
+        return .primary
     }
 
     private var text: String {

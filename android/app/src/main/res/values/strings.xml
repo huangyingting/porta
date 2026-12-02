@@ -87,6 +87,16 @@
     <string name="reconnecting_secure_tunnel">Restoring the secure tunnel…</string>
     <string name="transport_http3">HTTP/3 MASQUE • Fast and resilient</string>
     <string name="transport_http2">4-lane HTTP/2 fallback • Encrypted</string>
+    <string name="transport_websocket">WebSocket rescue • CDN-compatible</string>
+    <string name="connect">Connect</string>
+    <string name="disconnect">Disconnect</string>
+    <string name="download_label">Download</string>
+    <string name="upload_label">Upload</string>
+    <string name="pill_china_direct">China Direct</string>
+    <string name="pill_fleet">Fleet Auto</string>
+    <string name="pill_mtu">MTU %1$d</string>
+    <string name="tag_fleet">Fleet</string>
+    <string name="tag_china_direct">CN</string>
     <string name="connection_auto_mtu">Auto MTU: %1$d bytes</string>
     <string name="connection_mtu">Tunnel MTU: %1$d bytes</string>
     <string name="establishing_secure_tunnel">Establishing a secure tunnel…</string>
