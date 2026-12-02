@@ -310,8 +310,9 @@ Deploy from the exit backwards:
    flaps, `--upstream-doh URL_OR_AUTO[,...]` to resolve next-hop hostnames over
    encrypted RFC 8484 DNS-over-HTTPS (enabled automatically with built-in `"auto"`
    resolvers for internet exit domains), or `--upstream-manifest SOURCE[,...]
-   --upstream-manifest-key BASE64URL_SPKI` (accepting HTTPS URLs, `dns:DOMAIN`
-   TXT records, and `inline:<base64url>` cold-boot seeds, plus optional
+   --upstream-manifest-key BASE64URL_SPKI[,...]` (accepting HTTPS URLs,
+   `dns:DOMAIN` TXT records, and `inline:<base64|base64url>` cold-boot seeds,
+   plus comma-separated SPKI keys for zero-downtime key rotation and optional
    `--upstream-manifest-secret-file PATH` or `PORTA_UPSTREAM_MANIFEST_SECRET`)
    so entry relays dynamically discover, deterministically shard across, and
    proactively drain off `weight=0` exit gateways from a signed exit-fleet

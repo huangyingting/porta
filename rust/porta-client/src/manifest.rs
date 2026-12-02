@@ -1289,8 +1289,7 @@ async fn fetch_https_manifest(
                 Ok(stream) => break (stream, connected_addr),
                 Err(tls_err) => {
                     tls_attempt += 1;
-                    remaining
-                        .retain(|cand| *cand != connected_addr && cand.ip() != connected_addr.ip());
+                    remaining.retain(|cand| !doh::matches_dialed_or_nat64(*cand, connected_addr));
                     if remaining.is_empty() || tls_attempt >= 4 {
                         return Err(ManifestClientError::Fetch(tls_err.to_string()));
                     }
@@ -1427,8 +1426,10 @@ where
         Some(inm) if !inm.contains(['\r', '\n']) => format!("If-None-Match: {inm}\r\n"),
         _ => "Cache-Control: no-cache\r\n".to_owned(),
     };
+    let host_header =
+        doh::format_http1_host_header(host, url.port_or_known_default().unwrap_or(443));
     let req = format!(
-        "GET {target} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: {}\r\nAccept: application/json\r\nAccept-Encoding: gzip\r\n{cache_hdr}Connection: close\r\n\r\n",
+        "GET {target} HTTP/1.1\r\nHost: {host_header}\r\nUser-Agent: {}\r\nAccept: application/json\r\nAccept-Encoding: gzip\r\n{cache_hdr}Connection: close\r\n\r\n",
         browser.user_agent()
     );
     stream

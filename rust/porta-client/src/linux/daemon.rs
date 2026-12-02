@@ -1139,6 +1139,8 @@ impl Daemon {
             let (targets, doh_urls) = captive::build_sign_in_targets(&captive::SignInProfile {
                 server_url: &profile.server_url,
                 backup_servers: &profile.backup_servers,
+                relay: (!profile.relay.is_empty()).then_some(profile.relay.as_str()),
+                relays: &profile.relays,
                 default_tls: &tls,
                 ca_path: daemon.config.ca_path.as_deref(),
                 tls_sni,

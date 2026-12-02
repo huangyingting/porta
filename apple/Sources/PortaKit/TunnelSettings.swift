@@ -8,7 +8,8 @@ public enum TunnelSettings {
     /// tunnel) and DNS into the tunnel. `remoteAddress` is the gateway's
     /// public address, which the system keeps outside the tunnel.
     public static func make(info: SessionInfo, remoteAddress: String) -> NEPacketTunnelNetworkSettings {
-        let settings = NEPacketTunnelNetworkSettings(tunnelRemoteAddress: remoteAddress)
+        let cleanRemote = remoteAddress.trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
+        let settings = NEPacketTunnelNetworkSettings(tunnelRemoteAddress: cleanRemote)
         settings.mtu = NSNumber(value: info.mtu)
 
         let ipv4 = NEIPv4Settings(addresses: [host(info.address)], subnetMasks: ["255.255.255.255"])

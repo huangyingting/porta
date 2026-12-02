@@ -662,6 +662,22 @@ async fn run() -> Result<Stop> {
             config.manifest_path.clone(),
         );
     }
+    let mut profile_excludes: Vec<String> = config
+        .profile_exclude_routes
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+    if config.routes.is_empty() {
+        for cidr in &config.exclude_routes {
+            if profile_excludes.len() >= porta_wire::profile::MAX_PROFILE_EXCLUDES {
+                break;
+            }
+            let formatted = cidr.to_string();
+            if !profile_excludes.contains(&formatted) {
+                profile_excludes.push(formatted);
+            }
+        }
+    }
     portal.set_profile_options(PortalProfileOptions {
         backup_servers: config.profile_backup_servers.clone(),
         transport: config.profile_transport.clone(),
@@ -670,11 +686,7 @@ async fn run() -> Result<Stop> {
         manifest_only: config.profile_manifest_only,
         inline_manifest: config.profile_inline_manifest,
         bypass_china: config.profile_bypass_china || config.bypass_china,
-        exclude_routes: config
-            .profile_exclude_routes
-            .iter()
-            .map(ToString::to_string)
-            .collect(),
+        exclude_routes: profile_excludes,
         ws_path: config.profile_ws_path.clone().or_else(|| {
             (config.ws_path != porta_wire::ws::WS_TUNNEL_PATH).then(|| config.ws_path.clone())
         }),
@@ -811,17 +823,21 @@ async fn run() -> Result<Stop> {
         proxy.set_authentication_limiter(Some(AbuseLimiter::new(abuse)));
         Some(Arc::new(proxy))
     };
-    let http3 = Arc::new(Http3Server::new(
-        services,
-        portal.clone(),
-        landing.clone(),
-        Http3Config {
-            mtu: config.mtu,
-            dns,
-            auto_mtu: config.auto_mtu,
-            ..Http3Config::default()
-        },
-    )?);
+    let http3 = Arc::new(
+        Http3Server::new(
+            services,
+            portal.clone(),
+            landing.clone(),
+            Http3Config {
+                mtu: config.mtu,
+                dns,
+                auto_mtu: config.auto_mtu,
+                ..Http3Config::default()
+            },
+        )?
+        .with_trusted_proxies(trusted_proxies.clone())
+        .with_attestation(attestation.clone()),
+    );
     let public_handler: Arc<dyn Handler> = Arc::new(
         PublicHttpHandler::new(
             proxy,

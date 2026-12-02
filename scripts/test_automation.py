@@ -2884,17 +2884,20 @@ mkdir porta
                         "--upstream-thumbprint", "--exit "):
             self.assertNotIn(removed, cleared)
 
-        # Manifest-driven cascade entry relay without a static --upstream origin (including inline: seed + secret file).
-        upstream_pub_key = "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE" + ("A" * 55)
+        # Manifest-driven cascade entry relay without a static --upstream origin (including multi-key rotation, IPv6 origin, and standard base64 inline: seed + secret file).
+        upstream_pub_key = (
+            "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE" + ("A" * 55)
+            + ",MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE" + ("B" * 55)
+        )
         upstream_manifest_secret = "exit-manifest-secret-0123456789"
-        inline_seed = "inline:" + ("H4sIAAAAAAAA" * 4)
+        inline_seed = "inline:" + ("H4sI+/AAAAAA" * 3) + "=="
         secret_file = self.root / "upstream-manifest.secret"
         secret_file.write_text(upstream_manifest_secret + "\n")
         self.env["PORTA_UPSTREAM_TOKEN"] = "manifest-relay-token-0123456789"
         manifest_relay = self.run_deploy(
             deploy,
             "--build-local",
-            "--upstream-manifest", f"https://r2.example.com/exit-manifest.json,dns:exits.example.com,{inline_seed}",
+            "--upstream-manifest", f"https://r2.example.com/exit-manifest.json,https://[2001:db8::9]:8443/v1/manifest,dns:exits.example.com,{inline_seed}",
             "--upstream-manifest-key", upstream_pub_key,
             "--upstream-manifest-secret-file", str(secret_file),
             "--upstream-transport", "prefer-h2",
@@ -2903,6 +2906,7 @@ mkdir porta
         )
         manifest_relay_unit = unit_path.read_text()
         self.assertIn("--upstream-manifest https://r2.example.com/exit-manifest.json", manifest_relay_unit)
+        self.assertIn("--upstream-manifest https://[2001:db8::9]:8443/v1/manifest", manifest_relay_unit)
         self.assertIn("--upstream-manifest dns:exits.example.com", manifest_relay_unit)
         self.assertIn(f"--upstream-manifest {inline_seed}", manifest_relay_unit)
         self.assertIn(f"--upstream-manifest-key {upstream_pub_key}", manifest_relay_unit)
@@ -2911,7 +2915,7 @@ mkdir porta
         self.assertIn("--upstream-transport prefer-h2", manifest_relay_unit)
         self.assertIn("--upstream-doh auto", manifest_relay_unit)
         self.assertIn("--local-exit", manifest_relay_unit)
-        self.assertIn(f"relayed through manifest https://r2.example.com/exit-manifest.json,dns:exits.example.com,{inline_seed} via porta-up0", manifest_relay.stdout)
+        self.assertIn(f"relayed through manifest https://r2.example.com/exit-manifest.json,https://[2001:db8::9]:8443/v1/manifest,dns:exits.example.com,{inline_seed} via porta-up0", manifest_relay.stdout)
         env_text = (self.root / "system/etc/porta/porta.env").read_text()
         self.assertIn(f"PORTA_UPSTREAM_MANIFEST_SECRET={upstream_manifest_secret}\n", env_text)
         self.assertNotIn(upstream_manifest_secret, manifest_relay_unit + manifest_relay.stdout + manifest_relay.stderr)

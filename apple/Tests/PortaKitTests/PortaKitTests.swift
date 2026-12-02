@@ -106,7 +106,8 @@ final class ProfileTests: XCTestCase {
         full.fullTunnel = true
         full.routes = []
         full.address6 = nil
-        let fullSettings = TunnelSettings.make(info: full, remoteAddress: "2001:db8::10")
+        let fullSettings = TunnelSettings.make(info: full, remoteAddress: "[2001:db8::10]")
+        XCTAssertEqual(fullSettings.tunnelRemoteAddress, "2001:db8::10")
         XCTAssertEqual(fullSettings.ipv4Settings?.includedRoutes?.first?.destinationAddress, NEIPv4Route.default().destinationAddress)
         XCTAssertEqual(fullSettings.ipv6Settings?.addresses, ["fd00::ffff:ffff:ffff:ffff"])
         XCTAssertEqual(fullSettings.ipv6Settings?.includedRoutes?.first?.destinationAddress, NEIPv6Route.default().destinationAddress)

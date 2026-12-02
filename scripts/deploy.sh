@@ -826,7 +826,7 @@ mtu=$((10#$mtu))
 [[ -z $max_egress_mbps || $max_egress_mbps =~ ^[1-9][0-9]{0,5}$ ]] ||
   die "invalid --max-egress-mbps"
 if [[ -n $public_origin ]]; then
-  [[ $public_origin =~ ^https://[A-Za-z0-9.-]+(:[0-9]{1,5})?/?$ ]] ||
+  [[ $public_origin =~ ^https://([A-Za-z0-9.-]+|\[[0-9A-Fa-f:]+\])(:[0-9]{1,5})?/?$ ]] ||
     die "--public-origin must be an HTTPS origin such as https://gw.example.com"
   public_origin=${public_origin%/}
 fi
@@ -836,7 +836,7 @@ if [[ -n $camouflage_upstream ]]; then
   camouflage_upstream=${camouflage_upstream%/}
 fi
 if [[ -n $download_base_url ]]; then
-  [[ $download_base_url =~ ^https://[A-Za-z0-9.-]+(:[0-9]{1,5})?(/[A-Za-z0-9._~/-]*)?$ ]] ||
+  [[ $download_base_url =~ ^https://([A-Za-z0-9.-]+|\[[0-9A-Fa-f:]+\])(:[0-9]{1,5})?(/[A-Za-z0-9._~/-]*)?$ ]] ||
     die "--download-base-url must be an HTTPS URL"
   download_base_url=${download_base_url%/}
 fi
@@ -844,14 +844,14 @@ fi
   die "--upstream-manifest and --upstream-manifest-key must be used together"
 upstream_manifest_list=()
 if [[ -n $upstream_manifest ]]; then
-  [[ $upstream_manifest_key =~ ^[A-Za-z0-9_-]{40,200}$ ]] ||
-    die "invalid --upstream-manifest-key; expected Base64URL P-256 SPKI public key"
+  [[ $upstream_manifest_key =~ ^[A-Za-z0-9+/=_-]{40,200}(,[A-Za-z0-9+/=_-]{40,200}){0,7}$ ]] ||
+    die "invalid --upstream-manifest-key; expected Base64URL P-256 SPKI public key(s)"
   IFS=, read -ra raw_upstream_manifests <<<"$upstream_manifest"
   for um_source in "${raw_upstream_manifests[@]}"; do
     [[ -n $um_source ]] || continue
-    [[ $um_source =~ ^https://[A-Za-z0-9.-]+(:[0-9]{1,5})?(/[A-Za-z0-9._~:/?#@!$&()*+=-]*)?$ ||
+    [[ $um_source =~ ^https://([A-Za-z0-9.-]+|\[[0-9A-Fa-f:]+\])(:[0-9]{1,5})?(/[A-Za-z0-9._~:/?#@!$&()*+=-]*)?$ ||
        $um_source =~ ^dns:[A-Za-z0-9_.-]+$ ||
-       $um_source =~ ^inline:[A-Za-z0-9_-]{32,12288}$ ]] ||
+       $um_source =~ ^inline:[A-Za-z0-9+/=_-]{32,12288}$ ]] ||
       die "invalid --upstream-manifest entry: $um_source"
     upstream_manifest_list+=("$um_source")
   done
@@ -954,7 +954,7 @@ fi
   die "--release must be latest or a tag beginning with v"
 federation_arguments=
 if [[ -n $federation_primary ]]; then
-  [[ $federation_primary =~ ^https://[A-Za-z0-9.-]+(:[0-9]{1,5})?/?$ ]] ||
+  [[ $federation_primary =~ ^https://([A-Za-z0-9.-]+|\[[0-9A-Fa-f:]+\])(:[0-9]{1,5})?/?$ ]] ||
     die "--federation-primary must be an HTTPS origin such as https://primary.example.com"
   federation_primary=${federation_primary%/}
   federation_arguments=" --federation-primary $federation_primary"
@@ -964,7 +964,7 @@ if [[ -n $federation_primary ]]; then
     for fed_backup in "${raw_fed_backups[@]}"; do
       [[ -n $fed_backup ]] || continue
       fed_backup=${fed_backup%/}
-      [[ $fed_backup =~ ^https://[A-Za-z0-9.-]+(:[0-9]{1,5})?$ ]] ||
+      [[ $fed_backup =~ ^https://([A-Za-z0-9.-]+|\[[0-9A-Fa-f:]+\])(:[0-9]{1,5})?$ ]] ||
         die "invalid --federation-backups entry: $fed_backup"
       normalized_fed_backups="${normalized_fed_backups:+$normalized_fed_backups,}$fed_backup"
       federation_arguments+=" --federation-backup $fed_backup"
@@ -1018,7 +1018,8 @@ if $dns_resolver; then
   if [[ -n $dns_upstreams ]]; then
     IFS=, read -ra upstream_resolvers <<<"$dns_upstreams"
     for upstream_resolver in "${upstream_resolvers[@]}"; do
-      [[ $upstream_resolver =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}(:[0-9]{1,5})?$ ]] ||
+      [[ $upstream_resolver =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}(:[0-9]{1,5})?$ ||
+         $upstream_resolver =~ ^\[[0-9A-Fa-f:]+\](:[0-9]{1,5})?$ ]] ||
         die "invalid --dns-upstreams entry: $upstream_resolver"
       resolver_arguments+=" --dns-upstream $upstream_resolver"
     done
@@ -1068,7 +1069,7 @@ if [[ -n $exits ]]; then
     exit_rest=${exit_spec#*=}
     [[ $exit_spec == *=* && $exit_name =~ ^[a-z0-9-]{1,16}$ && $exit_name != local ]] ||
       die "--exits entries must be NAME=URL with a lower-case name other than local: $exit_spec"
-    [[ $exit_rest =~ ^https://[A-Za-z0-9.-]+(:[0-9]{1,5})?(\+[A-Za-z0-9_.-]+=[][A-Za-z0-9_.:/-]+)*$ ]] ||
+    [[ $exit_rest =~ ^https://([A-Za-z0-9.-]+|\[[0-9A-Fa-f:]+\])(:[0-9]{1,5})?(\+[A-Za-z0-9_.-]+=[][A-Za-z0-9_.:/-]+)*$ ]] ||
       die "--exits $exit_name must be an HTTPS origin (with optional +transport/dial/thumbprint attributes): $exit_spec"
     [[ " ${exit_names[*]} " != *" $exit_name "* ]] || die "--exits names $exit_name twice"
     exit_names+=("$exit_name")
@@ -1096,7 +1097,7 @@ if [[ -n $upstream_backups ]]; then
   IFS=, read -ra raw_upstream_backups <<<"$upstream_backups"
   for backup_spec in "${raw_upstream_backups[@]}"; do
     [[ -n $backup_spec ]] || continue
-    [[ $backup_spec =~ ^https://[A-Za-z0-9.-]+(:[0-9]{1,5})?(\+[A-Za-z0-9_.-]+=[][A-Za-z0-9_.:/-]+)*$ ]] ||
+    [[ $backup_spec =~ ^https://([A-Za-z0-9.-]+|\[[0-9A-Fa-f:]+\])(:[0-9]{1,5})?(\+[A-Za-z0-9_.-]+=[][A-Za-z0-9_.:/-]+)*$ ]] ||
       die "invalid --upstream-backups entry: $backup_spec"
     backup_origin=${backup_spec%%+*}
     backup_origin=${backup_origin%/}
@@ -1116,7 +1117,7 @@ if [[ -n $upstream_doh ]]; then
     [[ -n $doh_entry ]] || continue
     if [[ ${doh_entry,,} == auto ]]; then
       upstream_doh_list+=("auto")
-    elif [[ $doh_entry =~ ^https://[A-Za-z0-9.:-]+(/[A-Za-z0-9._~/-]*)?$ ]]; then
+    elif [[ $doh_entry =~ ^https://([A-Za-z0-9.-]+|\[[0-9A-Fa-f:]+\])(:[0-9]{1,5})?(/[A-Za-z0-9._~/-]*)?$ ]]; then
       upstream_doh_list+=("$doh_entry")
     else
       die "invalid --upstream-doh entry: $doh_entry"
@@ -1148,7 +1149,7 @@ else
   [[ $upstream_interface =~ ^[A-Za-z0-9_.-]{1,15}$ && $upstream_interface != "$tun_interface" ]] ||
     die "invalid --upstream-interface"
   if [[ -n $upstream ]]; then
-    [[ $upstream =~ ^https://[A-Za-z0-9.-]+(:[0-9]{1,5})?/?$ ]] ||
+    [[ $upstream =~ ^https://([A-Za-z0-9.-]+|\[[0-9A-Fa-f:]+\])(:[0-9]{1,5})?/?$ ]] ||
       die "--upstream must be an HTTPS origin such as https://exit.example.com:8443"
     upstream=${upstream%/}
     [[ ${upstream#https://} != "$domain" && ${upstream#https://} != "$domain:$port" ]] ||

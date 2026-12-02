@@ -1023,13 +1023,48 @@ pub async fn probe_with_options(
     timeout: Duration,
     cancellation: &CancellationToken,
 ) -> Result<(), ClientError> {
+    probe_with_dial_and_options(
+        url,
+        tls,
+        tls_sni,
+        &[],
+        doh_urls,
+        browser,
+        timeout,
+        cancellation,
+    )
+    .await
+}
+
+/// Like [`probe_with_options`], also accepting pinned clean-IP / BGP-relay
+/// `dial_addresses` (with NAT64 synthesis and multi-IP TLS fallback) before
+/// falling back to DoH or system DNS.
+#[allow(clippy::too_many_arguments)]
+pub async fn probe_with_dial_and_options(
+    url: &str,
+    tls: &Arc<RustlsClientConfig>,
+    tls_sni: Option<&str>,
+    dial_addresses: &[SocketAddr],
+    doh_urls: Option<&[url::Url]>,
+    browser: crate::fingerprint::Browser,
+    timeout: Duration,
+    cancellation: &CancellationToken,
+) -> Result<(), ClientError> {
     let url = url::Url::parse(url).map_err(ClientError::permanent)?;
     if url.scheme() != "https" {
         return Err(ClientError::permanent("gateway URL must use https"));
     }
     tokio::time::timeout(
         timeout,
-        h2::probe(&url, tls, tls_sni, doh_urls, browser, cancellation),
+        h2::probe(
+            &url,
+            tls,
+            tls_sni,
+            dial_addresses,
+            doh_urls,
+            browser,
+            cancellation,
+        ),
     )
     .await
     .unwrap_or_else(|_| {

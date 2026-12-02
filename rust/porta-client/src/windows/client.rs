@@ -440,7 +440,10 @@ pub async fn run(
             gateway_ws_paths = refreshed.ws_paths;
             gateway_tls = refreshed.tls;
             doh_urls = refreshed.doh_urls;
-            endpoints = refreshed.endpoints;
+            if relay.is_none() && !refreshed.endpoints.is_empty() {
+                endpoints = refreshed.endpoints;
+                endpoint_index = 0;
+            }
             fast_manifest_refresh = false;
         }
 
@@ -448,7 +451,7 @@ pub async fn run(
         let candidate = endpoints[endpoint_index % endpoints.len()];
         let remote_address = candidate.address;
         let gateway = &servers[candidate.gateway];
-        endpoint_index += 1;
+        endpoint_index = endpoint_index.wrapping_add(1);
         observer.event(Event::Connecting {
             attempt,
             gateway: gateway.to_string(),
@@ -787,8 +790,7 @@ pub async fn run(
                 }
                 if session_started.elapsed() >= STABLE_CONNECTION {
                     failures = 0;
-                } else {
-                    endpoint_index = endpoint_index.wrapping_add(1);
+                    endpoint_index = 0;
                 }
                 let delay = reconnect_delay(failures, config.reconnect_max_delay);
                 failures = failures.saturating_add(1);

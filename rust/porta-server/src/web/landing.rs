@@ -260,9 +260,12 @@ impl CamouflageProxy {
             cache_key.push('?');
             cache_key.push_str(&request.query);
         }
+        // Note: `cookie` and `authorization` are never forwarded to the decoy
+        // upstream, so unauthenticated and bogus-Bearer `GET`/`HEAD` active
+        // probes safely share the bounded micro-cache without leaking state or
+        // hammering the decoy origin during probe floods.
         let request_is_cacheable = matches!(request.method.as_str(), "GET" | "HEAD")
             && request.header("cookie").is_none()
-            && request.header("authorization").is_none()
             && request.header("range").is_none()
             && request.header("if-none-match").is_none()
             && request.header("if-modified-since").is_none();

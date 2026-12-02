@@ -974,12 +974,15 @@ pub(super) async fn dial_tcp(
 }
 
 /// Completes a TLS handshake with the gateway, verifying its certificate,
-/// without opening a tunnel. Supports optional TLS `ClientHello` SNI cloaking
-/// (`tls_sni`) and anti-poisoning encrypted DoH resolution (`doh_urls`).
+/// without opening a tunnel. Supports pinned clean-IP `dial_addresses`,
+/// optional TLS `ClientHello` SNI cloaking (`tls_sni`), and anti-poisoning
+/// encrypted DoH resolution (`doh_urls`).
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn probe(
     url: &Url,
     tls: &Arc<rustls::ClientConfig>,
     tls_sni: Option<&str>,
+    dial_addresses: &[SocketAddr],
     doh_urls: Option<&[Url]>,
     browser: Browser,
     cancellation: &CancellationToken,
@@ -995,6 +998,36 @@ pub(super) async fn probe(
         super::prepare_tls_and_sni(tls, browser, false, false, host, tls_sni)?;
     let server_name = ServerName::try_from(sni_host)
         .map_err(|_| ClientError::permanent("gateway hostname is invalid for TLS"))?;
+    let connector = TlsConnector::from(Arc::new(tls_cfg));
+
+    if !dial_addresses.is_empty() {
+        let mut remaining = crate::doh::interleave_address_families(dial_addresses);
+        for _ in 0..4 {
+            if remaining.is_empty() {
+                break;
+            }
+            let Ok((tcp, dialed)) =
+                crate::doh::connect_tcp_with_nat64_fallback(&remaining, None, cancellation).await
+            else {
+                break;
+            };
+            let handshake = tokio::select! {
+                _ = cancellation.cancelled() => return Err(ClientError::Closed),
+                result = connector.connect(server_name.clone(), tcp) => result,
+            };
+            match handshake {
+                Ok(_) => return Ok(()),
+                Err(err) => {
+                    let mapped = classify_tls_error(err);
+                    if !mapped.is_retryable() && !mapped.is_intercepted() {
+                        return Err(mapped);
+                    }
+                    remaining.retain(|cand| !crate::doh::matches_dialed_or_nat64(*cand, dialed));
+                }
+            }
+        }
+    }
+
     let effective_doh = doh_urls.filter(|urls| !urls.is_empty());
     let (tcp, _) = if let Some(doh) = effective_doh {
         let bootstrap_tls = crate::tls::config(None, None, false)
@@ -1020,7 +1053,7 @@ pub(super) async fn probe(
     };
     tokio::select! {
         _ = cancellation.cancelled() => Err(ClientError::Closed),
-        result = TlsConnector::from(Arc::new(tls_cfg)).connect(server_name, tcp) => {
+        result = connector.connect(server_name, tcp) => {
             result.map(drop).map_err(classify_tls_error)
         }
     }

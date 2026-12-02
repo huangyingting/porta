@@ -46,6 +46,11 @@ const RCODE_FORMERR: u8 = 1;
 const RCODE_SERVFAIL: u8 = 2;
 const RCODE_NXDOMAIN: u8 = 3;
 const RCODE_NOTIMP: u8 = 4;
+const RCODE_REFUSED: u8 = 5;
+
+fn is_upstream_failure_rcode(rcode: u8) -> bool {
+    matches!(rcode, RCODE_SERVFAIL | RCODE_NOTIMP | RCODE_REFUSED)
+}
 
 /// Live devices the resolver names, and who may see them.
 pub trait Directory: Send + Sync {
@@ -412,6 +417,7 @@ impl Resolver {
         key: &DnsCacheKey,
         query: &[u8],
         question: &Question,
+        tcp: bool,
     ) -> Option<Vec<u8>> {
         let now = Instant::now();
         let mut cache = self.cache.lock();
@@ -442,7 +448,7 @@ impl Resolver {
                 out[ttl_offset..ttl_offset + 4].copy_from_slice(&remaining.to_be_bytes());
             }
         }
-        Some(out)
+        Some(fit_udp_or_truncate(out, query, question, tcp))
     }
 
     /// RFC 8767 `stale-if-error` rescue: serves a recently expired positive
@@ -453,6 +459,7 @@ impl Resolver {
         key: &DnsCacheKey,
         query: &[u8],
         question: &Question,
+        tcp: bool,
     ) -> Option<Vec<u8>> {
         let now = Instant::now();
         let mut cache = self.cache.lock();
@@ -480,7 +487,7 @@ impl Resolver {
                     .copy_from_slice(&STALE_SERVE_TTL_SECS.to_be_bytes());
             }
         }
-        Some(out)
+        Some(fit_udp_or_truncate(out, query, question, tcp))
     }
 
     fn store_cache(&self, key: DnsCacheKey, response: &[u8], expected_question_end: usize) {
@@ -573,7 +580,7 @@ impl Resolver {
         };
 
         if let Some(ref key) = cache_key {
-            if let Some(cached) = self.lookup_cache(key, query, question) {
+            if let Some(cached) = self.lookup_cache(key, query, question, tcp) {
                 return Some(ForwardResult::Cached(cached));
             }
         }
@@ -594,6 +601,7 @@ impl Resolver {
         };
 
         let ordered_upstreams = self.order_upstreams(base_upstreams);
+        let mut fallback_error_response: Option<Vec<u8>> = None;
 
         for upstream in ordered_upstreams {
             let (wire_query, added_fresh_opt) = match &ecs_augmented {
@@ -614,17 +622,13 @@ impl Resolver {
                             )
                             .await
                             {
-                                Ok(Ok(plain)) if valid(&plain) => {
-                                    self.mark_upstream_healthy(upstream);
-                                    plain
-                                }
+                                Ok(Ok(plain)) if valid(&plain) => plain,
                                 _ => {
                                     self.mark_upstream_failed(upstream);
                                     continue;
                                 }
                             }
                         } else {
-                            self.mark_upstream_healthy(upstream);
                             resp
                         }
                     }
@@ -642,8 +646,19 @@ impl Resolver {
                         continue;
                     }
                 };
+            if is_upstream_failure_rcode(response[3] & 0x0f) {
+                self.mark_upstream_failed(upstream);
+                if fallback_error_response.is_none() {
+                    if used_fresh_opt {
+                        strip_trailing_opt(&mut response, question.end);
+                    }
+                    fallback_error_response = Some(response);
+                }
+                continue;
+            }
+            self.mark_upstream_healthy(upstream);
             let truncated = response[2] & 0x02 != 0;
-            if tcp && truncated {
+            if truncated {
                 let tcp_wire = if used_fresh_opt || ecs_augmented.is_some() {
                     wire_query
                 } else {
@@ -652,7 +667,7 @@ impl Resolver {
                 if let Ok(Ok(full)) =
                     tokio::time::timeout(UPSTREAM_TIMEOUT, forward_tcp(upstream, tcp_wire)).await
                 {
-                    if valid(&full) {
+                    if valid(&full) && !is_upstream_failure_rcode(full[3] & 0x0f) {
                         response = full;
                     }
                 }
@@ -663,14 +678,18 @@ impl Resolver {
             if let Some(key) = cache_key {
                 self.store_cache(key, &response, question.end);
             }
-            return Some(ForwardResult::Forwarded(response));
+            return Some(ForwardResult::Forwarded(fit_udp_or_truncate(
+                response, query, question, tcp,
+            )));
         }
         if let Some(ref key) = cache_key {
-            if let Some(stale) = self.lookup_stale_cache(key, query, question) {
+            if let Some(stale) = self.lookup_stale_cache(key, query, question, tcp) {
                 return Some(ForwardResult::Cached(stale));
             }
         }
-        None
+        fallback_error_response.map(|err_pkt| {
+            ForwardResult::Forwarded(fit_udp_or_truncate(err_pkt, query, question, tcp))
+        })
     }
 
     fn reload_blocklist(&self) -> Result<()> {
@@ -1025,6 +1044,73 @@ fn mask_ecs_scope_key(ip: IpAddr) -> [u8; 8] {
             [6, o[0], o[1], o[2], o[3], o[4], o[5], o[6]]
         }
     }
+}
+
+/// Maximum UDP DNS payload bytes the querying client can safely receive
+/// (`512` bytes per RFC 1035 without EDNS0, or the client's advertised EDNS0
+/// UDP payload size clamped to `[512, EDNS_SAFE_UDP_PAYLOAD]`).
+fn client_max_udp_payload(query: &[u8], question_end: usize) -> (usize, Option<(u8, u8)>) {
+    if query.len() >= question_end + 11 && u16::from_be_bytes([query[10], query[11]]) >= 1 {
+        let mut cursor = question_end;
+        let an = usize::from(u16::from_be_bytes([query[6], query[7]]));
+        let ns = usize::from(u16::from_be_bytes([query[8], query[9]]));
+        let ar = usize::from(u16::from_be_bytes([query[10], query[11]]));
+        for _ in 0..an.saturating_add(ns) {
+            let Some(next) = skip_dns_rr(query, cursor) else {
+                return (512, None);
+            };
+            cursor = next;
+        }
+        for _ in 0..ar {
+            if cursor + 11 <= query.len()
+                && query[cursor] == 0
+                && u16::from_be_bytes([query[cursor + 1], query[cursor + 2]]) == TYPE_OPT
+            {
+                let advertised =
+                    usize::from(u16::from_be_bytes([query[cursor + 3], query[cursor + 4]]));
+                let clamped = advertised.clamp(512, usize::from(EDNS_SAFE_UDP_PAYLOAD));
+                return (clamped, Some((query[cursor + 6], query[cursor + 7] & 0x80)));
+            }
+            let Some(next) = skip_dns_rr(query, cursor) else {
+                break;
+            };
+            cursor = next;
+        }
+    }
+    (512, None)
+}
+
+/// Ensures UDP replies never exceed the client's RFC 1035 / EDNS0 UDP payload
+/// ceiling (such as when a large TCP/EDNS answer was cached), returning a
+/// compliant `TC=1` truncated header so the client retries over TCP.
+fn fit_udp_or_truncate(packet: Vec<u8>, query: &[u8], question: &Question, tcp: bool) -> Vec<u8> {
+    if tcp {
+        return packet;
+    }
+    let (max_payload, client_opt_meta) = client_max_udp_payload(query, question.end);
+    if packet.len() <= max_payload {
+        return packet;
+    }
+    let mut truncated = Vec::with_capacity(question.end + 11);
+    truncated.extend_from_slice(&query[0..2]);
+    let flags_hi = 0x80 | (packet.get(2).copied().unwrap_or(0) & 0x78) | 0x02 | (query[2] & 0x01);
+    let flags_lo = (packet.get(3).copied().unwrap_or(0x80) & 0x8f) | (query[3] & 0x10);
+    truncated.push(flags_hi);
+    truncated.push(flags_lo);
+    truncated.extend_from_slice(&1_u16.to_be_bytes()); // QDCOUNT = 1
+    truncated.extend_from_slice(&0_u16.to_be_bytes()); // ANCOUNT = 0
+    truncated.extend_from_slice(&0_u16.to_be_bytes()); // NSCOUNT = 0
+    let ar_count: u16 = u16::from(client_opt_meta.is_some());
+    truncated.extend_from_slice(&ar_count.to_be_bytes());
+    truncated.extend_from_slice(&query[12..question.end]);
+    if let Some((edns_ver, do_flag)) = client_opt_meta {
+        truncated.push(0); // root owner
+        truncated.extend_from_slice(&TYPE_OPT.to_be_bytes());
+        truncated.extend_from_slice(&EDNS_SAFE_UDP_PAYLOAD.to_be_bytes());
+        truncated.extend_from_slice(&[0, edns_ver, do_flag, 0]);
+        truncated.extend_from_slice(&0_u16.to_be_bytes()); // RDLENGTH = 0
+    }
+    truncated
 }
 
 /// Returns `Some((client_edns, edns_do_bit))` if `query` carries either no
@@ -1843,5 +1929,104 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(rcode(&nx_dead), RCODE_SERVFAIL);
+    }
+
+    #[tokio::test]
+    async fn servfail_and_refused_fail_over_and_cached_large_answers_truncate_for_udp() {
+        let refused_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let refused_addr = refused_sock.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut buf = [0_u8; 512];
+            while let Ok((len, peer)) = refused_sock.recv_from(&mut buf).await {
+                if let Some(q) = parse_question(&buf[..len]) {
+                    let resp = reply(&buf[..len], &q, RCODE_REFUSED, false, &[]);
+                    let _ = refused_sock.send_to(&resp, peer).await;
+                }
+            }
+        });
+
+        // Healthy upstream serves a ~700-byte TXT answer over TCP after signalling TC=1 over UDP.
+        let healthy_udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let healthy_addr = healthy_udp.local_addr().unwrap();
+        let healthy_tcp = tokio::net::TcpListener::bind(healthy_addr).await.unwrap();
+        tokio::spawn(async move {
+            let mut buf = [0_u8; 512];
+            while let Ok((len, peer)) = healthy_udp.recv_from(&mut buf).await {
+                if let Some(q) = parse_question(&buf[..len]) {
+                    // Signal TC=1 over UDP so gateway upgrades over TCP and caches the full record.
+                    let mut tc = reply(&buf[..len], &q, 0, false, &[]);
+                    tc[2] |= 0x02;
+                    let _ = healthy_udp.send_to(&tc, peer).await;
+                }
+            }
+        });
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = healthy_tcp.accept().await {
+                let mut len_buf = [0_u8; 2];
+                if stream.read_exact(&mut len_buf).await.is_err() {
+                    continue;
+                }
+                let qlen = usize::from(u16::from_be_bytes(len_buf));
+                let mut qbuf = vec![0_u8; qlen];
+                if stream.read_exact(&mut qbuf).await.is_err() {
+                    continue;
+                }
+                if let Some(q) = parse_question(&qbuf) {
+                    // Build 3 TXT chunks totalling > 600 bytes (> 512 RFC 1035 UDP limit, <= 1232 EDNS0).
+                    let mut rdata = Vec::new();
+                    for ch in *b"xyz" {
+                        rdata.push(210);
+                        rdata.extend(std::iter::repeat_n(ch, 210));
+                    }
+                    let mut rec = vec![0xc0, 0x0c];
+                    rec.extend_from_slice(&16_u16.to_be_bytes()); // TXT
+                    rec.extend_from_slice(&1_u16.to_be_bytes());
+                    rec.extend_from_slice(&120_u32.to_be_bytes());
+                    rec.extend_from_slice(&(rdata.len() as u16).to_be_bytes());
+                    rec.extend_from_slice(&rdata);
+                    let full = reply(&qbuf, &q, 0, false, &[rec]);
+                    let _ = stream.write_all(&(full.len() as u16).to_be_bytes()).await;
+                    let _ = stream.write_all(&full).await;
+                }
+            }
+        });
+
+        let resolver = resolver(vec![refused_addr, healthy_addr], None).await;
+        let client = Ipv4Addr::new(10, 66, 0, 2);
+
+        // 1. Plain 512-byte UDP client fails over past REFUSED upstream, warms cache via TCP upgrade,
+        //    and receives a compliant <=512-byte TC=1 truncated reply so it retries over TCP!
+        let udp_plain = resolver
+            .answer(client, &query("bigtxt.example", 16), false)
+            .await
+            .unwrap();
+        assert_eq!(rcode(&udp_plain), 0);
+        assert_ne!(
+            udp_plain[2] & 0x02,
+            0,
+            "expected TC=1 for >512B non-EDNS UDP query"
+        );
+        assert!(udp_plain.len() <= 512);
+
+        // 2. Subsequent TCP client hits the warm cache and receives the full >600B answer with TC=0!
+        let tcp_full = resolver
+            .answer(client, &query("bigtxt.example", 16), true)
+            .await
+            .unwrap();
+        assert_eq!(rcode(&tcp_full), 0);
+        assert_eq!(tcp_full[2] & 0x02, 0, "TCP reply must have TC=0");
+        assert!(tcp_full.len() > 600);
+
+        // 3. EDNS0 UDP client advertising 1232B payload also gets the full cached >600B answer with TC=0!
+        let mut edns_q = query("bigtxt.example", 16);
+        edns_q[10..12].copy_from_slice(&1_u16.to_be_bytes()); // ARCOUNT = 1
+        edns_q.push(0); // root OPT
+        edns_q.extend_from_slice(&TYPE_OPT.to_be_bytes());
+        edns_q.extend_from_slice(&1232_u16.to_be_bytes());
+        edns_q.extend_from_slice(&[0, 0, 0, 0, 0, 0]);
+        let udp_edns = resolver.answer(client, &edns_q, false).await.unwrap();
+        assert_eq!(rcode(&udp_edns), 0);
+        assert_eq!(udp_edns[2] & 0x02, 0);
+        assert!(udp_edns.len() > 600 && udp_edns.len() <= 1232);
     }
 }

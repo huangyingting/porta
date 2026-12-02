@@ -538,7 +538,7 @@ pub unsafe extern "C" fn porta_session_info(
             .iter()
             .map(ToString::to_string)
             .collect::<Vec<_>>(),
-        "excludeRoutes6": if lease.ipv6().is_some() {
+        "excludeRoutes6": if lease.ipv6().is_some() || connection.routing.is_full_tunnel() {
             connection
                 .routing
                 .effective_exclusions_v6(&keep_v6)

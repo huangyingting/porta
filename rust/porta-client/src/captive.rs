@@ -24,12 +24,14 @@ const PROBE_INTERVAL: Duration = Duration::from_secs(5);
 const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// A gateway endpoint checked during a captive-network sign-in pause, along
-/// with its pinned/CA TLS configuration and optional TLS `ClientHello` SNI.
+/// with its pinned/CA TLS configuration, optional TLS `ClientHello` SNI, and
+/// pinned clean-IP / BGP-relay dial addresses.
 #[derive(Clone, Debug)]
 pub struct ProbeTarget {
     pub url: String,
     pub tls: Arc<RustlsClientConfig>,
     pub tls_sni: Option<String>,
+    pub dial_addresses: Vec<std::net::SocketAddr>,
 }
 
 /// Profile inputs used to assemble captive-network sign-in probe targets,
@@ -37,6 +39,8 @@ pub struct ProbeTarget {
 pub struct SignInProfile<'a> {
     pub server_url: &'a str,
     pub backup_servers: &'a [String],
+    pub relay: Option<&'a str>,
+    pub relays: &'a [String],
     pub default_tls: &'a Arc<RustlsClientConfig>,
     pub ca_path: Option<&'a Path>,
     pub tls_sni: Option<&'a str>,
@@ -47,10 +51,18 @@ pub struct SignInProfile<'a> {
     pub state_anchor: &'a Path,
 }
 
+fn same_target_origin(left: &str, right: &str) -> bool {
+    match (Url::parse(left), Url::parse(right)) {
+        (Ok(a), Ok(b)) => crate::failover::same_gateway_origin(&a, &b),
+        _ => left.eq_ignore_ascii_case(right),
+    }
+}
+
 /// Builds captive-portal probe targets and anti-poisoning DoH URLs for a
 /// profile, seamlessly supporting manifest-only profiles (`server_url == ""`),
-/// per-gateway TLS certificate thumbprints, TLS SNI cloaking, and active-first
-/// gateway ordering (`weight > 0` ahead of `weight == 0` draining gateways).
+/// per-gateway TLS certificate thumbprints, TLS SNI cloaking, clean-IP
+/// `gw.dial` / `relays` overrides, and active-first gateway ordering
+/// (`weight > 0` ahead of `weight == 0` draining gateways).
 pub fn build_sign_in_targets(profile: &SignInProfile<'_>) -> (Vec<ProbeTarget>, Vec<Url>) {
     let default_tls_sni = profile
         .tls_sni
@@ -74,13 +86,26 @@ pub fn build_sign_in_targets(profile: &SignInProfile<'_>) -> (Vec<ProbeTarget>, 
 
     let mut targets: Vec<ProbeTarget> = Vec::new();
     let mut draining_targets: Vec<ProbeTarget> = Vec::new();
-    let push_unique = |list: &mut Vec<ProbeTarget>, other: &[ProbeTarget], item: ProbeTarget| {
-        if !list.iter().any(|existing| existing.url == item.url)
-            && !other.iter().any(|existing| existing.url == item.url)
-        {
+    let push_unique =
+        |list: &mut Vec<ProbeTarget>, other: &mut [ProbeTarget], item: ProbeTarget| {
+            if let Some(existing) = list
+                .iter_mut()
+                .find(|existing| same_target_origin(&existing.url, &item.url))
+                .or_else(|| {
+                    other
+                        .iter_mut()
+                        .find(|existing| same_target_origin(&existing.url, &item.url))
+                })
+            {
+                for addr in item.dial_addresses {
+                    if !existing.dial_addresses.contains(&addr) {
+                        existing.dial_addresses.push(addr);
+                    }
+                }
+                return;
+            }
             list.push(item);
-        }
-    };
+        };
 
     let trimmed_key = profile.manifest_key.trim();
     if !profile.manifest_sources.is_empty() && !trimmed_key.is_empty() {
@@ -119,6 +144,12 @@ pub fn build_sign_in_targets(profile: &SignInProfile<'_>) -> (Vec<ProbeTarget>, 
                 if gw_url.is_empty() {
                     continue;
                 }
+                let mut dial_addresses = Vec::new();
+                for &addr in &gw.dial {
+                    if !dial_addresses.contains(&addr) {
+                        dial_addresses.push(addr);
+                    }
+                }
                 let tp = gw.thumbprint.trim();
                 let gw_tls = if tp.is_empty() {
                     Arc::clone(profile.default_tls)
@@ -136,11 +167,12 @@ pub fn build_sign_in_targets(profile: &SignInProfile<'_>) -> (Vec<ProbeTarget>, 
                     url: gw_url.to_owned(),
                     tls: gw_tls,
                     tls_sni,
+                    dial_addresses,
                 };
                 if gw.weight > 0 {
-                    push_unique(&mut targets, &draining_targets, target);
+                    push_unique(&mut targets, &mut draining_targets, target);
                 } else {
-                    push_unique(&mut draining_targets, &targets, target);
+                    push_unique(&mut draining_targets, &mut targets, target);
                 }
             }
             if doh_raw.is_empty() && !manifest.doh_urls.is_empty() {
@@ -152,15 +184,67 @@ pub fn build_sign_in_targets(profile: &SignInProfile<'_>) -> (Vec<ProbeTarget>, 
     for url in static_urls {
         push_unique(
             &mut targets,
-            &draining_targets,
+            &mut draining_targets,
             ProbeTarget {
                 url,
                 tls: Arc::clone(profile.default_tls),
                 tls_sni: default_tls_sni.clone(),
+                dial_addresses: Vec::new(),
             },
         );
     }
     targets.extend(draining_targets);
+
+    // Apply profile-level per-origin (`origin=IP[:PORT]`) and single-gateway
+    // (`relay`) clean-IP dial overrides so captive-portal sign-in probing works
+    // on Mainland China Wi-Fi even when gateway DNS is poisoned or blocked.
+    if !profile.relays.is_empty() {
+        let parsed_urls: Vec<Url> = targets
+            .iter()
+            .filter_map(|t| Url::parse(&t.url).ok())
+            .collect();
+        let mapped_entries: Vec<String> = profile
+            .relays
+            .iter()
+            .filter(|entry| entry.contains('='))
+            .cloned()
+            .collect();
+        if parsed_urls.len() == targets.len() && !mapped_entries.is_empty() {
+            if let Ok(mapped) = crate::failover::relay_map(&parsed_urls, &mapped_entries) {
+                for (target, addrs) in targets.iter_mut().zip(mapped) {
+                    for addr in addrs {
+                        if !target.dial_addresses.contains(&addr) {
+                            target.dial_addresses.push(addr);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let single_relay = profile
+        .relay
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            profile
+                .relays
+                .iter()
+                .map(|s| s.trim())
+                .find(|s| !s.is_empty() && !s.contains('='))
+        });
+    if targets.len() == 1 {
+        if let Some(raw_relay) = single_relay {
+            let default_port = Url::parse(&targets[0].url)
+                .ok()
+                .and_then(|u| u.port_or_known_default())
+                .unwrap_or(443);
+            if let Ok(addr) = crate::tunnel::parse_dial_address(raw_relay, default_port) {
+                if !targets[0].dial_addresses.contains(&addr) {
+                    targets[0].dial_addresses.insert(0, addr);
+                }
+            }
+        }
+    }
 
     if doh_raw.is_empty() && !profile.manifest_sources.is_empty() {
         let has_public_domain = targets.iter().any(|target| {
@@ -199,6 +283,7 @@ pub async fn wait_for_sign_in(
             url: url.to_owned(),
             tls: Arc::clone(tls),
             tls_sni: None,
+            dial_addresses: Vec::new(),
         })
         .collect();
     wait_targets(&targets, &[], browser, pause, PROBE_INTERVAL, cancellation).await
@@ -241,6 +326,7 @@ async fn wait(
             url: url.to_owned(),
             tls: Arc::clone(tls),
             tls_sni: None,
+            dial_addresses: Vec::new(),
         })
         .collect();
     wait_targets(&targets, &[], browser, pause, interval, cancellation).await
@@ -268,10 +354,11 @@ async fn wait_targets(
         }
         for target in targets {
             let timeout = PROBE_TIMEOUT.min(deadline.saturating_duration_since(Instant::now()));
-            if crate::tunnel::probe_with_options(
+            if crate::tunnel::probe_with_dial_and_options(
                 &target.url,
                 &target.tls,
                 target.tls_sni.as_deref(),
+                &target.dial_addresses,
                 doh_opt,
                 browser,
                 timeout,
@@ -499,6 +586,8 @@ mod tests {
         let (targets, doh_urls) = build_sign_in_targets(&SignInProfile {
             server_url: "",
             backup_servers: &[],
+            relay: None,
+            relays: &[],
             default_tls: &trusted,
             ca_path: None,
             tls_sni: None,
@@ -535,5 +624,62 @@ mod tests {
             .await
         );
         assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    #[tokio::test]
+    async fn sign_in_probes_clean_dial_ips_and_deduplicates_normalized_origins() {
+        let gateway = certificate("blocked.example.invalid");
+        let trusted = trusting(&gateway.0);
+        let config = rustls::ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(vec![gateway.0], gateway.1)
+            .unwrap();
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let clean_addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let acceptor = acceptor.clone();
+                tokio::spawn(async move {
+                    let _ = acceptor.accept(stream).await;
+                });
+            }
+        });
+
+        // Origin hostname `blocked.example.invalid` cannot resolve in DNS, so probing
+        // succeeds ONLY because `build_sign_in_targets` preserves mapped `relays` clean IPs!
+        let temp_dir = tempfile::tempdir().unwrap();
+        let anchor = temp_dir.path().join("network.json");
+        let backups = vec!["https://BLOCKED.example.invalid:443".to_owned()];
+        let relays = vec![format!("https://blocked.example.invalid={clean_addr}")];
+        let (targets, _) = build_sign_in_targets(&SignInProfile {
+            server_url: "https://blocked.example.invalid/",
+            backup_servers: &backups,
+            relay: None,
+            relays: &relays,
+            default_tls: &trusted,
+            ca_path: None,
+            tls_sni: None,
+            doh_urls: &[],
+            manifest_sources: &[],
+            manifest_key: "",
+            manifest_secret: "",
+            state_anchor: &anchor,
+        });
+        assert_eq!(targets.len(), 1, "normalized origins must deduplicate");
+        assert_eq!(targets[0].dial_addresses, vec![clean_addr]);
+
+        let cancellation = CancellationToken::new();
+        assert!(
+            wait_targets(
+                &targets,
+                &[],
+                Browser::Chrome,
+                Duration::from_secs(5),
+                Duration::from_millis(20),
+                &cancellation,
+            )
+            .await
+        );
     }
 }

@@ -1026,8 +1026,11 @@ async fn run_loop(
             *gateway_tls = refreshed.tls;
             *mapped_relays = refreshed.mapped_relays;
             *doh_urls = refreshed.doh_urls;
-            if runtime.network.is_some() && !refreshed.candidates.is_empty() {
-                *candidates = refreshed.candidates;
+            if relay.is_none() {
+                attempts = 0;
+                if runtime.network.is_some() && !refreshed.candidates.is_empty() {
+                    *candidates = refreshed.candidates;
+                }
             }
             fast_manifest_refresh = false;
         }

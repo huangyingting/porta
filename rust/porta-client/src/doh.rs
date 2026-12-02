@@ -1095,6 +1095,40 @@ pub(crate) async fn synthesize_nat64_socket_addr(
 /// connection attempts.
 const HAPPY_EYEBALLS_DELAY: Duration = Duration::from_millis(250);
 
+/// Formats an RFC 9112 §3.2 `Host:` header value, wrapping IPv6 literal hosts
+/// in `[...]` and appending `:port` whenever `port != 443`.
+pub(crate) fn format_http1_host_header(host: &str, port: u16) -> String {
+    let bare = host.trim_matches(['[', ']']);
+    let host_part = if bare.contains(':') {
+        format!("[{bare}]")
+    } else {
+        bare.to_owned()
+    };
+    if port == 443 {
+        host_part
+    } else {
+        format!("{host_part}:{port}")
+    }
+}
+
+/// Returns `true` when `candidate` is either the exact `dialed` socket address
+/// or `candidate` is an IPv4 address whose synthesized NAT64 IPv6 address
+/// (`prefix96 + v4_octets`) was dialed on the same port.
+pub(crate) fn matches_dialed_or_nat64(candidate: SocketAddr, dialed: SocketAddr) -> bool {
+    if candidate == dialed {
+        return true;
+    }
+    if candidate.port() != dialed.port() {
+        return false;
+    }
+    if let (IpAddr::V4(v4), IpAddr::V6(v6)) = (candidate.ip(), dialed.ip()) {
+        if !v6.is_loopback() && !v6.is_unspecified() && v6.octets()[12..16] == v4.octets() {
+            return true;
+        }
+    }
+    false
+}
+
 /// Interleaves candidate socket addresses by address family per RFC 8305 §4,
 /// preserving relative order within IPv4 and within IPv6 while starting with
 /// the family of the first candidate.
@@ -1525,7 +1559,7 @@ async fn connect_doh_tls_stream(
             Ok(stream) => return Ok((stream, dialed)),
             Err(err) => {
                 last_err = Some(ClientError::unavailable(err));
-                remaining.retain(|candidate| *candidate != dialed);
+                remaining.retain(|candidate| !matches_dialed_or_nat64(*candidate, dialed));
             }
         }
     }
@@ -1827,8 +1861,10 @@ where
         path.push('?');
         path.push_str(query);
     }
+    let host_header =
+        format_http1_host_header(host, resolver.port_or_known_default().unwrap_or(443));
     let header = format!(
-        "POST {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: {}\r\nContent-Type: {DOH_CONTENT_TYPE}\r\nAccept: {DOH_CONTENT_TYPE}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        "POST {path} HTTP/1.1\r\nHost: {host_header}\r\nUser-Agent: {}\r\nContent-Type: {DOH_CONTENT_TYPE}\r\nAccept: {DOH_CONTENT_TYPE}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         browser.user_agent(),
         dns_query.len()
     );
@@ -2297,6 +2333,28 @@ mod tests {
         let other = vec![Url::parse("https://9.9.9.9/dns-query").unwrap()];
         assert!(lookup_cached_ips(&other, "edge.porta-prod.io").is_none());
         clear_dns_ip_cache();
+    }
+
+    #[test]
+    fn formats_rfc9112_http1_host_header_and_evicts_failed_nat64_pairs() {
+        assert_eq!(
+            format_http1_host_header("2400:3200::1", 443),
+            "[2400:3200::1]"
+        );
+        assert_eq!(
+            format_http1_host_header("[2400:3200::1]", 8443),
+            "[2400:3200::1]:8443"
+        );
+        assert_eq!(format_http1_host_header("doh.pub", 443), "doh.pub");
+        assert_eq!(format_http1_host_header("doh.pub", 8443), "doh.pub:8443");
+
+        let dialed_nat64: SocketAddr = "[64:ff9b::198.51.100.10]:443".parse().unwrap();
+        let underlying_v4: SocketAddr = "198.51.100.10:443".parse().unwrap();
+        let fallback_port_v4: SocketAddr = "198.51.100.10:8443".parse().unwrap();
+        let clean_backup_v4: SocketAddr = "203.0.113.20:443".parse().unwrap();
+        let mut remaining = vec![underlying_v4, fallback_port_v4, clean_backup_v4];
+        remaining.retain(|addr| !matches_dialed_or_nat64(*addr, dialed_nat64));
+        assert_eq!(remaining, vec![fallback_port_v4, clean_backup_v4]);
     }
 
     #[tokio::test]

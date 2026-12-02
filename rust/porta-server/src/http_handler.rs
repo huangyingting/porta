@@ -89,12 +89,24 @@ impl PublicHttpHandler {
         let camouflage_active = self.landing.has_camouflage();
         if request.method() == http::Method::CONNECT && is_masque_path(request.uri().path()) {
             if camouflage_active && !has_bearer_authorization(request.headers()) {
+                let ctx = request_context(&request, peer.ip(), client_ip, Bytes::new());
+                if let Some(decoy) = self.landing.handle_async(&ctx).await {
+                    return web_response(decoy).await;
+                }
                 return Ok(plain_response(StatusCode::NOT_FOUND, "not found\n"));
             }
+            let fallback_ctx = camouflage_active
+                .then(|| request_context(&request, peer.ip(), client_ip, Bytes::new()));
             request
                 .extensions_mut()
                 .insert(EffectiveClientAddress(client_ip));
-            return self.transport.clone().call(request, peer).await;
+            let response = self.transport.clone().call(request, peer).await?;
+            if let Some(ctx) = fallback_ctx.filter(|_| response.status() == StatusCode::NOT_FOUND) {
+                if let Some(decoy) = self.landing.handle_async(&ctx).await {
+                    return web_response(decoy).await;
+                }
+            }
+            return Ok(response);
         }
         if let Some(proxy) = &self.proxy {
             let protocol = request
@@ -365,7 +377,7 @@ fn request_context(
     context
 }
 
-fn client_address(
+pub(crate) fn client_address(
     peer: IpAddr,
     headers: &http::HeaderMap,
     trusted_proxies: &crate::config::TrustedProxies,
