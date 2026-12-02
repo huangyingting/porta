@@ -49,10 +49,24 @@ enum Messages {
     }
 
     static func transport(_ info: SessionInfo) -> String {
-        let transport = info.transport == "h3"
-            ? String(localized: "HTTP/3 MASQUE · fast and resilient")
-            : String(localized: "HTTP/2 fallback · encrypted")
+        let transport: String
+        switch info.transport {
+        case "h3":
+            transport = String(localized: "HTTP/3 MASQUE · fast and resilient")
+        case "ws":
+            transport = String(localized: "WebSocket rescue · CDN-compatible")
+        default:
+            transport = String(localized: "HTTP/2 fallback · encrypted")
+        }
         return String(localized: "\(transport) · MTU \(info.mtu)")
+    }
+
+    static func transportBadge(_ info: SessionInfo) -> String {
+        switch info.transport {
+        case "h3": return "H3"
+        case "ws": return "WS"
+        default: return "H2"
+        }
     }
 
     static func routing(_ info: SessionInfo) -> String {

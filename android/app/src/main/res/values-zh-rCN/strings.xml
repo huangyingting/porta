@@ -85,6 +85,16 @@
     <string name="reconnecting_secure_tunnel">正在恢复安全隧道…</string>
     <string name="transport_http3">HTTP/3 MASQUE • 快速且稳定</string>
     <string name="transport_http2">4 通道 HTTP/2 备用连接 • 已加密</string>
+    <string name="transport_websocket">WebSocket 穿透通道 • 兼容 CDN</string>
+    <string name="connect">连接</string>
+    <string name="disconnect">断开</string>
+    <string name="download_label">下载</string>
+    <string name="upload_label">上传</string>
+    <string name="pill_china_direct">国内直连</string>
+    <string name="pill_fleet">自动发现</string>
+    <string name="pill_mtu">MTU %1$d</string>
+    <string name="tag_fleet">集群</string>
+    <string name="tag_china_direct">直连</string>
     <string name="connection_auto_mtu">自动 MTU：%1$d 字节</string>
     <string name="connection_mtu">隧道 MTU：%1$d 字节</string>
     <string name="establishing_secure_tunnel">正在建立安全隧道…</string>

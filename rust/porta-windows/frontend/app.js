@@ -6,9 +6,16 @@ const messages = {
     tagline: "Private access, simply.",
     back: "Back",
     openLog: "Open connection log",
+    switchTheme: "Switch theme",
+    switchToLight: "Switch to light mode",
+    switchToDark: "Switch to dark mode",
     switchToEnglish: "Switch to English",
     switchToChinese: "切换到简体中文",
     addProfile: "Add profile",
+    connect: "Connect",
+    disconnect: "Disconnect",
+    copyAddress: "Copy tunnel address",
+    copied: "Copied",
     connection: "Connection",
     traffic: "Real-time traffic",
     download: "Download",
@@ -23,13 +30,34 @@ const messages = {
     log: "Log",
     connectionLog: "Connection log",
     logDetail: "Recent activity stays on this device.",
+    filterLog: "Filter events…",
+    copyLog: "Copy",
+    logCopied: "Connection log copied.",
+    logCopyFailed: "Could not access the clipboard.",
     restoreNetwork: "Restore network",
     export: "Export",
     clear: "Clear",
     confirmClear: "Confirm clear",
     logEmpty: "No activity yet.",
+    logNoMatches: "No matching events.",
     profile: "Profile",
     editorDetail: "Porta automatically chooses the fastest secure transport.",
+    quickSetup: "Quick setup",
+    quickSetupHelp: "Paste a porta://profile link from your download page.",
+    pasteSetup: "Paste setup",
+    pasteInvalid: "Copy a porta://profile setup link first, then click Paste setup.",
+    pasteClipboardBlocked: "Paste the porta://profile link directly into Gateway URL.",
+    advancedOptions: "Advanced routing & backups",
+    showToken: "Show token",
+    hideToken: "Hide token",
+    pillChinaDirect: "China Direct",
+    pillFleet: "Fleet Auto",
+    pillMtu: "MTU {mtu}",
+    pillSplitTunnel: "Split · {count}",
+    pillDirectPeers: "{count} direct",
+    pillTransport: "Transport: {transport}",
+    tagFleet: "Fleet",
+    tagChinaDirect: "CN",
     profileName: "Profile name",
     profileNamePlaceholder: "Home, work, travel…",
     gateway: "Gateway URL",
@@ -130,9 +158,16 @@ const messages = {
     tagline: "简单、安全地访问私有网络。",
     back: "返回",
     openLog: "打开连接日志",
+    switchTheme: "切换外观主题",
+    switchToLight: "切换到浅色模式",
+    switchToDark: "切换到深色模式",
     switchToEnglish: "Switch to English",
     switchToChinese: "切换到简体中文",
     addProfile: "添加配置",
+    connect: "连接",
+    disconnect: "断开",
+    copyAddress: "复制隧道地址",
+    copied: "已复制",
     connection: "连接",
     traffic: "实时流量",
     download: "下载",
@@ -147,13 +182,34 @@ const messages = {
     log: "日志",
     connectionLog: "连接日志",
     logDetail: "最近的活动仅保存在此设备上。",
+    filterLog: "筛选事件…",
+    copyLog: "复制",
+    logCopied: "连接日志已复制。",
+    logCopyFailed: "无法访问剪贴板。",
     restoreNetwork: "恢复网络",
     export: "导出",
     clear: "清除",
     confirmClear: "确认清除",
     logEmpty: "暂无活动。",
+    logNoMatches: "没有匹配的事件。",
     profile: "配置",
     editorDetail: "Porta 会自动选择速度最快的安全传输方式。",
+    quickSetup: "快速导入",
+    quickSetupHelp: "粘贴下载页面上的 porta://profile 链接。",
+    pasteSetup: "粘贴设置",
+    pasteInvalid: "请先复制 porta://profile 链接，再点击粘贴设置。",
+    pasteClipboardBlocked: "请直接将 porta://profile 链接粘贴到“网关地址”输入框。",
+    advancedOptions: "高级路由与备用网关",
+    showToken: "显示令牌",
+    hideToken: "隐藏令牌",
+    pillChinaDirect: "国内直连",
+    pillFleet: "节点自动发现",
+    pillMtu: "MTU {mtu}",
+    pillSplitTunnel: "分流 · {count}",
+    pillDirectPeers: "{count} 台直连",
+    pillTransport: "传输：{transport}",
+    tagFleet: "集群",
+    tagChinaDirect: "直连",
     profileName: "配置名称",
     profileNamePlaceholder: "家庭、工作、旅行…",
     gateway: "网关地址",
@@ -285,7 +341,11 @@ const state = {
   snapshotFrame: 0,
   view: "home",
   language: initialLanguage(),
+  theme: initialTheme(),
   editorProfile: null,
+  tokenVisible: false,
+  activityFilter: "",
+  copyAddressTimer: 0,
   deleteArmed: false,
   deleteTimer: 0,
   clearArmed: false,
@@ -301,6 +361,33 @@ const state = {
 };
 
 const $ = (id) => document.getElementById(id);
+
+function initialTheme() {
+  try {
+    const saved = localStorage.getItem("porta.theme");
+    if (saved === "light" || saved === "dark") return saved;
+  } catch (_) {
+  }
+  return window.matchMedia?.("(prefers-color-scheme: light)").matches ? "light" : "dark";
+}
+
+function applyTheme(theme, persist = false) {
+  state.theme = theme === "light" ? "light" : "dark";
+  document.documentElement.dataset.theme = state.theme;
+  if (persist) {
+    try {
+      localStorage.setItem("porta.theme", state.theme);
+    } catch (_) {
+    }
+  }
+  const isLight = state.theme === "light";
+  $("theme-icon-dark")?.classList.toggle("hidden", isLight);
+  $("theme-icon-light")?.classList.toggle("hidden", !isLight);
+  const label = t(isLight ? "switchToDark" : "switchToLight");
+  $("theme-action")?.setAttribute("aria-label", label);
+  if ($("theme-action")) $("theme-action").title = label;
+  scheduleChart();
+}
 
 function initialLanguage() {
   try {
@@ -344,6 +431,10 @@ function applyStaticTranslations() {
   $("language-action").textContent = state.language === "en" ? "中" : "EN";
   $("language-action").setAttribute("aria-label", t(switchTo));
   $("language-action").title = t(switchTo);
+  const themeLabel = t(state.theme === "light" ? "switchToDark" : "switchToLight");
+  $("theme-action")?.setAttribute("aria-label", themeLabel);
+  if ($("theme-action")) $("theme-action").title = themeLabel;
+  updateTokenToggle();
 }
 
 function setLanguage(language, persist = true) {
@@ -426,15 +517,17 @@ function updatePendingState() {
   state.profileSignature = "";
   renderProfilesIfNeeded();
   const busy = Boolean(state.pendingAction);
-  $("profile-form").querySelectorAll("input, button").forEach((element) => {
+  $("profile-form").querySelectorAll("input, textarea, button").forEach((element) => {
     element.disabled = busy;
   });
   $("language-action").disabled = busy;
+  updateHeroAction();
   updateSignInActions();
   $("restore-action").disabled =
     busy || !state.snapshot?.recoveryAvailable || state.snapshot?.running ||
     state.snapshot?.restoring;
   const hasActivity = Boolean(state.snapshot?.activity?.length);
+  $("copy-log-action").disabled = busy || !hasActivity;
   $("export-action").disabled = busy || !hasActivity;
   $("clear-action").disabled = busy || !hasActivity;
 }
@@ -483,6 +576,15 @@ function applySnapshot(snapshot, recordTraffic) {
         ? "error"
         : "";
   $("status-icon").className = `status-icon ${tone}`.trim();
+  $("status-card").className = `status-card ${tone}`.trim();
+  renderStatusPills(snapshot);
+  updateHeroAction();
+  const versionBadge = $("log-version");
+  if (versionBadge) {
+    const versionText = snapshot.version ? `Porta v${snapshot.version}` : "";
+    versionBadge.textContent = versionText;
+    versionBadge.classList.toggle("hidden", !versionText);
+  }
   $("traffic-card").classList.toggle("hidden", snapshot.startupBlocked);
   $("profiles-section").classList.toggle("hidden", snapshot.startupBlocked);
   $("add-action").classList.toggle(
@@ -499,6 +601,61 @@ function applySnapshot(snapshot, recordTraffic) {
   updateRecoveryAction();
   updateSignInActions();
   updateDuration();
+}
+
+function makePill(text, tone = "") {
+  const pill = document.createElement("span");
+  pill.className = tone ? `meta-pill ${tone}` : "meta-pill";
+  pill.textContent = text;
+  return pill;
+}
+
+function activeOrSelectedProfile(snapshot) {
+  const profiles = snapshot?.profiles || [];
+  if (!profiles.length) return null;
+  return profiles.find((p) => p.active) ||
+    profiles.find((p) => p.id === snapshot.selectedProfileId) ||
+    profiles[0];
+}
+
+function renderStatusPills(snapshot) {
+  const container = $("status-pills");
+  if (!container) return;
+  const pills = [];
+  const profile = activeOrSelectedProfile(snapshot);
+  if (snapshot.connected) {
+    if (snapshot.mtu) pills.push(makePill(t("pillMtu", { mtu: snapshot.mtu }), "accent"));
+    if (profile?.manifestSources?.length) pills.push(makePill(t("pillFleet"), "blue"));
+    if (profile?.bypassChina) pills.push(makePill(t("pillChinaDirect"), "accent"));
+    const routes = snapshot.splitRoutes || [];
+    if (routes.length) pills.push(makePill(t("pillSplitTunnel", { count: routes.length })));
+    const direct = snapshot.directPeers || [];
+    if (direct.length) pills.push(makePill(t("pillDirectPeers", { count: direct.length }), "blue"));
+  } else if (profile && !snapshot.startupBlocked) {
+    if (profile.manifestSources?.length) pills.push(makePill(t("pillFleet"), "blue"));
+    if (profile.bypassChina) pills.push(makePill(t("pillChinaDirect"), "accent"));
+  }
+  container.replaceChildren(...pills);
+  container.classList.toggle("hidden", pills.length === 0);
+}
+
+function updateHeroAction() {
+  const button = $("hero-connect");
+  if (!button) return;
+  const snapshot = state.snapshot;
+  const profile = activeOrSelectedProfile(snapshot);
+  const visible = Boolean(snapshot && !snapshot.startupBlocked && profile);
+  button.classList.toggle("hidden", !visible);
+  if (!visible) return;
+  const active = Boolean(snapshot.running);
+  button.classList.toggle("active", active);
+  button.textContent = t(active ? "disconnect" : "connect");
+  button.setAttribute(
+    "aria-label",
+    t(active ? "disconnectProfile" : "connectProfile", { name: profile.name }),
+  );
+  button.disabled = Boolean(state.pendingAction) || Boolean(snapshot.restoring) ||
+    Boolean(snapshot.disconnecting);
 }
 
 // Account limits the gateway reported for the current connection.
@@ -616,7 +773,14 @@ function renderTraffic(traffic, recordSample) {
   setText("traffic-state", traffic.running ? t("live") : t("idle"));
   setText("download-rate", formatRate(traffic.downloadRate));
   setText("upload-rate", formatRate(traffic.uploadRate));
+  const hasAddress = Boolean(traffic.address);
   setText("session-address", traffic.address || t("noAddress"));
+  const copyButton = $("copy-address");
+  if (copyButton) {
+    copyButton.disabled = !hasAddress;
+    copyButton.title = hasAddress ? t("copyAddress") : "";
+    copyButton.setAttribute("aria-label", hasAddress ? t("copyAddress") : t("address"));
+  }
   setText(
     "session-total",
     t("receivedSent", {
@@ -677,6 +841,23 @@ function renderProfiles() {
     const card = document.createElement("article");
     card.className = "profile-card";
     card.classList.toggle("selected", profile.selected);
+    card.classList.toggle("active", profile.active);
+    card.tabIndex = 0;
+    card.setAttribute("aria-label", t("selectProfile", { name: profile.name }));
+    const selectCard = () => {
+      if (state.pendingAction || state.snapshot?.running || profile.selected) return;
+      void performAction("select", profile.id, async () => {
+        applySnapshot(await call("SelectProfile", profile.id), false);
+      });
+    };
+    card.addEventListener("click", selectCard);
+    card.addEventListener("keydown", (event) => {
+      if (event.target !== card) return;
+      if (event.key === "Enter" || event.key === " ") {
+        event.preventDefault();
+        selectCard();
+      }
+    });
 
     const avatar = document.createElement("span");
     avatar.className = "profile-avatar";
@@ -684,9 +865,24 @@ function renderProfiles() {
 
     const copy = document.createElement("div");
     copy.className = "profile-copy";
+    const nameRow = document.createElement("div");
+    nameRow.className = "profile-name-row";
     const name = document.createElement("strong");
     name.className = "profile-name";
     name.textContent = profile.name;
+    nameRow.append(name);
+    if (profile.manifestSources?.length) {
+      const tag = document.createElement("span");
+      tag.className = "profile-tag";
+      tag.textContent = t("tagFleet");
+      nameRow.append(tag);
+    }
+    if (profile.bypassChina) {
+      const tag = document.createElement("span");
+      tag.className = "profile-tag";
+      tag.textContent = t("tagChinaDirect");
+      nameRow.append(tag);
+    }
     const server = document.createElement("span");
     server.className = "profile-server";
     server.textContent = cleanServer(profile.serverUrl, profile);
@@ -694,7 +890,7 @@ function renderProfiles() {
     status.className = "profile-status";
     status.classList.toggle("active", profile.active);
     status.textContent = localizedProfileStatus(profile);
-    copy.append(name, server, status);
+    copy.append(nameRow, server, status);
 
     const edit = document.createElement("button");
     edit.type = "button";
@@ -755,6 +951,7 @@ async function toggleProfile(profile) {
 function openEditor(profile = null) {
   if (state.pendingAction) return;
   state.editorProfile = profile ? { ...profile } : null;
+  state.tokenVisible = false;
   resetDeleteAction();
   $("profile-name").value = profile?.name || "";
   $("profile-server").value = profile ? (profile.serverUrl || "") : "https://";
@@ -763,11 +960,109 @@ function openEditor(profile = null) {
   $("profile-allow-lan").checked = Boolean(profile?.allowLan);
   $("profile-connect-at-login").checked = Boolean(profile?.connectAtLogin);
   $("profile-token").value = "";
+  $("profile-token").type = "password";
+  updateTokenToggle();
+  $("paste-banner")?.classList.toggle("hidden", Boolean(profile));
+  const advanced = $("editor-advanced");
+  if (advanced) {
+    advanced.open = Boolean(profile?.backupServers?.length || profile?.relay);
+  }
+  renderEditorMeta();
   $("delete-profile").classList.toggle("hidden", !profile);
   $("editor-error").classList.add("hidden");
   updateEditorLabels();
   setView("editor");
   requestAnimationFrame(() => $("profile-name").focus());
+}
+
+function updateTokenToggle() {
+  const input = $("profile-token");
+  const button = $("toggle-token");
+  if (!input || !button) return;
+  input.type = state.tokenVisible ? "text" : "password";
+  button.classList.toggle("revealed", state.tokenVisible);
+  const label = t(state.tokenVisible ? "hideToken" : "showToken");
+  button.setAttribute("aria-label", label);
+  button.title = label;
+}
+
+function renderEditorMeta() {
+  const container = $("editor-meta");
+  if (!container) return;
+  const pills = [];
+  const raw = $("profile-server").value.trim().replace(/^https:\/\/(?=porta:\/\/)/i, "");
+  if (raw.startsWith("porta://")) {
+    try {
+      const parsed = new URL(raw);
+      if (parsed.searchParams.get("manifest") && parsed.searchParams.get("manifest_key")) {
+        pills.push(makePill(t("pillFleet"), "blue"));
+      }
+      if (parsed.searchParams.get("bypass_china") === "1" || parsed.searchParams.get("bypass_china") === "true") {
+        pills.push(makePill(t("pillChinaDirect"), "accent"));
+      }
+      const tr = (parsed.searchParams.get("transport") || "").trim();
+      if (tr && tr !== "auto") {
+        pills.push(makePill(t("pillTransport", { transport: tr.toUpperCase() })));
+      }
+    } catch (_) {}
+  } else if (state.editorProfile) {
+    if (state.editorProfile.manifestSources?.length) pills.push(makePill(t("pillFleet"), "blue"));
+    if (state.editorProfile.bypassChina) pills.push(makePill(t("pillChinaDirect"), "accent"));
+    if (state.editorProfile.transport && state.editorProfile.transport !== "auto") {
+      pills.push(makePill(t("pillTransport", { transport: state.editorProfile.transport.toUpperCase() })));
+    }
+  }
+  container.replaceChildren(...pills);
+  container.classList.toggle("hidden", pills.length === 0);
+}
+
+async function pasteSetupFromClipboard() {
+  if (!navigator.clipboard?.readText) {
+    setText("editor-error", t("pasteClipboardBlocked"));
+    $("editor-error").classList.remove("hidden");
+    $("profile-server").focus();
+    return;
+  }
+  let text = "";
+  try {
+    text = (await navigator.clipboard.readText()).trim();
+  } catch (_) {
+    setText("editor-error", t("pasteClipboardBlocked"));
+    $("editor-error").classList.remove("hidden");
+    $("profile-server").focus();
+    return;
+  }
+  if (!text.startsWith("porta://")) {
+    setText("editor-error", t("pasteInvalid"));
+    $("editor-error").classList.remove("hidden");
+    return;
+  }
+  $("editor-error").classList.add("hidden");
+  $("profile-server").value = text;
+  applyPortaUriPreview(text);
+}
+
+function applyPortaUriPreview(raw) {
+  renderEditorMeta();
+  if (!raw.startsWith("porta://")) return;
+  try {
+    const parsed = new URL(raw);
+    if (!$("profile-name").value.trim()) {
+      const fragment = decodeURIComponent((parsed.hash || "").replace(/^#/, "")).trim();
+      const label = fragment || (parsed.searchParams.get("name") || "").trim();
+      if (label) $("profile-name").value = label.slice(0, 80);
+    }
+    const relay = (parsed.searchParams.get("relay") || "").trim();
+    if (relay && !$("profile-relay").value.trim()) {
+      $("profile-relay").value = relay;
+      if ($("editor-advanced")) $("editor-advanced").open = true;
+    }
+    const backups = parsed.searchParams.getAll("backup").map((v) => v.trim()).filter(Boolean);
+    if (backups.length && !$("profile-backups").value.trim()) {
+      $("profile-backups").value = backups.join("\n");
+      if ($("editor-advanced")) $("editor-advanced").open = true;
+    }
+  } catch (_) {}
 }
 
 function updateEditorLabels() {
@@ -949,13 +1244,64 @@ async function deleteProfile() {
 
 function renderActivityIfNeeded() {
   const activity = state.snapshot?.activity || [];
-  const signature = activity.join("\u0000");
+  const filter = state.activityFilter.trim().toLowerCase();
+  const signature = `${filter}\u0001${activity.join("\u0000")}`;
   if (signature === state.activitySignature) return;
   state.activitySignature = signature;
-  setText("activity-log", activity.join("\n"));
-  $("activity-empty").classList.toggle("hidden", activity.length !== 0);
+  const visible = filter
+    ? activity.filter((line) => line.toLowerCase().includes(filter))
+    : activity;
+  const logEl = $("activity-log");
+  const fragment = document.createDocumentFragment();
+  for (const line of visible) {
+    const span = document.createElement("span");
+    const lower = line.toLowerCase();
+    let cls = "log-line";
+    if (/(error|failed|denied|rejected|blocked)/.test(lower)) cls += " error";
+    else if (/(warn|reconnect|retry|timeout|lost|paused|sign-in)/.test(lower)) cls += " warn";
+    else if (/(connected over|restored)/.test(lower)) cls += " success";
+    span.className = cls;
+    span.textContent = `${line}\n`;
+    fragment.append(span);
+  }
+  logEl.replaceChildren(fragment);
+  const emptyEl = $("activity-empty");
+  emptyEl.textContent = activity.length === 0 ? t("logEmpty") : t("logNoMatches");
+  emptyEl.classList.toggle("hidden", visible.length !== 0);
+  $("copy-log-action").disabled = activity.length === 0 || Boolean(state.pendingAction);
   $("export-action").disabled = activity.length === 0 || Boolean(state.pendingAction);
   $("clear-action").disabled = activity.length === 0 || Boolean(state.pendingAction);
+}
+
+async function copyActivityLog() {
+  const activity = state.snapshot?.activity || [];
+  if (!activity.length || !navigator.clipboard?.writeText) {
+    showActivityMessage(t("logCopyFailed"));
+    return;
+  }
+  try {
+    await navigator.clipboard.writeText(activity.join("\n"));
+    showActivityMessage(t("logCopied"));
+  } catch (_) {
+    showActivityMessage(t("logCopyFailed"));
+  }
+}
+
+async function copyTunnelAddress() {
+  const address = state.snapshot?.address;
+  if (!address || !navigator.clipboard?.writeText) return;
+  try {
+    await navigator.clipboard.writeText(address);
+    const button = $("copy-address");
+    if (!button) return;
+    window.clearTimeout(state.copyAddressTimer);
+    button.classList.add("copied");
+    setText("session-address", t("copied"));
+    state.copyAddressTimer = window.setTimeout(() => {
+      button.classList.remove("copied");
+      setText("session-address", state.snapshot?.address || t("noAddress"));
+    }, 1500);
+  } catch (_) {}
 }
 
 // The time left in a network sign-in pause, as m:ss.
@@ -1062,8 +1408,11 @@ function drawChart() {
   const width = rect.width;
   const height = rect.height;
   context.clearRect(0, 0, width, height);
-  context.strokeStyle = "rgba(152, 169, 189, 0.10)";
+
+  const isLight = state.theme === "light";
+  context.strokeStyle = isLight ? "rgba(100, 116, 139, 0.14)" : "rgba(152, 169, 189, 0.10)";
   context.lineWidth = 1;
+  context.setLineDash([4, 4]);
   for (let row = 1; row < 4; row++) {
     const y = Math.round((height / 4) * row) + 0.5;
     context.beginPath();
@@ -1071,15 +1420,25 @@ function drawChart() {
     context.lineTo(width, y);
     context.stroke();
   }
-  const maximum = Math.max(1, ...state.downloadHistory, ...state.uploadHistory);
+  context.setLineDash([]);
+
+  const rawMax = Math.max(0, ...state.downloadHistory, ...state.uploadHistory);
+  const peakEl = $("chart-peak");
+  if (peakEl) {
+    peakEl.textContent = rawMax > 0 ? formatRate(rawMax) : "";
+    peakEl.classList.toggle("hidden", rawMax <= 0);
+  }
+  const maximum = Math.max(1, rawMax);
+  const running = Boolean(state.snapshot?.running);
   drawSeries(
     context,
     state.downloadHistory,
     maximum,
     width,
     height,
-    "#6ee7b7",
-    "rgba(110, 231, 183, 0.11)",
+    isLight ? "#059669" : "#6ee7b7",
+    isLight ? "rgba(5, 150, 105, 0.22)" : "rgba(110, 231, 183, 0.24)",
+    running,
   );
   drawSeries(
     context,
@@ -1087,39 +1446,65 @@ function drawChart() {
     maximum,
     width,
     height,
-    "#60a5fa",
-    "rgba(96, 165, 250, 0.06)",
+    isLight ? "#2563eb" : "#60a5fa",
+    isLight ? "rgba(37, 99, 235, 0.14)" : "rgba(96, 165, 250, 0.15)",
+    running,
   );
 }
 
-function drawSeries(context, values, maximum, width, height, stroke, fill) {
+function traceSmoothCurve(context, points) {
+  context.moveTo(points[0].x, points[0].y);
+  for (let i = 1; i < points.length - 1; i++) {
+    const midX = (points[i].x + points[i + 1].x) / 2;
+    const midY = (points[i].y + points[i + 1].y) / 2;
+    context.quadraticCurveTo(points[i].x, points[i].y, midX, midY);
+  }
+  const last = points[points.length - 1];
+  context.lineTo(last.x, last.y);
+}
+
+function drawSeries(context, values, maximum, width, height, stroke, topFill, showDot) {
+  const padRight = showDot ? 6 : 0;
+  const drawWidth = Math.max(1, width - padRight);
   const points = values.map((value, index) => ({
-    x: (index / Math.max(1, values.length - 1)) * width,
-    y: height - 8 - (value / maximum) * (height - 18),
+    x: (index / Math.max(1, values.length - 1)) * drawWidth,
+    y: height - 8 - (value / maximum) * (height - 20),
   }));
+  const gradient = context.createLinearGradient(0, 8, 0, height);
+  gradient.addColorStop(0, topFill);
+  gradient.addColorStop(1, "rgba(0, 0, 0, 0)");
+
   context.beginPath();
-  points.forEach((point, index) => {
-    if (index === 0) context.moveTo(point.x, point.y);
-    else context.lineTo(point.x, point.y);
-  });
-  context.lineTo(width, height);
+  traceSmoothCurve(context, points);
+  context.lineTo(drawWidth, height);
   context.lineTo(0, height);
   context.closePath();
-  context.fillStyle = fill;
+  context.fillStyle = gradient;
   context.fill();
+
   context.beginPath();
-  points.forEach((point, index) => {
-    if (index === 0) context.moveTo(point.x, point.y);
-    else context.lineTo(point.x, point.y);
-  });
+  traceSmoothCurve(context, points);
   context.strokeStyle = stroke;
   context.lineWidth = 2;
   context.lineJoin = "round";
   context.lineCap = "round";
   context.stroke();
+
+  if (showDot && values[values.length - 1] > 0) {
+    const last = points[points.length - 1];
+    context.beginPath();
+    context.arc(last.x, last.y, 6, 0, Math.PI * 2);
+    context.fillStyle = topFill;
+    context.fill();
+    context.beginPath();
+    context.arc(last.x, last.y, 3, 0, Math.PI * 2);
+    context.fillStyle = stroke;
+    context.fill();
+  }
 }
 
 async function initialise() {
+  applyTheme(state.theme, false);
   applyStaticTranslations();
   setView("home");
   await listen("porta:snapshot", (event) => queueSnapshot(event.payload));
@@ -1133,26 +1518,37 @@ $("home-action").addEventListener("click", () => {
   if (state.view === "editor") closeEditor();
   else setView("home");
 });
+$("theme-action").addEventListener("click", () => {
+  applyTheme(state.theme === "light" ? "dark" : "light", true);
+});
 $("language-action").addEventListener("click", () => {
   setLanguage(state.language === "en" ? "zh-CN" : "en");
 });
+$("hero-connect").addEventListener("click", () => {
+  const profile = activeOrSelectedProfile(state.snapshot);
+  if (profile) void toggleProfile(profile);
+});
+$("copy-address").addEventListener("click", () => void copyTunnelAddress());
 $("add-action").addEventListener("click", () => openEditor());
 $("empty-add").addEventListener("click", () => openEditor());
 $("editor-cancel").addEventListener("click", closeEditor);
+$("paste-setup-action").addEventListener("click", () => void pasteSetupFromClipboard());
+$("toggle-token").addEventListener("click", () => {
+  state.tokenVisible = !state.tokenVisible;
+  updateTokenToggle();
+});
 $("profile-server").addEventListener("input", () => {
   const normalized = $("profile-server").value.trim().replace(/^https:\/\/(?=porta:\/\/)/i, "");
   if (normalized !== $("profile-server").value.trim()) {
     $("profile-server").value = normalized;
   }
-  const raw = normalized;
-  if (!raw.startsWith("porta://") || $("profile-name").value.trim()) return;
-  try {
-    const parsed = new URL(raw);
-    const fragment = decodeURIComponent((parsed.hash || "").replace(/^#/, "")).trim();
-    const label = fragment || (parsed.searchParams.get("name") || "").trim();
-    if (label) $("profile-name").value = label.slice(0, 80);
-  } catch (_) {}
+  applyPortaUriPreview(normalized);
 });
+$("activity-filter").addEventListener("input", (event) => {
+  state.activityFilter = event.target.value || "";
+  renderActivityIfNeeded();
+});
+$("copy-log-action").addEventListener("click", () => void copyActivityLog());
 $("profile-form").addEventListener("submit", saveProfile);
 $("delete-profile").addEventListener("click", deleteProfile);
 $("error-dismiss").addEventListener("click", hideError);

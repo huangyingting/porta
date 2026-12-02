@@ -1,3 +1,4 @@
+import PortaKit
 import SwiftUI
 
 /// Adds or edits a profile. Saving validates it as the other clients do.
@@ -7,10 +8,40 @@ struct ProfileEditor: View {
     @State var draft: ProfileDraft
     @State private var problem: String?
     @State private var saving = false
+    @State private var showToken = false
+    @State private var showAdvanced = false
 
     var body: some View {
         NavigationStack {
             Form {
+                if draft.profileID == nil {
+                    Section {
+                        Button {
+                            pasteSetup()
+                        } label: {
+                            Label("Paste setup link from clipboard", systemImage: "doc.on.clipboard")
+                        }
+                    } footer: {
+                        Text("Copy a porta:// setup link from your downloads page to fill all fields automatically.")
+                    }
+                }
+                if draft.hasManifest || draft.bypassChina || (!draft.transport.isEmpty && draft.transport != "auto") {
+                    Section {
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 6) {
+                                if draft.hasManifest {
+                                    EditorTag(text: String(localized: "Fleet Auto"), tint: .blue)
+                                }
+                                if draft.bypassChina {
+                                    EditorTag(text: String(localized: "China Direct"), tint: .accentColor)
+                                }
+                                if !draft.transport.isEmpty && draft.transport != "auto" {
+                                    EditorTag(text: draft.transport.uppercased(), tint: .accentColor)
+                                }
+                            }
+                        }
+                    }
+                }
                 Section {
                     TextField("Profile name", text: $draft.name, prompt: Text("Home, Work, Lab…"))
                     TextField(
@@ -19,23 +50,42 @@ struct ProfileEditor: View {
                         prompt: Text(draft.hasManifest ? LocalizedStringKey("Managed by manifest (optional)") : "https://vpn.example.com")
                     )
                         .addressEntry()
-                    SecureField(
-                        "Access token",
-                        text: $draft.token,
-                        prompt: Text(draft.profileID == nil ? LocalizedStringKey("Access token") : "Leave blank to keep the current token")
-                    )
-                    .addressEntry()
+                    HStack {
+                        if showToken {
+                            TextField(
+                                "Access token",
+                                text: $draft.token,
+                                prompt: Text(draft.profileID == nil ? LocalizedStringKey("Access token") : "Leave blank to keep the current token")
+                            )
+                            .addressEntry()
+                        } else {
+                            SecureField(
+                                "Access token",
+                                text: $draft.token,
+                                prompt: Text(draft.profileID == nil ? LocalizedStringKey("Access token") : "Leave blank to keep the current token")
+                            )
+                            .addressEntry()
+                        }
+                        Button {
+                            showToken.toggle()
+                        } label: {
+                            Image(systemName: showToken ? "eye.slash" : "eye")
+                                .foregroundStyle(.secondary)
+                        }
+                        .buttonStyle(.borderless)
+                        .accessibilityLabel(showToken ? String(localized: "Hide token") : String(localized: "Show token"))
+                    }
                 } footer: {
                     Text("Device identity uses a security key on this device; its name or model is shown for recognition.")
                 }
                 Section {
-                    TextField("Backup gateways", text: $draft.backupServers, prompt: Text("Optional, one per line: gateways sharing this account"), axis: .vertical)
-                        .lineLimit(1 ... 4)
-                        .addressEntry()
-                    TextField("Relay address", text: $draft.relayAddress, prompt: Text("Optional IP:port of a relay to the gateway"))
-                        .addressEntry()
-                } header: {
-                    Text("Optional")
+                    DisclosureGroup("Advanced routing & backups", isExpanded: $showAdvanced) {
+                        TextField("Backup gateways", text: $draft.backupServers, prompt: Text("Optional, one per line: gateways sharing this account"), axis: .vertical)
+                            .lineLimit(1 ... 4)
+                            .addressEntry()
+                        TextField("Relay address", text: $draft.relayAddress, prompt: Text("Optional IP:port of a relay to the gateway"))
+                            .addressEntry()
+                    }
                 }
                 Section {
                     Toggle(isOn: $draft.allowLocalNetwork) {
@@ -76,10 +126,29 @@ struct ProfileEditor: View {
                         .disabled(saving)
                 }
             }
+            .onAppear {
+                showAdvanced = !draft.backupList.isEmpty || !draft.trimmedRelay.isEmpty
+            }
         }
         #if os(macOS)
-        .frame(minWidth: 460, minHeight: 520)
+        .frame(minWidth: 460, minHeight: 540)
         #endif
+    }
+
+    private func pasteSetup() {
+        guard let text = Pasteboard.string?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty else {
+            problem = String(localized: "Copy setup on your Porta downloads page first, then choose Paste setup.")
+            return
+        }
+        do {
+            let parsed = try Profile(setupLink: text)
+            let updated = ProfileDraft(setup: parsed)
+            draft = updated
+            showAdvanced = !updated.backupList.isEmpty || !updated.trimmedRelay.isEmpty
+            problem = nil
+        } catch {
+            problem = String(localized: "This is not a valid Porta profile. Scan the setup QR code or copy setup from the client download page, then try again.")
+        }
     }
 
     private func save() {
@@ -98,6 +167,20 @@ struct ProfileEditor: View {
             }
             saving = false
         }
+    }
+}
+
+private struct EditorTag: View {
+    let text: String
+    let tint: Color
+
+    var body: some View {
+        Text(text)
+            .font(.caption2.weight(.semibold))
+            .foregroundStyle(tint)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 3)
+            .background(tint.opacity(0.14), in: Capsule())
     }
 }
 

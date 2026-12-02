@@ -6,5 +6,14 @@
         <item name="android:windowLightStatusBar">false</item>
         <item name="android:colorAccent">#6EE7B7</item>
         <item name="android:windowBackground">#08111F</item>
+        <item name="android:alertDialogTheme">@style/Theme.Porta.Dialog</item>
+    </style>
+
+    <style name="Theme.Porta.Dialog" parent="@android:style/Theme.Material.Dialog.Alert">
+        <item name="android:colorAccent">#6EE7B7</item>
+        <item name="android:colorPrimary">#6EE7B7</item>
+        <item name="android:textColorPrimary">#F2F7FC</item>
+        <item name="android:textColorSecondary">#94A3B8</item>
+        <item name="android:windowBackground">@drawable/bg_dialog</item>
     </style>
 </resources>

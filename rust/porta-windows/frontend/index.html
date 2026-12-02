@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="color-scheme" content="dark">
+  <meta name="color-scheme" content="dark light">
   <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'">
   <title>Porta</title>
   <link rel="stylesheet" href="/app.css">
@@ -28,6 +28,14 @@
             <path d="m14.7 5.3-1.4-1.4L5.2 12l8.1 8.1 1.4-1.4L9 13h10v-2H9l5.7-5.7Z"/>
           </svg>
         </button>
+        <button id="theme-action" class="icon-button" type="button" data-i18n-aria-label="switchTheme" data-i18n-title="switchTheme">
+          <svg id="theme-icon-dark" viewBox="0 0 24 24" aria-hidden="true">
+            <path d="M12 3a9 9 0 1 0 9 9c0-.46-.04-.92-.1-1.36a5.389 5.389 0 0 1-4.4 2.26 5.403 5.403 0 0 1-3.14-9.8c-.44-.06-.9-.1-1.36-.1Z"/>
+          </svg>
+          <svg id="theme-icon-light" class="hidden" viewBox="0 0 24 24" aria-hidden="true">
+            <path d="M12 7a5 5 0 1 0 0 10 5 5 0 0 0 0-10Zm0-5h-1v3h2V2h-1Zm0 17h-1v3h2v-3h-1ZM4.22 5.64 2.81 4.22 4.22 2.81 6.34 4.93 4.93 6.34l-.71-.7ZM19.07 17.66l2.12 2.12-1.41 1.41-2.12-2.12 1.41-1.41ZM2 13v-2h3v2H2Zm17 0v-2h3v2h-3ZM4.93 17.66l1.41 1.41-2.12 2.12-1.41-1.41 2.12-2.12ZM19.78 2.81l1.41 1.41-2.12 2.12-1.41-1.41 2.12-2.12Z"/>
+          </svg>
+        </button>
         <button id="language-action" class="language-button" type="button">中</button>
         <button id="activity-action" class="icon-button" type="button" data-i18n-aria-label="openLog" data-i18n-title="openLog">
           <svg viewBox="0 0 24 24" aria-hidden="true">
@@ -44,7 +52,7 @@
 
     <main>
       <section id="home-view" class="view">
-        <section class="status-card" aria-live="polite">
+        <section id="status-card" class="status-card" aria-live="polite">
           <div id="status-icon" class="status-icon">
             <span class="status-ring"></span>
             <span class="status-dot"></span>
@@ -53,6 +61,7 @@
             <p class="eyebrow" data-i18n="connection">Connection</p>
             <h1 id="status-text">Disconnected</h1>
             <p id="status-detail" class="muted">Choose a profile to connect.</p>
+            <div id="status-pills" class="status-pills hidden"></div>
             <p id="account-detail" class="account-detail hidden"></p>
             <p id="routing-detail" class="account-detail hidden"></p>
             <div id="sign-in-actions" class="status-actions hidden">
@@ -60,6 +69,7 @@
               <button id="reconnect-action" class="primary-button compact" type="button" data-i18n="reconnectNow">Reconnect now</button>
             </div>
           </div>
+          <button id="hero-connect" class="hero-cta hidden" type="button"></button>
         </section>
 
         <section id="traffic-card" class="card traffic-card">
@@ -72,6 +82,7 @@
           </div>
           <div class="chart-wrap">
             <canvas id="traffic-chart" aria-hidden="true"></canvas>
+            <span id="chart-peak" class="chart-peak hidden" aria-hidden="true"></span>
           </div>
           <div class="rate-grid">
             <div class="rate-cell">
@@ -92,7 +103,12 @@
           <div class="session-grid">
             <div>
               <span data-i18n="address">Address</span>
-              <strong id="session-address">—</strong>
+              <button id="copy-address" class="address-button" type="button" disabled>
+                <strong id="session-address">—</strong>
+                <svg class="copy-icon" viewBox="0 0 24 24" aria-hidden="true">
+                  <path d="M16 1H4a2 2 0 0 0-2 2v14h2V3h12V1Zm3 4H8a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h11a2 2 0 0 0 2-2V7a2 2 0 0 0-2-2Zm0 16H8V7h11v14Z"/>
+                </svg>
+              </button>
             </div>
             <div>
               <span data-i18n="duration">Duration</span>
@@ -128,12 +144,19 @@
 
       <section id="activity-view" class="view hidden">
         <section class="page-heading">
-          <p class="eyebrow" data-i18n="log">Log</p>
-          <h1 data-i18n="connectionLog">Connection log</h1>
+          <div class="page-heading-row">
+            <div>
+              <p class="eyebrow" data-i18n="log">Log</p>
+              <h1 data-i18n="connectionLog">Connection log</h1>
+            </div>
+            <span id="log-version" class="meta-pill hidden"></span>
+          </div>
           <p class="muted" data-i18n="logDetail">Recent activity stays on this device.</p>
         </section>
         <div id="activity-actions" class="activity-actions">
+          <input id="activity-filter" class="activity-filter" type="search" spellcheck="false" autocomplete="off" data-i18n-placeholder="filterLog" placeholder="Filter events…">
           <button id="restore-action" class="secondary-button hidden" type="button" data-i18n="restoreNetwork">Restore network</button>
+          <button id="copy-log-action" class="secondary-button" type="button" data-i18n="copyLog">Copy</button>
           <button id="export-action" class="secondary-button" type="button" data-i18n="export">Export</button>
           <button id="clear-action" class="secondary-button danger-text" type="button" data-i18n="clear">Clear</button>
         </div>
@@ -151,6 +174,14 @@
           <p class="muted" data-i18n="editorDetail">Porta automatically chooses the fastest secure transport.</p>
         </section>
         <form id="profile-form" class="card editor-card" novalidate>
+          <div id="paste-banner" class="paste-banner">
+            <div class="paste-banner-copy">
+              <strong data-i18n="quickSetup">Quick setup</strong>
+              <span data-i18n="quickSetupHelp">Paste a porta://profile link from your download page.</span>
+            </div>
+            <button id="paste-setup-action" class="secondary-button compact" type="button" data-i18n="pasteSetup">Paste setup</button>
+          </div>
+          <div id="editor-meta" class="status-pills editor-meta hidden"></div>
           <label>
             <span data-i18n="profileName">Profile name</span>
             <input id="profile-name" maxlength="80" autocomplete="off" data-i18n-placeholder="profileNamePlaceholder" placeholder="Home, work, travel…">
@@ -160,18 +191,30 @@
             <input id="profile-server" type="url" inputmode="url" spellcheck="false" autocapitalize="off" autocomplete="url" placeholder="https://vpn.example.com:8443 or porta://profile?...">
           </label>
           <label>
-            <span data-i18n="backupGateways">Backup gateways</span>
-            <textarea id="profile-backups" rows="2" spellcheck="false" autocapitalize="off" data-i18n-placeholder="backupGatewaysPlaceholder" placeholder="Optional, one per line: gateways that share this account"></textarea>
-          </label>
-          <label>
-            <span data-i18n="relayAddress">Relay address</span>
-            <input id="profile-relay" type="text" spellcheck="false" autocapitalize="off" autocomplete="off" data-i18n-placeholder="relayAddressPlaceholder" placeholder="Optional IP:port of a relay to the gateway">
-          </label>
-          <label>
             <span data-i18n="accessToken">Access token</span>
-            <input id="profile-token" type="password" spellcheck="false" autocapitalize="off" autocomplete="off" data-i18n-placeholder="accessTokenPlaceholder" placeholder="Paste the token from your administrator">
+            <div class="token-field">
+              <input id="profile-token" type="password" spellcheck="false" autocapitalize="off" autocomplete="off" data-i18n-placeholder="accessTokenPlaceholder" placeholder="Paste the token from your administrator">
+              <button id="toggle-token" class="token-toggle" type="button" data-i18n-aria-label="showToken" data-i18n-title="showToken">
+                <svg viewBox="0 0 24 24" aria-hidden="true">
+                  <path d="M12 5C6.5 5 2 9.4 1 12c1 2.6 5.5 7 11 7s10-4.4 11-7c-1-2.6-5.5-7-11-7Zm0 11a4 4 0 1 1 0-8 4 4 0 0 1 0 8Zm0-6.2a2.2 2.2 0 1 0 0 4.4 2.2 2.2 0 0 0 0-4.4Z"/>
+                </svg>
+              </button>
+            </div>
           </label>
           <p id="token-help" class="field-help" data-i18n="tokenHelpNew">Stored securely for this Windows account.</p>
+          <details id="editor-advanced" class="editor-advanced">
+            <summary data-i18n="advancedOptions">Advanced routing &amp; backups</summary>
+            <div class="editor-advanced-body">
+              <label>
+                <span data-i18n="backupGateways">Backup gateways</span>
+                <textarea id="profile-backups" rows="2" spellcheck="false" autocapitalize="off" data-i18n-placeholder="backupGatewaysPlaceholder" placeholder="Optional, one per line: gateways that share this account"></textarea>
+              </label>
+              <label>
+                <span data-i18n="relayAddress">Relay address</span>
+                <input id="profile-relay" type="text" spellcheck="false" autocapitalize="off" autocomplete="off" data-i18n-placeholder="relayAddressPlaceholder" placeholder="Optional IP:port of a relay to the gateway">
+              </label>
+            </div>
+          </details>
           <label class="option-row">
             <input id="profile-allow-lan" type="checkbox">
             <span>

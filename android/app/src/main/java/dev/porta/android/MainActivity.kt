@@ -1,6 +1,9 @@
 package dev.porta.android
 
 import android.Manifest
+import android.animation.ObjectAnimator
+import android.animation.PropertyValuesHolder
+import android.animation.ValueAnimator
 import android.annotation.SuppressLint
 import android.app.Activity
 import android.app.AlertDialog
@@ -12,14 +15,17 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
+import android.content.res.ColorStateList
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.RippleDrawable
 import android.net.VpnService
 import android.os.Build
 import android.os.Bundle
 import android.os.PersistableBundle
 import android.text.InputType
+import android.text.TextUtils
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
@@ -29,6 +35,9 @@ import android.view.WindowManager
 import android.widget.Button
 import android.widget.CheckBox
 import android.widget.EditText
+import android.widget.FrameLayout
+import android.widget.HorizontalScrollView
+import android.widget.ImageButton
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
@@ -43,14 +52,22 @@ import java.util.UUID
 class MainActivity : Activity() {
     private lateinit var profileStore: VpnProfileStore
     private lateinit var profilesContainer: LinearLayout
+    private lateinit var statusCard: LinearLayout
     private lateinit var status: TextView
     private lateinit var statusDetail: TextView
+    private lateinit var statusAccountDetail: TextView
+    private lateinit var statusPills: LinearLayout
+    private lateinit var statusPillsScroll: HorizontalScrollView
     private lateinit var statusDot: View
+    private lateinit var statusRing: View
+    private lateinit var heroAction: Button
     private lateinit var bandwidthChart: BandwidthChartView
+    private lateinit var transportBadge: TextView
     private lateinit var downloadRate: TextView
     private lateinit var uploadRate: TextView
     private lateinit var trafficTotal: TextView
     private lateinit var trafficState: TextView
+    private var statusPulseAnimator: ObjectAnimator? = null
     private var pendingProfileId: String? = null
     private var clientLogDialog: AlertDialog? = null
     private var clientLogView: TextView? = null
@@ -124,12 +141,14 @@ class MainActivity : Activity() {
     }
 
     override fun onStop() {
+        stopStatusPulse()
         clientLogView?.removeCallbacks(refreshLog)
         unregisterReceiver(statusReceiver)
         super.onStop()
     }
 
     override fun onDestroy() {
+        stopStatusPulse()
         clientLogDialog?.dismiss()
         super.onDestroy()
     }
@@ -193,31 +212,22 @@ class MainActivity : Activity() {
             })
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         })
-        header.addView(TextView(this).apply {
-            setText(R.string.log)
-            textSize = 14f
-            setTextColor(COLOR_ACCENT)
-            setTypeface(typeface, Typeface.BOLD)
-            gravity = Gravity.CENTER
-            setPadding(dp(12), dp(10), dp(12), dp(10))
+        header.addView(ImageButton(this).apply {
+            setImageResource(R.drawable.ic_log)
+            contentDescription = getString(R.string.connection_log)
+            scaleType = ImageView.ScaleType.CENTER
+            background = ripple(rounded(COLOR_CARD, 14f, COLOR_BORDER), COLOR_RIPPLE)
             setOnClickListener { showClientLog() }
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-                dp(48),
-            ).apply {
+            layoutParams = LinearLayout.LayoutParams(dp(44), dp(44)).apply {
                 marginEnd = dp(8)
             }
         })
-        header.addView(Button(this).apply {
-            text = "+"
+        header.addView(ImageButton(this).apply {
+            setImageResource(R.drawable.ic_add)
             contentDescription = getString(R.string.add_profile)
-            textSize = 24f
-            setTextColor(COLOR_BUTTON_TEXT)
-            background = circle(COLOR_ACCENT)
-            minWidth = 0
-            minHeight = 0
-            setPadding(0, 0, 0, dp(2))
-            layoutParams = LinearLayout.LayoutParams(dp(48), dp(48))
+            scaleType = ImageView.ScaleType.CENTER
+            background = ripple(rounded(COLOR_ACCENT, 14f), COLOR_RIPPLE_DARK)
+            layoutParams = LinearLayout.LayoutParams(dp(44), dp(44))
             setOnClickListener { showAddProfileChooser() }
         })
         page.addView(header)
@@ -293,55 +303,119 @@ class MainActivity : Activity() {
     }
 
     private fun connectionSummary(): View {
-        return LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(18), dp(17), dp(18), dp(17))
-            background = rounded(COLOR_CARD, 18f)
+        statusCard = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(18), dp(18), dp(18), dp(18))
+            background = rounded(COLOR_CARD, 20f, COLOR_BORDER)
 
-            statusDot = View(this@MainActivity).apply {
-                background = circle(COLOR_OFFLINE)
-                layoutParams = LinearLayout.LayoutParams(dp(12), dp(12)).apply {
-                    marginEnd = dp(13)
-                }
+            val topRow = LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
             }
-            addView(statusDot)
-            addView(LinearLayout(this@MainActivity).apply {
+            val emblem = FrameLayout(this@MainActivity).apply {
+                layoutParams = LinearLayout.LayoutParams(dp(50), dp(50)).apply {
+                    marginEnd = dp(14)
+                }
+                statusRing = View(this@MainActivity).apply {
+                    background = ringedCircle(COLOR_RING_IDLE, COLOR_BORDER)
+                    layoutParams = FrameLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                    )
+                }
+                statusDot = View(this@MainActivity).apply {
+                    background = circle(COLOR_OFFLINE)
+                    layoutParams = FrameLayout.LayoutParams(dp(14), dp(14), Gravity.CENTER)
+                }
+                addView(statusRing)
+                addView(statusDot)
+            }
+            topRow.addView(emblem)
+            topRow.addView(LinearLayout(this@MainActivity).apply {
                 orientation = LinearLayout.VERTICAL
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
                 status = TextView(this@MainActivity).apply {
-                    textSize = 17f
+                    textSize = 19f
                     setTextColor(COLOR_TEXT)
                     setTypeface(typeface, Typeface.BOLD)
                 }
                 statusDetail = TextView(this@MainActivity).apply {
-                    textSize = 12f
+                    textSize = 12.5f
                     setTextColor(COLOR_MUTED)
                     setPadding(0, dp(3), 0, 0)
                 }
+                statusAccountDetail = TextView(this@MainActivity).apply {
+                    textSize = 12f
+                    setTextColor(COLOR_MUTED)
+                    setPadding(0, dp(4), 0, 0)
+                    visibility = View.GONE
+                }
                 addView(status)
                 addView(statusDetail)
+                addView(statusAccountDetail)
             })
+            addView(topRow)
+
+            statusPills = LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+            }
+            statusPillsScroll = HorizontalScrollView(this@MainActivity).apply {
+                isHorizontalScrollBarEnabled = false
+                visibility = View.GONE
+                layoutParams = marginParams(top = 12)
+                addView(statusPills)
+            }
+            addView(statusPillsScroll)
+
+            heroAction = Button(this@MainActivity).apply {
+                isAllCaps = false
+                textSize = 14f
+                setTypeface(typeface, Typeface.BOLD)
+                minHeight = 0
+                minimumHeight = 0
+                setPadding(dp(16), dp(11), dp(16), dp(11))
+                visibility = View.GONE
+                layoutParams = marginParams(top = 14)
+                setOnClickListener { onHeroActionClick() }
+            }
+            addView(heroAction)
         }
+        return statusCard
     }
 
     private fun bandwidthCard(): View {
         return LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(17), dp(15), dp(17), dp(14))
-            background = rounded(COLOR_CARD, 18f)
+            setPadding(dp(17), dp(16), dp(17), dp(15))
+            background = rounded(COLOR_CARD, 20f, COLOR_BORDER)
             addView(LinearLayout(this@MainActivity).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
                 addView(TextView(this@MainActivity).apply {
                     setText(R.string.traffic)
-                    textSize = 13f
-                    setTextColor(COLOR_TEXT)
+                    textSize = 12f
+                    setTextColor(COLOR_ACCENT)
                     setTypeface(typeface, Typeface.BOLD)
+                    letterSpacing = 0.08f
                     layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
                 })
+                transportBadge = TextView(this@MainActivity).apply {
+                    textSize = 10f
+                    setTextColor(COLOR_ACCENT)
+                    setTypeface(typeface, Typeface.BOLD)
+                    setPadding(dp(8), dp(3), dp(8), dp(3))
+                    background = rounded(COLOR_ICON, 99f, COLOR_ACCENT_DARK)
+                    visibility = View.GONE
+                    layoutParams = LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.WRAP_CONTENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ).apply { marginEnd = dp(8) }
+                }
+                addView(transportBadge)
                 trafficState = TextView(this@MainActivity).apply {
                     setText(R.string.live)
-                    textSize = 10f
+                    textSize = 11f
                     setTextColor(COLOR_ACCENT)
                     setTypeface(typeface, Typeface.BOLD)
                 }
@@ -350,7 +424,7 @@ class MainActivity : Activity() {
             bandwidthChart = BandwidthChartView(this@MainActivity).apply {
                 layoutParams = LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT,
-                    dp(112),
+                    dp(116),
                 ).apply {
                     topMargin = dp(12)
                     bottomMargin = dp(12)
@@ -359,27 +433,132 @@ class MainActivity : Activity() {
             addView(bandwidthChart)
             addView(LinearLayout(this@MainActivity).apply {
                 orientation = LinearLayout.HORIZONTAL
-                downloadRate = trafficValue(R.string.download, COLOR_ACCENT)
-                uploadRate = trafficValue(R.string.upload, COLOR_UPLOAD)
-                addView(downloadRate, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-                addView(uploadRate, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+                val (downTile, downValue) = rateTile("↓", R.string.download_label, COLOR_ACCENT, COLOR_ICON)
+                val (upTile, upValue) = rateTile("↑", R.string.upload_label, COLOR_UPLOAD, COLOR_BLUE_SOFT)
+                downloadRate = downValue
+                uploadRate = upValue
+                addView(
+                    downTile,
+                    LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                        marginEnd = dp(8)
+                    },
+                )
+                addView(upTile, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
             })
             trafficTotal = TextView(this@MainActivity).apply {
-                textSize = 11f
+                textSize = 11.5f
                 setTextColor(COLOR_MUTED)
                 gravity = Gravity.CENTER
-                setPadding(0, dp(10), 0, 0)
+                setPadding(0, dp(11), 0, 0)
             }
             addView(trafficTotal)
         }
     }
 
-    private fun trafficValue(labelResource: Int, color: Int) = TextView(this).apply {
-        textSize = 12f
-        setTextColor(color)
-        setTypeface(typeface, Typeface.BOLD)
-        gravity = Gravity.CENTER
-        text = getString(labelResource, formatDataRate(0))
+    private fun rateTile(
+        arrow: String,
+        labelRes: Int,
+        accent: Int,
+        badgeFill: Int,
+    ): Pair<LinearLayout, TextView> {
+        lateinit var valueView: TextView
+        val tile = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(11), dp(10), dp(11), dp(10))
+            background = rounded(COLOR_FIELD, 14f, COLOR_BORDER)
+            addView(TextView(this@MainActivity).apply {
+                text = arrow
+                textSize = 14f
+                setTextColor(accent)
+                setTypeface(typeface, Typeface.BOLD)
+                gravity = Gravity.CENTER
+                background = rounded(badgeFill, 10f)
+                layoutParams = LinearLayout.LayoutParams(dp(28), dp(28)).apply {
+                    marginEnd = dp(9)
+                }
+            })
+            addView(LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.VERTICAL
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                addView(TextView(this@MainActivity).apply {
+                    setText(labelRes)
+                    textSize = 11f
+                    setTextColor(COLOR_MUTED)
+                })
+                valueView = TextView(this@MainActivity).apply {
+                    textSize = 14f
+                    setTextColor(COLOR_TEXT)
+                    setTypeface(typeface, Typeface.BOLD)
+                    maxLines = 1
+                    ellipsize = TextUtils.TruncateAt.END
+                    text = formatDataRate(0)
+                }
+                addView(valueView)
+            })
+        }
+        return tile to valueView
+    }
+
+    private fun statusChip(text: String, textColor: Int, fillColor: Int, strokeColor: Int): TextView =
+        TextView(this).apply {
+            this.text = text
+            textSize = 11f
+            setTextColor(textColor)
+            setTypeface(typeface, Typeface.BOLD)
+            setPadding(dp(9), dp(4), dp(9), dp(4))
+            background = rounded(fillColor, 99f, strokeColor)
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            ).apply { marginEnd = dp(6) }
+        }
+
+    private fun stopStatusPulse() {
+        statusPulseAnimator?.cancel()
+        statusPulseAnimator = null
+        if (::statusRing.isInitialized) {
+            statusRing.scaleX = 1f
+            statusRing.scaleY = 1f
+            statusRing.alpha = 1f
+        }
+    }
+
+    private fun updateStatusPulse(connected: Boolean, active: Boolean, blocked: Boolean) {
+        stopStatusPulse()
+        if (blocked || !active) return
+        val anim = ObjectAnimator.ofPropertyValuesHolder(
+            statusRing,
+            PropertyValuesHolder.ofFloat(View.SCALE_X, 1f, if (connected) 1.09f else 0.92f),
+            PropertyValuesHolder.ofFloat(View.SCALE_Y, 1f, if (connected) 1.09f else 0.92f),
+            PropertyValuesHolder.ofFloat(View.ALPHA, 1f, if (connected) 0.55f else 0.45f),
+        ).apply {
+            duration = if (connected) 1_400L else 850L
+            repeatMode = ValueAnimator.REVERSE
+            repeatCount = ValueAnimator.INFINITE
+            start()
+        }
+        statusPulseAnimator = anim
+    }
+
+    private fun targetHeroProfile(): VpnProfile? {
+        val profiles = profileStore.profiles()
+        if (profiles.isEmpty()) return null
+        val activeId = TunnelService.currentProfileId()
+        if (activeId != null && isActiveStatus(TunnelService.currentStatus())) {
+            profiles.firstOrNull { it.id == activeId }?.let { return it }
+        }
+        val selectedId = profileStore.selectedProfileId()
+        return profiles.firstOrNull { it.id == selectedId } ?: profiles.first()
+    }
+
+    private fun onHeroActionClick() {
+        val profile = targetHeroProfile() ?: return
+        if (profileIsActive(profile.id)) {
+            disconnectProfile(profile)
+        } else {
+            requestConnect(profile)
+        }
     }
 
     private fun render(value: String) {
@@ -397,9 +576,17 @@ class MainActivity : Activity() {
             active -> getString(R.string.connecting)
             else -> getString(R.string.disconnected)
         }
+        val transportTag = when {
+            value.contains("HTTP/3") -> "H3"
+            value.contains("HTTP/2") -> "H2"
+            value.contains("WebSocket", ignoreCase = true) || value.contains("WS") -> "WS"
+            else -> null
+        }
         statusDetail.text = when {
             value.contains("HTTP/3") -> getString(R.string.transport_http3)
             value.contains("HTTP/2") -> getString(R.string.transport_http2)
+            value.contains("WebSocket", ignoreCase = true) || value.contains("WS") ->
+                getString(R.string.transport_websocket)
             blocked || rejected -> accountDenialText(value)
                 ?: value.substringAfter(": ", getString(R.string.connection_blocked))
             value.startsWith("Reconnecting") || value.startsWith("Connection lost") ->
@@ -408,26 +595,110 @@ class MainActivity : Activity() {
             active -> getString(R.string.establishing_secure_tunnel)
             else -> getString(R.string.choose_profile)
         }
+
+        statusPills.removeAllViews()
+        var accountText: String? = null
+        var accountWarning = false
+        val currentProfile = targetHeroProfile()
         if (connected) {
             TunnelService.currentConnectionDetails()?.let { details ->
-                statusDetail.append(
-                    "\n" + getString(
-                        if (details.automaticMtu) R.string.connection_auto_mtu else R.string.connection_mtu,
-                        details.mtu,
+                statusPills.addView(
+                    statusChip(
+                        getString(R.string.pill_mtu, details.mtu),
+                        COLOR_ACCENT,
+                        COLOR_ICON,
+                        COLOR_ACCENT_DARK,
                     ),
                 )
-                accountSummary(details.account)?.let { statusDetail.append("\n" + it) }
                 statusDetail.append("\n" + routingSummary(details.routing))
+                accountText = accountSummary(details.account)
+                accountWarning = details.account.expiresSoon(System.currentTimeMillis()) ||
+                    details.account.quotaNearlyUsed()
             }
         }
+        if (currentProfile != null) {
+            if (currentProfile.manifestUrls.isNotEmpty()) {
+                statusPills.addView(
+                    statusChip(
+                        getString(R.string.pill_fleet),
+                        COLOR_UPLOAD,
+                        COLOR_BLUE_SOFT,
+                        COLOR_BORDER,
+                    ),
+                )
+            }
+            if (currentProfile.bypassChina) {
+                statusPills.addView(
+                    statusChip(
+                        getString(R.string.pill_china_direct),
+                        COLOR_ACCENT,
+                        COLOR_ICON,
+                        COLOR_ACCENT_DARK,
+                    ),
+                )
+            }
+        }
+        statusPillsScroll.visibility = if (statusPills.childCount > 0) View.VISIBLE else View.GONE
+
+        if (accountText != null) {
+            statusAccountDetail.text = accountText
+            statusAccountDetail.setTextColor(if (accountWarning) COLOR_AMBER else COLOR_MUTED)
+            statusAccountDetail.setTypeface(
+                null,
+                if (accountWarning) Typeface.BOLD else Typeface.NORMAL,
+            )
+            statusAccountDetail.visibility = View.VISIBLE
+        } else {
+            statusAccountDetail.visibility = View.GONE
+        }
+
+        val cardBorder = when {
+            connected -> COLOR_ACCENT_DARK
+            blocked || rejected -> COLOR_DELETE_DARK
+            active -> COLOR_BLUE_BORDER
+            else -> COLOR_BORDER
+        }
+        statusCard.background = rounded(COLOR_CARD, 20f, cardBorder)
+        statusRing.background = ringedCircle(
+            when {
+                connected -> COLOR_ICON
+                blocked || rejected -> COLOR_DELETE_SOFT
+                active -> COLOR_BLUE_SOFT
+                else -> COLOR_RING_IDLE
+            },
+            cardBorder,
+        )
         statusDot.background = circle(
             when {
                 connected -> COLOR_CONNECTED
-                blocked -> COLOR_DELETE
+                blocked || rejected -> COLOR_DELETE
                 active -> COLOR_CONNECTING
                 else -> COLOR_OFFLINE
             },
         )
+        updateStatusPulse(connected, active, blocked || rejected)
+
+        if (connected && transportTag != null) {
+            transportBadge.text = transportTag
+            transportBadge.visibility = View.VISIBLE
+        } else {
+            transportBadge.visibility = View.GONE
+        }
+
+        if (currentProfile != null) {
+            val isRunning = active && !blocked
+            heroAction.visibility = View.VISIBLE
+            heroAction.setText(if (isRunning) R.string.disconnect else R.string.connect)
+            heroAction.setTextColor(if (isRunning) COLOR_TEXT else COLOR_BUTTON_TEXT)
+            heroAction.background = ripple(
+                if (isRunning) rounded(COLOR_FIELD, 14f, COLOR_BORDER)
+                else rounded(COLOR_ACCENT, 14f),
+                if (isRunning) COLOR_RIPPLE else COLOR_RIPPLE_DARK,
+            )
+        } else {
+            heroAction.visibility = View.GONE
+        }
+
         trafficState.setText(if (active && !blocked) R.string.live else R.string.idle)
         trafficState.setTextColor(if (active && !blocked) COLOR_ACCENT else COLOR_MUTED)
         updateBandwidth(TunnelService.currentTrafficSnapshot(), addSample = false)
@@ -442,8 +713,8 @@ class MainActivity : Activity() {
                 snapshot.uploadBytesPerSecond,
             )
         }
-        downloadRate.text = getString(R.string.download, formatDataRate(snapshot.downloadBytesPerSecond))
-        uploadRate.text = getString(R.string.upload, formatDataRate(snapshot.uploadBytesPerSecond))
+        downloadRate.text = formatDataRate(snapshot.downloadBytesPerSecond)
+        uploadRate.text = formatDataRate(snapshot.uploadBytesPerSecond)
         trafficTotal.text = getString(
             R.string.traffic_total,
             formatDataSize(snapshot.totalDownloadedBytes),
@@ -489,16 +760,24 @@ class MainActivity : Activity() {
             addView(Button(this@MainActivity).apply {
                 setText(R.string.profile_storage_retry)
                 isAllCaps = false
+                setTextColor(COLOR_TEXT)
+                background = ripple(rounded(COLOR_FIELD, 12f, COLOR_BORDER), COLOR_RIPPLE)
+                layoutParams = marginParams(top = 10)
                 setOnClickListener { renderProfiles() }
             })
             val consent = CheckBox(this@MainActivity).apply {
                 setText(R.string.profile_recovery_consent)
                 setTextColor(COLOR_TEXT)
+                buttonTintList = ColorStateList.valueOf(COLOR_ACCENT)
+                layoutParams = marginParams(top = 8)
             }
             addView(consent)
             addView(Button(this@MainActivity).apply {
                 setText(R.string.profile_recovery_action)
                 isAllCaps = false
+                setTextColor(COLOR_DELETE)
+                background = ripple(rounded(COLOR_DELETE_SOFT, 12f, COLOR_DELETE_DARK), COLOR_RIPPLE)
+                layoutParams = marginParams(top = 8)
                 isEnabled = false
                 consent.setOnCheckedChangeListener { _, checked -> isEnabled = checked }
                 setOnClickListener {
@@ -515,6 +794,8 @@ class MainActivity : Activity() {
 
     private fun profileArchives(): View = LinearLayout(this).apply {
         orientation = LinearLayout.VERTICAL
+        setPadding(dp(16), dp(14), dp(16), dp(14))
+        background = rounded(COLOR_CARD, 18f, COLOR_BORDER)
         val message = TextView(this@MainActivity).apply {
             setText(R.string.profile_archives_retained)
             setTextColor(COLOR_MUTED)
@@ -524,6 +805,9 @@ class MainActivity : Activity() {
         addView(Button(this@MainActivity).apply {
             setText(R.string.profile_archives_retry)
             isAllCaps = false
+            setTextColor(COLOR_TEXT)
+            background = ripple(rounded(COLOR_FIELD, 12f, COLOR_BORDER), COLOR_RIPPLE)
+            layoutParams = marginParams(top = 10)
             setOnClickListener {
                 val restored = profileStore.restoreArchives()
                 if (restored > 0) renderProfiles()
@@ -533,6 +817,7 @@ class MainActivity : Activity() {
                 )
             }
         })
+        layoutParams = marginParams(top = 10).apply { bottomMargin = dp(10) }
     }
 
     private fun profileCard(profile: VpnProfile, activeProfileId: String?): View {
@@ -547,38 +832,95 @@ class MainActivity : Activity() {
             setTextColor(COLOR_TEXT)
             setTypeface(typeface, Typeface.BOLD)
             maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         }
         val card = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(17), dp(16), dp(13), dp(14))
-            background = rounded(COLOR_CARD, 18f, if (selected) COLOR_ACCENT_DARK else COLOR_BORDER)
+            setPadding(dp(16), dp(15), dp(12), dp(13))
+            val border = when {
+                active -> COLOR_ACCENT
+                selected -> COLOR_ACCENT_DARK
+                else -> COLOR_BORDER
+            }
+            background = ripple(rounded(COLOR_CARD, 18f, border), COLOR_RIPPLE)
+            setOnClickListener {
+                if (!active && !anotherProfileActive && !selected) {
+                    profileStore.select(profile.id)
+                    render(TunnelService.currentStatus())
+                }
+            }
 
             val top = LinearLayout(this@MainActivity).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
             }
-            top.addView(TextView(this@MainActivity).apply {
-                text = profile.name.firstOrNull()?.uppercase() ?: "V"
-                gravity = Gravity.CENTER
-                textSize = 16f
-                setTextColor(COLOR_ACCENT)
-                setTypeface(typeface, Typeface.BOLD)
-                background = circle(COLOR_ICON)
-                layoutParams = LinearLayout.LayoutParams(dp(43), dp(43)).apply {
-                    marginEnd = dp(13)
+            val avatarWrap = FrameLayout(this@MainActivity).apply {
+                layoutParams = LinearLayout.LayoutParams(dp(44), dp(44)).apply {
+                    marginEnd = dp(12)
                 }
-            })
+                addView(TextView(this@MainActivity).apply {
+                    text = profile.name.firstOrNull()?.uppercase() ?: "P"
+                    gravity = Gravity.CENTER
+                    textSize = 16f
+                    setTextColor(COLOR_ACCENT)
+                    setTypeface(typeface, Typeface.BOLD)
+                    background = rounded(COLOR_ICON, 14f)
+                    layoutParams = FrameLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                    )
+                })
+                if (active) {
+                    addView(View(this@MainActivity).apply {
+                        background = ringedCircle(COLOR_CONNECTED, COLOR_CARD)
+                        layoutParams = FrameLayout.LayoutParams(
+                            dp(12),
+                            dp(12),
+                            Gravity.END or Gravity.BOTTOM,
+                        )
+                    })
+                }
+            }
+            top.addView(avatarWrap)
             top.addView(LinearLayout(this@MainActivity).apply {
                 orientation = LinearLayout.VERTICAL
-                addView(nameLabel)
+                val nameRow = LinearLayout(this@MainActivity).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    addView(nameLabel)
+                    if (profile.manifestUrls.isNotEmpty()) {
+                        addView(inlineProfileTag(getString(R.string.tag_fleet)))
+                    }
+                    if (profile.bypassChina) {
+                        addView(inlineProfileTag(getString(R.string.tag_china_direct)))
+                    }
+                }
+                addView(nameRow)
                 addView(TextView(this@MainActivity).apply {
                     text = profile.displayServerLabel()
                     textSize = 12f
                     setTextColor(COLOR_MUTED)
                     maxLines = 1
+                    ellipsize = TextUtils.TruncateAt.END
+                    setPadding(0, dp(2), 0, 0)
                 })
                 layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
             })
+            val editButton = ImageButton(this@MainActivity).apply {
+                controls += this
+                setImageResource(R.drawable.ic_edit)
+                contentDescription = getString(R.string.edit_named_profile, profile.name)
+                scaleType = ImageView.ScaleType.CENTER
+                background = ripple(rounded(Color.TRANSPARENT, 10f), COLOR_RIPPLE)
+                isEnabled = !active && !anotherProfileActive
+                alpha = if (isEnabled) 1f else 0.35f
+                layoutParams = LinearLayout.LayoutParams(dp(38), dp(38)).apply {
+                    marginEnd = dp(4)
+                }
+                setOnClickListener { showProfileDialog(profile) }
+            }
+            top.addView(editButton)
             @Suppress("DEPRECATION")
             top.addView(Switch(this@MainActivity).apply {
                 controls += this
@@ -595,7 +937,7 @@ class MainActivity : Activity() {
             addView(LinearLayout(this@MainActivity).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
-                setPadding(0, dp(11), 0, 0)
+                setPadding(0, dp(10), 0, 0)
                 addView(TextView(this@MainActivity).apply {
                     text = when {
                         active -> profileStatus(TunnelService.currentStatus())
@@ -620,6 +962,19 @@ class MainActivity : Activity() {
             deleteColor = COLOR_DELETE_DARK,
             textColor = COLOR_TEXT,
         )
+    }
+
+    private fun inlineProfileTag(label: String): TextView = TextView(this).apply {
+        text = label
+        textSize = 10f
+        setTextColor(COLOR_ACCENT)
+        setTypeface(typeface, Typeface.BOLD)
+        setPadding(dp(6), dp(2), dp(6), dp(2))
+        background = rounded(COLOR_ICON, 6f)
+        layoutParams = LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT,
+            ViewGroup.LayoutParams.WRAP_CONTENT,
+        ).apply { marginStart = dp(6) }
     }
 
     private fun profileAction(profile: VpnProfile, action: ProfileSwipeAction) {
@@ -655,13 +1010,13 @@ class MainActivity : Activity() {
             isAllCaps = false
             setTextColor(COLOR_BUTTON_TEXT)
             setTypeface(typeface, Typeface.BOLD)
-            background = rounded(COLOR_ACCENT, 14f)
+            background = ripple(rounded(COLOR_ACCENT, 14f), COLOR_RIPPLE_DARK)
             setOnClickListener { showAddProfileChooser() }
         })
     }
 
     private fun showAddProfileChooser() {
-        AlertDialog.Builder(this)
+        AlertDialog.Builder(this, R.style.Theme_Porta_Dialog)
             .setTitle(R.string.add_profile)
             .setItems(arrayOf(getString(R.string.scan_qr_code), getString(R.string.paste_setup), getString(R.string.enter_manually))) { _, which ->
                 when (which) {
@@ -691,7 +1046,7 @@ class MainActivity : Activity() {
         if (draft != null) {
             showProfileDialog(null, draft)
         } else {
-            AlertDialog.Builder(this)
+            AlertDialog.Builder(this, R.style.Theme_Porta_Dialog)
                 .setMessage(R.string.qr_invalid_profile)
                 .setPositiveButton(R.string.qr_retry) { _, _ -> retry() }
                 .setNegativeButton(R.string.cancel, null)
@@ -767,7 +1122,7 @@ class MainActivity : Activity() {
         }
         val form = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(4), dp(4), dp(4), 0)
+            setPadding(dp(20), dp(8), dp(20), dp(4))
             addView(dialogLabel(R.string.profile_name))
             addView(name)
             addView(dialogLabel(R.string.gateway_label))
@@ -790,7 +1145,7 @@ class MainActivity : Activity() {
             addView(allowLan)
             addView(allowLanHelp)
         }
-        val dialog = AlertDialog.Builder(this)
+        val dialog = AlertDialog.Builder(this, R.style.Theme_Porta_Dialog)
             .setTitle(if (existing == null) R.string.add_profile else R.string.edit_profile)
             .setView(ScrollView(this).apply { addView(form) })
             .setPositiveButton(R.string.save, null)
@@ -864,7 +1219,7 @@ class MainActivity : Activity() {
             getString(R.string.apps_mode_only),
             getString(R.string.apps_mode_except),
         )
-        AlertDialog.Builder(this)
+        AlertDialog.Builder(this, R.style.Theme_Porta_Dialog)
             .setTitle(R.string.apps_label)
             .setSingleChoiceItems(labels, modes.indexOf(mode)) { dialog, which ->
                 dialog.dismiss()
@@ -890,7 +1245,7 @@ class MainActivity : Activity() {
         val entries = (installed + apps.filter { it !in installed }.associateWith { it })
             .entries.sortedWith(compareBy(String.CASE_INSENSITIVE_ORDER) { it.value })
         val checked = BooleanArray(entries.size) { entries[it].key in apps }
-        val dialog = AlertDialog.Builder(this)
+        val dialog = AlertDialog.Builder(this, R.style.Theme_Porta_Dialog)
             .setTitle(if (mode == AppMode.ONLY) R.string.apps_mode_only else R.string.apps_mode_except)
             .setMultiChoiceItems(entries.map { it.value }.toTypedArray(), checked) { _, which, isChecked ->
                 checked[which] = isChecked
@@ -926,7 +1281,7 @@ class MainActivity : Activity() {
             setTextIsSelectable(true)
         }
         val scroll = ScrollView(this).apply { addView(logView) }
-        val dialog = AlertDialog.Builder(this)
+        val dialog = AlertDialog.Builder(this, R.style.Theme_Porta_Dialog)
             .setTitle(R.string.connection_log)
             .setView(scroll)
             .setPositiveButton(R.string.copy_log, null)
@@ -1001,7 +1356,7 @@ class MainActivity : Activity() {
             Toast.makeText(this, R.string.disconnect_before_deleting, Toast.LENGTH_SHORT).show()
             return
         }
-        val dialog = AlertDialog.Builder(this)
+        val dialog = AlertDialog.Builder(this, R.style.Theme_Porta_Dialog)
             .setTitle(R.string.delete_profile)
             .setMessage(getString(R.string.delete_profile_confirmation, profile.name))
             .setNegativeButton(R.string.cancel, null)
@@ -1204,6 +1559,18 @@ class MainActivity : Activity() {
         setColor(fill)
     }
 
+    private fun ringedCircle(fill: Int, stroke: Int) = GradientDrawable().apply {
+        shape = GradientDrawable.OVAL
+        setColor(fill)
+        setStroke(dp(1), stroke)
+    }
+
+    private fun ripple(content: GradientDrawable, rippleColor: Int) = RippleDrawable(
+        ColorStateList.valueOf(rippleColor),
+        content,
+        null,
+    )
+
     private fun configureWindow() {
         requestWindowFeature(Window.FEATURE_NO_TITLE)
         window.statusBarColor = COLOR_BACKGROUND
@@ -1230,13 +1597,20 @@ class MainActivity : Activity() {
         private val COLOR_FIELD = Color.rgb(11, 23, 40)
         private val COLOR_BORDER = Color.rgb(43, 61, 82)
         private val COLOR_ICON = Color.rgb(25, 52, 65)
+        private val COLOR_RING_IDLE = Color.argb(30, 148, 163, 184)
         private val COLOR_TEXT = Color.rgb(242, 247, 252)
         private val COLOR_MUTED = Color.rgb(148, 163, 184)
         private val COLOR_ACCENT = Color.rgb(110, 231, 183)
         private val COLOR_ACCENT_DARK = Color.rgb(31, 107, 88)
+        private val COLOR_AMBER = Color.rgb(240, 180, 90)
         private val COLOR_DELETE = Color.rgb(252, 165, 165)
         private val COLOR_DELETE_DARK = Color.rgb(127, 45, 57)
+        private val COLOR_DELETE_SOFT = Color.argb(46, 251, 113, 133)
         private val COLOR_UPLOAD = Color.rgb(96, 165, 250)
+        private val COLOR_BLUE_SOFT = Color.argb(42, 96, 165, 250)
+        private val COLOR_BLUE_BORDER = Color.argb(115, 96, 165, 250)
+        private val COLOR_RIPPLE = Color.argb(44, 242, 247, 252)
+        private val COLOR_RIPPLE_DARK = Color.argb(44, 5, 35, 29)
         private val COLOR_BUTTON_TEXT = Color.rgb(5, 35, 29)
         private val COLOR_CONNECTED = Color.rgb(74, 222, 128)
         private val COLOR_CONNECTING = Color.rgb(250, 204, 21)
