@@ -44,6 +44,9 @@ struct PortaApp: App {
         }
         #if os(macOS)
         .windowResizability(.contentMinSize)
+        #endif
+
+        #if os(macOS)
         MenuBarExtra {
             PortaMenuBarContent()
                 .environmentObject(store)

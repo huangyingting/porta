@@ -374,9 +374,9 @@ struct TrafficView: View {
             Chart(store.samples) { sample in
                 AreaMark(
                     x: .value("Time", sample.id),
-                    yStart: .value("Base", 0.0),
-                    yEnd: .value("Bytes per second", sample.download),
-                    series: .value("Direction", "download-area")
+                    y: .value("Bytes per second", sample.download),
+                    series: .value("Direction", "download-area"),
+                    stacking: .unstacked
                 )
                 .interpolationMethod(.catmullRom)
                 .foregroundStyle(
@@ -397,9 +397,9 @@ struct TrafficView: View {
 
                 AreaMark(
                     x: .value("Time", sample.id),
-                    yStart: .value("Base", 0.0),
-                    yEnd: .value("Bytes per second", sample.upload),
-                    series: .value("Direction", "upload-area")
+                    y: .value("Bytes per second", sample.upload),
+                    series: .value("Direction", "upload-area"),
+                    stacking: .unstacked
                 )
                 .interpolationMethod(.catmullRom)
                 .foregroundStyle(
