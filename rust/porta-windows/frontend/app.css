@@ -718,14 +718,21 @@ h2 {
 }
 
 .profile-card.selected {
-  border-color: rgba(110, 231, 183, 0.38);
-  box-shadow: inset 3px 0 0 var(--accent), var(--card-shadow);
+  border-color: var(--border-strong);
+  background: var(--surface-raised);
 }
 
 .profile-card.active {
-  border-color: rgba(110, 231, 183, 0.5);
+  border-color: rgba(110, 231, 183, 0.45);
   background:
-    linear-gradient(90deg, var(--accent-soft), transparent 44%),
+    linear-gradient(180deg, rgba(110, 231, 183, 0.06), rgba(110, 231, 183, 0.02)),
+    var(--card-solid);
+}
+
+:root[data-theme="light"] .profile-card.active {
+  border-color: rgba(5, 150, 105, 0.42);
+  background:
+    linear-gradient(180deg, rgba(5, 150, 105, 0.07), rgba(5, 150, 105, 0.02)),
     var(--card-solid);
 }
 
