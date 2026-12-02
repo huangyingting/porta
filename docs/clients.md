@@ -1,9 +1,9 @@
 # Client guide
 
 Porta releases provide Linux CLI clients, a Linux desktop app, a Windows
-desktop and CLI package, and per-architecture Android APKs. The deployed
-browser portal mirrors the matching release artifacts so end users do not
-need GitHub access.
+desktop and CLI package, per-architecture Android APKs, and native macOS and
+iOS apps built on [`PortaKit`](../apple/README.md). The deployed browser portal
+mirrors the matching release artifacts so end users do not need GitHub access.
 
 ## Get a client
 
@@ -35,6 +35,7 @@ key, fingerprint ID, and readable name; the private key is never uploaded.
 | Linux | `/var/lib/porta/client-identity.json` for root, or the user's config directory; mode `0600`. With `--hardware-key`, the key is in the TPM and the file holds only its TPM-wrapped blob | System hostname |
 | Windows desktop and CLI | In the TPM for new installs, with `%ProgramData%\Porta\client-identity.json` holding its TPM-wrapped blob; otherwise in that file, protected with machine-bound Windows DPAPI | Windows computer name |
 | Android | Non-exportable Android Keystore alias `porta-device-auth-v2`, generated with key attestation; StrongBox is preferred when available. Installs from before attestation keep `porta-device-auth-v1` until an account requires a hardware-protected key | `Settings.Global.DEVICE_NAME`, falling back to `Build.MODEL` |
+| macOS and iOS (`PortaKit`) | Shared App Group Keychain item (`d-...` ECDSA P-256 key, Secure Enclave protected where available) shared with the `NEPacketTunnelProvider` extension | Mac host name or iOS device model name |
 
 Names keep their case and ASCII letters, digits, dots, underscores, and hyphens.
 Each run of other characters, including spaces, becomes one hyphen. Leading and

@@ -181,24 +181,27 @@ porta://profile?v=1&server=https%3A%2F%2Fporta.example.com%3A8443&token=example-
 ```
 
 Values use UTF-8 form-percent encoding (`+` represents a space); parameter
-order is irrelevant. Version `1`, `server`, and `token` are required. Optional
-single-profile and censorship-resilience fields are also supported across all
-clients:
+order is irrelevant. Version `1` and `token` are required; `server` is required
+unless one or more `manifest` sources and `manifest_key` are provided
+(decentralized manifest-only profile). Optional single-profile and
+censorship-resilience fields are supported across all five client platforms:
 - `name`: display label (up to 80 UTF-8 bytes);
 - `backup` (repeatable): backup gateway HTTPS origins;
-- `relay`: `IP:PORT` transport-relay dial override (mutually exclusive with `backup`);
-- `manifest` (repeatable): HTTPS manifest URLs or `dns:<domain>` TXT records,
-  requiring `manifest_key` (base64url-encoded ECDSA P-256 SPKI public key of
-  the manifest signer) and optional `manifest_secret` (AES-256-GCM decryption
-  secret);
+- `relay` (repeatable): `IP:PORT` transport-relay dial override for a single
+  gateway, or `ORIGIN=IP:PORT` mappings for multi-gateway and manifest profiles;
+- `manifest` (repeatable): HTTPS manifest URLs, `dns:<domain>` TXT records, or
+  `inline:<base64|base64url>` embedded cold-boot seeds, requiring
+  `manifest_key` (one or more comma-separated Base64URL-encoded ECDSA P-256
+  SPKI public keys of the manifest signer) and optional `manifest_secret`
+  (AES-256-GCM decryption secret);
 - `doh` (repeatable): `auto` or numeric-IP RFC 8484 DoH HTTPS URLs;
 - `transport`: `auto`, `prefer-h2`, `h3`, `h2`, or `ws`;
-- `sni`: benign TLS `ClientHello` SNI override verified against the gateway's
-  true X.509 certificate;
+- `sni`: benign TLS `ClientHello` SNI override;
+- `thumbprint`: 64-character hex SHA-256 X.509 leaf certificate pin;
 - `ws_path`: custom WebSocket tunnel URI path matching the gateway's `--ws-path`
   (default `/v1/ws`);
 - `bypass_china`: `1`/`true` to route domestic Mainland China supernets directly
-  outside full tunnels;
+  outside full tunnels while keeping DNS inside the tunnel;
 - `exclude` (repeatable): non-default routable IPv4/IPv6 CIDRs kept on the local
   ISP interface in full-tunnel mode.
 
@@ -321,13 +324,21 @@ client pool to split-tunnel `X-Porta-Routes`.
 
 ## Federation
 
-Primary gateways expose four endpoints on `/federation/v1/*` authenticated with
-`Authorization: Bearer <PORTA_FEDERATION_TOKEN>` (anything else receives `401`
-and is rate limited and audited):
+Primary gateways expose synchronization and enrollment endpoints on
+`/federation/v1/*` authenticated with
+`Authorization: Bearer <PORTA_FEDERATION_TOKEN>` (anything else receives `401`—or
+a decoy response when `--camouflage-upstream` is configured—and is rate limited
+and audited):
 
-- `GET /federation/v1/registry` returns the client registry (accounts, token
-  hashes, devices, attestation verdicts, policies) plus aggregated global
-  `quota_used_bytes` across the primary and all replicas.
+- `GET /federation/v1/state` (and `GET /federation/v1/registry`) returns the
+  client registry (accounts, token hashes, devices, attestation verdicts,
+  policies), aggregated global `quota_used_bytes` across the primary and all
+  replicas, and optional signed manifest payloads, negotiating `gzip` and
+  `If-None-Match` (`304 Not Modified`) `ETag` validators.
+- `GET /federation/v1/manifest` returns the primary's pre-signed (and optionally
+  encrypted) fleet manifest with `ETag` / `gzip` support so keyless regional
+  replicas can mirror it to `mirrored-manifest.json` and serve `/v1/manifest`
+  without holding the ECDSA signing private key.
 - `POST /federation/v1/usage` accepts periodic per-account traffic snapshots
   from each replica (`replica.id`), persists them in `federation-usage.json`,
   and returns global quota totals so both the primary and every replica

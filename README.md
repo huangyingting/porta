@@ -1,48 +1,67 @@
 # Porta
 
 Porta is a dual-stack VPN and authenticated HTTPS forward proxy built on MASQUE
-`CONNECT-IP`. One gateway serves HTTP/2 over TCP and HTTP/3 over QUIC/UDP on
-the same port, with clients for Linux, Windows, and Android, and the
-[PortaKit](apple/README.md) foundation for macOS and iOS apps.
+`CONNECT-IP`. One gateway serves HTTP/3 over QUIC/UDP, multi-lane HTTP/2 over
+TCP, and CDN-compatible RFC 6455 WebSocket rescue on the same port, with native
+clients for **Windows, Linux, Android, macOS, and iOS** ([PortaKit](apple/README.md)).
 
 <p>
-<img src="docs/images/desktop-connected.png" alt="Porta for Windows, connected" height="420">
-<img src="docs/images/android-connected.png" alt="Porta for Android, connected" height="420">
+<img src="docs/images/desktop-connected.png" alt="Porta for Windows and Linux Desktop, connected" height="360">
+<img src="docs/images/android-connected.png" alt="Porta for Android, connected" height="360">
+<img src="docs/images/ios-connected.png" alt="Porta for iOS, connected" height="360">
 </p>
+
+![Porta for macOS, connected over HTTP/3 MASQUE](docs/images/macos-connected.png)
 
 ![Porta Control, the gateway's admin console](docs/images/admin-devices.png)
 
-New to Porta? The [user manual](docs/user-manual.md) shows how to install
-and connect each client, and the [administrator guide](docs/admin-guide.md)
-walks through the admin console.
+New to Porta? The [user manual](docs/user-manual.md) walks through installing
+and connecting every client with step-by-step screenshots, the
+[architecture guide](docs/architecture.md) covers protocol and global fleet
+design, and the [administrator guide](docs/admin-guide.md) walks through the
+admin console.
 
 ## Features
 
-- **Tunnels:** a full or split VPN over MASQUE `CONNECT-IP`, HTTP/3 first with
-  automatic fallback to HTTP/2 on the same port, automatic MTU selection,
-  IPv4 and IPv6, and an authenticated HTTPS forward proxy. Clients open
-  connections with the TLS, QUIC, HTTP/2 and HTTP/3 handshakes of Chrome,
-  Edge or Firefox.
-- **Clients:** desktop apps for Windows and Linux with a tray and live
-  traffic, command-line clients for Linux and Windows, and an Android app
-  with QR setup and per-app tunnelling, in English and Simplified Chinese.
-- **Leak protection:** clients block traffic outside the tunnel while
-  connecting, reconnecting and after errors, and let users sign in to hotel
-  and airport Wi-Fi briefly.
+- **Resilient multi-transport tunnels:** full or split dual-stack (IPv4 + IPv6)
+  VPN over MASQUE `CONNECT-IP` (HTTP/3 Datagrams), automatic fallback to
+  multi-lane HTTP/2 (`POST /v1/tunnel`) and CDN-compatible WebSocket rescue
+  (`GET /v1/ws`), automatic MTU selection, inner TCP SYN MSS clamping, and an
+  authenticated HTTPS forward proxy. Clients open connections with the captured
+  TLS, QUIC, HTTP/2, and HTTP/3 handshakes of Chrome, Edge, or Firefox.
+- **Single-profile global load balancing & censorship resistance:** signed and
+  AES-256-GCM encrypted gateway manifests (`https://` R2/CDN, `dns:` TXT over
+  DoH, `inline:` cold-boot seeds, and in-tunnel gossip), anti-poisoning
+  multi-ASN DoH with Happy Eyeballs v2 + NAT64 synthesis, active-probe
+  camouflage reverse proxy (`--camouflage-upstream`), TLS SNI cloaking + SHA-256
+  leaf thumbprint pinning, and Mainland China direct split-routing
+  (`--bypass-china` + `--dns-china-upstream`).
+- **Native clients across 5 platforms:** desktop apps for Windows and Linux
+  with system tray and live throughput, command-line clients for Linux and
+  Windows, an Android app with QR setup and per-app tunnelling, and macOS + iOS
+  apps built on `NEPacketTunnelProvider` (`PortaKit`), in English and
+  Simplified Chinese.
+- **Fail-closed leak protection:** clients block traffic outside the tunnel
+  while connecting, reconnecting, and after errors (including IPv6 leak
+  shielding on IPv4-only full tunnels), and let users sign in to hotel and
+  airport captive Wi-Fi briefly.
 - **Accounts and devices:** one token per person or team, per-device keys,
   device limits, approval of new devices, hardware-protected keys
-  (Android key attestation and TPM), expiry dates, monthly quotas and speed
+  (Android key attestation and TPM), expiry dates, monthly quotas, and speed
   limits.
-- **Onboarding:** private access links and QR codes, a downloads portal, and
-  sign-in with your organisation through OpenID Connect.
-- **Administration:** a web console with owner, operator and viewer roles,
-  two-factor authentication, single sign-on and an audit log.
-- **Networks:** access policies, a built-in DNS resolver, subnet routing,
-  client-to-client traffic with direct peer-to-peer paths, multi-hop relays,
-  named exits, transport relays and several gateways per account.
-- **Operations:** one-command deployment with Let's Encrypt, in-place
-  restarts and upgrades that clients reconnect from within about a second,
-  backups, Prometheus metrics and alerts, and signed releases.
+- **Onboarding:** one-step `porta://profile` QR codes and setup links, private
+  access invitations, a downloads portal, and sign-in with your organisation
+  through OpenID Connect.
+- **Administration:** a web console with owner, operator, and viewer roles,
+  two-factor authentication, single sign-on, and an audit log.
+- **Global networks & cost controls:** keyless federated edge replicas, access
+  policies, a built-in split-horizon DNS resolver, subnet routing,
+  client-to-client traffic with direct peer-to-peer paths, multi-hop cascade
+  relays with signed exit manifests, transport relays, and per-node tunnel,
+  monthly-bandwidth, and egress-shaping caps.
+- **Operations:** one-command deployment with Let's Encrypt, zero-downtime
+  in-place restarts and upgrades, backups, Prometheus metrics and alerts, and
+  signed releases.
 
 ## Deploy
 

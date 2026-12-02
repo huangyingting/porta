@@ -24,18 +24,35 @@
   Client rotation, disable, and deletion are checked on redemption and on
   subsequent authenticated page access. Changing the admin token invalidates
   outstanding invitations.
-- The gateway rejects packets whose IPv4 source does not equal the session's
-  lease, preventing one client from spoofing another client address.
+- The gateway rejects packets whose IPv4 or IPv6 source does not equal the
+  session's lease (or one of the device's explicitly assigned subnets),
+  preventing one client from spoofing another client address.
 - Packet lengths, IP versions, header lengths, total lengths, and destinations
   are validated before packets cross trust boundaries.
+- Dynamic gateway manifests (`porta_wire::manifest`) are verified against one or
+  more pinned ECDSA P-256 SPKI public keys (`manifest_key`) before any advertised
+  gateway origin, dial IP, SNI, thumbprint, or DoH resolver is trusted; optional
+  AES-256-GCM encryption (`manifest_secret`) hides gateway fleet topology from
+  intermediary CDNs, object storage, and DNS resolvers. Cached manifests on disk
+  re-verify their cryptographic signature on load and expire hard after the
+  7-day `stale-if-error` blackout window.
+- With `--camouflage-upstream` (and optional `--disable-public-portal`),
+  unauthenticated or invalid-credential requests across HTTP/1.1, HTTP/2,
+  HTTP/3, WebSocket upgrades, MASQUE Extended `CONNECT`, attestation routes, and
+  federation routes receive decoy upstream responses without leaking `Bearer`
+  challenges, method-mismatch status codes, or `X-Porta-*` headers, and
+  unauthenticated HTTP `CONNECT` requests receive an empty `404 Not Found` so
+  the listener never behaves like an open proxy.
 - The direct listener caps accepted TCP and QUIC connections before expensive
   application work. Both transports have per-source connection caps, HTTP/2
   and QUIC stream/window bounds are explicit, and QUIC address validation becomes
   mandatory only when the bounded unvalidated-handshake budget is exhausted.
-- Authentication failures use a bounded per-source and per-surface token
-  limiter. Successful authentication refunds its reservation, so established
-  sessions do not consume failure budget. Overflow uses fixed shards rather
-  than allocating unbounded attacker-controlled state.
+- Authentication failures and abuse limiters bucket IPv4 sources by `/32` and
+  IPv6 sources by `/64` subnet prefix so an attacker rotating addresses within a
+  single `/64` allocation cannot evade rate limits. Successful authentication
+  refunds its reservation, so established sessions do not consume failure budget.
+  Overflow uses fixed shards rather than allocating unbounded attacker-controlled
+  state.
 - Tokens are accepted through environment variables or the admin UI, never
   through client process arguments, and are never intentionally logged.
 - Release hashes are covered by a detached signature. Deployment first verifies
@@ -115,15 +132,42 @@ conceal the tunnel from network inspection.
   device/model name or Windows/Linux machine name is mutable metadata and may
   reveal a user-chosen label. Duplicate names coexist and renaming does not
   create another enrollment.
-- Android Keystore keys are non-exportable through normal APIs and may be
-  StrongBox/hardware-backed, but Porta does not verify an attestation chain.
-  Windows uses machine-bound DPAPI, which prevents an identity file copied to a
-  different machine from decrypting. Linux stores a mode-0600 software key,
-  which a privileged attacker can copy. Clearing app data, uninstalling, or
-  deleting an identity file creates a new enrollment. Modified clients,
-  compromised endpoints, local privilege, and server compromise remain outside
-  the guarantee. Device quotas count enrolled keys, not attested physical
-  hardware.
+- Android Keystore keys are non-exportable through normal APIs and, when an
+  account enables `require_hardware`, prove TEE or StrongBox hardware residency
+  through verified Google Key Attestation chains checked against Google's
+  revocation list. Windows uses machine-bound DPAPI by default and, together
+  with Linux `--hardware-key`, proves TPM 2.0 hardware residency via
+  `TPM2_MakeCredential` / `TPM2_ActivateCredential` against configured TPM
+  vendor roots (`--verify-tpm`). macOS and iOS store profile tokens and `d-...`
+  device keys in the shared App Group Keychain (with Secure Enclave isolation
+  where available), though Apple does not expose a third-party remote key
+  attestation chain for Network Extensions. Linux without `--hardware-key`
+  stores a mode-0600 software key, which a privileged local attacker can copy.
+  Clearing app data, uninstalling, or deleting an identity file creates a new
+  enrollment. Modified clients, compromised endpoints, local privilege, and
+  server compromise remain outside the guarantee. Device quotas count enrolled
+  keys, not physical chassis.
+- TLS SNI overrides (`sni=`) place an operator-chosen hostname in the outer TLS
+  `ClientHello` while still verifying the gateway's certificate against the
+  system trust store (when the certificate covers that SAN) or against an
+  explicit SHA-256 X.509 leaf `thumbprint` pin (`thumbprint=`). Never use
+  `--allow-any-sni` on a gateway unless clients authenticate its certificate via
+  either matching SANs or a pinned leaf `thumbprint`.
+- Mainland China direct bypass (`--bypass-china` / `bypass_china=1`) and custom
+  excluded prefixes (`--exclude-route` / `exclude=`) intentionally route matching
+  destination CIDRs directly over the local ISP interface outside the VPN tunnel
+  to reduce latency and cloud egress cost. Traffic to those excluded IPs is
+  visible to the local network just like **Allow local network**, whereas DNS
+  queries continue to travel fail-closed inside the encrypted tunnel (and with
+  `--dns-china-upstream`, only a privacy-truncated `/24` IPv4 or `/56` IPv6
+  EDNS Client Subnet prefix is shared with the configured domestic resolver).
+- Keyless federated replicas mirror account token hashes, public device keys,
+  and pre-signed manifests (`mirrored-manifest.json`) without holding the
+  manifest ECDSA signing private key or admin credentials. With
+  `--federation-proxy-enrollment`, a compromised replica can forward enrollment
+  and attestation requests for valid bearer tokens it sees, but still cannot
+  forge manifest signatures or extract plaintext account tokens from stored
+  SHA-256 hashes.
 - Replay nonces are cached only in server memory. After a restart, a captured
   request proof could be replayed until its five-minute timestamp window
   expires. TLS normally prevents network capture; a reverse proxy terminating
