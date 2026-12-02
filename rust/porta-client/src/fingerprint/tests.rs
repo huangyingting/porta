@@ -407,22 +407,21 @@ fn handshake(client: &mut ClientConnection, server: &mut ServerConnection) -> Ve
         while client.wants_write() {
             client.write_tls(&mut records).unwrap();
         }
-        if records.first() == Some(&0x16) && records.get(5) == Some(&1) {
-            let len = usize::from(u16::from_be_bytes([records[3], records[4]]));
-            hellos.push(Hello::parse(
-                u16::from_be_bytes([records[1], records[2]]),
-                &records[5..5 + len],
-            ));
-        } else if let Some(start) = records
-            .windows(6)
-            .position(|window| window[0] == 0x16 && window[5] == 1)
-        {
-            // A retry's hello follows the middlebox-compatibility CCS.
-            let len = usize::from(u16::from_be_bytes([records[start + 3], records[start + 4]]));
-            hellos.push(Hello::parse(
-                u16::from_be_bytes([records[start + 1], records[start + 2]]),
-                &records[start + 5..start + 5 + len],
-            ));
+        let mut pos = 0;
+        while pos + 5 <= records.len() {
+            let content_type = records[pos];
+            let record_version = u16::from_be_bytes([records[pos + 1], records[pos + 2]]);
+            let len = usize::from(u16::from_be_bytes([records[pos + 3], records[pos + 4]]));
+            let Some(body) = records.get(pos + 5..pos + 5 + len) else {
+                break;
+            };
+            // Parse only top-level plaintext Handshake ClientHello records (including
+            // a retry hello following a 0x14 ChangeCipherSpec record), never random
+            // ciphertext bytes inside encrypted 0x17 ApplicationData (Finished) records.
+            if content_type == 0x16 && body.first() == Some(&1) {
+                hellos.push(Hello::parse(record_version, body));
+            }
+            pos += 5 + len;
         }
         let mut slice = records.as_slice();
         while !slice.is_empty() {
