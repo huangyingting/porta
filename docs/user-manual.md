@@ -137,34 +137,39 @@ separate country profiles:
 
 <p>
 <img src="images/desktop-first-run.png" alt="Porta for Windows on first start, asking you to add your first profile" width="320">
-<img src="images/desktop-paste-setup.png" alt="One-step setup on Windows: pasting a porta://profile setup link directly into Gateway URL" width="320">
+<img src="images/desktop-paste-setup.png" alt="One-step Quick setup on Windows: clicking Paste setup fills the porta://profile link and previews Fleet Auto and China Direct badges" width="320">
 </p>
 
-4. Configure your profile using either **one-step paste** or **manual entry**:
+4. Configure your profile using either **Quick setup (one-step paste)** or
+   **manual entry**:
    - **Recommended — One-step paste**: Click **Copy setup** on your Downloads
-     page, enter a **Profile name** (for example *Global Edge*), and paste the
-     copied `porta://profile?...` link directly into **Gateway URL**. You can
-     leave **Access token** blank because the setup link already includes your
-     token, automatic gateway discovery, and routing settings. Click **Save**.
+     page, then click **Paste setup** in the **Quick setup** card (or paste the
+     `porta://profile?...` link directly into **Gateway URL**). Porta
+     automatically extracts the profile name, previews detected capabilities
+     such as **Fleet Auto** and **China Direct**, and carries your token and
+     routing settings. Click **Save**.
    - **Manual entry**: Enter a **Profile name**, type the **Gateway URL**
      (`https://vpn.example.com`), and paste your **Access token** into **Access
-     token**. Leave the optional fields blank unless your administrator gave
-     you specific values (see [Profile options](#3-profile-options)). Click
-     **Save**.
+     token** (click the eye icon to verify the token while typing). Open
+     **Advanced routing & backups** only if your administrator gave you backup
+     gateways or a relay address (see [Profile options](#3-profile-options)).
+     Click **Save**.
 
 <p>
-<img src="images/desktop-profile-editor.png" alt="The profile editor with manual gateway URL, backup gateways, relay address, access token and options" width="320">
-<img src="images/desktop-profiles.png" alt="Two saved profiles, Office and Travel, each with a switch" width="320">
+<img src="images/desktop-profile-editor.png" alt="The profile editor with Quick setup, manual gateway URL, access token visibility toggle, expanded Advanced routing & backups, and options" width="320">
+<img src="images/desktop-profiles.png" alt="Saved profiles with FLEET and CN capability tags, edit icon, and switches" width="320">
 </p>
 
-5. Flip the profile's switch on to connect, and flip it off to disconnect.
-   Porta automatically negotiates the fastest protocol the network supports:
-   **HTTP/3 MASQUE** first, **4-lane HTTP/2** when UDP is blocked, or
+5. Click the **Connect** button in the status card—or flip a profile's switch
+   on—to connect, and click **Disconnect** (or flip the switch off) to
+   disconnect. Porta automatically negotiates the fastest protocol the network
+   supports: **HTTP/3 MASQUE** first, **4-lane HTTP/2** when UDP is blocked, or
    **WebSocket rescue** through CDNs and restrictive firewalls.
 
 <p>
-<img src="images/desktop-connected.png" alt="Porta connected over HTTP/3 with live traffic, address, duration and account limits" width="320">
-<img src="images/desktop-connected-chinese.png" alt="Porta connected, shown in Simplified Chinese" width="320">
+<img src="images/desktop-connected.png" alt="Porta connected over HTTP/3 in Dark mode with status pills, Disconnect button, live traffic chart, and copyable tunnel IP" width="260">
+<img src="images/desktop-connected-light.png" alt="Porta connected over HTTP/3 in Light mode" width="260">
+<img src="images/desktop-connected-chinese.png" alt="Porta connected, shown in Simplified Chinese" width="260">
 </p>
 
 Good to know on Windows:
@@ -173,13 +178,16 @@ Good to know on Windows:
   the system tray by the clock. Right-click the tray icon to open the window,
   connect or disconnect, view the log, restore the network, or **Quit** (which
   cleanly disconnects first).
+- **Click your assigned tunnel IP** in the connection footer to copy it to the
+  clipboard.
 - To edit or delete a profile, disconnect first and click the **pencil** icon
   on the profile card. When editing an existing profile, leave **Access token**
   blank to keep your saved token.
 - Your access token is encrypted for your Windows user account with Windows
   DPAPI, and your device identity key is protected by your PC's **TPM 2.0**
   security chip when available.
-- Click **中** / **EN** in the top bar at any time to switch between English
+- Click the **sun / moon** button in the top bar to switch between Dark and
+  Light themes, and click **中** / **EN** at any time to switch between English
   and Simplified Chinese.
 
 ### Linux desktop app
@@ -276,11 +284,14 @@ unattended boot service, see the [client guide](clients.md#linux-cli).
 
 Good to know on Android:
 
-- **Swipe** a profile card halfway **right to edit** or **left to delete**
-  (disconnect first).
-- Tap **Log** at the top to inspect connection events, active transport, and
-  assigned IP addresses, or tap **Copy log** to share diagnostics with your
-  administrator.
+- Tap the **pencil** icon on any profile card—or **swipe** the card halfway
+  **right to edit** or **left to delete** (disconnect first). You can also tap
+  the **Connect** / **Disconnect** button directly inside the status card.
+- Profile cards show compact **FLEET** and **CN** badges when multi-region
+  auto-discovery or China direct bypass is active.
+- Tap the **Log** icon in the top bar to inspect connection events, active
+  transport, and assigned IP addresses, or tap **Copy log** to share
+  diagnostics with your administrator.
 - For continuous protection, open Android **Settings → Network & internet →
   VPN → Porta** and turn on **Always-on VPN**. Only enable **Block connections
   without VPN** if every app on your phone uses the tunnel (do not enable it if
@@ -305,26 +316,29 @@ IPv6-only mobile carriers.
      **Access token**.
 
 <p>
-<img src="images/ios-add-profile.png" alt="Adding a profile on iPhone after Paste setup, showing gateway managed by manifest, Keychain token storage, and options" width="270">
-<img src="images/ios-connected.png" alt="Porta on iPhone connected over HTTP/3 MASQUE with live throughput chart and Auto-discovered gateways" width="270">
+<img src="images/ios-add-profile.png" alt="Adding a profile on iPhone with inline Paste setup button, Fleet Auto and China Direct badges, token reveal toggle, and collapsible Advanced routing & backups" width="270">
+<img src="images/ios-connected.png" alt="Porta on iPhone connected over HTTP/3 MASQUE with status pills, copyable IP, Disconnect button, smooth traffic chart, and Fleet/CN badges" width="270">
 </p>
 
-2. When you import a single-profile setup link, **Gateway** automatically shows
-   **Managed by manifest (optional)** so your iPhone or iPad discovers the
-   lowest-latency regional server on its own. Choose whether to enable **Allow
-   local network** or **Connect automatically** (Apple VPN On-Demand), then tap
-   **Save**.
-3. **Connect**: Turn on the switch next to your profile. The first time you
-   connect, iOS asks *"Porta Would Like to Add VPN Configurations"*—tap
-   **Allow** and confirm with Face ID, Touch ID, or your passcode. While
-   connected, **VPN** appears in the iOS status bar.
+2. When you import a single-profile setup link (using the inline **Paste setup
+   link from clipboard** button or the **+** menu), **Gateway** automatically
+   shows **Managed by manifest (optional)** and previews **Fleet Auto** /
+   **China Direct** badges so your iPhone or iPad discovers the lowest-latency
+   regional server on its own. Expand **Advanced routing & backups** only if
+   needed, choose **Allow local network** or **Connect automatically** (Apple
+   VPN On-Demand), then tap **Save**.
+3. **Connect**: Tap **Connect** in the status card or turn on the switch next
+   to your profile. The first time you connect, iOS asks *"Porta Would Like to
+   Add VPN Configurations"*—tap **Allow** and confirm with Face ID, Touch ID,
+   or your passcode. While connected, **VPN** appears in the iOS status bar and
+   you can tap your tunnel IP to copy it.
 
 Good to know on iPhone and iPad:
 
 - **Swipe right** on a profile to **Edit**, or **swipe left** to **Delete**
   (disconnect first).
-- Tap **Log** in the top-left corner to view combined app and tunnel events,
-  check your Device ID, **Copy log**, or **Clear** history.
+- Tap **Log** in the top-left corner to view, **search**, **Copy log**, or
+  **Clear** combined app and tunnel events and inspect your Device ID.
 - Your access token is stored in the iOS **Keychain** shared only between Porta
   and its packet-tunnel extension, and your device key is stored in the
   **Secure Enclave** when supported by your device.
@@ -336,25 +350,27 @@ Good to know on iPhone and iPad:
 Porta for Mac runs natively on Apple silicon and Intel Macs using macOS's
 system `NEPacketTunnelProvider` framework.
 
-1. Open **Porta** and click **+ Add profile** in the window toolbar (or open a
+1. Open **Porta** and click **+** in the window toolbar (or open a
    `porta://profile?...` link).
-2. Choose **Paste setup** after clicking **Copy setup** on your Downloads page,
-   or choose **Enter manually** to fill in **Profile name**, **Gateway**, and
-   **Access token**, then click **Save**.
-3. Turn on the profile's switch. On first use, macOS asks permission to add a
-   VPN configuration—click **Allow**.
+2. Click **Paste setup link from clipboard** after clicking **Copy setup** on
+   your Downloads page, or fill in **Profile name**, **Gateway**, and **Access
+   token** manually, then click **Save**.
+3. Click **Connect** in the status card or turn on the profile's switch. On
+   first use, macOS asks permission to add a VPN configuration—click **Allow**.
 
-<img src="images/macos-connected.png" alt="Porta for Mac connected over HTTP/3 MASQUE with live throughput chart, Auto-discovered gateways, and multiple VPN profiles" width="640">
+<img src="images/macos-connected.png" alt="Porta for Mac connected over HTTP/3 MASQUE with live throughput chart, Fleet/CN tags, edit icon, and native macOS Menu Bar quick controls" width="640">
 
 Good to know on Mac:
 
-- **Control-click** (or right-click) any disconnected profile in the **VPN
-  profiles** list to **Edit** or **Delete** it.
-- Once saved, your Porta profile also appears in **System Settings → VPN**, so
-  you can connect, disconnect, or see status from the macOS menu bar even when
-  the Porta window is closed.
-- Click **Log** in the toolbar to inspect tunnel diagnostics or copy them for
-  your administrator.
+- **Native Menu Bar quick controls**: Porta adds a shield icon to the macOS
+  menu bar showing live connection state, active transport, and throughput—click
+  it to **Connect** or **Disconnect**, open the main window, or quit Porta
+  without switching windows.
+- Click the **pencil** icon on any disconnected profile (or **Control-click**
+  it) in the **VPN profiles** list to **Edit** or **Delete** it.
+- Once saved, your Porta profile also appears in **System Settings → VPN**.
+- Click **Log** in the toolbar to search, inspect, or copy tunnel diagnostics
+  for your administrator.
 
 ### Browser and app proxy without VPN
 
@@ -595,16 +611,18 @@ indicates that a middlebox or attacker is intercepting the TLS connection.
 
 ### Sending connection logs to your administrator
 
-- **Windows & Linux desktop**: Click the **Log** button in the top bar and
-  choose **Export** (saved on Windows under `%APPDATA%\Porta\exports`).
-- **Android, iPhone, iPad, & Mac**: Tap or click **Log** and choose **Copy
-  log**.
+- **Windows & Linux desktop**: Click the **Log** button in the top bar to
+  filter entries with the search box, click **Copy** to copy the log to your
+  clipboard, or choose **Export** (saved on Windows under
+  `%APPDATA%\Porta\exports`).
+- **Android, iPhone, iPad, & Mac**: Tap or click **Log** to filter or inspect
+  events and choose **Copy log**.
 
 Logs stay strictly on your device until you export or copy them. They **never**
 contain your secret access token, though they do include gateway addresses,
 timestamps, and your device name—share them only with your administrator.
 
-<img src="images/desktop-connection-log.png" alt="The desktop connection log" width="320">
+<img src="images/desktop-connection-log.png" alt="The desktop connection log with search filter, Copy, Export, Clear, and version badge" width="320">
 
 ## 9. Privacy and security
 
