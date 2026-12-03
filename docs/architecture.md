@@ -720,14 +720,23 @@ capture newer browsers and compare Porta with them.
 
 ## Platform clients
 
-- **Linux** (desktop app + `porta-client` CLI) configures the TUN, endpoint
-  escape, full- or split-tunnel routes (including subtracted `--bypass-china` /
+All five graphical clients (Linux desktop, Windows desktop, Android, iOS, and
+macOS) share a single unified **Flutter** UI codebase in `app/` (zero
+third-party native Flutter UI plugins, bilingual EN/zh-CN, Dark/Light themes,
+60-second live cubic-Bézier traffic chart, one-step `porta://profile` import,
+and filterable Connection Log). Each platform wires the shared UI directly to
+its native Rust/OS tunnel engine over a thin JSON bridge:
+
+- **Linux** (`app/` Flutter desktop + `porta-client --daemon` over Unix socket
+  + `porta-client` CLI) configures the TUN, endpoint escape, full- or
+  split-tunnel routes (including subtracted `--bypass-china` /
   `--exclude-route` prefixes), and `systemd-resolved` per-link DNS through an
   exclusively locked recovery journal. A split tunnel's guard blocks only the
   advertised prefixes outside the tunnel. An owned `nftables` `OUTPUT` guard
   remains installed during reconnect and cleanup removes it last. This covers
   host traffic, not containers or forwarded traffic.
-- **Windows** (desktop app + `porta-client.exe` CLI) calls the official Wintun
+- **Windows** (`app/` Flutter desktop + headless `porta_windows.dll` C-ABI FFI
+  + `porta-client.exe` CLI) calls the official Wintun
   API through a pinned DLL whose SHA-256 is verified before loading. The desktop
   client configures addresses, DNS, and routes through an embedded PowerShell
   helper delivered over standard input, not a user-writable script file.
@@ -746,7 +755,8 @@ capture newer browsers and compare Porta with them.
   updates use same-directory atomic renames; a failed rename leaves the prior
   recovery journal intact. Guarded reconnects revalidate the adapter before
   restoring its exemption.
-- **Android** (`VpnService` + JNI `porta-android`) binds its outer UDP and TCP
+- **Android** (`app/android` Flutter host + `VpnService` + JNI `porta-android`
+  over `MethodChannel`/`EventChannel`) binds its outer UDP and TCP
   sockets to Android's active underlying network to prevent routing loops,
   supports HTTP/3 MASQUE, multi-lane HTTP/2, and RFC 6455 WebSocket rescue,
   evaluates signed/encrypted gateway manifests and DoH anti-poisoning in native
@@ -755,7 +765,8 @@ capture newer browsers and compare Porta with them.
   per-ABI APKs so each device downloads only one Rust library. Profile tokens
   and non-exportable `d-...` ECDSA P-256 keys live in Android Keystore (with
   automatic TEE/StrongBox Key Attestation when required by the gateway).
-- **macOS and iOS (`PortaKit` + `porta-apple` C FFI)** run inside an Apple
+- **macOS and iOS (`app/ios`, `app/macos` Flutter host + `PortaKit` +
+  `porta-apple` C FFI)** run inside an Apple
   `NEPacketTunnelProvider` system/app extension (`apple/`). `PortaTunnelAdapter`
   bridges `NEPacketTunnelFlow` packet batches to the shared Rust transport over
   a zero-copy C ABI (`porta_tunnel_*`), storing account tokens and `d-...`

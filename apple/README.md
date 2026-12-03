@@ -1,7 +1,8 @@
 # Porta for iOS and macOS
 
-`apple/` holds the Porta apps for iPhone, iPad and Mac, and PortaKit, the
-Swift package they are built on.
+`apple/` holds `PortaKit` (the Swift package for Apple's `NEPacketTunnelProvider`)
+and `Tunnel/PacketTunnelProvider.swift`. The iOS and macOS user interfaces live
+in the unified Flutter application under `app/` (`app/ios/` and `app/macos/`).
 
 ```
 apple/
@@ -13,18 +14,19 @@ apple/
     TunnelReport.swift              what the extension tells the app
     Profile.swift                   porta://profile setup links
     PortaPacketTunnelProvider.swift the packet tunnel extension
-  App/
-    project.yml                     XcodeGen spec: the apps and extensions
-    Config/Porta.xcconfig           bundle ID and versions
-    Shared/                         the SwiftUI app, for iOS and macOS
-    Tunnel/                         the packet tunnel extension
+  Tunnel/
+    PacketTunnelProvider.swift      the packet tunnel extension principal class
+app/
+  ios/Runner/AppDelegate.swift      Flutter MethodChannel/EventChannel bridge (iOS)
+  macos/Runner/MainFlutterWindow.swift Flutter bridge (macOS)
 rust/porta-apple/                   the C interface (include/porta.h)
 ```
 
 ## The apps
 
-The iOS and macOS apps share one SwiftUI code base and work like the Android
-app:
+The iOS and macOS apps share the unified Flutter UI (`app/`) with Linux,
+Windows, and Android, backed by native `NETunnelProviderManager` + Keychain
+storage and `PortaKit`:
 
 - **Profiles** are system VPN configurations, so they also appear under
   Settings → VPN. Each profile's token is in the keychain, shared only with
@@ -57,29 +59,21 @@ as a system extension instead.
 
 ## Build
 
-On macOS with Xcode, rustup and XcodeGen (`brew install xcodegen`):
+On macOS with Xcode, rustup, and Flutter:
 
 ```sh
 make build-apple       # apple/build/Porta.xcframework (macOS, iOS, iOS simulator)
 make test-apple        # swift test, then an iOS build of PortaKit
-make build-apple-apps  # generates the project and builds both apps unsigned
+make build-apple-apps  # builds the unified Flutter iOS and macOS apps unsigned
 ```
 
 CI runs all three on every push. `make test-apple-ffi` runs on Linux: it
 links a C program against `libporta.a` and checks the C interface end to end
 against a real gateway in network namespaces.
 
-To run the apps from Xcode on your own devices, run `make apple-project`,
-create `apple/App/Config/Signing.xcconfig` with your team ID (it is not
-committed):
-
-```
-DEVELOPMENT_TEAM = ABCDE12345
-```
-
-then open `apple/App/Porta.xcodeproj` and run the **Porta-iOS** or
-**Porta-macOS** scheme. Network extensions do not run in the iOS simulator,
-so use a real iPhone or iPad.
+To run the apps from Xcode on your own devices, open `app/ios/Runner.xcworkspace`
+or `app/macos/Runner.xcworkspace` (or run `flutter run` inside `app/`). Network
+extensions do not run in the iOS simulator, so use a real iPhone or iPad.
 
 ## Setting up the Apple Developer account
 
@@ -98,8 +92,9 @@ an App Store Connect API key kept in GitHub secrets.
    - `dev.porta.app.tunnel`, described as *Porta Tunnel*.
 
    If `dev.porta.app` is already taken, use your own, such as
-   `com.example.porta` and `com.example.porta.tunnel`, and change
-   `PORTA_BUNDLE_ID` in `apple/App/Config/Porta.xcconfig` to match.
+   `com.example.porta` and `com.example.porta.tunnel`, and update the bundle
+   identifiers in `app/macos/Runner/Configs/AppInfo.xcconfig` and
+   `app/ios/Runner.xcodeproj/project.pbxproj`.
 3. **Create the app record** in App Store Connect
    (<https://appstoreconnect.apple.com>) under **Apps → + → New App**: choose
    **iOS** and **macOS**, a name that is free on the App Store (such as

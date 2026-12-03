@@ -5,7 +5,38 @@ use std::path::{Path, PathBuf};
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, DateTime, ZipWriter};
 
-const REQUIRED_FILES: [&str; 3] = ["porta.exe", "porta-cli.exe", "wintun.dll"];
+const REQUIRED_FILES: [&str; 5] = [
+    "porta.exe",
+    "flutter_windows.dll",
+    "porta_windows.dll",
+    "porta-cli.exe",
+    "wintun.dll",
+];
+
+fn collect_files(root: &Path, current: &Path, entries: &mut Vec<PathBuf>) -> io::Result<()> {
+    let mut children = fs::read_dir(current)?
+        .map(|entry| entry.map(|item| item.path()))
+        .collect::<io::Result<Vec<_>>>()?;
+    children.sort();
+    for path in children {
+        let metadata = fs::symlink_metadata(&path)?;
+        if metadata.file_type().is_symlink() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("{} must not be a symlink", path.display()),
+            ));
+        }
+        if metadata.is_dir() {
+            collect_files(root, &path, entries)?;
+        } else if metadata.is_file() {
+            let relative = path
+                .strip_prefix(root)
+                .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error.to_string()))?;
+            entries.push(relative.to_path_buf());
+        }
+    }
+    Ok(())
+}
 
 pub fn package_windows(output: &Path, input_directory: &Path) -> io::Result<()> {
     for name in REQUIRED_FILES {
@@ -19,6 +50,10 @@ pub fn package_windows(output: &Path, input_directory: &Path) -> io::Result<()> 
             ));
         }
     }
+
+    let mut entries = Vec::new();
+    collect_files(input_directory, input_directory, &mut entries)?;
+    entries.sort();
 
     let output_directory = output.parent().unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(output_directory)?;
@@ -35,9 +70,14 @@ pub fn package_windows(output: &Path, input_directory: &Path) -> io::Result<()> 
             .compression_method(CompressionMethod::Deflated)
             .last_modified_time(timestamp)
             .unix_permissions(0o755);
-        for name in REQUIRED_FILES {
-            archive.start_file(name, options)?;
-            let mut input = File::open(input_directory.join(name))?;
+        for relative in &entries {
+            let zip_name = relative
+                .components()
+                .map(|part| part.as_os_str().to_string_lossy())
+                .collect::<Vec<_>>()
+                .join("/");
+            archive.start_file(&zip_name, options)?;
+            let mut input = File::open(input_directory.join(relative))?;
             io::copy(&mut input, &mut archive)?;
         }
         let mut file = archive.finish()?;
@@ -97,8 +137,10 @@ mod tests {
         assert_eq!(fs::read(&first).unwrap(), fs::read(&second).unwrap());
 
         let mut archive = zip::ZipArchive::new(File::open(first).unwrap()).unwrap();
-        assert_eq!(archive.len(), REQUIRED_FILES.len());
-        for (index, expected_name) in REQUIRED_FILES.into_iter().enumerate() {
+        let mut expected = REQUIRED_FILES.to_vec();
+        expected.sort_unstable();
+        assert_eq!(archive.len(), expected.len());
+        for (index, expected_name) in expected.into_iter().enumerate() {
             let mut entry = archive.by_index(index).unwrap();
             assert_eq!(entry.name().unwrap(), expected_name);
             // zip records the system that wrote the archive. Written on
@@ -108,7 +150,11 @@ mod tests {
             }
             let mut contents = String::new();
             entry.read_to_string(&mut contents).unwrap();
-            assert_eq!(contents, format!("file-{index}"));
+            let orig_index = REQUIRED_FILES
+                .iter()
+                .position(|name| *name == expected_name)
+                .unwrap();
+            assert_eq!(contents, format!("file-{orig_index}"));
         }
     }
 

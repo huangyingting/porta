@@ -1,0 +1,456 @@
+import 'package:material_ui/material_ui.dart';
+import 'package:flutter/services.dart';
+
+import '../l10n/strings.dart';
+import '../models/porta_models.dart';
+import '../theme/porta_theme.dart';
+
+class ProfileEditorSheet extends StatefulWidget {
+  const ProfileEditorSheet({
+    super.key,
+    required this.strings,
+    required this.supportsConnectAtLogin,
+    required this.supportsQrScan,
+    required this.onScanQr,
+    required this.onSave,
+    this.existing,
+  });
+
+  final PortaStrings strings;
+  final bool supportsConnectAtLogin;
+  final bool supportsQrScan;
+  final Future<String?> Function() onScanQr;
+  final Future<bool> Function(ProfileDraft draft) onSave;
+  final PortaProfile? existing;
+
+  @override
+  State<ProfileEditorSheet> createState() => _ProfileEditorSheetState();
+}
+
+class _ProfileEditorSheetState extends State<ProfileEditorSheet> {
+  final _formKey = GlobalKey<FormState>();
+  late final TextEditingController _quickUriCtrl;
+  late final TextEditingController _nameCtrl;
+  late final TextEditingController _serverCtrl;
+  late final TextEditingController _tokenCtrl;
+  late final TextEditingController _backupsCtrl;
+  late final TextEditingController _relayCtrl;
+
+  String _transport = 'auto';
+  String _browser = 'auto';
+  bool _allowLan = false;
+  bool _bypassChina = false;
+  bool _connectAtLogin = false;
+  bool _obscureToken = true;
+  bool _showAdvanced = false;
+  bool _saving = false;
+  String? _quickFeedback;
+
+  bool get _isEdit => widget.existing != null;
+
+  @override
+  void initState() {
+    super.initState();
+    final existing = widget.existing;
+    _quickUriCtrl = TextEditingController();
+    _nameCtrl = TextEditingController(text: existing?.name ?? '');
+    _serverCtrl = TextEditingController(text: existing?.serverUrl ?? '');
+    _tokenCtrl = TextEditingController();
+    _backupsCtrl = TextEditingController(
+      text: existing?.backupServers.join('\n') ?? '',
+    );
+    _relayCtrl = TextEditingController(text: existing?.relay ?? '');
+    _transport = existing?.transport.isNotEmpty == true ? existing!.transport : 'auto';
+    _browser = existing?.browser.isNotEmpty == true ? existing!.browser : 'auto';
+    _allowLan = existing?.allowLan ?? false;
+    _bypassChina = existing?.bypassChina ?? false;
+    _connectAtLogin = existing?.connectAtLogin ?? false;
+    _showAdvanced = (existing?.backupServers.isNotEmpty ?? false) ||
+        (existing?.relay.isNotEmpty ?? false) ||
+        _bypassChina ||
+        _allowLan;
+  }
+
+  @override
+  void dispose() {
+    _quickUriCtrl.dispose();
+    _nameCtrl.dispose();
+    _serverCtrl.dispose();
+    _tokenCtrl.dispose();
+    _backupsCtrl.dispose();
+    _relayCtrl.dispose();
+    super.dispose();
+  }
+
+  void _applyProfileUri(String raw) {
+    final parsed = ParsedProfileUri.tryParse(raw);
+    if (parsed == null) {
+      setState(() {
+        _quickFeedback = widget.strings.t(
+          'Expected a porta://profile?... link.',
+          '请输入有效的 porta://profile?... 链接。',
+        );
+      });
+      return;
+    }
+    setState(() {
+      if (parsed.name.isNotEmpty) _nameCtrl.text = parsed.name;
+      // Preserve the raw porta://profile URI in serverUrl so the native backend
+      // extracts manifest keys, secrets, DoH resolvers, SNI, and thumbprints!
+      _serverCtrl.text = raw.trim();
+      if (parsed.token.isNotEmpty) _tokenCtrl.text = parsed.token;
+      if (parsed.backupServers.isNotEmpty) {
+        _backupsCtrl.text = parsed.backupServers.join('\n');
+      }
+      if (parsed.relay.isNotEmpty) _relayCtrl.text = parsed.relay;
+      _transport = parsed.transport;
+      _bypassChina = parsed.bypassChina;
+      _quickFeedback = widget.strings.t(
+        'Profile link parsed — tap Save Profile to finish.',
+        '已解析配置链接，点击“保存配置”完成导入。',
+      );
+    });
+  }
+
+  Future<void> _pasteQuickUri() async {
+    final data = await Clipboard.getData(Clipboard.kTextPlain);
+    final text = data?.text?.trim() ?? '';
+    if (text.isEmpty) return;
+    _quickUriCtrl.text = text;
+    _applyProfileUri(text);
+  }
+
+  Future<void> _handleScanQr() async {
+    final scanned = await widget.onScanQr();
+    if (scanned == null || scanned.trim().isEmpty || !mounted) return;
+    _quickUriCtrl.text = scanned.trim();
+    _applyProfileUri(scanned.trim());
+  }
+
+  Future<void> _submit() async {
+    if (!(_formKey.currentState?.validate() ?? false)) return;
+    setState(() => _saving = true);
+    final backups = _backupsCtrl.text
+        .split(RegExp(r'[\r\n,]+'))
+        .map((s) => s.trim())
+        .where((s) => s.isNotEmpty)
+        .toList(growable: false);
+
+    final draft = ProfileDraft(
+      id: widget.existing?.id ?? '',
+      name: _nameCtrl.text.trim(),
+      serverUrl: _serverCtrl.text.trim(),
+      backupServers: backups,
+      transport: _transport,
+      token: _tokenCtrl.text.trim(),
+      allowLan: _allowLan,
+      connectAtLogin: _connectAtLogin,
+      bypassChina: _bypassChina,
+      relay: _relayCtrl.text.trim(),
+      browser: _browser,
+    );
+
+    final ok = await widget.onSave(draft);
+    if (!mounted) return;
+    setState(() => _saving = false);
+    if (ok) {
+      Navigator.of(context).pop(true);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final palette = PortaPalette.of(context);
+    final s = widget.strings;
+    final bottomInset = MediaQuery.of(context).viewInsets.bottom;
+
+    return Container(
+      decoration: BoxDecoration(
+        color: palette.surface,
+        borderRadius: const BorderRadius.vertical(top: Radius.circular(24)),
+        border: Border(top: BorderSide(color: palette.borderStrong)),
+      ),
+      padding: EdgeInsets.fromLTRB(20, 14, 20, 20 + bottomInset),
+      child: SingleChildScrollView(
+        child: Form(
+          key: _formKey,
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: <Widget>[
+              Center(
+                child: Container(
+                  width: 36,
+                  height: 4,
+                  decoration: BoxDecoration(
+                    color: palette.borderStrong,
+                    borderRadius: BorderRadius.circular(999),
+                  ),
+                ),
+              ),
+              const SizedBox(height: 14),
+              Row(
+                children: <Widget>[
+                  Text(
+                    _isEdit ? s.editProfile : s.addProfile,
+                    style: TextStyle(
+                      fontSize: 18,
+                      fontWeight: FontWeight.w700,
+                      color: palette.textPrimary,
+                    ),
+                  ),
+                  const Spacer(),
+                  if (widget.supportsQrScan)
+                    TextButton.icon(
+                      onPressed: _handleScanQr,
+                      icon: const Icon(Icons.qr_code_scanner_rounded, size: 18),
+                      label: Text(s.scanQr),
+                    ),
+                ],
+              ),
+              const SizedBox(height: 12),
+              if (!_isEdit) ...<Widget>[
+                Container(
+                  padding: const EdgeInsets.all(12),
+                  decoration: BoxDecoration(
+                    color: palette.surfaceElevated,
+                    borderRadius: BorderRadius.circular(14),
+                    border: Border.all(color: palette.border),
+                  ),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: <Widget>[
+                      Text(
+                        s.quickSetup,
+                        style: TextStyle(
+                          fontSize: 12.5,
+                          fontWeight: FontWeight.w600,
+                          color: palette.accent,
+                        ),
+                      ),
+                      const SizedBox(height: 8),
+                      Row(
+                        children: <Widget>[
+                          Expanded(
+                            child: TextField(
+                              controller: _quickUriCtrl,
+                              style: const TextStyle(fontSize: 13),
+                              decoration: InputDecoration(
+                                hintText: s.quickSetupHint,
+                                isDense: true,
+                              ),
+                              onSubmitted: _applyProfileUri,
+                            ),
+                          ),
+                          const SizedBox(width: 8),
+                          IconButton(
+                            tooltip: 'Paste',
+                            onPressed: _pasteQuickUri,
+                            icon: const Icon(Icons.content_paste_rounded, size: 18),
+                          ),
+                          FilledButton(
+                            onPressed: () => _applyProfileUri(_quickUriCtrl.text),
+                            style: FilledButton.styleFrom(
+                              backgroundColor: palette.accent,
+                              foregroundColor: Colors.white,
+                              padding: const EdgeInsets.symmetric(horizontal: 12),
+                            ),
+                            child: Text(s.applyLink),
+                          ),
+                        ],
+                      ),
+                      if (_quickFeedback != null) ...<Widget>[
+                        const SizedBox(height: 6),
+                        Text(
+                          _quickFeedback!,
+                          style: TextStyle(fontSize: 11.5, color: palette.textSecondary),
+                        ),
+                      ],
+                    ],
+                  ),
+                ),
+                const SizedBox(height: 14),
+              ],
+              TextFormField(
+                controller: _nameCtrl,
+                decoration: InputDecoration(labelText: s.profileName),
+                validator: (v) =>
+                    (v == null || v.trim().isEmpty) ? s.t('Required', '必填项') : null,
+              ),
+              const SizedBox(height: 12),
+              TextFormField(
+                controller: _serverCtrl,
+                decoration: InputDecoration(labelText: s.serverUrl),
+                validator: (v) {
+                  final text = v?.trim() ?? '';
+                  if (text.isEmpty && (widget.existing?.manifestSources.isEmpty ?? true)) {
+                    return s.t('Enter a gateway URL or porta://profile link', '请输入网关地址或 porta://profile 链接');
+                  }
+                  return null;
+                },
+              ),
+              const SizedBox(height: 12),
+              TextFormField(
+                controller: _tokenCtrl,
+                obscureText: _obscureToken,
+                decoration: InputDecoration(
+                  labelText: s.token,
+                  hintText: _isEdit ? s.tokenPlaceholderEdit : null,
+                  suffixIcon: IconButton(
+                    onPressed: () => setState(() => _obscureToken = !_obscureToken),
+                    icon: Icon(
+                      _obscureToken
+                          ? Icons.visibility_rounded
+                          : Icons.visibility_off_rounded,
+                      size: 18,
+                    ),
+                  ),
+                ),
+              ),
+              const SizedBox(height: 12),
+              DropdownButtonFormField<String>(
+                initialValue: _transport,
+                decoration: InputDecoration(labelText: s.transport),
+                items: <DropdownMenuItem<String>>[
+                  DropdownMenuItem(value: 'auto', child: Text(s.transportAuto)),
+                  DropdownMenuItem(value: 'h3', child: Text(s.transportH3)),
+                  DropdownMenuItem(value: 'h2', child: Text(s.transportH2)),
+                  DropdownMenuItem(value: 'ws', child: Text(s.transportWs)),
+                ],
+                onChanged: (v) {
+                  if (v != null) setState(() => _transport = v);
+                },
+              ),
+              const SizedBox(height: 10),
+              InkWell(
+                borderRadius: BorderRadius.circular(10),
+                onTap: () => setState(() => _showAdvanced = !_showAdvanced),
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(vertical: 8),
+                  child: Row(
+                    children: <Widget>[
+                      Icon(
+                        _showAdvanced
+                            ? Icons.expand_less_rounded
+                            : Icons.expand_more_rounded,
+                        size: 20,
+                        color: palette.textSecondary,
+                      ),
+                      const SizedBox(width: 6),
+                      Text(
+                        s.advancedSection,
+                        style: TextStyle(
+                          fontSize: 13.5,
+                          fontWeight: FontWeight.w600,
+                          color: palette.textSecondary,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+              if (_showAdvanced) ...<Widget>[
+                const SizedBox(height: 8),
+                TextFormField(
+                  controller: _backupsCtrl,
+                  maxLines: 3,
+                  minLines: 2,
+                  decoration: InputDecoration(labelText: s.backupServers),
+                ),
+                const SizedBox(height: 12),
+                TextFormField(
+                  controller: _relayCtrl,
+                  decoration: InputDecoration(labelText: s.relay),
+                ),
+                const SizedBox(height: 12),
+                DropdownButtonFormField<String>(
+                  initialValue: _browser,
+                  decoration: InputDecoration(labelText: s.browserProfile),
+                  items: const <DropdownMenuItem<String>>[
+                    DropdownMenuItem(value: 'auto', child: Text('Auto')),
+                    DropdownMenuItem(value: 'chrome', child: Text('Chrome')),
+                    DropdownMenuItem(value: 'firefox', child: Text('Firefox')),
+                  ],
+                  onChanged: (v) {
+                    if (v != null) setState(() => _browser = v);
+                  },
+                ),
+                const SizedBox(height: 8),
+                SwitchListTile.adaptive(
+                  contentPadding: EdgeInsets.zero,
+                  title: Text(s.bypassChina, style: const TextStyle(fontSize: 14)),
+                  value: _bypassChina,
+                  activeTrackColor: palette.accent,
+                  onChanged: (v) => setState(() => _bypassChina = v),
+                ),
+                SwitchListTile.adaptive(
+                  contentPadding: EdgeInsets.zero,
+                  title: Text(s.allowLan, style: const TextStyle(fontSize: 14)),
+                  value: _allowLan,
+                  activeTrackColor: palette.accent,
+                  onChanged: (v) => setState(() => _allowLan = v),
+                ),
+                if (widget.supportsConnectAtLogin)
+                  SwitchListTile.adaptive(
+                    contentPadding: EdgeInsets.zero,
+                    title: Text(
+                      s.connectAtLogin,
+                      style: const TextStyle(fontSize: 14),
+                    ),
+                    value: _connectAtLogin,
+                    activeTrackColor: palette.accent,
+                    onChanged: (v) => setState(() => _connectAtLogin = v),
+                  ),
+              ],
+              const SizedBox(height: 16),
+              Row(
+                children: <Widget>[
+                  Expanded(
+                    child: OutlinedButton(
+                      onPressed: _saving ? null : () => Navigator.of(context).pop(false),
+                      style: OutlinedButton.styleFrom(
+                        minimumSize: const Size.fromHeight(46),
+                        shape: RoundedRectangleBorder(
+                          borderRadius: BorderRadius.circular(12),
+                        ),
+                      ),
+                      child: Text(s.cancel),
+                    ),
+                  ),
+                  const SizedBox(width: 12),
+                  Expanded(
+                    flex: 2,
+                    child: FilledButton(
+                      onPressed: _saving ? null : _submit,
+                      style: FilledButton.styleFrom(
+                        minimumSize: const Size.fromHeight(46),
+                        backgroundColor: palette.accent,
+                        foregroundColor: Colors.white,
+                        shape: RoundedRectangleBorder(
+                          borderRadius: BorderRadius.circular(12),
+                        ),
+                      ),
+                      child: _saving
+                          ? const SizedBox(
+                              width: 18,
+                              height: 18,
+                              child: CircularProgressIndicator(
+                                strokeWidth: 2,
+                                color: Colors.white,
+                              ),
+                            )
+                          : Text(
+                              s.saveProfile,
+                              style: const TextStyle(fontWeight: FontWeight.w600),
+                            ),
+                    ),
+                  ),
+                ],
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}

@@ -1,0 +1,171 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+
+import 'package:flutter/services.dart';
+
+import '../models/porta_models.dart';
+import 'porta_backend.dart';
+
+/// Platform-channel bridge used on Android (`TunnelService`), iOS, and macOS
+/// (`NEPacketTunnelProvider` + `PortaKit`).
+class MethodChannelBackend extends PortaBackend {
+  static const _methodChannel = MethodChannel('dev.porta/tunnel');
+  static const _eventChannel = EventChannel('dev.porta/events');
+
+  final _snapshotController = StreamController<PortaSnapshot>.broadcast();
+  final _trafficController = StreamController<PortaTrafficSample>.broadcast();
+  StreamSubscription<dynamic>? _eventSub;
+  bool _disposed = false;
+
+  @override
+  String get platformName {
+    if (Platform.isAndroid) return 'android';
+    if (Platform.isIOS) return 'ios';
+    if (Platform.isMacOS) return 'macos';
+    return 'mobile';
+  }
+
+  @override
+  bool get supportsQrScan => Platform.isAndroid || Platform.isIOS;
+
+  @override
+  bool get supportsConnectAtLogin => Platform.isMacOS;
+
+  @override
+  Stream<PortaSnapshot> get snapshots => _snapshotController.stream;
+
+  @override
+  Stream<PortaTrafficSample> get traffic => _trafficController.stream;
+
+  @override
+  Future<void> initialize() async {
+    _eventSub?.cancel();
+    _eventSub = _eventChannel.receiveBroadcastStream().listen(
+      (dynamic event) {
+        if (_disposed || event == null) return;
+        try {
+          final Map<String, dynamic> map;
+          if (event is String) {
+            map = Map<String, dynamic>.from(jsonDecode(event) as Map);
+          } else if (event is Map) {
+            map = Map<String, dynamic>.from(event);
+          } else {
+            return;
+          }
+          final kind = map['event'];
+          final payload = map['payload'];
+          if (payload is Map) {
+            final payloadMap = Map<String, dynamic>.from(payload);
+            if (kind == 'snapshot') {
+              _snapshotController.add(PortaSnapshot.fromJson(payloadMap));
+            } else if (kind == 'traffic') {
+              _trafficController.add(PortaTrafficSample.fromJson(payloadMap));
+            }
+          } else if (map.containsKey('profiles')) {
+            _snapshotController.add(PortaSnapshot.fromJson(map));
+          }
+        } catch (_) {}
+      },
+      onError: (_) {},
+    );
+  }
+
+  Future<PortaSnapshot> _invokeSnapshot(
+    String method, [
+    Map<String, dynamic>? args,
+  ]) async {
+    try {
+      final raw = await _methodChannel.invokeMethod<dynamic>(method, args);
+      if (raw == null) {
+        throw PortaBackendException('No response from $method.');
+      }
+      final Map<String, dynamic> map;
+      if (raw is String) {
+        map = Map<String, dynamic>.from(jsonDecode(raw) as Map);
+      } else if (raw is Map) {
+        map = Map<String, dynamic>.from(raw);
+      } else {
+        throw PortaBackendException('Unexpected response from $method.');
+      }
+      final snapRaw = map['snapshot'];
+      final snapMap = snapRaw is Map ? Map<String, dynamic>.from(snapRaw) : map;
+      final snap = PortaSnapshot.fromJson(snapMap);
+      if (!_disposed) {
+        _snapshotController.add(snap);
+      }
+      return snap;
+    } on PlatformException catch (e) {
+      throw PortaBackendException(e.message ?? e.code);
+    } on MissingPluginException {
+      throw const PortaBackendException(
+        'Native Porta VPN bridge is not registered on this platform.',
+        isServiceUnavailable: true,
+      );
+    }
+  }
+
+  @override
+  Future<PortaSnapshot> fetchSnapshot() => _invokeSnapshot('snapshot');
+
+  @override
+  Future<PortaSnapshot> selectProfile(String id) =>
+      _invokeSnapshot('selectProfile', <String, dynamic>{'id': id});
+
+  @override
+  Future<PortaSnapshot> saveProfile(ProfileDraft draft) =>
+      _invokeSnapshot('saveProfile', draft.toJson());
+
+  @override
+  Future<PortaSnapshot> deleteProfile(String id) =>
+      _invokeSnapshot('deleteProfile', <String, dynamic>{'id': id});
+
+  @override
+  Future<PortaSnapshot> connect(String id) =>
+      _invokeSnapshot('connect', <String, dynamic>{'id': id});
+
+  @override
+  Future<PortaSnapshot> disconnect() => _invokeSnapshot('disconnect');
+
+  @override
+  Future<PortaSnapshot> restoreNetwork() => _invokeSnapshot('restoreNetwork');
+
+  @override
+  Future<PortaSnapshot> signInNetwork() => _invokeSnapshot('signInNetwork');
+
+  @override
+  Future<PortaSnapshot> clearActivity() => _invokeSnapshot('clearActivity');
+
+  @override
+  Future<String> exportActivityLog(String content) async {
+    try {
+      final res = await _methodChannel.invokeMethod<String>(
+        'exportActivityLog',
+        <String, dynamic>{'content': content},
+      );
+      return res ?? '';
+    } on PlatformException catch (e) {
+      throw PortaBackendException(e.message ?? e.code);
+    }
+  }
+
+  @override
+  Future<String?> scanQrCode() async {
+    if (!supportsQrScan) return null;
+    try {
+      return await _methodChannel.invokeMethod<String>('scanQrCode');
+    } on PlatformException catch (e) {
+      throw PortaBackendException(e.message ?? e.code);
+    } on MissingPluginException {
+      return null;
+    }
+  }
+
+  @override
+  void dispose() {
+    _disposed = true;
+    _eventSub?.cancel();
+    _snapshotController.close();
+    _trafficController.close();
+  }
+}

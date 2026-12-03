@@ -1,0 +1,506 @@
+import 'dart:convert';
+
+enum PortaTone {
+  connected,
+  working,
+  warning,
+  danger,
+  offline;
+
+  static PortaTone parse(String raw) {
+    switch (raw.toLowerCase()) {
+      case 'connected':
+        return PortaTone.connected;
+      case 'working':
+        return PortaTone.working;
+      case 'warning':
+        return PortaTone.warning;
+      case 'danger':
+        return PortaTone.danger;
+      default:
+        return PortaTone.offline;
+    }
+  }
+}
+
+enum LogFilter { all, errors, routing }
+
+class PortaProfile {
+  const PortaProfile({
+    required this.id,
+    required this.name,
+    required this.serverUrl,
+    this.backupServers = const <String>[],
+    this.manifestSources = const <String>[],
+    this.bypassChina = false,
+    this.transport = 'auto',
+    this.allowLan = false,
+    this.connectAtLogin = false,
+    this.relay = '',
+    this.browser = 'auto',
+    this.selected = false,
+    this.active = false,
+    this.status = '',
+  });
+
+  final String id;
+  final String name;
+  final String serverUrl;
+  final List<String> backupServers;
+  final List<String> manifestSources;
+  final bool bypassChina;
+  final String transport;
+  final bool allowLan;
+  final bool connectAtLogin;
+  final String relay;
+  final String browser;
+  final bool selected;
+  final bool active;
+  final String status;
+
+  factory PortaProfile.fromJson(Map<String, dynamic> json) {
+    return PortaProfile(
+      id: _asString(json['id']),
+      name: _asString(json['name']),
+      serverUrl: _asString(json['serverUrl']),
+      backupServers: _asStringList(json['backupServers']),
+      manifestSources: _asStringList(json['manifestSources']),
+      bypassChina: _asBool(json['bypassChina']),
+      transport: _asString(json['transport'], fallback: 'auto'),
+      allowLan: _asBool(json['allowLan']),
+      connectAtLogin: _asBool(json['connectAtLogin']),
+      relay: _asString(json['relay']),
+      browser: _asString(json['browser'], fallback: 'auto'),
+      selected: _asBool(json['selected']),
+      active: _asBool(json['active']),
+      status: _asString(json['status']),
+    );
+  }
+
+  Map<String, dynamic> toJson() => <String, dynamic>{
+        'id': id,
+        'name': name,
+        'serverUrl': serverUrl,
+        'backupServers': backupServers,
+        'manifestSources': manifestSources,
+        'bypassChina': bypassChina,
+        'transport': transport,
+        'allowLan': allowLan,
+        'connectAtLogin': connectAtLogin,
+        'relay': relay,
+        'browser': browser,
+        'selected': selected,
+        'active': active,
+        'status': status,
+      };
+
+  String get displayEndpoint {
+    if (serverUrl.isNotEmpty) {
+      return serverUrl.replaceFirst(RegExp(r'^https?://'), '');
+    }
+    if (manifestSources.isNotEmpty) {
+      return 'Fleet (${manifestSources.length})';
+    }
+    return '';
+  }
+
+  bool get isFleetProfile => manifestSources.isNotEmpty;
+}
+
+class ProfileDraft {
+  const ProfileDraft({
+    this.id = '',
+    required this.name,
+    required this.serverUrl,
+    this.backupServers = const <String>[],
+    this.transport = 'auto',
+    this.token = '',
+    this.allowLan = false,
+    this.connectAtLogin = false,
+    this.bypassChina,
+    this.relay = '',
+    this.browser = 'auto',
+  });
+
+  final String id;
+  final String name;
+  final String serverUrl;
+  final List<String> backupServers;
+  final String transport;
+  final String token;
+  final bool allowLan;
+  final bool connectAtLogin;
+  final bool? bypassChina;
+  final String relay;
+  final String browser;
+
+  Map<String, dynamic> toJson() {
+    final map = <String, dynamic>{
+      'id': id,
+      'name': name,
+      'serverUrl': serverUrl,
+      'backupServers': backupServers,
+      'transport': transport,
+      'token': token,
+      'allowLan': allowLan,
+      'connectAtLogin': connectAtLogin,
+      'relay': relay,
+      'browser': browser,
+    };
+    if (bypassChina != null) {
+      map['bypassChina'] = bypassChina;
+    }
+    return map;
+  }
+}
+
+class PortaTrafficSample {
+  const PortaTrafficSample({
+    required this.timestamp,
+    required this.bytesUploaded,
+    required this.bytesDownloaded,
+    required this.uploadRate,
+    required this.downloadRate,
+  });
+
+  final DateTime timestamp;
+  final int bytesUploaded;
+  final int bytesDownloaded;
+  final int uploadRate;
+  final int downloadRate;
+
+  factory PortaTrafficSample.fromJson(Map<String, dynamic> json) {
+    return PortaTrafficSample(
+      timestamp: DateTime.now(),
+      bytesUploaded: _asInt(json['bytesUploaded']),
+      bytesDownloaded: _asInt(json['bytesDownloaded']),
+      uploadRate: _asInt(json['uploadRate']),
+      downloadRate: _asInt(json['downloadRate']),
+    );
+  }
+}
+
+class PortaSnapshot {
+  const PortaSnapshot({
+    this.platform = 'unknown',
+    this.version = '0.1.47',
+    this.profiles = const <PortaProfile>[],
+    this.selectedProfileId = '',
+    this.activeProfileId = '',
+    this.status = 'Disconnected',
+    this.detail = '',
+    this.tone = PortaTone.offline,
+    this.running = false,
+    this.connected = false,
+    this.restoring = false,
+    this.disconnecting = false,
+    this.recoveryAvailable = false,
+    this.startupBlocked = false,
+    this.address = '',
+    this.transport = '',
+    this.mtu = 0,
+    this.connectedAt = '',
+    this.bytesUploaded = 0,
+    this.bytesDownloaded = 0,
+    this.uploadRate = 0,
+    this.downloadRate = 0,
+    this.accountExpiresAt = 0,
+    this.quotaBytes = 0,
+    this.quotaUsedBytes,
+    this.rateLimitKbps = 0,
+    this.accountDenial = '',
+    this.splitRoutes = const <String>[],
+    this.splitDnsDomains = const <String>[],
+    this.directPeers = const <String>[],
+    this.signInUntil = '',
+    this.signInSuggested = false,
+    this.activity = const <String>[],
+  });
+
+  final String platform;
+  final String version;
+  final List<PortaProfile> profiles;
+  final String selectedProfileId;
+  final String activeProfileId;
+  final String status;
+  final String detail;
+  final PortaTone tone;
+  final bool running;
+  final bool connected;
+  final bool restoring;
+  final bool disconnecting;
+  final bool recoveryAvailable;
+  final bool startupBlocked;
+  final String address;
+  final String transport;
+  final int mtu;
+  final String connectedAt;
+  final int bytesUploaded;
+  final int bytesDownloaded;
+  final int uploadRate;
+  final int downloadRate;
+  final int accountExpiresAt;
+  final int quotaBytes;
+  final int? quotaUsedBytes;
+  final int rateLimitKbps;
+  final String accountDenial;
+  final List<String> splitRoutes;
+  final List<String> splitDnsDomains;
+  final List<String> directPeers;
+  final String signInUntil;
+  final bool signInSuggested;
+  final List<String> activity;
+
+  factory PortaSnapshot.fromJson(Map<String, dynamic> json) {
+    final rawProfiles = json['profiles'];
+    final profiles = <PortaProfile>[];
+    if (rawProfiles is List) {
+      for (final item in rawProfiles) {
+        if (item is Map) {
+          profiles.add(PortaProfile.fromJson(Map<String, dynamic>.from(item)));
+        }
+      }
+    }
+    return PortaSnapshot(
+      platform: _asString(json['platform'], fallback: 'unknown'),
+      version: _asString(json['version'], fallback: '0.1.47'),
+      profiles: profiles,
+      selectedProfileId: _asString(json['selectedProfileId']),
+      activeProfileId: _asString(json['activeProfileId']),
+      status: _asString(json['status'], fallback: 'Disconnected'),
+      detail: _asString(json['detail']),
+      tone: PortaTone.parse(_asString(json['tone'], fallback: 'offline')),
+      running: _asBool(json['running']),
+      connected: _asBool(json['connected']),
+      restoring: _asBool(json['restoring']),
+      disconnecting: _asBool(json['disconnecting']),
+      recoveryAvailable: _asBool(json['recoveryAvailable']),
+      startupBlocked: _asBool(json['startupBlocked']),
+      address: _asString(json['address']),
+      transport: _asString(json['transport']),
+      mtu: _asInt(json['mtu']),
+      connectedAt: _asString(json['connectedAt']),
+      bytesUploaded: _asInt(json['bytesUploaded']),
+      bytesDownloaded: _asInt(json['bytesDownloaded']),
+      uploadRate: _asInt(json['uploadRate']),
+      downloadRate: _asInt(json['downloadRate']),
+      accountExpiresAt: _asInt(json['accountExpiresAt']),
+      quotaBytes: _asInt(json['quotaBytes']),
+      quotaUsedBytes: json['quotaUsedBytes'] == null
+          ? null
+          : _asInt(json['quotaUsedBytes']),
+      rateLimitKbps: _asInt(json['rateLimitKbps']),
+      accountDenial: _asString(json['accountDenial']),
+      splitRoutes: _asStringList(json['splitRoutes']),
+      splitDnsDomains: _asStringList(json['splitDnsDomains']),
+      directPeers: _asStringList(json['directPeers']),
+      signInUntil: _asString(json['signInUntil']),
+      signInSuggested: _asBool(json['signInSuggested']),
+      activity: _asStringList(json['activity']),
+    );
+  }
+
+  PortaSnapshot copyWithTraffic(PortaTrafficSample sample) {
+    return PortaSnapshot(
+      platform: platform,
+      version: version,
+      profiles: profiles,
+      selectedProfileId: selectedProfileId,
+      activeProfileId: activeProfileId,
+      status: status,
+      detail: detail,
+      tone: tone,
+      running: running,
+      connected: connected,
+      restoring: restoring,
+      disconnecting: disconnecting,
+      recoveryAvailable: recoveryAvailable,
+      startupBlocked: startupBlocked,
+      address: address,
+      transport: transport,
+      mtu: mtu,
+      connectedAt: connectedAt,
+      bytesUploaded: sample.bytesUploaded,
+      bytesDownloaded: sample.bytesDownloaded,
+      uploadRate: sample.uploadRate,
+      downloadRate: sample.downloadRate,
+      accountExpiresAt: accountExpiresAt,
+      quotaBytes: quotaBytes,
+      quotaUsedBytes: quotaUsedBytes,
+      rateLimitKbps: rateLimitKbps,
+      accountDenial: accountDenial,
+      splitRoutes: splitRoutes,
+      splitDnsDomains: splitDnsDomains,
+      directPeers: directPeers,
+      signInUntil: signInUntil,
+      signInSuggested: signInSuggested,
+      activity: activity,
+    );
+  }
+
+  PortaProfile? get selectedProfile {
+    if (profiles.isEmpty) return null;
+    for (final p in profiles) {
+      if (p.id == selectedProfileId || p.selected) return p;
+    }
+    return profiles.first;
+  }
+
+  PortaProfile? get activeProfile {
+    if (activeProfileId.isEmpty) return null;
+    for (final p in profiles) {
+      if (p.id == activeProfileId || p.active) return p;
+    }
+    return null;
+  }
+
+  bool get isSigningIn {
+    if (signInUntil.isEmpty) return false;
+    final until = DateTime.tryParse(signInUntil);
+    if (until == null) return false;
+    return until.isAfter(DateTime.now().toUtc());
+  }
+
+  Duration? get signInRemaining {
+    if (signInUntil.isEmpty) return null;
+    final until = DateTime.tryParse(signInUntil);
+    if (until == null) return null;
+    final diff = until.difference(DateTime.now().toUtc());
+    return diff.isNegative ? Duration.zero : diff;
+  }
+}
+
+/// Lightweight parser for `porta://profile?...` URIs used to preview or prefill
+/// the Flutter quick-setup form before handing the URI to the native backend.
+class ParsedProfileUri {
+  const ParsedProfileUri({
+    this.name = '',
+    this.serverUrl = '',
+    this.backupServers = const <String>[],
+    this.manifestSources = const <String>[],
+    this.token = '',
+    this.transport = 'auto',
+    this.relay = '',
+    this.bypassChina = false,
+  });
+
+  final String name;
+  final String serverUrl;
+  final List<String> backupServers;
+  final List<String> manifestSources;
+  final String token;
+  final String transport;
+  final String relay;
+  final bool bypassChina;
+
+  static ParsedProfileUri? tryParse(String raw) {
+    final trimmed = raw.trim();
+    if (!trimmed.toLowerCase().startsWith('porta://')) return null;
+    final uri = Uri.tryParse(trimmed);
+    if (uri == null || uri.host.toLowerCase() != 'profile') return null;
+
+    final params = uri.queryParametersAll;
+    String firstOf(List<String> keys) {
+      for (final key in keys) {
+        final values = params[key];
+        if (values != null) {
+          for (final v in values) {
+            if (v.trim().isNotEmpty) return v.trim();
+          }
+        }
+      }
+      return '';
+    }
+
+    List<String> allOf(List<String> keys) {
+      final out = <String>[];
+      for (final key in keys) {
+        final values = params[key];
+        if (values != null) {
+          for (final v in values) {
+            final t = v.trim();
+            if (t.isNotEmpty) out.add(t);
+          }
+        }
+      }
+      return out;
+    }
+
+    final server = firstOf(<String>['server', 'url']);
+    final backups = allOf(<String>['backup', 'backups']);
+    final manifests = allOf(<String>['manifest', 'manifests']);
+    final token = firstOf(<String>['token', 't']);
+    final transport = firstOf(<String>['transport']);
+    final relay = firstOf(<String>['relay']);
+    final bypassRaw = firstOf(<String>['bypass_china', 'bypassChina']).toLowerCase();
+    final bypassChina = bypassRaw == '1' || bypassRaw == 'true' || bypassRaw == 'yes';
+    var name = firstOf(<String>['name']);
+    if (name.isEmpty && server.isNotEmpty) {
+      final serverUri = Uri.tryParse(server);
+      name = serverUri?.host ?? server;
+    }
+    if (name.isEmpty && manifests.isNotEmpty) {
+      name = 'Porta Fleet';
+    }
+    return ParsedProfileUri(
+      name: name,
+      serverUrl: server,
+      backupServers: backups,
+      manifestSources: manifests,
+      token: token,
+      transport: transport.isEmpty ? 'auto' : transport.toLowerCase(),
+      relay: relay,
+      bypassChina: bypassChina,
+    );
+  }
+}
+
+String formatBytes(int bytes) {
+  if (bytes <= 0) return '0 B';
+  const units = <String>['B', 'KB', 'MB', 'GB', 'TB'];
+  var value = bytes.toDouble();
+  var index = 0;
+  while (value >= 1024 && index < units.length - 1) {
+    value /= 1024;
+    index++;
+  }
+  final decimals = value >= 100 || index == 0 ? 0 : 1;
+  return '${value.toStringAsFixed(decimals)} ${units[index]}';
+}
+
+String formatRate(int bytesPerSec) {
+  if (bytesPerSec <= 0) return '0 B/s';
+  return '${formatBytes(bytesPerSec)}/s';
+}
+
+String formatDuration(Duration d) {
+  final totalSeconds = d.inSeconds.clamp(0, 86400 * 999);
+  final hours = totalSeconds ~/ 3600;
+  final minutes = (totalSeconds % 3600) ~/ 60;
+  final seconds = totalSeconds % 60;
+  String two(int n) => n.toString().padLeft(2, '0');
+  if (hours > 0) return '${two(hours)}:${two(minutes)}:${two(seconds)}';
+  return '${two(minutes)}:${two(seconds)}';
+}
+
+String prettyJson(Object? value) =>
+    const JsonEncoder.withIndent('  ').convert(value);
+
+String _asString(Object? v, {String fallback = ''}) =>
+    v is String ? v : fallback;
+
+bool _asBool(Object? v) => v is bool ? v : false;
+
+int _asInt(Object? v) {
+  if (v is int) return v;
+  if (v is num) return v.toInt();
+  if (v is String) return int.tryParse(v) ?? 0;
+  return 0;
+}
+
+List<String> _asStringList(Object? v) {
+  if (v is List) {
+    return v.whereType<String>().toList(growable: false);
+  }
+  return const <String>[];
+}

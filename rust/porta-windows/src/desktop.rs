@@ -1,7 +1,10 @@
+use std::collections::VecDeque;
+use std::ffi::{c_char, CStr, CString};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read as _, Write};
 use std::os::windows::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
+use std::ptr;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -14,35 +17,47 @@ use porta_client::windows::paths;
 use porta_client::windows::profiles::{Profile, Store};
 use porta_client::{captive, tls};
 use serde::{Deserialize, Serialize};
-use tauri::menu::MenuBuilder;
-use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{AppHandle, Emitter as _, Manager as _, State, WindowEvent};
+use serde_json::{json, Value};
+use tokio::runtime::Runtime;
 use tokio_util::sync::CancellationToken;
 use url::Url;
-use windows_sys::Win32::Globalization::GetUserDefaultLocaleName;
 use windows_sys::Win32::Storage::FileSystem::{
     FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ, FILE_SHARE_WRITE,
 };
 
 const MAX_ACTIVITY_LINES: usize = 200;
+const MAX_QUEUED_EVENTS: usize = 256;
 const NETWORK_ACTION_TIMEOUT: Duration = Duration::from_secs(20);
 /// The scheduled task that connects a profile when the user signs in.
 const LOGIN_TASK: &str = "Porta";
 
+static LAST_INIT_ERROR: Mutex<Option<String>> = Mutex::new(None);
+
+/// Opaque handle held by the Flutter Windows FFI client.
+pub struct PortaWinHandle {
+    runtime: Runtime,
+    controller: Arc<Controller>,
+}
+
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ProfileInput {
+    #[serde(default)]
     id: String,
     name: String,
     server_url: String,
     #[serde(default)]
     backup_servers: Vec<String>,
+    #[serde(default)]
     transport: String,
+    #[serde(default)]
     token: String,
     #[serde(default)]
     allow_lan: bool,
     #[serde(default)]
     connect_at_login: bool,
+    #[serde(default)]
+    bypass_china: Option<bool>,
     #[serde(default)]
     relay: String,
     /// `auto` or a browser; absent keeps the saved setting.
@@ -73,6 +88,7 @@ struct DesktopProfile {
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct DesktopSnapshot {
+    platform: String,
     version: String,
     profiles: Vec<DesktopProfile>,
     selected_profile_id: String,
@@ -167,6 +183,7 @@ struct Controller {
     startup_error: Option<String>,
     state: Mutex<DesktopState>,
     log_lock: Mutex<()>,
+    events: Mutex<VecDeque<String>>,
 }
 
 impl Controller {
@@ -263,7 +280,29 @@ impl Controller {
                 activity,
             }),
             log_lock: Mutex::new(()),
+            events: Mutex::new(VecDeque::new()),
         })
+    }
+
+    fn push_event(&self, payload: Value) {
+        let Ok(encoded) = serde_json::to_string(&payload) else {
+            return;
+        };
+        let mut queue = self
+            .events
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if queue.len() >= MAX_QUEUED_EVENTS {
+            queue.pop_front();
+        }
+        queue.push_back(encoded);
+    }
+
+    fn pop_event(&self) -> Option<String> {
+        self.events
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .pop_front()
     }
 
     fn snapshot(&self) -> Result<DesktopSnapshot, String> {
@@ -282,17 +321,14 @@ impl Controller {
         }
     }
 
-    fn publish(&self, app: &AppHandle) {
+    fn publish(&self) {
         let Ok(snapshot) = self.snapshot() else {
             return;
         };
-        let _ = app.emit("porta:snapshot", snapshot.clone());
-        if let Some(tray) = app.tray_by_id("porta") {
-            let _ = tray.set_tooltip(Some(format!("Porta - {}", tray_status(&snapshot.status))));
-        }
+        self.push_event(json!({"event": "snapshot", "data": snapshot}));
     }
 
-    fn select_profile(&self, app: &AppHandle, id: &str) -> Result<DesktopSnapshot, String> {
+    fn select_profile(&self, id: &str) -> Result<DesktopSnapshot, String> {
         self.ensure_operational()?;
         let profile = self.profile(id)?;
         {
@@ -307,15 +343,11 @@ impl Controller {
                 state.tone = "offline".to_owned();
             }
         }
-        self.publish(app);
+        self.publish();
         self.snapshot()
     }
 
-    fn save_profile(
-        &self,
-        app: &AppHandle,
-        input: ProfileInput,
-    ) -> Result<DesktopSnapshot, String> {
+    fn save_profile(&self, input: ProfileInput) -> Result<DesktopSnapshot, String> {
         self.ensure_operational()?;
         {
             let state = self.lock_state()?;
@@ -376,7 +408,7 @@ impl Controller {
             profile.manifest_sources = parsed.manifest_urls;
             profile.manifest_key = parsed.manifest_key;
             profile.manifest_secret = parsed.manifest_secret;
-            profile.bypass_china = parsed.bypass_china;
+            profile.bypass_china = input.bypass_china.unwrap_or(parsed.bypass_china);
             profile.exclude_routes = parsed.exclude_routes;
             profile.ws_path = parsed.ws_path;
             profile.tls_sni = parsed.sni;
@@ -416,12 +448,14 @@ impl Controller {
                 }
             };
             profile.relay = input.relay.trim().to_owned();
+            if let Some(bypass_china) = input.bypass_china {
+                profile.bypass_china = bypass_china;
+            }
             profile
         };
 
         profile.allow_lan = input.allow_lan;
         profile.connect_at_login = input.connect_at_login;
-        // An app that does not know the setting keeps the saved one.
         match input.browser.as_deref().map(str::trim) {
             None => {}
             Some("" | "auto") => profile.browser.clear(),
@@ -467,11 +501,11 @@ impl Controller {
             line = add_activity(&mut state, &format!("Saved profile {}", saved.name));
         }
         self.write_activity(line);
-        self.publish(app);
+        self.publish();
         self.snapshot()
     }
 
-    fn delete_profile(&self, app: &AppHandle, id: &str) -> Result<DesktopSnapshot, String> {
+    fn delete_profile(&self, id: &str) -> Result<DesktopSnapshot, String> {
         self.ensure_operational()?;
         {
             let state = self.lock_state()?;
@@ -500,13 +534,11 @@ impl Controller {
             line = add_activity(&mut state, &format!("Deleted profile {}", profile.name));
         }
         self.write_activity(line);
-        self.publish(app);
+        self.publish();
         self.snapshot()
     }
 
-    /// Keeps the "Porta" logon task in step with the profiles. Windows
-    /// starts the app elevated and hidden at sign-in to connect the profile
-    /// marked Connect at login; a Run key cannot start an elevated app.
+    /// Keeps the "Porta" logon task in step with the profiles.
     fn sync_login_task(&self) -> Result<(), String> {
         use std::os::windows::process::CommandExt as _;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -545,14 +577,17 @@ impl Controller {
                 ));
             }
         } else {
-            // Deleting a task that does not exist fails harmlessly.
             command.args(["/Delete", "/TN", LOGIN_TASK, "/F"]);
             let _ = command.output();
         }
         Ok(())
     }
 
-    fn connect(self: &Arc<Self>, app: &AppHandle, id: &str) -> Result<(), String> {
+    fn connect(
+        self: &Arc<Self>,
+        rt: &tokio::runtime::Handle,
+        id: &str,
+    ) -> Result<DesktopSnapshot, String> {
         self.ensure_operational()?;
         let selected = if id.trim().is_empty() {
             self.lock_state()?.selected_id.clone()
@@ -596,19 +631,19 @@ impl Controller {
             );
         }
         self.write_activity(line);
-        self.publish(app);
+        self.publish();
 
         let controller = Arc::clone(self);
-        let app = app.clone();
-        tauri::async_runtime::spawn(async move {
+        let handle = rt.clone();
+        rt.spawn(async move {
             controller
-                .run_connection(app, profile, token, cancellation)
+                .run_connection(handle, profile, token, cancellation)
                 .await;
         });
-        Ok(())
+        self.snapshot()
     }
 
-    fn disconnect(&self, app: &AppHandle) -> Result<(), String> {
+    fn disconnect(&self) -> Result<DesktopSnapshot, String> {
         self.ensure_operational()?;
         let cancellation = {
             let mut state = self.lock_state()?;
@@ -623,11 +658,12 @@ impl Controller {
                 let line = add_activity(&mut state, "Network sign-in pause ended");
                 drop(state);
                 self.write_activity(line);
-                self.publish(app);
-                return Ok(());
+                self.publish();
+                return self.snapshot();
             }
             let Some(cancellation) = state.cancellation.clone() else {
-                return Ok(());
+                drop(state);
+                return self.snapshot();
             };
             state.disconnecting = true;
             state.status = "Disconnecting".to_owned();
@@ -635,26 +671,14 @@ impl Controller {
             state.tone = "warning".to_owned();
             cancellation
         };
-        self.publish(app);
+        self.publish();
         cancellation.cancel();
-        Ok(())
-    }
-
-    fn toggle(self: &Arc<Self>, app: &AppHandle) -> Result<(), String> {
-        let (running, selected) = {
-            let state = self.lock_state()?;
-            (state.running, state.selected_id.clone())
-        };
-        if running {
-            self.disconnect(app)
-        } else {
-            self.connect(app, &selected)
-        }
+        self.snapshot()
     }
 
     async fn run_connection(
         self: Arc<Self>,
-        app: AppHandle,
+        rt: tokio::runtime::Handle,
         profile: Profile,
         token: String,
         cancellation: CancellationToken,
@@ -677,7 +701,6 @@ impl Controller {
             )
             .map_err(|error| (error, None))?;
             let observer_controller = Arc::clone(&self);
-            let observer_app = app.clone();
             match client::run(
                 client::Config {
                     servers,
@@ -713,7 +736,7 @@ impl Controller {
                 },
                 cancellation,
                 Arc::new(move |event| {
-                    observer_controller.handle_connection_event(&observer_app, event);
+                    observer_controller.handle_connection_event(event);
                 }),
             )
             .await
@@ -767,20 +790,19 @@ impl Controller {
         }
         self.write_activity(line);
         if let Some(id) = sign_in {
-            self.start_sign_in(&app, &id);
+            self.start_sign_in(&rt, &id);
         }
-        self.publish(&app);
+        self.publish();
         if should_exit {
-            app.exit(0);
+            self.push_event(json!({"event": "exit"}));
         } else if self.lock_state().is_ok_and(|state| state.quitting) {
             if let Ok(mut state) = self.lock_state() {
                 state.quitting = false;
             }
-            show_window(&app);
         }
     }
 
-    fn handle_connection_event(&self, app: &AppHandle, event: Event) {
+    fn handle_connection_event(&self, event: Event) {
         let activity;
         let mut traffic = None;
         let mut account_changed = false;
@@ -907,7 +929,7 @@ impl Controller {
             };
         }
         if let Some(traffic) = traffic {
-            let _ = app.emit("porta:traffic", traffic);
+            self.push_event(json!({"event": "traffic", "data": traffic}));
             if !account_changed {
                 return;
             }
@@ -915,12 +937,13 @@ impl Controller {
         if let Some(line) = activity {
             self.write_activity(Some(line));
         }
-        self.publish(app);
+        self.publish();
     }
 
-    /// Lifts leak protection for [`captive::SIGN_IN_PAUSE`] so the user can
-    /// sign in to a captive network, then reconnects the profile.
-    fn sign_in_network(self: &Arc<Self>, app: &AppHandle) -> Result<(), String> {
+    fn sign_in_network(
+        self: &Arc<Self>,
+        rt: &tokio::runtime::Handle,
+    ) -> Result<DesktopSnapshot, String> {
         self.ensure_operational()?;
         let mut state = self.lock_state()?;
         if state.sign_in.is_some() {
@@ -942,9 +965,9 @@ impl Controller {
             state.detail = "Lifting leak protection for network sign-in...".to_owned();
             state.tone = "warning".to_owned();
             drop(state);
-            self.publish(app);
+            self.publish();
             cancellation.cancel();
-            return Ok(());
+            return self.snapshot();
         }
         let selected = state.selected_id.clone();
         if !state.recovery || selected.is_empty() {
@@ -952,16 +975,15 @@ impl Controller {
                 "Porta is not connecting, so nothing blocks the network's sign-in page".to_owned(),
             );
         }
-        // Protection was retained after an error: remove it, then pause.
         state.restoring = true;
         state.status = "Pausing protection".to_owned();
         state.detail = "Lifting leak protection for network sign-in...".to_owned();
         state.tone = "warning".to_owned();
         drop(state);
-        self.publish(app);
+        self.publish();
         let controller = Arc::clone(self);
-        let app = app.clone();
-        tauri::async_runtime::spawn(async move {
+        let handle = rt.clone();
+        rt.spawn(async move {
             let result = async {
                 let mut network = NetworkManager::open(controller.network_state.clone())
                     .map_err(|error| error.to_string())?;
@@ -995,16 +1017,15 @@ impl Controller {
                 }
             };
             if line.is_none() {
-                controller.start_sign_in(&app, &selected);
+                controller.start_sign_in(&handle, &selected);
             }
             controller.write_activity(line);
-            controller.publish(&app);
+            controller.publish();
         });
-        Ok(())
+        self.snapshot()
     }
 
-    /// Starts a sign-in pause for the profile, whose end reconnects it.
-    fn start_sign_in(self: &Arc<Self>, app: &AppHandle, id: &str) {
+    fn start_sign_in(self: &Arc<Self>, rt: &tokio::runtime::Handle, id: &str) {
         let result = (|| {
             let profile = self.profile(id)?;
             let ca_path = (!profile.ca_path.is_empty()).then(|| Path::new(&profile.ca_path));
@@ -1016,7 +1037,7 @@ impl Controller {
         let (profile, tls) = match result {
             Ok(value) => value,
             Err(error) => {
-                self.record_error(app, "Could not pause for network sign-in", &error);
+                self.record_error("Could not pause for network sign-in", &error);
                 return;
             }
         };
@@ -1040,8 +1061,8 @@ impl Controller {
         };
         self.write_activity(line);
         let controller = Arc::clone(self);
-        let app = app.clone();
-        tauri::async_runtime::spawn(async move {
+        let handle = rt.clone();
+        rt.spawn(async move {
             let ca_path = (!profile.ca_path.is_empty()).then(|| Path::new(&profile.ca_path));
             let tls_sni = (!profile.tls_sni.is_empty()).then_some(profile.tls_sni.as_str());
             let (targets, doh_urls) = captive::build_sign_in_targets(&captive::SignInProfile {
@@ -1073,7 +1094,6 @@ impl Controller {
                 let Ok(mut state) = controller.lock_state() else {
                     return;
                 };
-                // A connect or disconnect ended the pause first.
                 if pause.is_cancelled() {
                     return;
                 }
@@ -1081,13 +1101,17 @@ impl Controller {
                 add_activity(&mut state, "Network sign-in pause ended")
             };
             controller.write_activity(line);
-            if let Err(error) = controller.connect(&app, &profile.id) {
-                controller.record_error(&app, "Could not reconnect after network sign-in", &error);
+            if let Err(error) = controller.connect(&handle, &profile.id) {
+                controller.record_error("Could not reconnect after network sign-in", &error);
             }
         });
     }
 
-    fn restore_network(self: &Arc<Self>, app: &AppHandle, exit_after: bool) -> Result<(), String> {
+    fn restore_network(
+        self: &Arc<Self>,
+        rt: &tokio::runtime::Handle,
+        exit_after: bool,
+    ) -> Result<DesktopSnapshot, String> {
         self.ensure_operational()?;
         {
             let mut state = self.lock_state()?;
@@ -1102,10 +1126,9 @@ impl Controller {
             state.detail = "Removing retained routes and leak protection...".to_owned();
             state.tone = "warning".to_owned();
         }
-        self.publish(app);
+        self.publish();
         let controller = Arc::clone(self);
-        let app = app.clone();
-        tauri::async_runtime::spawn(async move {
+        rt.spawn(async move {
             let result = async {
                 let mut network = NetworkManager::open(controller.network_state.clone())
                     .map_err(|error| error.to_string())?;
@@ -1154,24 +1177,20 @@ impl Controller {
                 }
             }
             controller.write_activity(line);
-            controller.publish(&app);
+            controller.publish();
             if should_exit {
-                app.exit(0);
-            } else if exit_after {
-                show_window(&app);
+                controller.push_event(json!({"event": "exit"}));
             }
         });
-        Ok(())
+        self.snapshot()
     }
 
-    fn quit(self: &Arc<Self>, app: &AppHandle) {
+    fn quit(self: &Arc<Self>, rt: &tokio::runtime::Handle) -> Result<DesktopSnapshot, String> {
         let action = {
-            let mut state = match self.lock_state() {
-                Ok(state) => state,
-                Err(_) => return,
-            };
+            let mut state = self.lock_state()?;
             if state.quitting {
-                return;
+                drop(state);
+                return self.snapshot();
             }
             state.quitting = true;
             if state.running {
@@ -1189,23 +1208,23 @@ impl Controller {
                 QuitAction::Exit
             }
         };
-        self.publish(app);
+        self.publish();
         match action {
             QuitAction::Cancel(cancellation) => cancellation.cancel(),
             QuitAction::Restore => {
-                if self.restore_network(app, true).is_err() {
+                if self.restore_network(rt, true).is_err() {
                     if let Ok(mut state) = self.lock_state() {
                         state.quitting = false;
                     }
-                    show_window(app);
                 }
             }
-            QuitAction::Exit => app.exit(0),
+            QuitAction::Exit => self.push_event(json!({"event": "exit"})),
             QuitAction::None => {}
         }
+        self.snapshot()
     }
 
-    fn clear_activity(&self, app: &AppHandle) -> Result<(), String> {
+    fn clear_activity(&self) -> Result<DesktopSnapshot, String> {
         let _log = self
             .log_lock
             .lock()
@@ -1216,8 +1235,8 @@ impl Controller {
             remove_log_file(path).map_err(|error| error.to_string())?;
         }
         self.lock_state()?.activity.clear();
-        self.publish(app);
-        Ok(())
+        self.publish();
+        self.snapshot()
     }
 
     fn save_activity_log(&self) -> Result<String, String> {
@@ -1240,6 +1259,22 @@ impl Controller {
         }
         file.sync_all().map_err(|error| error.to_string())?;
         Ok(path.display().to_string())
+    }
+
+    fn connect_at_login(
+        self: &Arc<Self>,
+        rt: &tokio::runtime::Handle,
+    ) -> Result<DesktopSnapshot, String> {
+        let automatic = self
+            .store
+            .list()
+            .ok()
+            .and_then(|profiles| profiles.into_iter().find(|p| p.connect_at_login));
+        if let Some(profile) = automatic {
+            self.connect(rt, &profile.id)
+        } else {
+            self.snapshot()
+        }
     }
 
     fn profile(&self, id: &str) -> Result<Profile, String> {
@@ -1272,6 +1307,244 @@ impl Controller {
             "{} {line}",
             Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true)
         );
+    }
+
+    fn record_error(&self, action: &str, error: &str) {
+        let line = if let Ok(mut state) = self.lock_state() {
+            state.status = action.to_owned();
+            state.detail = error.to_owned();
+            state.tone = "danger".to_owned();
+            add_activity(&mut state, &format!("{action}: {error}"))
+        } else {
+            None
+        };
+        self.write_activity(line);
+        self.publish();
+    }
+
+    fn dispatch(self: &Arc<Self>, rt: &tokio::runtime::Handle, request: Value) -> Value {
+        let command = request
+            .get("command")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        match command {
+            "snapshot" => match self.snapshot() {
+                Ok(snapshot) => json!({"snapshot": snapshot}),
+                Err(error) => json!({"error": error}),
+            },
+            "select_profile" => {
+                let id = request
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                match self.select_profile(id) {
+                    Ok(snapshot) => json!({"snapshot": snapshot}),
+                    Err(error) => json!({"error": error}),
+                }
+            }
+            "save_profile" => {
+                let Some(input) = request.get("input") else {
+                    return json!({"error": "missing profile input"});
+                };
+                match serde_json::from_value::<ProfileInput>(input.clone())
+                    .map_err(|error| error.to_string())
+                    .and_then(|parsed| self.save_profile(parsed))
+                {
+                    Ok(snapshot) => json!({"snapshot": snapshot}),
+                    Err(error) => json!({"error": error}),
+                }
+            }
+            "delete_profile" => {
+                let id = request
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                match self.delete_profile(id) {
+                    Ok(snapshot) => json!({"snapshot": snapshot}),
+                    Err(error) => json!({"error": error}),
+                }
+            }
+            "connect" => {
+                let id = request
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                match self.connect(rt, id) {
+                    Ok(snapshot) => json!({"snapshot": snapshot}),
+                    Err(error) => json!({"error": error}),
+                }
+            }
+            "disconnect" => match self.disconnect() {
+                Ok(snapshot) => json!({"snapshot": snapshot}),
+                Err(error) => json!({"error": error}),
+            },
+            "restore_network" => match self.restore_network(rt, false) {
+                Ok(snapshot) => json!({"snapshot": snapshot}),
+                Err(error) => json!({"error": error}),
+            },
+            "sign_in_network" => match self.sign_in_network(rt) {
+                Ok(snapshot) => json!({"snapshot": snapshot}),
+                Err(error) => json!({"error": error}),
+            },
+            "clear_activity" => match self.clear_activity() {
+                Ok(snapshot) => json!({"snapshot": snapshot}),
+                Err(error) => json!({"error": error}),
+            },
+            "save_activity_log" => match self.save_activity_log() {
+                Ok(path) => json!({"path": path}),
+                Err(error) => json!({"error": error}),
+            },
+            "connect_at_login" => match self.connect_at_login(rt) {
+                Ok(snapshot) => json!({"snapshot": snapshot}),
+                Err(error) => json!({"error": error}),
+            },
+            "quit" => match self.quit(rt) {
+                Ok(snapshot) => json!({"snapshot": snapshot}),
+                Err(error) => json!({"error": error}),
+            },
+            other => json!({"error": format!("unknown command: {other}")}),
+        }
+    }
+}
+
+fn into_c_string(text: String) -> *mut c_char {
+    let sanitized = text.replace('\0', " ");
+    CString::new(sanitized)
+        .map(CString::into_raw)
+        .unwrap_or(ptr::null_mut())
+}
+
+fn set_init_error(error: String) {
+    if let Ok(mut guard) = LAST_INIT_ERROR.lock() {
+        *guard = Some(error);
+    }
+}
+
+fn create_handle() -> Result<PortaWinHandle, String> {
+    let data_directory = paths::roaming_app_data()
+        .map_err(|error| error.to_string())?
+        .join("Porta");
+    let (network_state, startup_error) = match paths::network_state_path() {
+        Ok(path) => (path, None),
+        Err(error) => (
+            paths::current_network_state_path().map_err(|e| e.to_string())?,
+            Some(error.to_string()),
+        ),
+    };
+    fs::create_dir_all(&data_directory).map_err(|error| error.to_string())?;
+    let store =
+        Store::open(data_directory.join("profiles.json")).map_err(|error| error.to_string())?;
+    let log = ActivityLog::new()
+        .map_err(|error| format!("initialize protected activity log: {error}"))?;
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .map_err(|error| error.to_string())?;
+    let controller = Arc::new(Controller::new(store, network_state, log, startup_error)?);
+    Ok(PortaWinHandle {
+        runtime,
+        controller,
+    })
+}
+
+/// Initializes the Windows VPN controller handle. Returns null on error;
+/// inspect `porta_win_last_init_error` for details.
+#[no_mangle]
+pub extern "C" fn porta_win_create() -> *mut PortaWinHandle {
+    match create_handle() {
+        Ok(handle) => Box::into_raw(Box::new(handle)),
+        Err(error) => {
+            set_init_error(error);
+            ptr::null_mut()
+        }
+    }
+}
+
+/// Returns the last initialization error as a newly allocated UTF-8 C string, or null.
+#[no_mangle]
+pub extern "C" fn porta_win_last_init_error() -> *mut c_char {
+    LAST_INIT_ERROR
+        .lock()
+        .ok()
+        .and_then(|guard| guard.clone())
+        .map(into_c_string)
+        .unwrap_or(ptr::null_mut())
+}
+
+/// Executes a JSON request against the Windows controller and returns a JSON response.
+///
+/// # Safety
+/// `handle` must be a valid pointer returned by `porta_win_create`, and
+/// `request_json` must be a valid NUL-terminated UTF-8 C string.
+#[no_mangle]
+pub unsafe extern "C" fn porta_win_call_json(
+    handle: *mut PortaWinHandle,
+    request_json: *const c_char,
+) -> *mut c_char {
+    if handle.is_null() {
+        return into_c_string(json!({"error": "invalid Windows controller handle"}).to_string());
+    }
+    if request_json.is_null() {
+        return into_c_string(json!({"error": "empty request"}).to_string());
+    }
+    let handle = &*handle;
+    let raw = match CStr::from_ptr(request_json).to_str() {
+        Ok(text) => text,
+        Err(error) => {
+            return into_c_string(
+                json!({"error": format!("invalid UTF-8 request: {error}")}).to_string(),
+            );
+        }
+    };
+    let request: Value = match serde_json::from_str(raw) {
+        Ok(value) => value,
+        Err(error) => {
+            return into_c_string(
+                json!({"error": format!("invalid JSON request: {error}")}).to_string(),
+            );
+        }
+    };
+    let response = handle.controller.dispatch(handle.runtime.handle(), request);
+    into_c_string(response.to_string())
+}
+
+/// Polls the next queued event JSON string (`snapshot`, `traffic`, or `exit`), or null.
+///
+/// # Safety
+/// `handle` must be a valid pointer returned by `porta_win_create`.
+#[no_mangle]
+pub unsafe extern "C" fn porta_win_poll_event_json(handle: *mut PortaWinHandle) -> *mut c_char {
+    if handle.is_null() {
+        return ptr::null_mut();
+    }
+    let handle = &*handle;
+    handle
+        .controller
+        .pop_event()
+        .map(into_c_string)
+        .unwrap_or(ptr::null_mut())
+}
+
+/// Destroys a handle created by `porta_win_create`.
+///
+/// # Safety
+/// `handle` must be either null or a pointer returned by `porta_win_create` not previously freed.
+#[no_mangle]
+pub unsafe extern "C" fn porta_win_destroy(handle: *mut PortaWinHandle) {
+    if !handle.is_null() {
+        drop(Box::from_raw(handle));
+    }
+}
+
+/// Frees a C string allocated by this library.
+///
+/// # Safety
+/// `ptr` must be either null or a pointer returned by one of the `porta_win_*` functions.
+#[no_mangle]
+pub unsafe extern "C" fn porta_win_free_string(ptr: *mut c_char) {
+    if !ptr.is_null() {
+        drop(CString::from_raw(ptr));
     }
 }
 
@@ -1374,234 +1647,6 @@ enum QuitAction {
     None,
 }
 
-#[tauri::command]
-fn snapshot(controller: State<'_, Arc<Controller>>) -> Result<DesktopSnapshot, String> {
-    controller.snapshot()
-}
-
-#[tauri::command]
-fn select_profile(
-    app: AppHandle,
-    controller: State<'_, Arc<Controller>>,
-    id: String,
-) -> Result<DesktopSnapshot, String> {
-    controller.select_profile(&app, &id)
-}
-
-#[tauri::command]
-fn save_profile(
-    app: AppHandle,
-    controller: State<'_, Arc<Controller>>,
-    input: ProfileInput,
-) -> Result<DesktopSnapshot, String> {
-    controller.save_profile(&app, input)
-}
-
-#[tauri::command]
-fn delete_profile(
-    app: AppHandle,
-    controller: State<'_, Arc<Controller>>,
-    id: String,
-) -> Result<DesktopSnapshot, String> {
-    controller.delete_profile(&app, &id)
-}
-
-#[tauri::command]
-fn connect(
-    app: AppHandle,
-    controller: State<'_, Arc<Controller>>,
-    id: String,
-) -> Result<(), String> {
-    controller.inner().connect(&app, &id)
-}
-
-#[tauri::command]
-fn disconnect(app: AppHandle, controller: State<'_, Arc<Controller>>) -> Result<(), String> {
-    controller.disconnect(&app)
-}
-
-#[tauri::command]
-fn restore_network(app: AppHandle, controller: State<'_, Arc<Controller>>) -> Result<(), String> {
-    controller.inner().restore_network(&app, false)
-}
-
-#[tauri::command]
-fn clear_activity(app: AppHandle, controller: State<'_, Arc<Controller>>) -> Result<(), String> {
-    controller.clear_activity(&app)
-}
-
-#[tauri::command]
-fn sign_in_network(app: AppHandle, controller: State<'_, Arc<Controller>>) -> Result<(), String> {
-    controller.sign_in_network(&app)
-}
-
-#[tauri::command]
-fn save_activity_log(controller: State<'_, Arc<Controller>>) -> Result<String, String> {
-    controller.save_activity_log()
-}
-
-pub fn run() -> Result<(), Box<dyn std::error::Error>> {
-    let arguments = std::env::args().skip(1).collect::<Vec<_>>();
-    if arguments.len() == 1 && matches!(arguments[0].as_str(), "--version" | "-version") {
-        println!("{}", porta_client::VERSION.trim());
-        return Ok(());
-    }
-    let data_directory = paths::roaming_app_data()?.join("Porta");
-    let (network_state, startup_error) = match paths::network_state_path() {
-        Ok(path) => (path, None),
-        Err(error) => (
-            paths::current_network_state_path()?,
-            Some(error.to_string()),
-        ),
-    };
-    if arguments == ["--cleanup-network"] {
-        if let Some(error) = startup_error.as_deref() {
-            return Err(error.to_owned().into());
-        }
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()?;
-        runtime.block_on(async {
-            let mut network = NetworkManager::open(network_state)?;
-            network.down().await
-        })?;
-        return Ok(());
-    }
-    let at_login = arguments == ["--connect-at-login"];
-    if !arguments.is_empty() && !at_login {
-        return Err(
-            "unsupported arguments; use --version, --cleanup-network or --connect-at-login".into(),
-        );
-    }
-    fs::create_dir_all(&data_directory)?;
-    let store = Store::open(data_directory.join("profiles.json"))?;
-    let log = ActivityLog::new()
-        .map_err(|error| format!("initialize protected activity log: {error}"))?;
-    let controller = Arc::new(Controller::new(store, network_state, log, startup_error)?);
-
-    tauri::Builder::default()
-        .plugin(tauri_plugin_single_instance::init(|app, _, _| {
-            show_window(app);
-        }))
-        .manage(controller)
-        .invoke_handler(tauri::generate_handler![
-            snapshot,
-            select_profile,
-            save_profile,
-            delete_profile,
-            connect,
-            disconnect,
-            restore_network,
-            sign_in_network,
-            clear_activity,
-            save_activity_log
-        ])
-        .setup(move |app| {
-            if let Some(window) = app.get_webview_window("main") {
-                let _ = window.set_title(&format!("Porta {}", porta_client::VERSION.trim()));
-            }
-            let labels = tray_labels();
-            let menu = MenuBuilder::new(app)
-                .text("open", labels.open)
-                .text("connect", labels.connect)
-                .text("activity", labels.log)
-                .text("restore", labels.restore)
-                .separator()
-                .text("quit", labels.quit)
-                .build()?;
-            let icon = app
-                .default_window_icon()
-                .cloned()
-                .ok_or_else(|| std::io::Error::other("Porta window icon is unavailable"))?;
-            TrayIconBuilder::with_id("porta")
-                .icon(icon)
-                .tooltip(format!("Porta - {}", tray_status("Disconnected")))
-                .menu(&menu)
-                .show_menu_on_left_click(false)
-                .on_menu_event(|app, event| {
-                    let controller = app.state::<Arc<Controller>>().inner().clone();
-                    match event.id().as_ref() {
-                        "open" => show_window(app),
-                        "connect" => {
-                            if let Err(error) = controller.toggle(app) {
-                                controller.record_error(app, "Connection action failed", &error);
-                            }
-                        }
-                        "activity" => {
-                            show_window(app);
-                            let _ = app.emit("porta:view", "activity");
-                        }
-                        "restore" => {
-                            if let Err(error) = controller.restore_network(app, false) {
-                                controller.record_error(app, "Network recovery failed", &error);
-                            }
-                        }
-                        "quit" => controller.quit(app),
-                        _ => {}
-                    }
-                })
-                .on_tray_icon_event(|tray, event| match event {
-                    TrayIconEvent::Click {
-                        button: MouseButton::Left,
-                        button_state: MouseButtonState::Up,
-                        ..
-                    }
-                    | TrayIconEvent::DoubleClick {
-                        button: MouseButton::Left,
-                        ..
-                    } => show_window(tray.app_handle()),
-                    _ => {}
-                })
-                .build(app)?;
-            let controller = app.state::<Arc<Controller>>().inner().clone();
-            controller.publish(app.handle());
-            if at_login {
-                // Started by the logon task: stay in the tray and connect.
-                if let Some(window) = app.get_webview_window("main") {
-                    let _ = window.hide();
-                }
-                let automatic = controller.store.list().ok().and_then(|profiles| {
-                    profiles
-                        .into_iter()
-                        .find(|profile| profile.connect_at_login)
-                });
-                if let Some(profile) = automatic {
-                    if let Err(error) = controller.connect(app.handle(), &profile.id) {
-                        controller.record_error(
-                            app.handle(),
-                            "Automatic connection failed",
-                            &error,
-                        );
-                    }
-                }
-            }
-            Ok(())
-        })
-        .on_window_event(|window, event| {
-            if let WindowEvent::CloseRequested { api, .. } = event {
-                api.prevent_close();
-                let _ = window.hide();
-            }
-        })
-        .run(tauri::generate_context!())?;
-    Ok(())
-}
-
-impl Controller {
-    fn record_error(&self, app: &AppHandle, action: &str, error: &str) {
-        let line = if let Ok(mut state) = self.lock_state() {
-            state.status = action.to_owned();
-            state.detail = error.to_owned();
-            state.tone = "danger".to_owned();
-            add_activity(&mut state, &format!("{action}: {error}"))
-        } else {
-            None
-        };
-        self.write_activity(line);
-        self.publish(app);
-    }
-}
-
 fn snapshot_from(state: &DesktopState, profiles: Vec<Profile>) -> DesktopSnapshot {
     let profiles = profiles
         .into_iter()
@@ -1638,6 +1683,7 @@ fn snapshot_from(state: &DesktopState, profiles: Vec<Profile>) -> DesktopSnapsho
         })
         .collect();
     DesktopSnapshot {
+        platform: "windows".to_owned(),
         version: porta_client::VERSION.trim().to_owned(),
         profiles,
         selected_profile_id: state.selected_id.clone(),
@@ -1689,69 +1735,6 @@ fn traffic_from(state: &DesktopState) -> DesktopTraffic {
         upload_rate: state.upload_rate,
         download_rate: state.download_rate,
     }
-}
-
-struct TrayLabels {
-    open: &'static str,
-    connect: &'static str,
-    log: &'static str,
-    restore: &'static str,
-    quit: &'static str,
-}
-
-fn tray_labels() -> TrayLabels {
-    if uses_chinese_locale() {
-        TrayLabels {
-            open: "打开 Porta",
-            connect: "连接或断开",
-            log: "连接日志",
-            restore: "恢复网络",
-            quit: "退出 Porta",
-        }
-    } else {
-        TrayLabels {
-            open: "Open Porta",
-            connect: "Connect or disconnect",
-            log: "Connection log",
-            restore: "Restore network",
-            quit: "Quit Porta",
-        }
-    }
-}
-
-fn tray_status(status: &str) -> String {
-    if !uses_chinese_locale() {
-        return status.to_owned();
-    }
-    match status {
-        "Action required" => "需要处理",
-        "Configuring network" => "正在配置网络",
-        "Connected" => "已连接",
-        "Connecting" => "正在连接",
-        "Connection error" => "连接错误",
-        "Disconnected" => "已断开",
-        "Disconnecting" => "正在断开",
-        "Network recovery available" => "可以恢复网络",
-        "Network recovery failed" => "网络恢复失败",
-        "Ready" => "就绪",
-        "Reconnecting" => "正在重新连接",
-        "Recovering network" => "正在恢复网络",
-        "Restoring network" => "正在恢复网络",
-        _ => status,
-    }
-    .to_owned()
-}
-
-fn uses_chinese_locale() -> bool {
-    let mut name = [0_u16; 85];
-    // SAFETY: Windows writes at most the supplied UTF-16 buffer length.
-    let length = unsafe { GetUserDefaultLocaleName(name.as_mut_ptr(), name.len() as i32) };
-    if length <= 1 || length as usize > name.len() {
-        return false;
-    }
-    String::from_utf16_lossy(&name[..length as usize - 1])
-        .to_ascii_lowercase()
-        .starts_with("zh")
 }
 
 fn parse_transport(value: &str) -> Result<Transport, String> {
@@ -1880,14 +1863,6 @@ fn network_recovery(path: &Path) -> Result<bool, String> {
         .map_err(|error| error.to_string())
 }
 
-fn show_window(app: &AppHandle) {
-    if let Some(window) = app.get_webview_window("main") {
-        let _ = window.unminimize();
-        let _ = window.show();
-        let _ = window.set_focus();
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1897,7 +1872,6 @@ mod tests {
 
     impl TestDirectory {
         fn new() -> Self {
-            // Parallel tests can read the same coarse Windows clock value.
             static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
             let path = std::env::current_dir().unwrap().join(format!(
                 ".porta-log-test-{}-{}-{}",

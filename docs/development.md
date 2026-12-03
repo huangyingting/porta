@@ -3,12 +3,11 @@
 ## Requirements
 
 All shipped binaries use the stable Rust toolchain with Cargo, Clippy, and
-rustfmt. Android builds additionally require JDK 17, Android SDK 35, and Android
-NDK 27.2.12479018. Distributable Windows builds use the MSVC Rust target on
-Windows; Linux cross-build checks use `x86_64-pc-windows-gnu` and MinGW-w64.
-The Tauri 2 desktop
-uses Microsoft Edge WebView2. Its embedded HTML, CSS, and JavaScript require no
-Node.js or npm build.
+rustfmt, and all graphical clients share the unified Flutter application in
+`app/`. Android builds additionally require JDK 17, Android SDK 36, and Android
+NDK 27.2.12479018. Distributable Windows builds use the MSVC Rust target and
+Flutter Windows on Windows; Linux cross-build checks use
+`x86_64-pc-windows-gnu` and MinGW-w64.
 
 ## Local validation
 
@@ -122,9 +121,9 @@ seconds with the same lease and transport, twice in a row.
 Linux desktop service's control socket like the app, saving a profile,
 connecting, checking traffic and the reported state, disconnecting,
 reporting a rejected token, and checking that only root and the control
-group may use the socket. `make build-linux-desktop` builds the window
-itself (`porta-linux --features gui`); workspace builds leave it out so
-they need no GTK files.
+group may use the socket. `make build-linux-desktop` builds the unified Flutter
+Linux desktop bundle (`app/build/linux/x64/release/bundle/`) into
+`bin/porta-desktop/`.
 
 `make test-peer-to-peer` runs `scripts/test-peer-to-peer.sh`: two clients
 behind separate masquerading NATs, which drop unsolicited packets like home
@@ -295,10 +294,10 @@ ICMP generation.
 
 The Windows CI job runs the Rust platform tests, including identity/profile
 DPAPI compatibility, private-file validation, journal recovery, and native WFP
-transaction acceptance. It builds the Tauri desktop, smoke-tests WebView2
-startup, verifies the pinned Wintun archive, and uploads the complete Windows
-ZIP as a workflow artifact. Run the same acceptance locally from elevated
-Windows:
+transaction acceptance. It builds the `porta_windows.dll` FFI engine and the
+unified Flutter Windows desktop app, smoke-tests startup, verifies the pinned
+Wintun archive, and uploads the complete Windows ZIP as a workflow artifact.
+Run the same acceptance locally from elevated Windows:
 
 ```powershell
 $env:PORTA_WFP_NATIVE_TEST = "1"
@@ -315,10 +314,10 @@ cross-compilation cannot execute it. This is native API acceptance, not an
 end-to-end packet-leak or reboot-persistence certification.
 
 Linux binaries are written to `bin/`. `make build-windows` cross-compiles the
-Windows applications for validation; the distributable ZIP is built with MSVC
-by Windows CI and the release workflow so WebView2Loader is statically linked.
+Windows Rust engine and CLI for validation; the distributable ZIP is built with
+MSVC and Flutter Windows by Windows CI and the release workflow.
 Optimized per-architecture Android APKs are written under
-`android/app/build/outputs/apk/release/`.
+`app/android/app/build/outputs/apk/release/`.
 
 ## Performance measurements
 
@@ -407,7 +406,7 @@ the persistent key and are the distributable update artifacts.
 
 `rust/deny.toml` is the dependency policy: no known vulnerable, unsound or
 unmaintained crate without a recorded reason, only permissive licenses (and
-MPL-2.0 for unmodified Tauri dependencies), and only crates.io plus the
+MPL-2.0 for unmodified third-party crates), and only crates.io plus the
 pinned h3 revision as sources. `make check-dependencies` runs it with
 `cargo-deny` (`cargo install cargo-deny --locked`), and the required
 **dependencies** CI job runs it on every push, so a newly published advisory
@@ -417,7 +416,7 @@ fails CI until the dependency is updated or the exception is justified in
 `rustls-platform-verifier` is pinned to exactly 0.7.0: later releases stop
 bundling the Android verifier AAR that the Android build loads from the
 crate. Moving past it means fetching that AAR from a pinned, checksummed
-source in `android/app/build.gradle.kts`.
+source in `app/android/app/build.gradle.kts`.
 
 `rustls`, `quinn-proto`, `h2`, `h3` and `hyper` build from patched copies in
 `rust/porta-server/vendor` (see its README). A Dependabot update of one of
@@ -511,7 +510,7 @@ independent and changes only for compatibility-breaking protocol changes.
 ## Continuous integration and releases
 
 The promotion path is **`rust` -> `main`**. `main` is downstream of Rust and
-retains its Cargo, Tauri, Rust Android/JNI, native WFP, and Linux glibc-baseline
+retains its Cargo, Flutter, Rust Android/JNI, native WFP, and Linux glibc-baseline
 workflows. `golang` is a separate implementation branch; do not merge its Go
 build/release workflows into `main`.
 

@@ -1,11 +1,10 @@
 #!/usr/bin/env bash
-# Archives the Porta iOS and macOS apps and uploads them to App Store
+# Archives the unified Flutter Porta iOS and macOS apps and uploads them to App Store
 # Connect, for TestFlight and App Store review. Signing is automatic: Xcode
 # creates or reuses the certificates and profiles with the API key.
 #
-# Needs macOS with Xcode, apple/build/Porta.xcframework (make build-apple),
-# apple/App/Porta.xcodeproj (make apple-project), and an App Store Connect
-# API key with the Admin role, in the environment:
+# Needs macOS with Xcode, Flutter, apple/build/Porta.xcframework (make build-apple),
+# and an App Store Connect API key with the Admin role, in the environment:
 #   APPLE_TEAM_ID   the 10-character team ID
 #   ASC_KEY_ID      the key ID
 #   ASC_ISSUER_ID   the issuer ID
@@ -26,8 +25,6 @@ done
 [[ $APPLE_TEAM_ID =~ ^[A-Z0-9]{10}$ ]] || { echo "APPLE_TEAM_ID must be 10 letters and digits" >&2; exit 2; }
 
 repository_root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
-project=$repository_root/apple/App/Porta.xcodeproj
-[[ -d $project ]] || { echo "run make apple-project first" >&2; exit 2; }
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 key=$work/AuthKey.p8
@@ -52,14 +49,22 @@ cat >"$work/ExportOptions.plist" <<PLIST
 </plist>
 PLIST
 
+(cd "$repository_root/app" && flutter pub get)
 for platform in "${platforms[@]}"; do
   case $platform in
-    iOS|macOS) ;;
+    iOS)
+      project=$repository_root/app/ios/Runner.xcodeproj
+      (cd "$repository_root/app" && flutter build ios --release --no-codesign --build-number="$build_number")
+      ;;
+    macOS)
+      project=$repository_root/app/macos/Runner.xcodeproj
+      (cd "$repository_root/app" && flutter build macos --release --build-number="$build_number")
+      ;;
     *) echo "unknown platform $platform" >&2; exit 2 ;;
   esac
   archive=$work/Porta-$platform.xcarchive
   echo "archiving Porta for $platform, build $build_number"
-  xcodebuild archive -quiet -project "$project" -scheme "Porta-$platform" \
+  xcodebuild archive -quiet -project "$project" -scheme "Runner" \
     -destination "generic/platform=$platform" -archivePath "$archive" \
     DEVELOPMENT_TEAM="$APPLE_TEAM_ID" CURRENT_PROJECT_VERSION="$build_number" \
     "${authentication[@]}"

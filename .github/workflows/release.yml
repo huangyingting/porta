@@ -30,22 +30,34 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.event.workflow_run.head_sha }}
+      - uses: subosito/flutter-action@1508160852fb97248640997f7cfb38da241df0ba # v2.9.1
+        with:
+          channel: stable
+          cache: true
       - name: Install Rust toolchain
         shell: pwsh
         run: |
           rustup toolchain install stable --profile minimal
           rustup default stable
       - name: Build Windows applications
-        run: >
-          cargo build --manifest-path rust/Cargo.toml --locked --release
-          --target x86_64-pc-windows-msvc
-          --package porta-client-rust
-          --package porta-windows
+        shell: pwsh
+        run: |
+          cargo build --manifest-path rust/Cargo.toml --locked --release `
+            --target x86_64-pc-windows-msvc `
+            --package porta-client-rust `
+            --package porta-windows
+          if ($LASTEXITCODE -ne 0) { throw "Rust Windows build failed" }
+          Push-Location app
+          flutter pub get
+          flutter build windows --release
+          if ($LASTEXITCODE -ne 0) { throw "Flutter Windows build failed" }
+          Pop-Location
       - name: Package Windows applications
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Path package -Force | Out-Null
-          Copy-Item rust\target\x86_64-pc-windows-msvc\release\porta.exe package\porta.exe
+          Copy-Item app\build\windows\x64\runner\Release\* package\ -Recurse -Force
+          Copy-Item rust\target\x86_64-pc-windows-msvc\release\porta_windows.dll package\porta_windows.dll
           Copy-Item rust\target\x86_64-pc-windows-msvc\release\porta-client.exe package\porta-cli.exe
           Invoke-WebRequest -Uri https://www.wintun.net/builds/wintun-0.14.1.zip -OutFile wintun.zip
           $expected = "07C256185D6EE3652E09FA55C0B673E2624B565E02C4B9091C79CA7D2F24EF51"
@@ -103,13 +115,17 @@ jobs:
             echo "PORTA_ANDROID_VERSION_NAME=$version"
             echo "PORTA_ANDROID_VERSION_CODE=$((1000 + 10#$patch))"
           } >> "$GITHUB_ENV"
+      - uses: subosito/flutter-action@1508160852fb97248640997f7cfb38da241df0ba # v2.9.1
+        with:
+          channel: stable
+          cache: true
       - name: Install Rust toolchain and Linux targets
         run: |
           rustup toolchain install stable --profile minimal --component clippy,rustfmt
           rustup default stable
           rustup target add x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu
           sudo apt-get update
-          sudo apt-get install -y gcc-aarch64-linux-gnu
+          sudo apt-get install -y gcc-aarch64-linux-gnu clang cmake ninja-build pkg-config libgtk-3-dev liblzma-dev
       - uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4
         with:
           distribution: temurin
@@ -157,17 +173,15 @@ jobs:
           cp rust/target/aarch64-unknown-linux-gnu/release/porta-server dist/porta-server-linux-arm64
           cp rust/target/aarch64-unknown-linux-gnu/release/porta-client dist/porta-client-linux-arm64
           cp rust/target/aarch64-unknown-linux-gnu/release/porta-keygen dist/porta-keygen-linux-arm64
-          # The desktop app links the system's GTK and WebKitGTK.
-          sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev
-          cargo build --manifest-path rust/Cargo.toml --locked --release \
-            --target x86_64-unknown-linux-gnu --package porta-linux --features gui
+          # Build the unified Flutter Linux desktop app bundle.
+          (cd app && flutter pub get && flutter build linux --release)
           desktop=dist/desktop/porta-desktop
-          mkdir -p "$desktop/bin" "$desktop/deploy" "$desktop/scripts"
-          cp rust/target/x86_64-unknown-linux-gnu/release/porta-desktop "$desktop/bin/porta-desktop"
+          mkdir -p "$desktop/bin/porta-desktop" "$desktop/deploy" "$desktop/scripts"
+          cp -a app/build/linux/x64/release/bundle/. "$desktop/bin/porta-desktop/"
           cp dist/porta-client-linux-amd64 "$desktop/bin/porta-client"
           cp deploy/porta-client.service deploy/porta-desktop.desktop deploy/porta.png "$desktop/deploy/"
           cp scripts/install-linux-desktop.sh "$desktop/scripts/"
-          for binary in dist/porta-{server,client,keygen}-linux-* "$desktop/bin/porta-desktop"; do
+          for binary in dist/porta-{server,client,keygen}-linux-* "$desktop/bin/porta-desktop/porta-desktop"; do
             if readelf --version-info "$binary" | grep -Eq 'GLIBC_2\.(3[6-9]|[4-9][0-9])'; then
               echo "$binary requires glibc newer than the Ubuntu 22.04 deployment baseline" >&2
               exit 1
@@ -188,14 +202,14 @@ jobs:
           tar -C dist/deploy-bundle -czf dist/porta-deploy.tar.gz porta
           tar -C dist/desktop -czf dist/porta-desktop-linux-amd64.tar.gz porta-desktop
       - name: Build Android release
-        working-directory: android
+        working-directory: app/android
         env:
           PORTA_ANDROID_KEYSTORE_PASSWORD: ${{ secrets.PORTA_ANDROID_KEYSTORE_PASSWORD }}
           PORTA_ANDROID_KEY_ALIAS: ${{ secrets.PORTA_ANDROID_KEY_ALIAS }}
           PORTA_ANDROID_KEY_PASSWORD: ${{ secrets.PORTA_ANDROID_KEY_PASSWORD }}
         run: |
           set -euo pipefail
-          ./gradlew testDebugUnitTest assembleRelease --no-daemon
+          ./gradlew testDebugUnitTest assembleRelease -Psplit-per-abi=true --no-daemon
           expected=$(tr -d '\r\n' < signing-certificate.sha256)
           for apk in app/build/outputs/apk/release/*.apk; do
             actual=$("$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --print-certs "$apk" |
@@ -207,9 +221,9 @@ jobs:
           done
       - name: Collect artifacts
         run: |
-          cp android/app/build/outputs/apk/release/app-arm64-v8a-release.apk dist/porta-android-arm64-v8a.apk
-          cp android/app/build/outputs/apk/release/app-armeabi-v7a-release.apk dist/porta-android-armeabi-v7a.apk
-          cp android/app/build/outputs/apk/release/app-x86_64-release.apk dist/porta-android-x86_64.apk
+          cp app/android/app/build/outputs/apk/release/app-arm64-v8a-release.apk dist/porta-android-arm64-v8a.apk
+          cp app/android/app/build/outputs/apk/release/app-armeabi-v7a-release.apk dist/porta-android-armeabi-v7a.apk
+          cp app/android/app/build/outputs/apk/release/app-x86_64-release.apk dist/porta-android-x86_64.apk
           cd dist
           sha256sum porta-server-* porta-client-* porta-keygen-* porta-android-* porta-desktop-* \
             porta-deploy.tar.gz > SHA256SUMS
@@ -224,7 +238,7 @@ jobs:
             dist/SHA256SUMS \
             dist/SHA256SUMS.sig \
             dist/release-signing-cert.der \
-            "$(tr -d '\r\n' < android/signing-certificate.sha256)"
+            "$(tr -d '\r\n' < app/android/signing-certificate.sha256)"
       - name: Publish GitHub release
         env:
           GH_TOKEN: ${{ github.token }}

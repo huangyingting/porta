@@ -107,13 +107,25 @@ jobs:
       - name: Test the unprivileged systemd service end to end
         run: make test-service-user
       - run: make build
-      - name: Build the Linux desktop app
+      - run: make test-rust-interop
+
+  flutter:
+    # Analyzes, tests, and builds the unified Flutter Linux desktop app.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: subosito/flutter-action@1508160852fb97248640997f7cfb38da241df0ba # v2.9.1
+        with:
+          channel: stable
+          cache: true
+      - name: Install Linux desktop build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev
-          make build-linux-desktop
-          cargo clippy --manifest-path rust/Cargo.toml --package porta-linux --features gui --all-targets --locked -- -D warnings
-      - run: make test-rust-interop
+          sudo apt-get install -y clang cmake ninja-build pkg-config libgtk-3-dev liblzma-dev libstdc++-12-dev
+      - name: Analyze and test Flutter app
+        run: make test-flutter
+      - name: Build Linux desktop Flutter bundle
+        run: make build-linux-desktop
 
   dependencies:
     # Known vulnerabilities, licenses and sources of every Rust dependency
@@ -179,7 +191,7 @@ jobs:
 
   apple:
     # Builds the tunnel for macOS and iOS, compiles and tests PortaKit, then
-    # builds the iOS and macOS apps without signing.
+    # builds the unified Flutter iOS and macOS apps without signing.
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -195,14 +207,20 @@ jobs:
           cache-targets: "true"
           cache-all-crates: "false"
           cache-workspace-crates: "false"
-      - name: Install XcodeGen
-        run: brew install xcodegen
+      - uses: subosito/flutter-action@1508160852fb97248640997f7cfb38da241df0ba # v2.9.1
+        with:
+          channel: stable
+          cache: true
       - run: make test-apple build-apple-apps
 
   windows:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: subosito/flutter-action@1508160852fb97248640997f7cfb38da241df0ba # v2.9.1
+        with:
+          channel: stable
+          cache: true
       - name: Install Rust toolchain
         shell: pwsh
         run: |
@@ -259,23 +277,24 @@ jobs:
             Write-Output "::notice::This runner has no usable TPM; the TPM device key test was skipped"
           }
       - name: Build Windows applications
-        run: >
-          cargo build --manifest-path rust/Cargo.toml --locked --release
-          --target x86_64-pc-windows-msvc
-          --package porta-client-rust
-          --package porta-windows
-      - name: Smoke test desktop startup
         shell: pwsh
         run: |
-          $process = Start-Process -FilePath .\rust\target\x86_64-pc-windows-msvc\release\porta.exe -PassThru
-          Start-Sleep -Seconds 3
-          if ($process.HasExited) { throw "Porta desktop client exited during startup" }
-          Stop-Process -Id $process.Id
+          cargo build --manifest-path rust/Cargo.toml --locked --release `
+            --target x86_64-pc-windows-msvc `
+            --package porta-client-rust `
+            --package porta-windows
+          if ($LASTEXITCODE -ne 0) { throw "Rust Windows build failed" }
+          Push-Location app
+          flutter pub get
+          flutter build windows --release
+          if ($LASTEXITCODE -ne 0) { throw "Flutter Windows build failed" }
+          Pop-Location
       - name: Package Windows applications
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Path package -Force | Out-Null
-          Copy-Item rust\target\x86_64-pc-windows-msvc\release\porta.exe package\porta.exe
+          Copy-Item app\build\windows\x64\runner\Release\* package\ -Recurse -Force
+          Copy-Item rust\target\x86_64-pc-windows-msvc\release\porta_windows.dll package\porta_windows.dll
           Copy-Item rust\target\x86_64-pc-windows-msvc\release\porta-client.exe package\porta-cli.exe
           Invoke-WebRequest -Uri https://www.wintun.net/builds/wintun-0.14.1.zip -OutFile wintun.zip
           $expected = "07C256185D6EE3652E09FA55C0B673E2624B565E02C4B9091C79CA7D2F24EF51"
@@ -286,6 +305,13 @@ jobs:
           Copy-Item wintun\wintun\bin\amd64\wintun.dll package\wintun.dll
           cargo run --manifest-path rust/Cargo.toml --locked --release `
             --package porta-windows-package -- porta-client-windows-amd64.zip package
+      - name: Smoke test desktop startup
+        shell: pwsh
+        run: |
+          $process = Start-Process -FilePath .\package\porta.exe -PassThru
+          Start-Sleep -Seconds 3
+          if ($process.HasExited) { throw "Porta desktop client exited during startup" }
+          Stop-Process -Id $process.Id
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: porta-client-windows-amd64
@@ -296,6 +322,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: subosito/flutter-action@1508160852fb97248640997f7cfb38da241df0ba # v2.9.1
+        with:
+          channel: stable
+          cache: true
       - name: Install Rust toolchain
         run: |
           rustup toolchain install stable --profile minimal
@@ -318,8 +348,11 @@ jobs:
           packages: platform-tools
       - run: sdkmanager "platforms;android-36" "build-tools;36.0.0" "ndk;27.2.12479018"
       - uses: gradle/actions/setup-gradle@ed408507eac070d1f99cc633dbcf757c94c7933a # v4
+      - name: Resolve Flutter dependencies
+        working-directory: app
+        run: flutter pub get
       - name: Verify release signing cannot fall back to a debug key
-        working-directory: android
+        working-directory: app/android
         env:
           PORTA_ANDROID_SIGNING_PROPERTIES: ${{ runner.temp }}/missing-porta-signing.properties
         run: |
@@ -328,17 +361,17 @@ jobs:
             exit 1
           fi
           grep -q "Release signing is not configured" "$RUNNER_TEMP/porta-signing-check.log"
-      - working-directory: android
+      - working-directory: app/android
         run: ./gradlew testDebugUnitTest assembleDebug --no-daemon
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: android-debug-apks
-          path: android/app/build/outputs/apk/debug/*.apk
+          path: app/android/app/build/outputs/apk/debug/*.apk
 
   required:
     name: ${{ github.event_name == 'pull_request' && 'Rust PR required' || 'Rust CI required' }}
     if: ${{ always() }}
-    needs: [rust, dependencies, fuzz, masque-interop, apple, windows, android]
+    needs: [rust, flutter, dependencies, fuzz, masque-interop, apple, windows, android]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -349,6 +382,7 @@ jobs:
           HEAD_REPOSITORY: ${{ github.event.pull_request.head.repo.full_name }}
           REPOSITORY: ${{ github.repository }}
           RUST_RESULT: ${{ needs.rust.result }}
+          FLUTTER_RESULT: ${{ needs.flutter.result }}
           WINDOWS_RESULT: ${{ needs.windows.result }}
           ANDROID_RESULT: ${{ needs.android.result }}
           INTEROP_RESULT: ${{ needs.masque-interop.result }}
@@ -360,7 +394,7 @@ jobs:
             echo "main only accepts promotion PRs from this repository's rust branch" >&2
             exit 1
           fi
-          for result in "$RUST_RESULT" "$WINDOWS_RESULT" "$ANDROID_RESULT" "$INTEROP_RESULT" "$APPLE_RESULT" "$DEPENDENCIES_RESULT" "$FUZZ_RESULT"; do
+          for result in "$RUST_RESULT" "$FLUTTER_RESULT" "$WINDOWS_RESULT" "$ANDROID_RESULT" "$INTEROP_RESULT" "$APPLE_RESULT" "$DEPENDENCIES_RESULT" "$FUZZ_RESULT"; do
             if [[ "$result" != success ]]; then
               echo "A required Rust build/test job failed, was cancelled, or was skipped: $result" >&2
               exit 1

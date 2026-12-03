@@ -1,6 +1,0 @@
-{
-  "identifier": "default",
-  "description": "Porta desktop window permissions",
-  "windows": ["main"],
-  "permissions": ["core:default"]
-}

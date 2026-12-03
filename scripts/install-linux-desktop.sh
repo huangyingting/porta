@@ -4,7 +4,7 @@
 #
 # Usage: sudo scripts/install-linux-desktop.sh [--client PATH] [--desktop PATH] [--user USER]
 #   --client PATH   porta-client binary (default: bin/porta-client)
-#   --desktop PATH  porta-desktop binary (default: bin/porta-desktop)
+#   --desktop PATH  porta-desktop binary or Flutter bundle dir (default: bin/porta-desktop)
 #   --user USER     user to allow to control the service (default: $SUDO_USER)
 set -euo pipefail
 
@@ -27,16 +27,32 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 [[ $EUID -eq 0 ]] || die "run this script with sudo"
-for binary in "$client" "$desktop"; do
-  [[ -f $binary && -x $binary ]] || die "missing executable: $binary (build with: make build build-linux-desktop)"
-done
+[[ -f $client && -x $client ]] || die "missing executable: $client (build with: make build)"
+if [[ -d $desktop ]]; then
+  [[ -x $desktop/porta-desktop ]] || die "missing executable: $desktop/porta-desktop (build with: make build-linux-desktop)"
+else
+  [[ -f $desktop && -x $desktop ]] || die "missing executable: $desktop (build with: make build-linux-desktop)"
+fi
 [[ -z $user || $user =~ ^[a-z_][a-z0-9_.-]{0,31}$ ]] || die "invalid user name: $user"
 if [[ -n $user ]] && ! getent passwd "$user" >/dev/null; then
   die "user $user does not exist"
 fi
 
 install -m 0755 "$client" /usr/local/bin/porta-client
-install -m 0755 "$desktop" /usr/local/bin/porta-desktop
+if [[ -d $desktop ]]; then
+  rm -rf /usr/local/lib/porta-desktop
+  install -d -m 0755 /usr/local/lib/porta-desktop
+  cp -a "$desktop/." /usr/local/lib/porta-desktop/
+  ln -sfn /usr/local/lib/porta-desktop/porta-desktop /usr/local/bin/porta-desktop
+elif [[ -d "$(dirname "$desktop")/lib" && -d "$(dirname "$desktop")/data" ]]; then
+  bundle_dir="$(dirname "$desktop")"
+  rm -rf /usr/local/lib/porta-desktop
+  install -d -m 0755 /usr/local/lib/porta-desktop
+  cp -a "$bundle_dir/." /usr/local/lib/porta-desktop/
+  ln -sfn /usr/local/lib/porta-desktop/porta-desktop /usr/local/bin/porta-desktop
+else
+  install -m 0755 "$desktop" /usr/local/bin/porta-desktop
+fi
 if ! getent group porta-client >/dev/null; then
   groupadd --system porta-client
 fi
