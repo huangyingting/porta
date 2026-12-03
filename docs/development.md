@@ -344,7 +344,7 @@ executables in one interleaved run.
 
 All distributed Android release APKs use one persistent signing identity,
 pinned by the public certificate fingerprint in
-`android/signing-certificate.sha256`. Release tasks reject missing or partial
+`app/android/signing-certificate.sha256`. Release tasks reject missing or partial
 credentials, missing keys, incorrect passwords, and a different certificate.
 They never fall back to a machine-generated debug key.
 

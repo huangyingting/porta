@@ -7,13 +7,11 @@
 /rust/fuzz/artifacts/
 /rust/fuzz/corpus/
 /rust/fuzz/coverage/
-/rust/porta-windows/gen/
 __pycache__/
 /*.pem
 /*.key
 /*.crt
 /.idea/
-/.gradle/
 /app/.dart_tool/
 /app/.flutter-plugins-dependencies
 /app/build/

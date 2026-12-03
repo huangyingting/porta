@@ -14,12 +14,20 @@ updates:
       rust:
         update-types: [minor, patch]
   - package-ecosystem: gradle
-    directory: /android
+    directory: /app/android
     target-branch: rust
     schedule:
       interval: weekly
     groups:
       android:
+        update-types: [minor, patch]
+  - package-ecosystem: pub
+    directory: /app
+    target-branch: rust
+    schedule:
+      interval: weekly
+    groups:
+      flutter:
         update-types: [minor, patch]
   - package-ecosystem: github-actions
     directory: /

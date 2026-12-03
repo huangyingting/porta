@@ -24,10 +24,12 @@ jobs:
         run: |
           rustup toolchain install stable --profile minimal
           rustup default stable
-      - name: Install XcodeGen
-        run: brew install xcodegen
-      - name: Build the tunnel and generate the project
-        run: make build-apple apple-project
+      - uses: subosito/flutter-action@1508160852fb97248640997f7cfb38da241df0ba # v2.9.1
+        with:
+          channel: stable
+          cache: true
+      - name: Build the Rust tunnel framework
+        run: make build-apple
       - name: Archive and upload the apps
         env:
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}

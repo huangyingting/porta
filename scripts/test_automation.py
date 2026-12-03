@@ -1980,9 +1980,10 @@ class AutomationTests(unittest.TestCase):
         build_sources = "\n".join(
             without_interop_probe((ROOT / path).read_text())
             for path in ("Makefile", ".github/workflows/ci.yml",
-                         ".github/workflows/release.yml", ".github/workflows/live.yml")
+                         ".github/workflows/release.yml", ".github/workflows/live.yml",
+                         ".github/workflows/apple-release.yml")
         )
-        for obsolete in ("setup-go", "gomobile", "gobind"):
+        for obsolete in ("setup-go", "gomobile", "gobind", "xcodegen", "apple-project"):
             self.assertNotIn(obsolete, build_sources)
         self.assertIsNone(re.search(r"(?<![A-Za-z])go (?:build|test|run)\b", build_sources))
         go_sources = sorted(
@@ -1995,6 +1996,7 @@ class AutomationTests(unittest.TestCase):
         for obsolete in (
             "go.mod",
             "go.sum",
+            "cmd",
             "scripts/build-android-aar.sh",
             "scripts/windows-up.ps1",
             "scripts/windows-down.ps1",
@@ -2002,8 +2004,12 @@ class AutomationTests(unittest.TestCase):
             "rust/porta-windows/frontend",
             "android",
             "apple/App",
+            "apple/project.yml",
         ):
             self.assertFalse((ROOT / obsolete).exists(), obsolete)
+        dependabot = (ROOT / ".github/dependabot.yml").read_text()
+        self.assertIn("directory: /app/android", dependabot)
+        self.assertNotIn("directory: /android\n", dependabot)
 
     def test_android_workflows_do_not_request_removed_sdk_tools(self):
         for filename in ("ci.yml", "release.yml", "live.yml"):
