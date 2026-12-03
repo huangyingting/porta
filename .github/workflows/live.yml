@@ -38,19 +38,9 @@ jobs:
       PORTA_E2E_TRANSPORTS: h3 h2
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Install Rust toolchain
-        run: |
-          rustup toolchain install stable --profile minimal
-          rustup default stable
-      - name: Restore Linux VPN dependency cache
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: ./.github/actions/setup-rust
         with:
-          workspaces: rust -> target
           shared-key: vpn-linux
-          cache-bin: "false"
-          cache-targets: "true"
-          cache-all-crates: "false"
-          cache-workspace-crates: "false"
       - name: Install native VPN test dependencies
         run: |
           if ! command -v iptables >/dev/null || ! command -v nft >/dev/null || ! command -v ping >/dev/null; then
@@ -86,20 +76,9 @@ jobs:
       PORTA_TLS_TEST_URL: https://porta-dev.i-csu.org:8443
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Install Rust toolchain
-        shell: pwsh
-        run: |
-          rustup toolchain install stable --profile minimal
-          rustup default stable
-      - name: Restore Windows Rust dependency cache
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: ./.github/actions/setup-rust
         with:
-          workspaces: rust -> target
           shared-key: windows
-          cache-bin: "false"
-          cache-targets: "true"
-          cache-all-crates: "false"
-          cache-workspace-crates: "false"
       - name: Probe the live gateway with native Windows transports
         run: >
           cargo test --manifest-path rust/Cargo.toml --locked
@@ -120,34 +99,15 @@ jobs:
             /opt/ghc \
             /usr/local/.ghcup
           df -h /
-      - name: Install Rust toolchain
-        run: |
-          rustup toolchain install stable --profile minimal
-          rustup default stable
-      - name: Restore Android Rust dependency cache
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: ./.github/actions/setup-rust
         with:
-          workspaces: rust -> target
           shared-key: android
-          cache-bin: "false"
-          cache-targets: "true"
-          cache-all-crates: "false"
-          cache-workspace-crates: "false"
-      - uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4
+      - uses: ./.github/actions/setup-android
         with:
-          distribution: temurin
-          java-version: "17"
-      - uses: android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd # v4.0.4
+          install-sdk: "false"
+      - uses: ./.github/actions/setup-flutter
         with:
-          packages: platform-tools
-      - uses: gradle/actions/setup-gradle@ed408507eac070d1f99cc633dbcf757c94c7933a # v4
-      - uses: subosito/flutter-action@1508160852fb97248640997f7cfb38da241df0ba # v2.9.1
-        with:
-          channel: stable
-          cache: true
-      - name: Resolve Flutter dependencies
-        working-directory: app
-        run: flutter pub get
+          pub-get: "true"
       - name: Enable KVM
         run: |
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' |

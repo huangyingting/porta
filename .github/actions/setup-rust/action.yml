@@ -1,0 +1,50 @@
+name: Setup Rust
+description: Installs the stable Rust toolchain with optional components/targets and restores the workspace cache.
+
+inputs:
+  components:
+    description: Comma-separated rustup components (for example, clippy,rustfmt)
+    required: false
+    default: ""
+  targets:
+    description: Space-separated rustup targets to add
+    required: false
+    default: ""
+  cache:
+    description: Whether to enable Swatinem/rust-cache for rust/target
+    required: false
+    default: "true"
+  shared-key:
+    description: Optional shared-key passed to Swatinem/rust-cache
+    required: false
+    default: ""
+
+runs:
+  using: composite
+  steps:
+    - name: Install Rust toolchain
+      shell: bash
+      env:
+        COMPONENTS: ${{ inputs.components }}
+        TARGETS: ${{ inputs.targets }}
+      run: |
+        args=(stable --profile minimal)
+        if [[ -n "$COMPONENTS" ]]; then
+          args+=(--component "$COMPONENTS")
+        fi
+        rustup toolchain install "${args[@]}"
+        rustup default stable
+        if [[ -n "$TARGETS" ]]; then
+          read -r -a target_list <<< "$TARGETS"
+          rustup target add "${target_list[@]}"
+        fi
+    - name: Restore Rust dependency cache
+      if: inputs.cache == 'true'
+      uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      with:
+        workspaces: rust -> target
+        shared-key: ${{ inputs.shared-key }}
+        cache-bin: "false"
+        cache-targets: "true"
+        cache-all-crates: "false"
+        cache-workspace-crates: "false"

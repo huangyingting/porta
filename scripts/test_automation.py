@@ -1968,12 +1968,23 @@ class AutomationTests(unittest.TestCase):
 
     def test_workflows_pin_actions_and_gradle_distribution(self):
         action_reference = re.compile(r"^[^@\s]+@[0-9a-f]{40}(?:\s+#\s+v\S+)?$")
-        for workflow in (ROOT / ".github/workflows").glob("*.yml"):
+        local_action = re.compile(r"^\./\.github/actions/[A-Za-z0-9_-]+$")
+        action_files = [
+            *(ROOT / ".github/workflows").glob("*.yml"),
+            *(ROOT / ".github/actions").glob("*/action.yml"),
+        ]
+        self.assertTrue(action_files)
+        for workflow in action_files:
             for line in workflow.read_text().splitlines():
                 if "uses:" not in line:
                     continue
                 reference = line.split("uses:", 1)[1].strip()
-                self.assertRegex(reference, action_reference, f"mutable action in {workflow}")
+                if reference.startswith("./"):
+                    self.assertRegex(reference, local_action, f"unexpected local action in {workflow}")
+                    self.assertTrue((ROOT / reference[2:] / "action.yml").is_file(),
+                                    f"missing local action {reference} in {workflow}")
+                else:
+                    self.assertRegex(reference, action_reference, f"mutable action in {workflow}")
         wrapper = (ROOT / "app/android/gradle/wrapper/gradle-wrapper.properties").read_text()
         self.assertRegex(wrapper, r"(?m)^distributionSha256Sum=[0-9a-f]{64}$")
 
@@ -1984,12 +1995,13 @@ class AutomationTests(unittest.TestCase):
             text = re.sub(r"(?ms)^build-masque-probe:.*?(?=^\S)", "", text)
             return re.sub(r"(?ms)^  masque-interop:.*?(?=^  \S|\Z)", "", text)
 
-        build_sources = "\n".join(
-            without_interop_probe((ROOT / path).read_text())
-            for path in ("Makefile", ".github/workflows/ci.yml",
-                         ".github/workflows/release.yml", ".github/workflows/live.yml",
-                         ".github/workflows/apple-release.yml")
-        )
+        build_paths = [
+            ROOT / "Makefile",
+            ROOT / "scripts/package-windows.ps1",
+            *(ROOT / ".github/workflows").glob("*.yml"),
+            *(ROOT / ".github/actions").glob("*/action.yml"),
+        ]
+        build_sources = "\n".join(without_interop_probe(path.read_text()) for path in build_paths)
         for obsolete in ("setup-go", "gomobile", "gobind", "xcodegen", "apple-project"):
             self.assertNotIn(obsolete, build_sources)
         self.assertIsNone(re.search(r"(?<![A-Za-z])go (?:build|test|run)\b", build_sources))
@@ -2020,14 +2032,16 @@ class AutomationTests(unittest.TestCase):
         self.assertNotIn("directory: /android\n", dependabot)
 
     def test_android_workflows_do_not_request_removed_sdk_tools(self):
+        setup_android = (ROOT / ".github/actions/setup-android/action.yml").read_text()
+        self.assertRegex(
+            setup_android,
+            r"uses: android-actions/setup-android@[0-9a-f]{40}[^\n]*\n"
+            r"      with:\n        packages: platform-tools\n",
+        )
         for filename in ("ci.yml", "release.yml", "live.yml"):
             workflow = (ROOT / ".github/workflows" / filename).read_text()
-            self.assertRegex(
-                workflow,
-                r"uses: android-actions/setup-android@[0-9a-f]{40}[^\n]*\n"
-                r"        with:\n          packages: platform-tools\n",
-                filename,
-            )
+            self.assertIn("uses: ./.github/actions/setup-android", workflow, filename)
+            self.assertNotIn("android-actions/setup-android", workflow, filename)
 
     def test_android_rust_build_tracks_patched_transport_sources(self):
         gradle = (ROOT / "app/android/app/build.gradle.kts").read_text()
@@ -2182,12 +2196,16 @@ class AutomationTests(unittest.TestCase):
 
     def test_windows_release_uses_native_msvc_package(self):
         workflow = (ROOT / ".github/workflows/release.yml").read_text()
+        packager = (ROOT / "scripts/package-windows.ps1").read_text()
         self.assertRegex(workflow, r"(?ms)^  windows:\n.*?runs-on: windows-latest")
-        self.assertIn("--target x86_64-pc-windows-msvc", workflow)
+        self.assertIn("./scripts/package-windows.ps1", workflow)
+        self.assertIn("--target x86_64-pc-windows-msvc", packager)
+        self.assertIn("--package porta-windows-package", packager)
         self.assertIn("name: porta-windows-release", workflow)
         self.assertIn("path: porta-client-windows-amd64.zip", workflow)
         self.assertIn("actions/download-artifact@", workflow)
         self.assertNotIn("WebView2Loader.dll", workflow)
+        self.assertNotIn("WebView2Loader.dll", packager)
         package = (ROOT / "rust/porta-windows-package/src/lib.rs").read_text()
         for name in ("porta.exe", "porta-cli.exe", "wintun.dll"):
             self.assertIn(f'"{name}"', package)
@@ -2292,9 +2310,12 @@ class AutomationTests(unittest.TestCase):
     def test_wintun_checksum_is_consistent(self):
         expected = "07c256185d6ee3652e09fa55c0b673e2624b565e02c4b9091c79ca7d2f24ef51"
         makefile = (ROOT / "Makefile").read_text().lower()
-        workflow = (ROOT / ".github/workflows/ci.yml").read_text().lower()
+        packager = (ROOT / "scripts/package-windows.ps1").read_text().lower()
         self.assertIn(f"wintun_sha256 := {expected}", makefile)
-        self.assertIn(expected, workflow)
+        self.assertIn(expected, packager)
+        for filename in ("ci.yml", "release.yml"):
+            workflow = (ROOT / ".github/workflows" / filename).read_text()
+            self.assertIn("./scripts/package-windows.ps1", workflow, filename)
         dll_expected = "e5da8447dc2c320edc0fc52fa01885c103de8c118481f683643cacc3220dafce"
         tunnel = (ROOT / "rust/porta-client/src/windows/tun.rs").read_text().lower()
         self.assertIn(dll_expected, tunnel)

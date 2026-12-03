@@ -1,0 +1,24 @@
+name: Setup Android
+description: Installs Java 17, Android platform-tools, optional Android SDK/NDK packages, and Gradle.
+
+inputs:
+  install-sdk:
+    description: Install Android 36 platform, build-tools 36.0.0, and NDK 27.2.12479018 via sdkmanager
+    required: false
+    default: "true"
+
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4
+      with:
+        distribution: temurin
+        java-version: "17"
+    - uses: android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd # v4.0.4
+      with:
+        packages: platform-tools
+    - name: Install Android SDK platform, build-tools, and NDK
+      if: inputs.install-sdk == 'true'
+      shell: bash
+      run: sdkmanager "platforms;android-36" "build-tools;36.0.0" "ndk;27.2.12479018"
+    - uses: gradle/actions/setup-gradle@ed408507eac070d1f99cc633dbcf757c94c7933a # v4

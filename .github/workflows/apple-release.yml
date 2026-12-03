@@ -20,14 +20,10 @@ jobs:
     environment: app-store
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Install Rust toolchain
-        run: |
-          rustup toolchain install stable --profile minimal
-          rustup default stable
-      - uses: subosito/flutter-action@1508160852fb97248640997f7cfb38da241df0ba # v2.9.1
+      - uses: ./.github/actions/setup-rust
         with:
-          channel: stable
-          cache: true
+          shared-key: apple
+      - uses: ./.github/actions/setup-flutter
       - name: Build the Rust tunnel framework
         run: make build-apple
       - name: Archive and upload the apps

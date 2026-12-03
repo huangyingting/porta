@@ -1,0 +1,21 @@
+name: Setup Flutter
+description: Installs the stable Flutter SDK with caching and optionally resolves app dependencies.
+
+inputs:
+  pub-get:
+    description: Run flutter pub get inside app/ after setup
+    required: false
+    default: "false"
+
+runs:
+  using: composite
+  steps:
+    - uses: subosito/flutter-action@1508160852fb97248640997f7cfb38da241df0ba # v2.9.1
+      with:
+        channel: stable
+        cache: true
+    - name: Resolve Flutter dependencies
+      if: inputs.pub-get == 'true'
+      shell: bash
+      working-directory: app
+      run: flutter pub get

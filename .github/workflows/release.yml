@@ -30,44 +30,13 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.event.workflow_run.head_sha }}
-      - uses: subosito/flutter-action@1508160852fb97248640997f7cfb38da241df0ba # v2.9.1
+      - uses: ./.github/actions/setup-flutter
+      - uses: ./.github/actions/setup-rust
         with:
-          channel: stable
-          cache: true
-      - name: Install Rust toolchain
+          shared-key: windows
+      - name: Build and package Windows applications
         shell: pwsh
-        run: |
-          rustup toolchain install stable --profile minimal
-          rustup default stable
-      - name: Build Windows applications
-        shell: pwsh
-        run: |
-          cargo build --manifest-path rust/Cargo.toml --locked --release `
-            --target x86_64-pc-windows-msvc `
-            --package porta-client-rust `
-            --package porta-windows
-          if ($LASTEXITCODE -ne 0) { throw "Rust Windows build failed" }
-          Push-Location app
-          flutter pub get
-          flutter build windows --release
-          if ($LASTEXITCODE -ne 0) { throw "Flutter Windows build failed" }
-          Pop-Location
-      - name: Package Windows applications
-        shell: pwsh
-        run: |
-          New-Item -ItemType Directory -Path package -Force | Out-Null
-          Copy-Item app\build\windows\x64\runner\Release\* package\ -Recurse -Force
-          Copy-Item rust\target\x86_64-pc-windows-msvc\release\porta_windows.dll package\porta_windows.dll
-          Copy-Item rust\target\x86_64-pc-windows-msvc\release\porta-client.exe package\porta-cli.exe
-          Invoke-WebRequest -Uri https://www.wintun.net/builds/wintun-0.14.1.zip -OutFile wintun.zip
-          $expected = "07C256185D6EE3652E09FA55C0B673E2624B565E02C4B9091C79CA7D2F24EF51"
-          if ((Get-FileHash wintun.zip -Algorithm SHA256).Hash -ne $expected) {
-            throw "Wintun archive checksum mismatch"
-          }
-          Expand-Archive wintun.zip -DestinationPath wintun
-          Copy-Item wintun\wintun\bin\amd64\wintun.dll package\wintun.dll
-          cargo run --manifest-path rust/Cargo.toml --locked --release `
-            --package porta-windows-package -- porta-client-windows-amd64.zip package
+        run: ./scripts/package-windows.ps1
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: porta-windows-release
@@ -115,21 +84,17 @@ jobs:
             echo "PORTA_ANDROID_VERSION_NAME=$version"
             echo "PORTA_ANDROID_VERSION_CODE=$((1000 + 10#$patch))"
           } >> "$GITHUB_ENV"
-      - uses: subosito/flutter-action@1508160852fb97248640997f7cfb38da241df0ba # v2.9.1
+      - uses: ./.github/actions/setup-flutter
+      - uses: ./.github/actions/setup-rust
         with:
-          channel: stable
-          cache: true
-      - name: Install Rust toolchain and Linux targets
+          components: clippy,rustfmt
+          targets: x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu
+          shared-key: release-linux
+      - name: Install Linux desktop and cross-compilation dependencies
         run: |
-          rustup toolchain install stable --profile minimal --component clippy,rustfmt
-          rustup default stable
-          rustup target add x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu
           sudo apt-get update
           sudo apt-get install -y gcc-aarch64-linux-gnu clang cmake ninja-build pkg-config libgtk-3-dev liblzma-dev
-      - uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4
-        with:
-          distribution: temurin
-          java-version: "17"
+      - uses: ./.github/actions/setup-android
       - name: Prepare persistent Android signing key
         env:
           KEYSTORE_BASE64: ${{ secrets.PORTA_ANDROID_KEYSTORE_BASE64 }}
@@ -145,11 +110,6 @@ jobs:
           printf '%s' "$KEYSTORE_BASE64" | base64 --decode > "$RUNNER_TEMP/porta-release.p12"
           test -s "$RUNNER_TEMP/porta-release.p12"
           echo "PORTA_ANDROID_KEYSTORE=$RUNNER_TEMP/porta-release.p12" >> "$GITHUB_ENV"
-      - uses: android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd # v4.0.4
-        with:
-          packages: platform-tools
-      - run: sdkmanager "platforms;android-36" "build-tools;36.0.0" "ndk;27.2.12479018"
-      - uses: gradle/actions/setup-gradle@ed408507eac070d1f99cc633dbcf757c94c7933a # v4
       - name: Test release source
         run: make test
       - name: Build release binaries
