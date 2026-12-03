@@ -597,8 +597,7 @@ class AutomationTests(unittest.TestCase):
         self.assertEqual(list((self.root / "scratch").iterdir()), [])
 
     def version_file(self, value):
-        path = self.root / "internal/buildinfo/VERSION"
-        path.parent.mkdir(parents=True, exist_ok=True)
+        path = self.root / "VERSION"
         path.write_text(value + "\n")
 
     def test_version_requires_canonical_patch(self):
@@ -626,7 +625,7 @@ class AutomationTests(unittest.TestCase):
         self.run_script("check-version.sh", "base")
 
     def test_rust_package_versions_match_application_version(self):
-        version = (ROOT / "internal/buildinfo/VERSION").read_text().strip()
+        version = (ROOT / "VERSION").read_text().strip()
         for manifest in (ROOT / "rust").glob("*/Cargo.toml"):
             package = manifest.read_text().split("[package]", 1)
             if len(package) != 2:
@@ -1261,16 +1260,20 @@ class AutomationTests(unittest.TestCase):
         shutil.copytree(ROOT / "deploy", checkout / "deploy")
         script = checkout / "scripts/install-linux-desktop.sh"
         source = script.read_text().replace("[[ $EUID -eq 0 ]]", "true")
-        for prefix in ("/usr/local/bin", "/etc/systemd/system", "/usr/share"):
+        for prefix in ("/usr/local/lib", "/usr/local/bin", "/etc/systemd/system", "/usr/share"):
             source = source.replace(prefix, str(self.root / "system" / prefix[1:]))
         script.write_text(source)
-        for directory in ("usr/local/bin", "etc/systemd/system"):
+        for directory in ("usr/local/bin", "usr/local/lib", "etc/systemd/system"):
             (self.root / "system" / directory).mkdir(parents=True, exist_ok=True)
         binaries = checkout / "bin"
         binaries.mkdir()
-        for name in ("porta-client", "porta-desktop"):
-            (binaries / name).write_text("#!/bin/sh\n")
-            (binaries / name).chmod(0o755)
+        (binaries / "porta-client").write_text("#!/bin/sh\n")
+        (binaries / "porta-client").chmod(0o755)
+        bundle = binaries / "porta-desktop"
+        (bundle / "lib").mkdir(parents=True)
+        (bundle / "data").mkdir(parents=True)
+        (bundle / "porta-desktop").write_text("#!/bin/sh\n")
+        (bundle / "porta-desktop").chmod(0o755)
 
         result = subprocess.run(["bash", str(script), "--user", "root"], cwd=self.root,
                                 env=self.env, text=True, capture_output=True, timeout=30)
@@ -1280,7 +1283,8 @@ class AutomationTests(unittest.TestCase):
         unit = (system / "etc/systemd/system/porta-client.service").read_text()
         self.assertIn("--daemon --control-group porta-client", unit)
         self.assertIn("RuntimeDirectory=porta-client", unit)
-        self.assertTrue((system / "usr/local/bin/porta-desktop").exists())
+        self.assertTrue((system / "usr/local/lib/porta-desktop/porta-desktop").exists())
+        self.assertTrue((system / "usr/local/bin/porta-desktop").is_symlink())
         entry = (system / "usr/share/applications/porta-desktop.desktop").read_text()
         self.assertIn("Exec=porta-desktop", entry)
         self.assertTrue((system / "usr/share/icons/hicolor/256x256/apps/porta.png").exists())
@@ -1295,7 +1299,11 @@ class AutomationTests(unittest.TestCase):
                                 env=self.env, text=True, capture_output=True, timeout=30)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(self.state()["groups"], ["porta-client"])
-        for options in (["--user", "no such user"], ["--client", str(checkout / "missing")]):
+        standalone = binaries / "standalone-desktop"
+        standalone.write_text("#!/bin/sh\n")
+        standalone.chmod(0o755)
+        for options in (["--user", "no such user"], ["--client", str(checkout / "missing")],
+                        ["--desktop", str(standalone)]):
             result = subprocess.run(["bash", str(script), *options], cwd=self.root,
                                     env=self.env, text=True, capture_output=True, timeout=30)
             self.assertNotEqual(result.returncode, 0, options)
@@ -1783,8 +1791,7 @@ class AutomationTests(unittest.TestCase):
         run_git("update-ref", "refs/remotes/origin/main", head)
         (repository / "scripts").mkdir()
         shutil.copy(ROOT / "scripts/check-version.sh", repository / "scripts/check-version.sh")
-        version = repository / "internal/buildinfo/VERSION"
-        version.parent.mkdir(parents=True)
+        version = repository / "VERSION"
         version.write_text("0.1.39\n")
 
         def verify(sha, accepted):
@@ -1997,6 +2004,7 @@ class AutomationTests(unittest.TestCase):
             "go.mod",
             "go.sum",
             "cmd",
+            "internal",
             "scripts/build-android-aar.sh",
             "scripts/windows-up.ps1",
             "scripts/windows-down.ps1",

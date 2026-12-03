@@ -92,7 +92,7 @@ jobs:
       - name: Verify release version
         run: |
           ./scripts/check-version.sh
-          version=$(<internal/buildinfo/VERSION)
+          version=$(<VERSION)
           tag="v$version"
           if [[ $(git rev-parse HEAD) != "$PORTA_RELEASE_SHA" ]]; then
             echo "checkout does not match the successful CI commit" >&2

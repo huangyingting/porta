@@ -106,7 +106,7 @@ val releaseKeystorePassword = releaseSigning["storePassword"]
 val releaseKeyAlias = releaseSigning["keyAlias"]
 val releaseKeyPassword = releaseSigning["keyPassword"]
 val sourceVersion = repoRoot
-    .resolve("internal/buildinfo/VERSION")
+    .resolve("VERSION")
     .readText()
     .trim()
 val applicationVersionName = providers.environmentVariable("PORTA_ANDROID_VERSION_NAME").orNull ?: sourceVersion

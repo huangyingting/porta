@@ -124,7 +124,7 @@ an App Store Connect API key kept in GitHub secrets.
 1. Run the **Apple release** workflow from the repository's **Actions** tab
    on `main`. It builds the tunnel, archives both apps with automatic signing
    and uploads them to App Store Connect (`scripts/upload-apple.sh`). The
-   version is `internal/buildinfo/VERSION` and the build number is the
+   version is `VERSION` and the build number is the
    workflow's run number.
 2. In App Store Connect, answer the export compliance question for the build.
    Porta uses standard encryption (TLS 1.3 and QUIC).

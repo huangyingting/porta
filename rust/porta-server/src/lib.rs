@@ -16,7 +16,7 @@ pub mod upstream;
 pub mod web;
 pub use porta_wire as wire;
 
-pub const VERSION: &str = include_str!("../../../internal/buildinfo/VERSION");
+pub const VERSION: &str = include_str!("../../../VERSION");
 
 #[cfg(test)]
 mod tests {

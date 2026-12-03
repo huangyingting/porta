@@ -484,7 +484,7 @@ a unit test next to the parser.
 
 ## Version policy
 
-The application version is stored in `internal/buildinfo/VERSION` and currently
+The application version is stored in `VERSION` and currently
 starts at `0.1.0`. The server, command-line clients, Windows desktop client,
 Android application, native Rust libraries, release metadata, and download portal all
 use this application version.
@@ -503,7 +503,7 @@ version: base `0.1.29` and tag `v0.1.38` require `0.1.39`. The tested commit's
 own matching tag is excluded to permit CI reruns after publication.
 Feature-branch pushes and manual CI validate version format only.
 Run `./scripts/check-version.sh origin/main` before promoting Rust and keep all
-Porta Cargo package versions synchronized with `internal/buildinfo/VERSION`.
+Porta Cargo package versions synchronized with `VERSION`.
 The wire-protocol version remains
 independent and changes only for compatibility-breaking protocol changes.
 
