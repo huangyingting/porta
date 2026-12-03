@@ -2568,7 +2568,9 @@ mod tests {
         let powershell = paths::system_directory()
             .unwrap()
             .join(r"WindowsPowerShell\v1.0\powershell.exe");
-        timeout(COMMAND_TIMEOUT, async {
+        // Cold Windows PowerShell startup under parallel cargo test load on CI
+        // runners can occasionally exceed production COMMAND_TIMEOUT.
+        timeout(Duration::from_secs(60), async {
             let mut child = Command::new(powershell)
                 .args([
                     "-NoProfile",

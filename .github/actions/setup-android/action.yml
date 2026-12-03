@@ -21,4 +21,17 @@ runs:
       if: inputs.install-sdk == 'true'
       shell: bash
       run: sdkmanager "platforms;android-36" "build-tools;36.0.0" "ndk;27.2.12479018"
+    - name: Configure Android local.properties
+      shell: bash
+      run: |
+        if [[ -d app/android && ! -f app/android/local.properties ]]; then
+          {
+            [[ -n "${ANDROID_HOME:-}" ]] && printf 'sdk.dir=%s\n' "$ANDROID_HOME"
+            flutter_sdk="${FLUTTER_ROOT:-}"
+            if [[ -z "$flutter_sdk" ]] && command -v flutter >/dev/null 2>&1; then
+              flutter_sdk="$(dirname "$(dirname "$(readlink -f "$(command -v flutter)")")")"
+            fi
+            [[ -n "$flutter_sdk" ]] && printf 'flutter.sdk=%s\n' "$flutter_sdk"
+          } > app/android/local.properties
+        fi
     - uses: gradle/actions/setup-gradle@ed408507eac070d1f99cc633dbcf757c94c7933a # v4
