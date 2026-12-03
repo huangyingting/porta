@@ -1,0 +1,406 @@
+package dev.porta.android
+
+import android.app.Activity
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.net.VpnService
+import android.os.Build
+import android.os.Bundle
+import io.flutter.embedding.android.FlutterActivity
+import io.flutter.embedding.engine.FlutterEngine
+import io.flutter.plugin.common.EventChannel
+import io.flutter.plugin.common.MethodCall
+import io.flutter.plugin.common.MethodChannel
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.File
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import java.util.UUID
+
+class MainActivity : FlutterActivity() {
+    private lateinit var store: VpnProfileStore
+    private lateinit var logStore: ClientLogStore
+    private var eventSink: EventChannel.EventSink? = null
+    private var pendingVpnProfile: VpnProfile? = null
+    private var pendingVpnResult: MethodChannel.Result? = null
+    private var pendingQrResult: MethodChannel.Result? = null
+
+    private val tunnelReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            when (intent.action) {
+                TunnelService.ACTION_STATUS -> emitSnapshot()
+                TunnelService.ACTION_STATS -> {
+                    val payload = JSONObject()
+                        .put("bytesUploaded", intent.getLongExtra(TunnelService.EXTRA_TOTAL_UPLOAD, 0L))
+                        .put("bytesDownloaded", intent.getLongExtra(TunnelService.EXTRA_TOTAL_DOWNLOAD, 0L))
+                        .put("uploadRate", intent.getLongExtra(TunnelService.EXTRA_UPLOAD_BPS, 0L))
+                        .put("downloadRate", intent.getLongExtra(TunnelService.EXTRA_DOWNLOAD_BPS, 0L))
+                    emitEvent("traffic", payload)
+                }
+            }
+        }
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        store = VpnProfileStore(this)
+        logStore = ClientLogStore(this)
+    }
+
+    override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
+        super.configureFlutterEngine(flutterEngine)
+        if (!::store.isInitialized) {
+            store = VpnProfileStore(this)
+            logStore = ClientLogStore(this)
+        }
+
+        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, METHOD_CHANNEL)
+            .setMethodCallHandler { call, result ->
+                handleMethodCall(call, result)
+            }
+
+        EventChannel(flutterEngine.dartExecutor.binaryMessenger, EVENT_CHANNEL)
+            .setStreamHandler(object : EventChannel.StreamHandler {
+                override fun onListen(arguments: Any?, events: EventChannel.EventSink?) {
+                    eventSink = events
+                    emitSnapshot()
+                }
+
+                override fun onCancel(arguments: Any?) {
+                    eventSink = null
+                }
+            })
+    }
+
+    override fun onStart() {
+        super.onStart()
+        val filter = IntentFilter().apply {
+            addAction(TunnelService.ACTION_STATUS)
+            addAction(TunnelService.ACTION_STATS)
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            registerReceiver(tunnelReceiver, filter, STATUS_PERMISSION, null, Context.RECEIVER_NOT_EXPORTED)
+        } else {
+            @Suppress("UnspecifiedRegisterReceiverFlag")
+            registerReceiver(tunnelReceiver, filter, STATUS_PERMISSION, null)
+        }
+        emitSnapshot()
+    }
+
+    override fun onStop() {
+        try {
+            unregisterReceiver(tunnelReceiver)
+        } catch (_: IllegalArgumentException) {
+        }
+        super.onStop()
+    }
+
+    @Deprecated("Deprecated in Java")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        when (requestCode) {
+            REQUEST_VPN_CONSENT -> {
+                val profile = pendingVpnProfile
+                val result = pendingVpnResult
+                pendingVpnProfile = null
+                pendingVpnResult = null
+                if (resultCode == Activity.RESULT_OK && profile != null) {
+                    startForegroundTunnel(profile)
+                    result?.success(snapshotJson().toString())
+                } else {
+                    result?.error("VPN_DENIED", "Android VPN permission was denied.", null)
+                }
+            }
+            REQUEST_QR_SCAN -> {
+                val result = pendingQrResult
+                pendingQrResult = null
+                val payload = if (resultCode == Activity.RESULT_OK) {
+                    data?.getStringExtra(QrScannerActivity.EXTRA_PAYLOAD)
+                } else {
+                    null
+                }
+                result?.success(payload)
+            }
+        }
+    }
+
+    private fun handleMethodCall(call: MethodCall, result: MethodChannel.Result) {
+        try {
+            when (call.method) {
+                "snapshot" -> result.success(snapshotJson().toString())
+                "selectProfile" -> {
+                    val id = call.argument<String>("id").orEmpty()
+                    if (id.isNotEmpty()) store.select(id)
+                    val snap = snapshotJson()
+                    emitEvent("snapshot", snap)
+                    result.success(snap.toString())
+                }
+                "saveProfile" -> {
+                    val profile = buildProfileFromCall(call)
+                    if (!store.save(profile)) {
+                        result.error("SAVE_FAILED", "Could not save VPN profile.", null)
+                        return
+                    }
+                    store.select(profile.id)
+                    val snap = snapshotJson()
+                    emitEvent("snapshot", snap)
+                    result.success(snap.toString())
+                }
+                "deleteProfile" -> {
+                    val id = call.argument<String>("id").orEmpty()
+                    if (TunnelService.currentProfileId() == id) {
+                        stopTunnelService()
+                    }
+                    store.delete(id)
+                    val snap = snapshotJson()
+                    emitEvent("snapshot", snap)
+                    result.success(snap.toString())
+                }
+                "connect" -> {
+                    val id = call.argument<String>("id").orEmpty()
+                    val profile = store.profiles().firstOrNull { it.id == id }
+                        ?: store.profiles().firstOrNull()
+                    if (profile == null) {
+                        result.error("NO_PROFILE", "Select or create a profile first.", null)
+                        return
+                    }
+                    store.select(profile.id)
+                    val prepareIntent = VpnService.prepare(this)
+                    if (prepareIntent != null) {
+                        pendingVpnProfile = profile
+                        pendingVpnResult = result
+                        @Suppress("DEPRECATION")
+                        startActivityForResult(prepareIntent, REQUEST_VPN_CONSENT)
+                    } else {
+                        startForegroundTunnel(profile)
+                        val snap = snapshotJson()
+                        emitEvent("snapshot", snap)
+                        result.success(snap.toString())
+                    }
+                }
+                "disconnect", "restoreNetwork", "signInNetwork" -> {
+                    stopTunnelService()
+                    val snap = snapshotJson()
+                    emitEvent("snapshot", snap)
+                    result.success(snap.toString())
+                }
+                "clearActivity" -> {
+                    logStore.clear()
+                    val snap = snapshotJson()
+                    emitEvent("snapshot", snap)
+                    result.success(snap.toString())
+                }
+                "exportActivityLog" -> {
+                    val content = call.argument<String>("content").orEmpty()
+                    val dir = getExternalFilesDir(null) ?: filesDir
+                    val stamp = SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(Date())
+                    val outFile = File(dir, "porta-activity-$stamp.log")
+                    outFile.writeText(content)
+                    result.success(outFile.absolutePath)
+                }
+                "scanQrCode" -> {
+                    pendingQrResult = result
+                    @Suppress("DEPRECATION")
+                    startActivityForResult(Intent(this, QrScannerActivity::class.java), REQUEST_QR_SCAN)
+                }
+                else -> result.notImplemented()
+            }
+        } catch (error: Exception) {
+            result.error("PORTA_ERROR", error.message ?: "Unexpected error", null)
+        }
+    }
+
+    private fun buildProfileFromCall(call: MethodCall): VpnProfile {
+        val id = call.argument<String>("id")?.trim().orEmpty()
+        val rawServer = call.argument<String>("serverUrl")?.trim().orEmpty()
+        val rawName = call.argument<String>("name")?.trim().orEmpty()
+        val rawToken = call.argument<String>("token")?.trim().orEmpty()
+        val rawBackups = call.argument<List<String>>("backupServers").orEmpty()
+        val rawTransport = call.argument<String>("transport")?.trim().orEmpty().ifEmpty { "auto" }
+        val allowLan = call.argument<Boolean>("allowLan") ?: false
+        val autoConnect = call.argument<Boolean>("connectAtLogin") ?: false
+        val bypassChinaArg = call.argument<Boolean>("bypassChina")
+        val rawRelay = call.argument<String>("relay")?.trim().orEmpty()
+
+        val existing = if (id.isNotEmpty()) store.profiles().firstOrNull { it.id == id } else null
+        val parsedUri = ProfileQr.parse(rawServer)
+        if (parsedUri != null) {
+            val imported = parsedUri.newProfile()
+            return imported.copy(
+                id = existing?.id ?: imported.id,
+                name = rawName.ifEmpty { imported.name },
+                token = rawToken.ifEmpty { imported.token.ifEmpty { existing?.token.orEmpty() } },
+                allowLan = allowLan,
+                autoConnect = autoConnect,
+                bypassChina = bypassChinaArg ?: imported.bypassChina,
+                transport = if (rawTransport == "auto") imported.transport else rawTransport,
+                relay = rawRelay.ifEmpty { imported.relay },
+            )
+        }
+
+        val token = rawToken.ifEmpty { existing?.token.orEmpty() }
+        val server = rawServer.ifEmpty { existing?.server.orEmpty() }
+        val profile = VpnProfile(
+            id = existing?.id ?: UUID.randomUUID().toString(),
+            name = rawName.ifEmpty { existing?.name ?: "Porta" },
+            server = server,
+            token = token,
+            autoConnect = autoConnect,
+            backupServers = rawBackups.filter(::isHttpsOrigin),
+            allowLan = allowLan,
+            appMode = existing?.appMode ?: AppMode.ALL,
+            apps = existing?.apps.orEmpty(),
+            relay = rawRelay,
+            transport = normalizeProfileTransport(rawTransport),
+            relays = existing?.relays.orEmpty(),
+            manifestUrls = existing?.manifestUrls.orEmpty(),
+            manifestKey = existing?.manifestKey.orEmpty(),
+            manifestSecret = existing?.manifestSecret.orEmpty(),
+            dohUrls = existing?.dohUrls.orEmpty(),
+            wsPath = existing?.wsPath.orEmpty(),
+            tlsSni = existing?.tlsSni.orEmpty(),
+            thumbprint = existing?.thumbprint.orEmpty(),
+            bypassChina = bypassChinaArg ?: (existing?.bypassChina ?: false),
+            excludeRoutes = existing?.excludeRoutes.orEmpty(),
+        )
+        require(profile.hasEndpointOrManifest()) { "Enter a valid https:// gateway URL or porta://profile link." }
+        require(isValidToken(profile.token)) { "Enter a valid access token." }
+        return profile
+    }
+
+    private fun startForegroundTunnel(profile: VpnProfile) {
+        val intent = TunnelService.startIntent(this, profile)
+        startForegroundService(intent)
+    }
+
+    private fun stopTunnelService() {
+        startService(Intent(this, TunnelService::class.java).setAction(TunnelService.ACTION_STOP))
+    }
+
+    private fun emitSnapshot() {
+        emitEvent("snapshot", snapshotJson())
+    }
+
+    private fun emitEvent(kind: String, payload: JSONObject) {
+        val sink = eventSink ?: return
+        runOnUiThread {
+            sink.success(
+                JSONObject()
+                    .put("event", kind)
+                    .put("payload", payload)
+                    .toString(),
+            )
+        }
+    }
+
+    private fun snapshotJson(): JSONObject {
+        val profiles = store.profiles()
+        val selectedId = store.selectedProfileId() ?: profiles.firstOrNull()?.id.orEmpty()
+        val activeId = TunnelService.currentProfileId().orEmpty()
+        val rawStatus = TunnelService.currentStatus()
+        val details = TunnelService.currentConnectionDetails()
+        val traffic = TunnelService.currentTrafficSnapshot()
+
+        val connected = rawStatus.startsWith("Connected", ignoreCase = true)
+        val running = activeId.isNotEmpty() && !rawStatus.equals("Disconnected", ignoreCase = true)
+        val tone = when {
+            connected -> "connected"
+            rawStatus.contains("blocked", ignoreCase = true) ||
+                rawStatus.contains("failed", ignoreCase = true) ||
+                rawStatus.contains("rejected", ignoreCase = true) ||
+                rawStatus.contains("expired", ignoreCase = true) -> "danger"
+            rawStatus.contains("reconnect", ignoreCase = true) ||
+                rawStatus.contains("retrying", ignoreCase = true) -> "warning"
+            running -> "working"
+            else -> "offline"
+        }
+
+        val profilesArray = JSONArray()
+        for (p in profiles) {
+            val isActive = p.id == activeId
+            profilesArray.put(
+                JSONObject()
+                    .put("id", p.id)
+                    .put("name", p.name)
+                    .put("serverUrl", p.server)
+                    .put("backupServers", JSONArray(p.backupServers))
+                    .put("manifestSources", JSONArray(p.manifestUrls))
+                    .put("bypassChina", p.bypassChina)
+                    .put("transport", p.transport)
+                    .put("allowLan", p.allowLan)
+                    .put("connectAtLogin", p.autoConnect)
+                    .put("relay", p.relay)
+                    .put("browser", "auto")
+                    .put("selected", p.id == selectedId)
+                    .put("active", isActive)
+                    .put("status", if (isActive) rawStatus else ""),
+            )
+        }
+
+        val timeFormat = SimpleDateFormat("HH:mm:ss", Locale.US)
+        val activityArray = JSONArray()
+        for (entry in logStore.entries()) {
+            activityArray.put("${timeFormat.format(Date(entry.timestampMillis))} ${entry.message}")
+        }
+
+        val splitRoutes = JSONArray()
+        val splitDns = JSONArray()
+        if (details != null && !details.routing.isFullTunnel) {
+            details.routing.routes.forEach { splitRoutes.put(it.toString()) }
+            details.routing.dnsDomains.forEach { splitDns.put(it) }
+        }
+
+        val versionName = try {
+            packageManager.getPackageInfo(packageName, 0).versionName.orEmpty()
+        } catch (_: Exception) {
+            "0.1.47"
+        }
+
+        return JSONObject()
+            .put("platform", "android")
+            .put("version", versionName)
+            .put("profiles", profilesArray)
+            .put("selectedProfileId", selectedId)
+            .put("activeProfileId", activeId)
+            .put("status", if (connected) "Connected" else rawStatus)
+            .put("detail", if (connected) rawStatus else if (profiles.isEmpty()) "Add a profile to connect securely." else "")
+            .put("tone", tone)
+            .put("running", running)
+            .put("connected", connected)
+            .put("restoring", false)
+            .put("disconnecting", false)
+            .put("recoveryAvailable", false)
+            .put("startupBlocked", false)
+            .put("address", details?.address.orEmpty())
+            .put("transport", details?.transport.orEmpty())
+            .put("mtu", details?.mtu ?: 0)
+            .put("connectedAt", "")
+            .put("bytesUploaded", traffic.totalUploadedBytes)
+            .put("bytesDownloaded", traffic.totalDownloadedBytes)
+            .put("uploadRate", traffic.uploadBytesPerSecond)
+            .put("downloadRate", traffic.downloadBytesPerSecond)
+            .put("accountExpiresAt", details?.account?.expiresAtSeconds ?: 0L)
+            .put("quotaBytes", details?.account?.quotaBytes ?: 0L)
+            .put("quotaUsedBytes", details?.account?.quotaUsedBytes)
+            .put("rateLimitKbps", details?.account?.rateLimitKbps ?: 0)
+            .put("accountDenial", "")
+            .put("splitRoutes", splitRoutes)
+            .put("splitDnsDomains", splitDns)
+            .put("directPeers", JSONArray())
+            .put("signInUntil", "")
+            .put("signInSuggested", false)
+            .put("activity", activityArray)
+    }
+
+    companion object {
+        private const val METHOD_CHANNEL = "dev.porta/tunnel"
+        private const val EVENT_CHANNEL = "dev.porta/events"
+        private const val STATUS_PERMISSION = "dev.porta.android.permission.STATUS"
+        private const val REQUEST_VPN_CONSENT = 4101
+        private const val REQUEST_QR_SCAN = 4102
+    }
+}

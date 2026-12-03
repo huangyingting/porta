@@ -20,14 +20,12 @@ jobs:
     environment: app-store
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Install Rust toolchain
-        run: |
-          rustup toolchain install stable --profile minimal
-          rustup default stable
-      - name: Install XcodeGen
-        run: brew install xcodegen
-      - name: Build the tunnel and generate the project
-        run: make build-apple apple-project
+      - uses: ./.github/actions/setup-rust
+        with:
+          shared-key: apple
+      - uses: ./.github/actions/setup-flutter
+      - name: Build the Rust tunnel framework
+        run: make build-apple
       - name: Archive and upload the apps
         env:
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}

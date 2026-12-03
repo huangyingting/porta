@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Porta</string>
+    <string name="scan_qr_code">Scan QR code</string>
+    <string name="enter_manually">Enter manually</string>
+    <string name="cancel">Cancel</string>
+    <string name="qr_scan_help">Scan the profile QR code on the Porta client download page. Review the details and tap Save before connecting.</string>
+    <string name="qr_scanning">Point the camera at a Porta profile QR code.</string>
+    <string name="qr_retry">Try again</string>
+    <string name="qr_invalid_profile">This is not a valid Porta profile. Scan the setup QR code or copy setup from the client download page, then try again.</string>
+    <string name="qr_camera_permission_denied">Camera access is needed to scan a QR code. Try again to allow access, or enter the details manually. You can also allow camera access in Android Settings.</string>
+    <string name="qr_camera_unavailable">The camera is unavailable. Try again or enter the details manually.</string>
+    <string name="device_identity_unavailable">Could not load this device’s security key. See Log for details.</string>
+    <string name="hardware_key_unavailable">This device cannot create a hardware-attested key, which this account requires.</string>
+    <string name="no_selected_apps_installed">None of the apps chosen for this profile are installed</string>
+    <string name="connecting">Connecting</string>
+    <string name="disconnected">Disconnected</string>
+    <string name="connection_blocked">Connection blocked</string>
+    <string name="profile_reconnecting">Reconnecting…</string>
+    <string name="reconnecting">Reconnecting in %1$d s</string>
+    <string name="notification_channel">VPN connection</string>
+    <string name="notification_disconnect">Disconnect</string>
+    <string name="notification_connected">Secure tunnel connected</string>
+    <string name="notification_connected_transport">Connected over %1$s</string>
+    <string name="notification_permission_revoked">VPN permission revoked</string>
+</resources>

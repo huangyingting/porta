@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-version_file=internal/buildinfo/VERSION
+version_file=VERSION
 version=$(<"$version_file")
 if [[ ! $version =~ ^0\.1\.(0|[1-9][0-9]{0,2})$ ]]; then
   echo "$version_file must contain 0.1.PATCH with PATCH between 0 and 999" >&2
@@ -17,10 +17,14 @@ previous_commit=$(git rev-parse --verify --end-of-options "$previous_revision^{c
   echo "cannot resolve previous revision: $previous_revision" >&2
   exit 1
 }
-if ! git cat-file -e "$previous_commit:$version_file" 2>/dev/null; then
+if git cat-file -e "$previous_commit:$version_file" 2>/dev/null; then
+  previous_file=$version_file
+elif git cat-file -e "$previous_commit:internal/buildinfo/VERSION" 2>/dev/null; then
+  previous_file=internal/buildinfo/VERSION
+else
   exit 0
 fi
-previous=$(git show "$previous_commit:$version_file")
+previous=$(git show "$previous_commit:$previous_file")
 if [[ ! $previous =~ ^0\.1\.(0|[1-9][0-9]{0,2})$ ]]; then
   echo "previous $version_file contains an invalid version: $previous" >&2
   exit 1

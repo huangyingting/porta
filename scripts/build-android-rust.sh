@@ -2,12 +2,18 @@
 set -euo pipefail
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-output_dir="${1:-$repo_root/android/app/build/generated/jniLibs}"
+output_dir="${1:-$repo_root/app/android/app/build/generated/jniLibs}"
 cargo="${CARGO:-$HOME/.cargo/bin/cargo}"
 rustup="${RUSTUP:-$HOME/.cargo/bin/rustup}"
 cargo_target_dir="${CARGO_TARGET_DIR:-$repo_root/rust/target}"
 android_home="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-$HOME/Android/Sdk}}"
 ndk_root="${ANDROID_NDK_ROOT:-${ANDROID_NDK_HOME:-$android_home/ndk/27.2.12479018}}"
+if [[ ! -d "$ndk_root" && -d "$android_home/ndk" ]]; then
+    latest_ndk="$(find "$android_home/ndk" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -n 1)"
+    if [[ -n "$latest_ndk" ]]; then
+        ndk_root="$latest_ndk"
+    fi
+fi
 
 if [[ ! -x "$cargo" ]]; then
     cargo="$(command -v cargo)"

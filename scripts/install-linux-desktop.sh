@@ -2,9 +2,9 @@
 # Installs the Porta Linux desktop app: the root client service it controls,
 # the porta-client group whose members may use it, and the menu entry.
 #
-# Usage: sudo scripts/install-linux-desktop.sh [--client PATH] [--desktop PATH] [--user USER]
+# Usage: sudo scripts/install-linux-desktop.sh [--client PATH] [--desktop DIR] [--user USER]
 #   --client PATH   porta-client binary (default: bin/porta-client)
-#   --desktop PATH  porta-desktop binary (default: bin/porta-desktop)
+#   --desktop DIR   porta-desktop Flutter bundle dir (default: bin/porta-desktop)
 #   --user USER     user to allow to control the service (default: $SUDO_USER)
 set -euo pipefail
 
@@ -27,16 +27,22 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 [[ $EUID -eq 0 ]] || die "run this script with sudo"
-for binary in "$client" "$desktop"; do
-  [[ -f $binary && -x $binary ]] || die "missing executable: $binary (build with: make build build-linux-desktop)"
-done
+[[ -f $client && -x $client ]] || die "missing executable: $client (build with: make build)"
+if [[ -f $desktop && -x $desktop ]]; then
+  desktop="$(dirname "$desktop")"
+fi
+[[ -d $desktop && -x $desktop/porta-desktop && -d $desktop/lib && -d $desktop/data ]] ||
+  die "missing Flutter bundle at $desktop (build with: make build-linux-desktop)"
 [[ -z $user || $user =~ ^[a-z_][a-z0-9_.-]{0,31}$ ]] || die "invalid user name: $user"
 if [[ -n $user ]] && ! getent passwd "$user" >/dev/null; then
   die "user $user does not exist"
 fi
 
 install -m 0755 "$client" /usr/local/bin/porta-client
-install -m 0755 "$desktop" /usr/local/bin/porta-desktop
+rm -rf /usr/local/lib/porta-desktop
+install -d -m 0755 /usr/local/lib/porta-desktop
+cp -a "$desktop/." /usr/local/lib/porta-desktop/
+ln -sfn /usr/local/lib/porta-desktop/porta-desktop /usr/local/bin/porta-desktop
 if ! getent group porta-client >/dev/null; then
   groupadd --system porta-client
 fi

@@ -123,6 +123,8 @@ struct ProfileInput {
     #[serde(default)]
     connect_at_login: bool,
     #[serde(default)]
+    bypass_china: Option<bool>,
+    #[serde(default)]
     relay: String,
     /// `auto` or a browser; absent keeps the saved setting.
     #[serde(default)]
@@ -611,7 +613,9 @@ impl Daemon {
                 existing_profile
                     .as_ref()
                     .map_or_else(String::new, |p| p.manifest_secret.clone()),
-                existing_profile.as_ref().is_some_and(|p| p.bypass_china),
+                input
+                    .bypass_china
+                    .unwrap_or_else(|| existing_profile.as_ref().is_some_and(|p| p.bypass_china)),
                 existing_profile
                     .as_ref()
                     .map_or_else(Vec::new, |p| p.exclude_routes.clone()),

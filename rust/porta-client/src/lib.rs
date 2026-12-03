@@ -13,7 +13,7 @@ pub mod tunnel;
 #[cfg(target_os = "windows")]
 pub mod windows;
 
-pub const VERSION: &str = include_str!("../../../internal/buildinfo/VERSION");
+pub const VERSION: &str = include_str!("../../../VERSION");
 
 /// Clears transient per-network DNS, NAT64, QUIC blackhole, and gateway
 /// circuit-breaker caches after a physical network handoff (such as Wi-Fi <->

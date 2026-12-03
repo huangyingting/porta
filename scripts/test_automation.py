@@ -597,8 +597,7 @@ class AutomationTests(unittest.TestCase):
         self.assertEqual(list((self.root / "scratch").iterdir()), [])
 
     def version_file(self, value):
-        path = self.root / "internal/buildinfo/VERSION"
-        path.parent.mkdir(parents=True, exist_ok=True)
+        path = self.root / "VERSION"
         path.write_text(value + "\n")
 
     def test_version_requires_canonical_patch(self):
@@ -626,7 +625,7 @@ class AutomationTests(unittest.TestCase):
         self.run_script("check-version.sh", "base")
 
     def test_rust_package_versions_match_application_version(self):
-        version = (ROOT / "internal/buildinfo/VERSION").read_text().strip()
+        version = (ROOT / "VERSION").read_text().strip()
         for manifest in (ROOT / "rust").glob("*/Cargo.toml"):
             package = manifest.read_text().split("[package]", 1)
             if len(package) != 2:
@@ -1261,16 +1260,20 @@ class AutomationTests(unittest.TestCase):
         shutil.copytree(ROOT / "deploy", checkout / "deploy")
         script = checkout / "scripts/install-linux-desktop.sh"
         source = script.read_text().replace("[[ $EUID -eq 0 ]]", "true")
-        for prefix in ("/usr/local/bin", "/etc/systemd/system", "/usr/share"):
+        for prefix in ("/usr/local/lib", "/usr/local/bin", "/etc/systemd/system", "/usr/share"):
             source = source.replace(prefix, str(self.root / "system" / prefix[1:]))
         script.write_text(source)
-        for directory in ("usr/local/bin", "etc/systemd/system"):
+        for directory in ("usr/local/bin", "usr/local/lib", "etc/systemd/system"):
             (self.root / "system" / directory).mkdir(parents=True, exist_ok=True)
         binaries = checkout / "bin"
         binaries.mkdir()
-        for name in ("porta-client", "porta-desktop"):
-            (binaries / name).write_text("#!/bin/sh\n")
-            (binaries / name).chmod(0o755)
+        (binaries / "porta-client").write_text("#!/bin/sh\n")
+        (binaries / "porta-client").chmod(0o755)
+        bundle = binaries / "porta-desktop"
+        (bundle / "lib").mkdir(parents=True)
+        (bundle / "data").mkdir(parents=True)
+        (bundle / "porta-desktop").write_text("#!/bin/sh\n")
+        (bundle / "porta-desktop").chmod(0o755)
 
         result = subprocess.run(["bash", str(script), "--user", "root"], cwd=self.root,
                                 env=self.env, text=True, capture_output=True, timeout=30)
@@ -1280,7 +1283,8 @@ class AutomationTests(unittest.TestCase):
         unit = (system / "etc/systemd/system/porta-client.service").read_text()
         self.assertIn("--daemon --control-group porta-client", unit)
         self.assertIn("RuntimeDirectory=porta-client", unit)
-        self.assertTrue((system / "usr/local/bin/porta-desktop").exists())
+        self.assertTrue((system / "usr/local/lib/porta-desktop/porta-desktop").exists())
+        self.assertTrue((system / "usr/local/bin/porta-desktop").is_symlink())
         entry = (system / "usr/share/applications/porta-desktop.desktop").read_text()
         self.assertIn("Exec=porta-desktop", entry)
         self.assertTrue((system / "usr/share/icons/hicolor/256x256/apps/porta.png").exists())
@@ -1295,7 +1299,11 @@ class AutomationTests(unittest.TestCase):
                                 env=self.env, text=True, capture_output=True, timeout=30)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(self.state()["groups"], ["porta-client"])
-        for options in (["--user", "no such user"], ["--client", str(checkout / "missing")]):
+        standalone = binaries / "standalone-desktop"
+        standalone.write_text("#!/bin/sh\n")
+        standalone.chmod(0o755)
+        for options in (["--user", "no such user"], ["--client", str(checkout / "missing")],
+                        ["--desktop", str(standalone)]):
             result = subprocess.run(["bash", str(script), *options], cwd=self.root,
                                     env=self.env, text=True, capture_output=True, timeout=30)
             self.assertNotEqual(result.returncode, 0, options)
@@ -1712,17 +1720,18 @@ class AutomationTests(unittest.TestCase):
         self.assertNotIn("secrets.", workflow)
         self.assertIn("name: ${{ github.event_name == 'pull_request' && 'Rust PR required' || 'Rust CI required' }}\n"
                       "    if: ${{ always() }}", workflow)
-        self.assertIn("needs: [rust, dependencies, fuzz, masque-interop, apple, windows, android]", workflow)
+        self.assertIn("needs: [rust, flutter, dependencies, fuzz, masque-interop, apple, windows, android]", workflow)
         script = self.workflow_script("ci.yml", "Require Rust promotion and every build")
         good = {
             "EVENT_NAME": "pull_request", "HEAD_BRANCH": "rust",
             "HEAD_REPOSITORY": "huangyingting/porta", "REPOSITORY": "huangyingting/porta",
-            "RUST_RESULT": "success", "WINDOWS_RESULT": "success", "ANDROID_RESULT": "success",
+            "RUST_RESULT": "success", "FLUTTER_RESULT": "success",
+            "WINDOWS_RESULT": "success", "ANDROID_RESULT": "success",
             "INTEROP_RESULT": "success", "APPLE_RESULT": "success",
             "DEPENDENCIES_RESULT": "success", "FUZZ_RESULT": "success",
         }
         cases = [(good, True), (good | {"EVENT_NAME": "push", "HEAD_BRANCH": ""}, True)]
-        for job in ("RUST_RESULT", "WINDOWS_RESULT", "ANDROID_RESULT", "INTEROP_RESULT", "APPLE_RESULT", "DEPENDENCIES_RESULT", "FUZZ_RESULT"):
+        for job in ("RUST_RESULT", "FLUTTER_RESULT", "WINDOWS_RESULT", "ANDROID_RESULT", "INTEROP_RESULT", "APPLE_RESULT", "DEPENDENCIES_RESULT", "FUZZ_RESULT"):
             for outcome in ("failure", "cancelled", "skipped"):
                 cases.append((good | {job: outcome}, False))
         cases.extend([
@@ -1782,8 +1791,7 @@ class AutomationTests(unittest.TestCase):
         run_git("update-ref", "refs/remotes/origin/main", head)
         (repository / "scripts").mkdir()
         shutil.copy(ROOT / "scripts/check-version.sh", repository / "scripts/check-version.sh")
-        version = repository / "internal/buildinfo/VERSION"
-        version.parent.mkdir(parents=True)
+        version = repository / "VERSION"
         version.write_text("0.1.39\n")
 
         def verify(sha, accepted):
@@ -1960,13 +1968,24 @@ class AutomationTests(unittest.TestCase):
 
     def test_workflows_pin_actions_and_gradle_distribution(self):
         action_reference = re.compile(r"^[^@\s]+@[0-9a-f]{40}(?:\s+#\s+v\S+)?$")
-        for workflow in (ROOT / ".github/workflows").glob("*.yml"):
+        local_action = re.compile(r"^\./\.github/actions/[A-Za-z0-9_-]+$")
+        action_files = [
+            *(ROOT / ".github/workflows").glob("*.yml"),
+            *(ROOT / ".github/actions").glob("*/action.yml"),
+        ]
+        self.assertTrue(action_files)
+        for workflow in action_files:
             for line in workflow.read_text().splitlines():
                 if "uses:" not in line:
                     continue
                 reference = line.split("uses:", 1)[1].strip()
-                self.assertRegex(reference, action_reference, f"mutable action in {workflow}")
-        wrapper = (ROOT / "android/gradle/wrapper/gradle-wrapper.properties").read_text()
+                if reference.startswith("./"):
+                    self.assertRegex(reference, local_action, f"unexpected local action in {workflow}")
+                    self.assertTrue((ROOT / reference[2:] / "action.yml").is_file(),
+                                    f"missing local action {reference} in {workflow}")
+                else:
+                    self.assertRegex(reference, action_reference, f"mutable action in {workflow}")
+        wrapper = (ROOT / "app/android/gradle/wrapper/gradle-wrapper.properties").read_text()
         self.assertRegex(wrapper, r"(?m)^distributionSha256Sum=[0-9a-f]{64}$")
 
     def test_client_builds_use_rust_without_go_tooling(self):
@@ -1976,12 +1995,14 @@ class AutomationTests(unittest.TestCase):
             text = re.sub(r"(?ms)^build-masque-probe:.*?(?=^\S)", "", text)
             return re.sub(r"(?ms)^  masque-interop:.*?(?=^  \S|\Z)", "", text)
 
-        build_sources = "\n".join(
-            without_interop_probe((ROOT / path).read_text())
-            for path in ("Makefile", ".github/workflows/ci.yml",
-                         ".github/workflows/release.yml", ".github/workflows/live.yml")
-        )
-        for obsolete in ("setup-go", "gomobile", "gobind"):
+        build_paths = [
+            ROOT / "Makefile",
+            ROOT / "scripts/package-windows.ps1",
+            *(ROOT / ".github/workflows").glob("*.yml"),
+            *(ROOT / ".github/actions").glob("*/action.yml"),
+        ]
+        build_sources = "\n".join(without_interop_probe(path.read_text()) for path in build_paths)
+        for obsolete in ("setup-go", "gomobile", "gobind", "xcodegen", "apple-project"):
             self.assertNotIn(obsolete, build_sources)
         self.assertIsNone(re.search(r"(?<![A-Za-z])go (?:build|test|run)\b", build_sources))
         go_sources = sorted(
@@ -1994,24 +2015,36 @@ class AutomationTests(unittest.TestCase):
         for obsolete in (
             "go.mod",
             "go.sum",
+            "cmd",
+            "internal",
             "scripts/build-android-aar.sh",
             "scripts/windows-up.ps1",
             "scripts/windows-down.ps1",
+            "rust/porta-linux",
+            "rust/porta-windows/frontend",
+            "android",
+            "apple/App",
+            "apple/project.yml",
         ):
             self.assertFalse((ROOT / obsolete).exists(), obsolete)
+        dependabot = (ROOT / ".github/dependabot.yml").read_text()
+        self.assertIn("directory: /app/android", dependabot)
+        self.assertNotIn("directory: /android\n", dependabot)
 
     def test_android_workflows_do_not_request_removed_sdk_tools(self):
+        setup_android = (ROOT / ".github/actions/setup-android/action.yml").read_text()
+        self.assertRegex(
+            setup_android,
+            r"uses: android-actions/setup-android@[0-9a-f]{40}[^\n]*\n"
+            r"      with:\n        packages: platform-tools\n",
+        )
         for filename in ("ci.yml", "release.yml", "live.yml"):
             workflow = (ROOT / ".github/workflows" / filename).read_text()
-            self.assertRegex(
-                workflow,
-                r"uses: android-actions/setup-android@[0-9a-f]{40}[^\n]*\n"
-                r"        with:\n          packages: platform-tools\n",
-                filename,
-            )
+            self.assertIn("uses: ./.github/actions/setup-android", workflow, filename)
+            self.assertNotIn("android-actions/setup-android", workflow, filename)
 
     def test_android_rust_build_tracks_patched_transport_sources(self):
-        gradle = (ROOT / "android/app/build.gradle.kts").read_text()
+        gradle = (ROOT / "app/android/app/build.gradle.kts").read_text()
         vendored = sorted(
             path.name
             for path in (ROOT / "rust/porta-server/vendor").iterdir()
@@ -2027,7 +2060,7 @@ class AutomationTests(unittest.TestCase):
         self.assertIn("llvm-readelf", build)
         self.assertNotRegex(build, r"\bmapfile\b")
 
-        manifest = (ROOT / "android/app/src/main/AndroidManifest.xml").read_text()
+        manifest = (ROOT / "app/android/app/src/main/AndroidManifest.xml").read_text()
         self.assertIn("android.net.VpnService.SUPPORTS_ALWAYS_ON", manifest)
         self.assertRegex(
             manifest,
@@ -2036,14 +2069,14 @@ class AutomationTests(unittest.TestCase):
         )
 
     def test_android_jni_entrypoints_are_not_obfuscated(self):
-        rules = (ROOT / "android/app/proguard-rules.pro").read_text()
+        rules = (ROOT / "app/android/app/proguard-rules.pro").read_text()
         for symbol in ("portamobile.Portamobile", "portamobile.ProofProvider",
                        "portamobile.Protector", "native <methods>"):
             self.assertIn(symbol, rules)
 
     def test_android_certificate_fetch_policy_is_scoped(self):
         namespace = "{http://schemas.android.com/apk/res/android}"
-        manifest = ET.parse(ROOT / "android/app/src/main/AndroidManifest.xml").getroot()
+        manifest = ET.parse(ROOT / "app/android/app/src/main/AndroidManifest.xml").getroot()
         application = manifest.find("application")
         self.assertEqual(application.get(namespace + "usesCleartextTraffic"), "false")
         self.assertEqual(
@@ -2051,7 +2084,7 @@ class AutomationTests(unittest.TestCase):
             "@xml/network_security_config",
         )
         configuration = ET.parse(
-            ROOT / "android/app/src/main/res/xml/network_security_config.xml"
+            ROOT / "app/android/app/src/main/res/xml/network_security_config.xml"
         ).getroot()
         base = configuration.find("base-config")
         self.assertEqual(base.get("cleartextTrafficPermitted"), "false")
@@ -2072,10 +2105,10 @@ class AutomationTests(unittest.TestCase):
             )],
             ["user"],
         )
-        for manifest_path in (ROOT / "android/app/src/debug").rglob("AndroidManifest.xml"):
+        for manifest_path in (ROOT / "app/android/app/src/debug").rglob("AndroidManifest.xml"):
             self.assertNotIn("networkSecurityConfig", manifest_path.read_text())
 
-        service = (ROOT / "android/app/src/main/java/dev/porta/android/TunnelService.kt").read_text()
+        service = (ROOT / "app/android/app/src/main/java/dev/porta/android/TunnelService.kt").read_text()
         # Porta itself stays outside the tunnel in every app mode; AppRulesTest
         # covers the rules.
         self.assertLess(
@@ -2163,12 +2196,16 @@ class AutomationTests(unittest.TestCase):
 
     def test_windows_release_uses_native_msvc_package(self):
         workflow = (ROOT / ".github/workflows/release.yml").read_text()
+        packager = (ROOT / "scripts/package-windows.ps1").read_text()
         self.assertRegex(workflow, r"(?ms)^  windows:\n.*?runs-on: windows-latest")
-        self.assertIn("--target x86_64-pc-windows-msvc", workflow)
+        self.assertIn("./scripts/package-windows.ps1", workflow)
+        self.assertIn("--target x86_64-pc-windows-msvc", packager)
+        self.assertIn("--package porta-windows-package", packager)
         self.assertIn("name: porta-windows-release", workflow)
         self.assertIn("path: porta-client-windows-amd64.zip", workflow)
         self.assertIn("actions/download-artifact@", workflow)
         self.assertNotIn("WebView2Loader.dll", workflow)
+        self.assertNotIn("WebView2Loader.dll", packager)
         package = (ROOT / "rust/porta-windows-package/src/lib.rs").read_text()
         for name in ("porta.exe", "porta-cli.exe", "wintun.dll"):
             self.assertIn(f'"{name}"', package)
@@ -2192,7 +2229,7 @@ class AutomationTests(unittest.TestCase):
         self.assertLess(helper.index(".env_clear()"), helper.index('.env("SystemRoot"'))
 
         android_service = (
-            ROOT / "android/app/src/main/java/dev/porta/android/TunnelService.kt"
+            ROOT / "app/android/app/src/main/java/dev/porta/android/TunnelService.kt"
         ).read_text()
         permanent_failure = android_service.split(
             "} catch (error: PermanentTunnelException) {", 1
@@ -2209,12 +2246,10 @@ class AutomationTests(unittest.TestCase):
         self.assertIn("outboundPackets.clear()", blocked)
 
         android_ui = (
-            ROOT / "android/app/src/main/java/dev/porta/android/MainActivity.kt"
+            ROOT / "app/android/app/src/main/java/dev/porta/android/MainActivity.kt"
         ).read_text()
-        self.assertIn(
-            'value.startsWith("Waiting") || value.startsWith("Connection blocked")',
-            android_ui,
-        )
+        self.assertIn("MethodChannel", android_ui)
+        self.assertIn("dev.porta/tunnel", android_ui)
         client_docs = "\n".join(
             (ROOT / path).read_text() for path in ("README.md", "docs/clients.md")
         )
@@ -2222,80 +2257,38 @@ class AutomationTests(unittest.TestCase):
         self.assertIn("--preserve-env=PORTA_TOKEN", client_docs)
 
     def test_native_client_ui_is_bilingual_and_traffic_updates_are_incremental(self):
-        frontend = ROOT / "rust/porta-windows/frontend"
-        html = (frontend / "index.html").read_text()
-        javascript = (frontend / "app.js").read_text()
-        css = (frontend / "app.css").read_text()
+        strings_dart = (ROOT / "app/lib/l10n/strings.dart").read_text()
+        controller_dart = (ROOT / "app/lib/services/porta_controller.dart").read_text()
         desktop = (ROOT / "rust/porta-windows/src/desktop.rs").read_text()
-        tauri = json.loads((ROOT / "rust/porta-windows/tauri.conf.json").read_text())
+        win_main = (ROOT / "app/windows/runner/main.cpp").read_text()
 
-        self.assertIn('id="language-action"', html)
-        self.assertIn('data-i18n="connectionLog"', html)
-        self.assertNotIn('id="primary-connect"', html)
-        self.assertNotIn('id="profile-transport"', html)
-        self.assertNotIn("OpenLogFolder", javascript)
-        self.assertIn('"zh-CN": {', javascript)
-        self.assertIn('listen("porta:traffic"', javascript)
-        self.assertIn("function profileSignature()", javascript)
-        self.assertIn("if (canvas.width !== pixelWidth || canvas.height !== pixelHeight)", javascript)
-        self.assertNotIn("open_log_folder", desktop)
-        traffic_handler = javascript.split("function applyTraffic", 1)[1].split(
-            "function renderTraffic", 1
-        )[0]
-        self.assertNotIn("renderProfiles", traffic_handler)
-        self.assertIn("contain: content", css)
+        self.assertIn("enum PortaLocale { en, zh }", strings_dart)
+        self.assertIn("String t(String en, String zh) => isZh ? zh : en;", strings_dart)
+        bilingual_pairs = re.findall(r"t\(\s*'[^']+'\s*,\s*'[^']+'", strings_dart)
+        self.assertGreaterEqual(len(bilingual_pairs), 50)
+
+        self.assertIn("void _applyTraffic(", controller_dart)
+        self.assertIn("backend.traffic.listen(_applyTraffic)", controller_dart)
+        self.assertIn("_snapshot.copyWithTraffic(sample)", controller_dart)
 
         progress = desktop.split("Event::Progress {", 1)[1].split(
             "Event::Reconnecting", 1
         )[0]
         self.assertIn("traffic = Some(traffic_from(&state))", progress)
-        lightweight_publish = desktop.split("if let Some(traffic) = traffic", 1)[1].split(
-            "if let Some(line) = activity", 1
-        )[0]
-        self.assertIn('app.emit("porta:traffic", traffic)', lightweight_publish)
-        self.assertIn("return;", lightweight_publish)
-
-        window = tauri["app"]["windows"][0]
-        self.assertTrue(window["resizable"])
-        self.assertGreaterEqual(window["width"], 480)
-        self.assertGreaterEqual(window["height"], 680)
-
-        def dictionary_keys(block):
-            matches = re.findall(
-                r'^\s+(?:"([^"]+)"|([A-Za-z][A-Za-z0-9]*)):',
-                block,
-                flags=re.MULTILINE,
-            )
-            return {quoted or bare for quoted, bare in matches}
-
-        english_dictionary = javascript.split("en: {", 1)[1].split(
-            '\n  },\n  "zh-CN"',
-            1,
-        )[0]
-        chinese_dictionary = javascript.split('"zh-CN": {', 1)[1].split(
-            "\n  },\n};",
-            1,
-        )[0]
-        english_keys = dictionary_keys(english_dictionary)
-        chinese_keys = dictionary_keys(chinese_dictionary)
-        self.assertSetEqual(english_keys, chinese_keys)
-        static_keys = set(re.findall(
-            r'data-i18n(?:-placeholder|-aria-label|-title)?="([^"]+)"',
-            html,
-        ))
-        self.assertTrue(static_keys <= english_keys)
+        self.assertIn('self.push_event(json!({"event": "traffic", "data": traffic}))', desktop)
+        self.assertIn("Win32Window::Size size(500, 780);", win_main)
 
         english = ET.parse(
-            ROOT / "android/app/src/main/res/values/strings.xml"
+            ROOT / "app/android/app/src/main/res/values/strings.xml"
         ).getroot()
         chinese = ET.parse(
-            ROOT / "android/app/src/main/res/values-zh-rCN/strings.xml"
+            ROOT / "app/android/app/src/main/res/values-zh-rCN/strings.xml"
         ).getroot()
         english_names = {element.attrib["name"] for element in english.findall("string")}
         chinese_names = {element.attrib["name"] for element in chinese.findall("string")}
         self.assertSetEqual(english_names, chinese_names)
 
-        manifest = ET.parse(ROOT / "android/app/src/main/AndroidManifest.xml").getroot()
+        manifest = ET.parse(ROOT / "app/android/app/src/main/AndroidManifest.xml").getroot()
         android_namespace = "{http://schemas.android.com/apk/res/android}"
         application = manifest.find("application")
         self.assertEqual(
@@ -2303,14 +2296,10 @@ class AutomationTests(unittest.TestCase):
             "@xml/locales_config",
         )
         android_service = (
-            ROOT / "android/app/src/main/java/dev/porta/android/TunnelService.kt"
+            ROOT / "app/android/app/src/main/java/dev/porta/android/TunnelService.kt"
         ).read_text()
         self.assertIn(".setContentText(localizedNotificationText(text))", android_service)
         self.assertIn("R.string.notification_disconnect", android_service)
-        android_activity = (
-            ROOT / "android/app/src/main/java/dev/porta/android/MainActivity.kt"
-        ).read_text()
-        self.assertIn("R.string.reconnecting_secure_tunnel", android_activity)
 
     def test_benchmark_defaults_to_allowed_cpu_affinity(self):
         benchmark = (ROOT / "experiments/server-benchmark/run.sh").read_text()
@@ -2321,15 +2310,18 @@ class AutomationTests(unittest.TestCase):
     def test_wintun_checksum_is_consistent(self):
         expected = "07c256185d6ee3652e09fa55c0b673e2624b565e02c4b9091c79ca7d2f24ef51"
         makefile = (ROOT / "Makefile").read_text().lower()
-        workflow = (ROOT / ".github/workflows/ci.yml").read_text().lower()
+        packager = (ROOT / "scripts/package-windows.ps1").read_text().lower()
         self.assertIn(f"wintun_sha256 := {expected}", makefile)
-        self.assertIn(expected, workflow)
+        self.assertIn(expected, packager)
+        for filename in ("ci.yml", "release.yml"):
+            workflow = (ROOT / ".github/workflows" / filename).read_text()
+            self.assertIn("./scripts/package-windows.ps1", workflow, filename)
         dll_expected = "e5da8447dc2c320edc0fc52fa01885c103de8c118481f683643cacc3220dafce"
         tunnel = (ROOT / "rust/porta-client/src/windows/tun.rs").read_text().lower()
         self.assertIn(dll_expected, tunnel)
 
     def test_release_manifest_uses_pinned_signing_certificate(self):
-        expected = (ROOT / "android/signing-certificate.sha256").read_text().strip()
+        expected = (ROOT / "app/android/signing-certificate.sha256").read_text().strip()
         deploy = (ROOT / "scripts/deploy.sh").read_text().lower()
         workflow = (ROOT / ".github/workflows/release.yml").read_text()
         self.assertIn(f"release_signing_fingerprint={expected}", deploy)
@@ -2938,8 +2930,10 @@ mkdir porta
         self.assertIn("fd00::ffff:ffff:ffff:ffff", apple_settings)
         self.assertIn("ipv6ExcludedRoutes", apple_settings)
 
-        apple_store = (ROOT / "apple/App/Shared/ProfileStore.swift").read_text()
-        self.assertIn("fullTunnel && !hasBypassRoutes", apple_store)
+        ios_bridge = (ROOT / "app/ios/Runner/AppDelegate.swift").read_text()
+        self.assertIn("fullTunnel && !hasBypassRoutes", ios_bridge)
+        macos_bridge = (ROOT / "app/macos/Runner/MainFlutterWindow.swift").read_text()
+        self.assertIn("fullTunnel && !hasBypassRoutes", macos_bridge)
 
         apple_header = (ROOT / "rust/porta-apple/include/porta.h").read_text()
         self.assertIn("const char *doh_urls;", apple_header)

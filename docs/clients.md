@@ -446,17 +446,16 @@ root and members of the `porta-client` group may use the socket.
 
 Download `porta-desktop-linux-amd64.tar.gz` from the gateway's downloads
 page or the GitHub release, check it against `SHA256SUMS`, and install it.
-It needs GTK 3 and WebKitGTK 4.1, which Ubuntu 22.04 and later and Debian 12
-and later provide:
+It needs GTK 3, which Ubuntu 22.04 and later and Debian 12 and later provide:
 
 ```sh
-sudo apt-get install -y libwebkit2gtk-4.1-0 libgtk-3-0
+sudo apt-get install -y libgtk-3-0
 tar -xzf porta-desktop-linux-amd64.tar.gz
 sudo ./porta-desktop/scripts/install-linux-desktop.sh
 ```
 
-On other architectures, build and install it from a checkout (it needs the
-GTK and WebKitGTK development files, such as `libwebkit2gtk-4.1-dev` and
+On other architectures, build and install it from a checkout (requires Flutter
+and GTK 3 development files, such as `clang`, `cmake`, `ninja-build`, and
 `libgtk-3-dev` on Debian and Ubuntu):
 
 ```sh
@@ -511,10 +510,9 @@ Porta snapshots, applies, and restores the Wintun IPv4 MTU through the native
 Windows IP Helper API. This avoids depending on PowerShell's `NlMtuBytes`
 projection, which can be empty for otherwise usable Wintun adapters.
 
-The desktop interface is rendered by the pinned Tauri 2 runtime and requires
-the Microsoft Edge WebView2 Runtime. It is included with Windows 11 and current
-Windows 10 installations; install the Evergreen WebView2 Runtime if Windows
-reports that it is missing.
+The desktop interface is built with the unified Flutter client in `app/` and
+talks directly to the native `porta_windows.dll` Rust tunnel engine over C FFI.
+No external browser or WebView runtime is required.
 
 For terminal automation with the same automatic networking and protection:
 

@@ -1,0 +1,290 @@
+import 'dart:async';
+import 'dart:collection';
+
+import 'package:material_ui/material_ui.dart';
+
+import '../l10n/strings.dart';
+import '../models/porta_models.dart';
+import 'porta_backend.dart';
+
+class PortaController extends ChangeNotifier {
+  PortaController({
+    required this.backend,
+    ThemeMode initialThemeMode = ThemeMode.dark,
+    PortaLocale initialLocale = PortaLocale.en,
+  })  : _themeMode = initialThemeMode,
+        _locale = initialLocale;
+
+  static const int maxTrafficSamples = 60;
+
+  final PortaBackend backend;
+  ThemeMode _themeMode;
+  PortaLocale _locale;
+  PortaSnapshot _snapshot = const PortaSnapshot();
+  final ListQueue<PortaTrafficSample> _trafficHistory =
+      ListQueue<PortaTrafficSample>();
+
+  bool _loading = true;
+  bool _busy = false;
+  bool _serviceUnavailable = false;
+  String? _errorMessage;
+  LogFilter _logFilter = LogFilter.all;
+  bool _confirmClearArmed = false;
+
+  StreamSubscription<PortaSnapshot>? _snapSub;
+  StreamSubscription<PortaTrafficSample>? _trafficSub;
+  Timer? _clockTimer;
+  Timer? _clearConfirmTimer;
+
+  ThemeMode get themeMode => _themeMode;
+  PortaLocale get locale => _locale;
+  PortaStrings get strings => PortaStrings(_locale);
+  PortaSnapshot get snapshot => _snapshot;
+  List<PortaTrafficSample> get trafficHistory =>
+      List<PortaTrafficSample>.unmodifiable(_trafficHistory);
+
+  bool get loading => _loading;
+  bool get busy => _busy;
+  bool get serviceUnavailable => _serviceUnavailable;
+  String? get errorMessage => _errorMessage;
+  LogFilter get logFilter => _logFilter;
+  bool get confirmClearArmed => _confirmClearArmed;
+
+  int get peakRate {
+    var peak = 0;
+    for (final s in _trafficHistory) {
+      if (s.downloadRate > peak) peak = s.downloadRate;
+      if (s.uploadRate > peak) peak = s.uploadRate;
+    }
+    return peak;
+  }
+
+  Duration? get sessionDuration {
+    if (!_snapshot.connected || _snapshot.connectedAt.isEmpty) return null;
+    final start = DateTime.tryParse(_snapshot.connectedAt);
+    if (start == null) return null;
+    final diff = DateTime.now().toUtc().difference(start.toUtc());
+    return diff.isNegative ? Duration.zero : diff;
+  }
+
+  List<String> get filteredActivity {
+    final all = _snapshot.activity;
+    switch (_logFilter) {
+      case LogFilter.all:
+        return all;
+      case LogFilter.errors:
+        return all
+            .where(
+              (line) => RegExp(
+                r'error|fail|denied|expired|quota|timeout|block|warn|recovery',
+                caseSensitive: false,
+              ).hasMatch(line),
+            )
+            .toList(growable: false);
+      case LogFilter.routing:
+        return all
+            .where(
+              (line) => RegExp(
+                r'route|dns|china|split|manifest|fleet|relay|peer|direct|quic|h2|h3|ws|transport',
+                caseSensitive: false,
+              ).hasMatch(line),
+            )
+            .toList(growable: false);
+    }
+  }
+
+  Future<void> start() async {
+    _loading = true;
+    _errorMessage = null;
+    notifyListeners();
+
+    try {
+      await backend.initialize();
+      _snapSub?.cancel();
+      _snapSub = backend.snapshots.listen(_applySnapshot);
+      _trafficSub?.cancel();
+      _trafficSub = backend.traffic.listen(_applyTraffic);
+      await refresh();
+    } on PortaBackendException catch (e) {
+      _serviceUnavailable = e.isServiceUnavailable;
+      _errorMessage = e.message;
+    } catch (e) {
+      _errorMessage = e.toString();
+    } finally {
+      _loading = false;
+      notifyListeners();
+    }
+
+    _clockTimer?.cancel();
+    _clockTimer = Timer.periodic(const Duration(seconds: 1), (_) {
+      if (_snapshot.connected || _snapshot.isSigningIn) {
+        notifyListeners();
+      }
+    });
+  }
+
+  void _applySnapshot(PortaSnapshot next) {
+    final resetHistory =
+        (_snapshot.connected && !next.connected) ||
+        (_snapshot.activeProfileId != next.activeProfileId &&
+            next.activeProfileId.isNotEmpty);
+    _snapshot = next;
+    _serviceUnavailable = false;
+    if (resetHistory) {
+      _trafficHistory.clear();
+    }
+    notifyListeners();
+  }
+
+  void _applyTraffic(PortaTrafficSample sample) {
+    _snapshot = _snapshot.copyWithTraffic(sample);
+    _trafficHistory.addLast(sample);
+    while (_trafficHistory.length > maxTrafficSamples) {
+      _trafficHistory.removeFirst();
+    }
+    notifyListeners();
+  }
+
+  Future<void> refresh() async {
+    await _run(() => backend.fetchSnapshot(), showBusy: false);
+  }
+
+  Future<void> selectProfile(String id) async {
+    await _run(() => backend.selectProfile(id), showBusy: false);
+  }
+
+  Future<bool> saveProfile(ProfileDraft draft) async {
+    return _run(() => backend.saveProfile(draft));
+  }
+
+  Future<bool> deleteProfile(String id) async {
+    return _run(() => backend.deleteProfile(id));
+  }
+
+  Future<void> togglePrimaryConnection() async {
+    if (_snapshot.running || _snapshot.connected) {
+      await _run(() => backend.disconnect());
+      return;
+    }
+    final selected = _snapshot.selectedProfile;
+    if (selected == null) return;
+    await _run(() => backend.connect(selected.id));
+  }
+
+  Future<void> connectProfile(String id) async {
+    await _run(() => backend.connect(id));
+  }
+
+  Future<void> disconnect() async {
+    await _run(() => backend.disconnect());
+  }
+
+  Future<void> restoreNetwork() async {
+    await _run(() => backend.restoreNetwork());
+  }
+
+  Future<void> signInNetwork() async {
+    await _run(() => backend.signInNetwork());
+  }
+
+  Future<bool> requestClearActivity() async {
+    if (!_confirmClearArmed) {
+      _confirmClearArmed = true;
+      notifyListeners();
+      _clearConfirmTimer?.cancel();
+      _clearConfirmTimer = Timer(const Duration(seconds: 4), () {
+        _confirmClearArmed = false;
+        notifyListeners();
+      });
+      return false;
+    }
+    _clearConfirmTimer?.cancel();
+    _confirmClearArmed = false;
+    notifyListeners();
+    return _run(() => backend.clearActivity(), showBusy: false);
+  }
+
+  Future<String?> exportActivityLog() async {
+    try {
+      final content = _snapshot.activity.join('\n');
+      return await backend.exportActivityLog(content);
+    } on PortaBackendException catch (e) {
+      _errorMessage = e.message;
+      notifyListeners();
+      return null;
+    }
+  }
+
+  Future<String?> scanQrCode() async {
+    try {
+      return await backend.scanQrCode();
+    } on PortaBackendException catch (e) {
+      _errorMessage = e.message;
+      notifyListeners();
+      return null;
+    }
+  }
+
+  void setLogFilter(LogFilter filter) {
+    if (_logFilter == filter) return;
+    _logFilter = filter;
+    notifyListeners();
+  }
+
+  void toggleTheme() {
+    _themeMode =
+        _themeMode == ThemeMode.dark ? ThemeMode.light : ThemeMode.dark;
+    notifyListeners();
+  }
+
+  void toggleLocale() {
+    _locale = _locale == PortaLocale.en ? PortaLocale.zh : PortaLocale.en;
+    notifyListeners();
+  }
+
+  void clearError() {
+    if (_errorMessage == null) return;
+    _errorMessage = null;
+    notifyListeners();
+  }
+
+  Future<bool> _run(
+    Future<PortaSnapshot> Function() action, {
+    bool showBusy = true,
+  }) async {
+    if (showBusy) {
+      _busy = true;
+      notifyListeners();
+    }
+    try {
+      final next = await action();
+      _errorMessage = null;
+      _applySnapshot(next);
+      return true;
+    } on PortaBackendException catch (e) {
+      _serviceUnavailable = e.isServiceUnavailable;
+      _errorMessage = e.message;
+      notifyListeners();
+      return false;
+    } catch (e) {
+      _errorMessage = e.toString();
+      notifyListeners();
+      return false;
+    } finally {
+      if (showBusy) {
+        _busy = false;
+        notifyListeners();
+      }
+    }
+  }
+
+  @override
+  void dispose() {
+    _clockTimer?.cancel();
+    _clearConfirmTimer?.cancel();
+    _snapSub?.cancel();
+    _trafficSub?.cancel();
+    backend.dispose();
+    super.dispose();
+  }
+}

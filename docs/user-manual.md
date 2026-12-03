@@ -130,9 +130,8 @@ separate country profiles:
    **Connect automatically** at sign-in.
 2. Open `porta.exe` and choose **Yes** when Windows asks for administrator
    permission (required to configure the Wintun virtual adapter and Windows
-   Filtering Platform leak protection). Windows 11 and current Windows 10
-   already include Microsoft's WebView2 Runtime; install Evergreen WebView2 if
-   prompted on an older system.
+   Filtering Platform leak protection). The unified Flutter desktop app is
+   self-contained and requires no external WebView runtime.
 3. Click **+** (**Add profile**).
 
 <p>
@@ -192,12 +191,12 @@ Good to know on Windows:
 
 ### Linux desktop app
 
-The Linux desktop app provides the exact same interface and one-step
-`porta://profile?...` import as Windows. It runs on Ubuntu 22.04+, Debian 12+,
-and other x86-64 distributions with GTK 3 and WebKitGTK 4.1:
+The Linux desktop app uses the exact same unified Flutter interface and
+one-step `porta://profile?...` import as Windows, Android, iOS, and macOS. It
+runs on Ubuntu 22.04+, Debian 12+, and other x86-64 distributions with GTK 3:
 
 ```sh
-sudo apt-get install -y libwebkit2gtk-4.1-0 libgtk-3-0
+sudo apt-get install -y libgtk-3-0
 tar -xzf porta-desktop-linux-amd64.tar.gz
 sudo ./porta-desktop/scripts/install-linux-desktop.sh
 ```
