@@ -317,7 +317,7 @@ Linux binaries are written to `bin/`. `make build-windows` cross-compiles the
 Windows Rust engine and CLI for validation; the distributable ZIP is built with
 MSVC and Flutter Windows by Windows CI and the release workflow.
 Optimized per-architecture Android APKs are written under
-`app/android/app/build/outputs/apk/release/`.
+`app/build/app/outputs/apk/release/`.
 
 ## Performance measurements
 
