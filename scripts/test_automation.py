@@ -2475,8 +2475,10 @@ mkdir porta
 
     def test_release_verifies_apk_signature_and_exact_signer(self):
         fingerprint = "a" * 64
-        (self.root / "signing-certificate.sha256").write_text(fingerprint + "\n")
-        gradle = self.root / "gradlew"
+        android_dir = self.root / "app/android"
+        android_dir.mkdir(parents=True)
+        (android_dir / "signing-certificate.sha256").write_text(fingerprint + "\n")
+        gradle = android_dir / "gradlew"
         gradle.write_text("#!/bin/sh\nexit 0\n")
         gradle.chmod(0o755)
         apksigner = self.root / "sdk/build-tools/36.0.0/apksigner"
@@ -2485,7 +2487,7 @@ mkdir porta
             '#!/bin/sh\nprintf "%s\\n" "$APK_SIGNER_OUTPUT"\nexit "$APK_VERIFY_STATUS"\n'
         )
         apksigner.chmod(0o755)
-        apk = self.root / "app/build/outputs/apk/release/app-arm64-v8a-release.apk"
+        apk = self.root / "app/build/app/outputs/apk/release/app-arm64-v8a-release.apk"
         apk.parent.mkdir(parents=True)
         apk.touch()
         good = f"Signer #1 certificate SHA-256 digest: {fingerprint}"
@@ -2501,7 +2503,7 @@ mkdir porta
                 result = subprocess.run(
                     ["bash", "-euo", "pipefail", "-c",
                      self.release_script("Build Android release")],
-                    cwd=self.root, env=self.env | {
+                    cwd=android_dir, env=self.env | {
                         "ANDROID_HOME": str(self.root / "sdk"),
                         "APK_SIGNER_OUTPUT": output,
                         "APK_VERIFY_STATUS": status,
