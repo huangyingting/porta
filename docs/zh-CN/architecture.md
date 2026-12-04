@@ -1,0 +1,119 @@
+# 系统架构与协议设计
+
+[English](../architecture.md) | **简体中文** · [文档总览](README.md)
+
+Porta 将双栈（IPv4 + IPv6）三层加密隧道与认证 HTTPS 正向代理融合在同一个 TLS 1.3 端口之上，针对跨国高丢包、UDP 限速、DNS 污染与主动探测环境做了深度协议与系统层优化。
+
+## 数据路径
+
+```mermaid
+flowchart LR
+    subgraph Client["客户端（Linux / Windows / Android / iOS / macOS）"]
+        Apps["应用程序"] --> TunC["虚拟网卡（TUN / Wintun / VpnService / NEPacketTunnel）"]
+        TunC --> Core["porta-client 核心引擎\n（浏览指纹 · DoH · 选路 · MTU/MSS）"]
+    end
+
+    subgraph Wire["单端口 TLS 1.3 自适应传输"]
+        H3["HTTP/3 MASQUE CONNECT-IP\n（QUIC / UDP 数据报）"]
+        H2["4 通道 HTTP/2 扩展 CONNECT\n（TCP 长度前缀帧）"]
+        WS["RFC 6455 WebSocket 救援\n（兼容 CDN / 反代）"]
+    end
+
+    subgraph Server["Porta 网关（rust/porta-server）"]
+        Auth["TLS 终止 + 伪装反代\n设备签名 / 硬件证明鉴权"]
+        Policy["配额 · 限速 · ACL\n内网分流 DNS · P2P 信令"]
+        TunS["Linux TUN + BBR + MSS 钳制\nIPv4/IPv6 NAT 与路由"]
+        Auth --> Policy --> TunS
+    end
+
+    Internet(("公网 / 企业私有子网"))
+
+    Core --> Wire --> Auth
+    TunS --> Internet
+```
+
+## 单端口多传输自适应与自愈
+
+所有传输协议共享同一监听端口（默认 443）与同一套设备签名鉴权状态：
+
+1. **首选：HTTP/3 MASQUE `CONNECT-IP`（RFC 9484）：** 隧道内层 IP 报文直接承载在 QUIC 不可靠数据报（RFC 9221）之上，完全消除 TCP-over-TCP 队头阻塞；连接建立时通过 Capsule 协议动态协商隧道 IPv4/IPv6 地址、路由前缀、内网 DNS 与实时 MTU。
+2. **高速回退：多通道 HTTP/2 扩展 `CONNECT`：** 当运营商阻断或限速 UDP 时自动切换，客户端并发维护 **4 条独立 TCP/TLS HTTP/2 流**，按五元组哈希分片转发内层 IP 流，既避免单 TCP 流队头阻塞又维持高吞吐。
+3. **穿透救援：RFC 6455 WebSocket（默认 `/v1/ws` 或自定义 `--ws-path`）：** 严格遵循标准 HTTP/1.1 Upgrade 语义，可直接挂载在 Cloudflare、Fastly 等商业 CDN 或常规 Nginx/Caddy 反向代理之后，在极端审查或严格企业代理环境下保持连通。
+4. **运行期 QUIC QoS 静默丢包自愈：** 若客户端成功建立 HTTP/3 隧道但在 45 秒内出现持续单向无回包（典型运营商 UDP 限速/丢弃），自动将该网关标记为 TCP 优先并无感重连至多通道 HTTP/2 保持 10 分钟，避免反复卡顿。
+
+## 真实浏览器握手指纹模拟
+
+常规加密客户端容易因标准 TLS 库（如 Go/Rust 默认配置）的 JA3/JA4 与 HTTP/2 `SETTINGS` 特征被精准识别。Porta 客户端内置基于真实抓取样本（Chrome、Edge、Firefox）构建的传输指纹配置，可在 TLS ClientHello（密码套件顺序、扩展顺序、GREASE、ALPN）、QUIC 传输参数与 HTTP/2/HTTP/3 帧特征上贴合主流浏览器行为，并与服务端主动探测反代伪装（`--camouflage-upstream`）形成双向隐蔽。
+
+## 全球多区域联邦与签名加密清单
+
+```mermaid
+flowchart TB
+    Ops["离线运维工具\n（porta-keygen）"] -->|"ECDSA P-256 签名\n+ 可选 AES-256-GCM 加密"| Manifest["manifest.json"]
+
+    subgraph Mirrors["多通道抗封锁清单分发"]
+        R2["HTTPS 对象存储 / CDN\n（R2 / Pages / Releases）"]
+        DNS["DoH TXT 分片记录\n（dns:m.example.com）"]
+        Inline["配置内联种子\n（inline:...）"]
+        Gossip["隧道内静默 Gossip 刷新\n（/v1/manifest）"]
+    end
+
+    Manifest --> R2
+    Manifest --> DNS
+    Manifest --> Inline
+
+    Primary["主网关控制台\n（SQLite + 管理后台 + 审计）"]
+    Edge1["边缘副本 · 香港/新加坡\n（无明文私钥 · 只读缓存）"]
+    Edge2["边缘副本 · 东京/法兰克福\n（无明文私钥 · 只读缓存）"]
+
+    Primary -->|"周期联邦拉取\n（散列令牌 + 公钥 + 配额 + 吊销表）"| Edge1
+    Primary -->|"周期联邦拉取"| Edge2
+
+    Client["统一客户端（单 porta://profile）"]
+    Mirrors --> Client
+    Client -->|"有效延迟评分 RTT × 100 / weight"| Edge1
+    Client -.->|"过载 503 / 排空 weight=0 自动切换"| Edge2
+    Edge1 -.-> Gossip
+```
+
+- **离线根信任：** 签名私钥永远离线保存，清单内置单调递增 `version` / 过期时间，防回滚且客户端自带 7 天 `stale-if-error` 持久化缓存。
+- **抗污染解析与 IPv6 NAT64：** 客户端并发向多个不同 ASN 的数值 IP DoH 端点查询，自动剔除私网、CGNAT 与虚假抢答结果，通过 Happy Eyeballs v2 择优建连；在纯 IPv6 移动蜂窝网上自动探测本地 NAT64 前缀（RFC 7050）合成 IPv6 目标地址。
+- **成本与拥塞感知调度：** 每个节点根据实时会话负载与月度出口预算动态调整对外回报权重（`0–100`）；当节点达到预算或维护排空时权重归零，新连接平滑迁往其他区域而既有会话不断线。
+
+## 多跳级联中继与 L4 传输中继
+
+### 级联中继（多跳）
+
+```mermaid
+flowchart LR
+    C["客户端"] -->|"MASQUE / H2 / WS"| R["中继网关（relay.example.com）"]
+    R -->|"内层 MASQUE 上游隧道"| E["出口网关（exit.example.com）"]
+    E --> I(("公网 / 落地出口"))
+```
+
+级联中继本身是一台标准 Porta 网关，将其 TUN 出站流量封装进一条连往上游出口网关的 MASQUE 隧道，实现国内优化线路入口 + 海外纯净落地出口的解耦，并自动逐跳扣减外层封装开销避免 Path MTU 黑洞。
+
+### 传输层中继（L4 零解密转发）
+
+```mermaid
+flowchart LR
+    C["客户端（端到端校验主网关 TLS 证书）"] -->|"TCP + UDP 443"| TR["无状态 L4 传输中继"]
+    TR -->|"原始字节流 / 数据报转发"| G["主网关（vpn.example.com）"]
+```
+
+传输层中继仅做 TCP/UDP 转发，不持有 TLS 私钥或任何用户凭据，适合以极低成本快速替换或扩展清洁公网入口 IP。
+
+## MTU 协商与内层 TCP MSS 钳制
+
+跨国链路与双重隧道极易因外层路径 MTU 较小导致大包静默丢弃（网页半载、SSH 卡死）。Porta 在隧道两端协同实现：
+
+- 建连期探测有效外层 Path MTU 并动态下调内层接口 MTU（始终保证 IPv6 下限 ≥ 1280 字节，无法满足时优雅降级为 IPv4-only 并开启防泄漏盾牌）；
+- 在服务端与客户端双侧对内层 TCP `SYN` / `SYN-ACK` 报文自动执行 MSS 钳制，消除分片与 PMTU 黑洞。
+
+## 统一 Flutter 客户端与原生桥接架构
+
+五大桌面与移动图形客户端全部共享 [`app/`](../../app/README.md) 中的统一 Dart/Flutter UI 层（中英双语、深浅主题、单配置解析、实时吞吐图与诊断日志），通过三种零冗余原生桥接直接驱动底层 Rust 引擎与系统网络栈：
+
+- **Linux 桌面（`LinuxSocketBackend`）：** 通过 `/run/porta-client/control.sock` Unix Domain Socket 与 root 权限 `porta-client --daemon` 异步通信，GUI 进程完全无特权。
+- **Windows 桌面（`WindowsFfiBackend`）：** 通过 `dart:ffi` 直接调用 `porta_windows.dll` C-ABI 导出（每个入口均包裹 `catch_unwind` 并支持超时优雅关闭），底层操作 Wintun、WFP 防泄漏子层、DPAPI 与 TPM 2.0。
+- **Android / iOS / macOS（`MethodChannelBackend`）：** 通过 Flutter `MethodChannel` 与 `EventChannel` 对接平台宿主——Android 驱动 `TunnelService`（`VpnService` + JNI `libporta_android.so` + Keystore）；iOS & macOS 驱动 `NETunnelProviderManager` + [`PortaKit`](../../apple/README.md)（`NEPacketTunnelProvider` + `libporta.a` + 共享 Keychain）。

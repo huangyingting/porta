@@ -1,5 +1,7 @@
 # Porta architecture
 
+**English** | [简体中文](zh-CN/architecture.md) · [Documentation Hub](README.md)
+
 Porta is an authenticated dual-stack (IPv4 and IPv6) VPN tunnel and HTTPS
 forward proxy implementing MASQUE `CONNECT-IP` from RFC 9484, the Capsule
 Protocol and HTTP Datagram conventions from RFC 9297, multi-lane HTTP/2
@@ -15,28 +17,36 @@ are detailed in the [threat model](threat-model.md#observable-properties).
 
 ## Data path
 
-```text
-Linux TUN / Windows Wintun / Android VpnService / Apple NEPacketTunnelProvider
-                                     |
-                           Dual-stack IP tunnel
-                                     |
-       +-----------------------------+-----------------------------+
-       |                             |                             |
-HTTP/3 MASQUE               multi-lane HTTP/2             RFC 6455 WebSocket
-  Datagrams                 (POST /v1/tunnel)          (GET /v1/ws CDN rescue)
-       |                             |                             |
-       +-----------------------------+-----------------------------+
-                                     |
-                    [optional transport or cascade relay]
-                                     |
-                               Porta gateway
-                         (camouflaged public port)
-                                     |
-                     built-in split DNS + peer router
-                                     |
-                                 Linux TUN
-                                     |
-                 kernel BBR + MSS clamping + operator NAT44/NAT66
+```mermaid
+flowchart TB
+    Dev["Linux TUN / Windows Wintun / Android VpnService / Apple NEPacketTunnelProvider"]
+    Tunnel["Dual-Stack IP Tunnel (IPv4 + IPv6)"]
+    Dev --> Tunnel
+
+    subgraph Transports["Adaptive Single-Port Transports"]
+        H3["HTTP/3 MASQUE Datagrams\n(/.well-known/masque/ip/*/*/)"]
+        H2["Multi-Lane HTTP/2\n(POST /v1/tunnel)"]
+        WS["RFC 6455 WebSocket Rescue\n(GET /v1/ws CDN/WAF)"]
+    end
+
+    Tunnel --> H3
+    Tunnel --> H2
+    Tunnel --> WS
+
+    Relay["Optional Transport or Cascade Relay"]
+    H3 --> Relay
+    H2 --> Relay
+    WS --> Relay
+
+    subgraph Server["Porta Gateway (Camouflaged Public Port)"]
+        GW["Authentication + Active-Probe Camouflage"]
+        DNS["Built-in Split-Horizon DNS + Peer Router"]
+        TUN["Linux TUN (porta0)"]
+        Kernel["Kernel BBR + MSS Clamping + NAT44/NAT66"]
+        GW --> DNS --> TUN --> Kernel
+    end
+
+    Relay --> GW
 ```
 
 The standard MASQUE endpoint is the RFC 9484 default URI template expanded for an
@@ -446,6 +456,37 @@ the final partial buffer is flushed when the copy direction completes.
 Multi-country deployments separate control-plane secrets from edge data-plane
 nodes (`federation.rs`):
 
+```mermaid
+flowchart TB
+    subgraph Control["Primary Control Plane (Hidden)"]
+        P["Primary Gateway\nAccounts · SSO · Audit · Manifest Signing Key"]
+    end
+
+    subgraph Mirrors["Signed & Encrypted Manifest Distribution"]
+        M1["HTTPS Mirrors\n(R2 / S3 / Pages / CDN)"]
+        M2["DNS TXT over DoH\n(dns:domain chunks)"]
+        M3["Inline Cold-Boot Seed\n(inline:base64url)"]
+    end
+
+    subgraph Replicas["Keyless Regional Edge Replicas"]
+        R1["Hong Kong / Tokyo Edge"]
+        R2["Singapore Edge"]
+        R3["Frankfurt / US West Edge"]
+    end
+
+    C["Single-Profile Client\n(porta://profile)"]
+
+    P -->|"Signed + AES-256-GCM Manifest"| Mirrors
+    P <-->|"/federation/v1/* (ETag + gzip + usage deltas)"| R1
+    P <-->|"/federation/v1/*"| R2
+    P <-->|"/federation/v1/*"| R3
+
+    C -->|"1. Bootstrap & Verify SPKI"| Mirrors
+    C -->|"2. Probe & Connect Lowest effective_rtt_ms"| R1
+    C -.->|"3. Failover / Drain / In-Tunnel Gossip"| R2
+    C -.->|"3. Failover / Drain / In-Tunnel Gossip"| R3
+```
+
 - **Primary control plane**: A small hidden primary holds account management,
   SSO, audit logs, and the manifest ECDSA signing key (`--manifest-signing-key`),
   and exposes `/federation/v1/*` authenticated by `PORTA_FEDERATION_TOKEN`.
@@ -508,8 +549,15 @@ persistent P-256 identity (`--upstream-identity`), and a client token from the
 next hop (`PORTA_UPSTREAM_TOKEN`). No protocol extension is involved, so any
 Porta gateway can serve as a next hop, and relays chain to any depth.
 
-```text
-client --MASQUE--> relay: porta0 -> policy route -> porta-up0 --MASQUE--> next hop
+```mermaid
+flowchart LR
+    C["Client"] -->|"MASQUE / H2 / WS"| P0["Relay TUN\n(porta0)"]
+    subgraph Relay["Cascade Relay Host"]
+        P0 --> PR["Policy Route\n(table 10066)"]
+        PR --> PU["Upstream TUN\n(porta-up0)"]
+    end
+    PU -->|"MASQUE / H2 / WS"| NH["Next-Hop Gateway"]
+    NH --> Net(("Internet"))
 ```
 
 The relay owns a second TUN, `porta-up0`, addressed with a fixed relay address
@@ -565,8 +613,10 @@ an nftables DNAT and masquerade rule set on another host
 (`scripts/relay.sh`) that forwards the tunnel port's TCP and UDP flows to the
 gateway unchanged. It holds no tokens or keys and sees only TLS and QUIC.
 
-```text
-client --TLS/QUIC to the gateway's name--> relay IP:port --NAT--> gateway
+```mermaid
+flowchart LR
+    C["Client"] -->|"TLS / QUIC (gateway SNI + cert pin)"| R["Transport Relay\n(nftables DNAT + Masquerade)"]
+    R -->|"Forwarded TCP / UDP"| G["Porta Gateway"]
 ```
 
 A profile with relay overrides keeps the gateway URLs: either a single `relay`

@@ -1,5 +1,7 @@
 # Operations
 
+**English** | [简体中文](zh-CN/operations.md) · [Documentation Hub](README.md)
+
 This guide covers running a Porta gateway in production: what to monitor,
 what to back up, and how to upgrade, roll back and recover. Deployment itself
 is in [deployment.md](deployment.md).

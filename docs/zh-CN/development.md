@@ -1,0 +1,89 @@
+# 开发、测试与发布指南
+
+[English](../development.md) | **简体中文** · [文档总览](README.md)
+
+本指南面向 Porta 贡献者与维护者，说明开发环境工具链、本地验证矩阵、Android 发布签名、浏览器指纹抓取、模糊测试、版本号同步规范以及统一 CI/CD 发布流水线。
+
+## 工具链矩阵
+
+| 组件 | 目录 | 所需工具链 |
+| --- | --- | --- |
+| 网关与全部 Rust 隧道引擎 | `rust/` | Rust 稳定版（见 `rust-toolchain.toml`）、`cargo`、`pkg-config`；交叉编译按目标安装 `rustup target` / Android NDK / `mingw-w64` |
+| 统一 Flutter 客户端（五端） | `app/` | Flutter 3.x 稳定版 + Dart SDK；Linux 桌面需 GTK 3 开发包；Android 需 Android SDK + JDK 17 |
+| Apple `PortaKit` 与隧道扩展 | `apple/` | macOS + Xcode 16+ + `xcodegen` + Rust Apple 目标（`aarch64-apple-ios`、`aarch64-apple-darwin`、`x86_64-apple-darwin`） |
+| 自动化测试与发布脚本 | `scripts/` | Python 3.10+、Bash、`openssl`、`gh` |
+
+## 本地快速验证矩阵
+
+| 验证范围 | 命令 | 覆盖内容 |
+| --- | --- | --- |
+| Rust 工作区编译与测试 | `cd rust && cargo test --locked --workspace` | 网关、核心客户端、线缆协议、清单签名、联邦、DNS、策略与安全单元测试 |
+| Rust 代码格式与静态检查 | `cd rust && cargo fmt --check && cargo clippy --locked --workspace --all-targets -- -D warnings` | 严格零告警 Lint 检查 |
+| 统一 Flutter 客户端测试 | `make test-flutter`（含 `flutter analyze` + `flutter test`） | Dart 静态分析、模型/解析器、控制器、三大桥接与 UI 组件回归测试 |
+| Linux 桌面打包构建 | `make build build-linux-desktop` | 构建 `porta-client` 守护进程 + Flutter Linux GTK 3 发行包 |
+| 自动化与文档完整性测试 | `python3 -m unittest discover -s scripts -p 'test_*.py'` | 文档链接与中英文锚点校验、脚本契约、发布校验命令回归测试 |
+| 版本号全仓库一致性检查 | `./scripts/check-version.sh origin/main` | 校验所有 19 处版本声明一致且相对 `origin/main` 单调递增 |
+
+> 在开发机上如果 Flutter 未加入默认 `PATH`，可在执行 `make test-flutter` 前设置 `export PATH="$HOME/flutter/bin:$PATH"`。
+
+## 版本号规范与升级规则
+
+Porta 在整个仓库内保持严格单一版本号（例如 `0.1.49`），涵盖根目录 `VERSION`、`app/pubspec.yaml`、Dart 客户端默认版本与测试断言、Android/iOS/macOS 宿主版本字段、全部 Rust crate `Cargo.toml` 与 `Cargo.lock`。
+
+```mermaid
+flowchart LR
+    V1["0.1.48\n（上一正式发布版）"] -->|"合入改动并同步 19 处版本号"| V2["0.1.49\n（新版本 PR · check-version.sh 通过）"]
+    V2 -->|"合并至 main 并触发 Release"| T2["GitHub Release v0.1.49\n（签名产物 + 全平台安装包）"]
+```
+
+每次准备发布新版本时：
+
+1. 递增 `VERSION` 及所有受检版本文件，并运行 `cd rust && cargo check --locked --workspace` 确保锁文件同步；
+2. 运行 `./scripts/check-version.sh origin/main` 确认全部 19 个位置完全一致且版本严格高于当前 `origin/main`。
+
+## Android 发布签名策略
+
+- Android 正式发布 APK（`arm64-v8a`、`armeabi-v7a`、`x86_64`）由 GitHub Release 工作流使用组织保管的发布 Keystore 自动签名，并在 `SHA256SUMS` 与 `SHA256SUMS.sig` 中一并签章。
+- 本地调试构建使用默认 debug keystore；若需本地验证正式签名，可通过环境变量传入签名路径与口令，切勿将 `.jks` 或口令提交到 Git 仓库。
+
+## 浏览器握手指纹抓取与模糊测试
+
+- **浏览器指纹回归：** `rust/porta-client` 维护真实浏览器 TLS/QUIC/H2/H3 握手参数表；更新主流浏览器版本样本后需重新运行客户端指纹与协商集成测试，确保与服务端伪装行为完全兼容。
+- **模糊测试（`rust/fuzz/`）：** 针对 `porta-wire` Capsule 解析器、清单解码器、HTTP/代理头部解析与 DNS 报文解析器配置了 `cargo-fuzz` / `libFuzzer` 目标，每晚在 CI 定时执行。
+
+## 统一 CI / CD 与发布流水线
+
+仓库已将所有平台的检查与构建收敛为清晰的统一工作流（位于 `.github/workflows/`）：
+
+```mermaid
+flowchart TB
+    PR["Pull Request / 推送至 main"] --> CI["统一 CI 工作流（ci.yml）"]
+
+    subgraph CIJobs["并行质量门禁"]
+        direction LR
+        RustCI["Rust Check / Clippy / Test\n（Linux + Windows FFI + Android JNI）"]
+        FlutterCI["统一 Flutter Analyze & Test\n（桌面 + 移动桥接回归）"]
+        AppleCI["Apple PortaKit Swift / XCFramework 检查"]
+        AutoCI["脚本契约 + 文档链接/锚点 + 版本门禁"]
+    end
+
+    CI --> CIJobs
+    CIJobs -->|"全部门禁通过后合并至 main"| Main["main 分支"]
+
+    Main -->|"手动触发 Release 工作流"| Rel["统一 Release 工作流（release.yml）"]
+
+    subgraph RelBuild["全平台签名构建矩阵"]
+        direction LR
+        LinuxRel["Linux 服务端 / CLI / 桌面端\n（amd64 + arm64）"]
+        WinRel["Windows 桌面 + CLI + Wintun\n（amd64 ZIP）"]
+        AndroidRel["Android 分架构签名 APK\n（arm64 / armv7 / x86_64）"]
+        Sign["生成 SHA256SUMS + OpenSSL 签名\n打包 porta-deploy.tar.gz"]
+    end
+
+    Rel --> RelBuild --> GHRel["GitHub Release vX.Y.Z"]
+    Main -.->|"可选 Apple 签名分发"| AppleRel["Apple Release（TestFlight / App Store）"]
+    GHRel --> Deploy["网关原地部署\nsudo ./scripts/deploy.sh --release vX.Y.Z"]
+```
+
+- **统一复用的复合安装 Action（`.github/actions/`）：** Rust 工具链、Flutter SDK 与 Android NDK 安装缓存已抽离为共享复合 Action，确保 PR CI 与 Release 构建环境完全一致。
+- **发布产物校验链：** 每次发布都会使用仓库签名证书对全部 15 项产物生成 `SHA256SUMS` 与 `SHA256SUMS.sig`，所有 `scripts/deploy.sh` 部署与文档中的下载脚本均强制验证证书 SHA-256 指纹与签名后才允许解压执行。

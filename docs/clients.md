@@ -1,5 +1,7 @@
 # Client guide
 
+**English** | [简体中文](zh-CN/clients.md) · [Documentation Hub](README.md)
+
 Porta releases provide Linux CLI clients, a Linux desktop app, a Windows
 desktop and CLI package, per-architecture Android APKs, and macOS and iOS apps
 built on [`PortaKit`](../apple/README.md). All five graphical clients share the

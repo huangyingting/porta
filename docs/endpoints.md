@@ -1,5 +1,7 @@
 # Endpoint reference
 
+**English** | [简体中文](zh-CN/endpoints.md) · [Documentation Hub](README.md)
+
 ## Public browser routes
 
 - `GET /` serves a randomly selected bundled or operator-provided Porta

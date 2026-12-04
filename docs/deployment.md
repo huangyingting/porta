@@ -1,5 +1,7 @@
 # Production deployment
 
+**English** | [简体中文](zh-CN/deployment.md) · [Documentation Hub](README.md)
+
 This guide deploys Porta directly on one TCP and UDP port. An existing web
 server may continue serving websites and renewing the certificate on port 443,
 but native HTTP/3/MASQUE traffic goes directly to Porta and does not pass
@@ -275,8 +277,9 @@ A gateway can forward its clients' traffic through another Porta gateway
 instead of exiting from its own host, like a multi-hop WireGuard chain.
 Chains can be any length; each relay only knows its next hop:
 
-```text
-clients -> relay A -> relay B -> exit C -> Internet
+```mermaid
+flowchart LR
+    C["Clients"] --> RA["Relay A"] --> RB["Relay B"] --> EC["Exit C"] --> Net(("Internet"))
 ```
 
 Deploy from the exit backwards:
@@ -354,8 +357,9 @@ packets until their TTL expires.
 Some clients have a poor route to the gateway even though another host has
 good routes to both, because of peering, congestion or loss:
 
-```text
-client -> relay host -> gateway
+```mermaid
+flowchart LR
+    C["Client"] -->|"TLS / QUIC"| R["Relay Host (nftables DNAT)"] --> G["Porta Gateway"]
 ```
 
 A transport relay forwards the client's TCP and UDP connections to the

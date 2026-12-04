@@ -1,5 +1,7 @@
 # Development and releases
 
+**English** | [简体中文](zh-CN/development.md) · [Documentation Hub](README.md)
+
 See the [documentation index](README.md#repository-structure) for the full
 repository map and [`app/README.md`](../app/README.md) /
 [`apple/README.md`](../apple/README.md) for client-specific details.
@@ -516,8 +518,9 @@ use this application version.
 During the current development series, each promoted change uses the next patch
 above both its base revision and existing canonical release tags:
 
-```text
-0.1.0 -> 0.1.1 -> 0.1.2
+```mermaid
+flowchart LR
+    V0["v0.1.0"] --> V1["v0.1.1"] --> V2["v0.1.2"] --> VN["v0.1.N+1"]
 ```
 
 Keep major and minor fixed at `0.1`. PR CI compares the PR base and all release
@@ -537,6 +540,16 @@ The promotion path is **`rust` -> `main`**. `main` is downstream of Rust and
 retains its Cargo, Flutter, Rust Android/JNI, native WFP, Apple `PortaKit`, and
 Linux glibc-baseline workflows. `golang` is a separate implementation branch;
 do not merge its Go build/release workflows into `main`.
+
+```mermaid
+flowchart LR
+    R["rust branch"] --> PR["Promotion PR -> main\n(Rust PR required)"]
+    PR --> M["main push CI\n(Rust CI required)"]
+    M -->|"workflow_run"| REL["Release Workflow\n(Linux · Windows · Android · Deploy Bundle)"]
+    REL --> GH["Signed GitHub Release\n(SHA256SUMS.sig)"]
+    M -.->|"manual dispatch"| APL["Apple Release Workflow\n(App Store Connect / TestFlight)"]
+    M -.->|"push & daily schedule"| LIVE["Live Diagnostics\n(TLS Probes + Linux VPN E2E)"]
+```
 
 All GitHub Actions workflows share three local composite setup actions to keep
 toolchain versions and caching consistent across CI and release jobs:
