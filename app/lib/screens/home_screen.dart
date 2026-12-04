@@ -1,5 +1,6 @@
 import 'package:material_ui/material_ui.dart';
 
+import '../l10n/strings.dart';
 import '../models/porta_models.dart';
 import '../services/porta_controller.dart';
 import '../theme/porta_theme.dart';
@@ -34,6 +35,7 @@ class _HomeScreenState extends State<HomeScreen> {
         supportsQrScan: _ctrl.backend.supportsQrScan,
         onScanQr: _ctrl.scanQrCode,
         onSave: _ctrl.saveProfile,
+        getError: () => _ctrl.errorMessage,
         existing: existing,
       ),
     );
@@ -356,7 +358,7 @@ class _ErrorBanner extends StatelessWidget {
 
   final String message;
   final bool serviceUnavailable;
-  final dynamic strings;
+  final PortaStrings strings;
   final PortaPalette palette;
   final VoidCallback onRetry;
   final VoidCallback onDismiss;
@@ -381,7 +383,7 @@ class _ErrorBanner extends StatelessWidget {
               children: <Widget>[
                 if (serviceUnavailable)
                   Text(
-                    strings.daemonDisconnectedTitle as String,
+                    strings.daemonDisconnectedTitle,
                     style: TextStyle(
                       fontSize: 12.5,
                       fontWeight: FontWeight.w700,
@@ -398,7 +400,7 @@ class _ErrorBanner extends StatelessWidget {
           if (serviceUnavailable)
             TextButton(
               onPressed: onRetry,
-              child: Text(strings.retry as String),
+              child: Text(strings.retry),
             ),
           IconButton(
             onPressed: onDismiss,

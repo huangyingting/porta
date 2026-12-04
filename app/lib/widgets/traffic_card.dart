@@ -278,6 +278,7 @@ class _TrafficChartPainter extends CustomPainter {
   bool shouldRepaint(covariant _TrafficChartPainter oldDelegate) {
     return oldDelegate.samples != samples ||
         oldDelegate.downloadColor != downloadColor ||
-        oldDelegate.uploadColor != uploadColor;
+        oldDelegate.uploadColor != uploadColor ||
+        oldDelegate.gridColor != gridColor;
   }
 }

@@ -1452,10 +1452,14 @@ fn create_handle() -> Result<PortaWinHandle, String> {
 /// inspect `porta_win_last_init_error` for details.
 #[no_mangle]
 pub extern "C" fn porta_win_create() -> *mut PortaWinHandle {
-    match create_handle() {
-        Ok(handle) => Box::into_raw(Box::new(handle)),
-        Err(error) => {
+    match std::panic::catch_unwind(create_handle) {
+        Ok(Ok(handle)) => Box::into_raw(Box::new(handle)),
+        Ok(Err(error)) => {
             set_init_error(error);
+            ptr::null_mut()
+        }
+        Err(_) => {
+            set_init_error("panic while initializing Porta Windows controller".to_owned());
             ptr::null_mut()
         }
     }
@@ -1464,12 +1468,15 @@ pub extern "C" fn porta_win_create() -> *mut PortaWinHandle {
 /// Returns the last initialization error as a newly allocated UTF-8 C string, or null.
 #[no_mangle]
 pub extern "C" fn porta_win_last_init_error() -> *mut c_char {
-    LAST_INIT_ERROR
-        .lock()
-        .ok()
-        .and_then(|guard| guard.clone())
-        .map(into_c_string)
-        .unwrap_or(ptr::null_mut())
+    std::panic::catch_unwind(|| {
+        LAST_INIT_ERROR
+            .lock()
+            .ok()
+            .and_then(|guard| guard.clone())
+            .map(into_c_string)
+            .unwrap_or(ptr::null_mut())
+    })
+    .unwrap_or(ptr::null_mut())
 }
 
 /// Executes a JSON request against the Windows controller and returns a JSON response.
@@ -1482,31 +1489,38 @@ pub unsafe extern "C" fn porta_win_call_json(
     handle: *mut PortaWinHandle,
     request_json: *const c_char,
 ) -> *mut c_char {
-    if handle.is_null() {
-        return into_c_string(json!({"error": "invalid Windows controller handle"}).to_string());
-    }
-    if request_json.is_null() {
-        return into_c_string(json!({"error": "empty request"}).to_string());
-    }
-    let handle = &*handle;
-    let raw = match CStr::from_ptr(request_json).to_str() {
-        Ok(text) => text,
-        Err(error) => {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if handle.is_null() {
             return into_c_string(
-                json!({"error": format!("invalid UTF-8 request: {error}")}).to_string(),
+                json!({"error": "invalid Windows controller handle"}).to_string(),
             );
         }
-    };
-    let request: Value = match serde_json::from_str(raw) {
-        Ok(value) => value,
-        Err(error) => {
-            return into_c_string(
-                json!({"error": format!("invalid JSON request: {error}")}).to_string(),
-            );
+        if request_json.is_null() {
+            return into_c_string(json!({"error": "empty request"}).to_string());
         }
-    };
-    let response = handle.controller.dispatch(handle.runtime.handle(), request);
-    into_c_string(response.to_string())
+        let handle = &*handle;
+        let raw = match CStr::from_ptr(request_json).to_str() {
+            Ok(text) => text,
+            Err(error) => {
+                return into_c_string(
+                    json!({"error": format!("invalid UTF-8 request: {error}")}).to_string(),
+                );
+            }
+        };
+        let request: Value = match serde_json::from_str(raw) {
+            Ok(value) => value,
+            Err(error) => {
+                return into_c_string(
+                    json!({"error": format!("invalid JSON request: {error}")}).to_string(),
+                );
+            }
+        };
+        let response = handle.controller.dispatch(handle.runtime.handle(), request);
+        into_c_string(response.to_string())
+    }))
+    .unwrap_or_else(|_| {
+        into_c_string(json!({"error": "internal panic in Porta Windows controller"}).to_string())
+    })
 }
 
 /// Polls the next queued event JSON string (`snapshot`, `traffic`, or `exit`), or null.
@@ -1515,15 +1529,18 @@ pub unsafe extern "C" fn porta_win_call_json(
 /// `handle` must be a valid pointer returned by `porta_win_create`.
 #[no_mangle]
 pub unsafe extern "C" fn porta_win_poll_event_json(handle: *mut PortaWinHandle) -> *mut c_char {
-    if handle.is_null() {
-        return ptr::null_mut();
-    }
-    let handle = &*handle;
-    handle
-        .controller
-        .pop_event()
-        .map(into_c_string)
-        .unwrap_or(ptr::null_mut())
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if handle.is_null() {
+            return ptr::null_mut();
+        }
+        let handle = &*handle;
+        handle
+            .controller
+            .pop_event()
+            .map(into_c_string)
+            .unwrap_or(ptr::null_mut())
+    }))
+    .unwrap_or(ptr::null_mut())
 }
 
 /// Destroys a handle created by `porta_win_create`.
@@ -1532,9 +1549,27 @@ pub unsafe extern "C" fn porta_win_poll_event_json(handle: *mut PortaWinHandle) 
 /// `handle` must be either null or a pointer returned by `porta_win_create` not previously freed.
 #[no_mangle]
 pub unsafe extern "C" fn porta_win_destroy(handle: *mut PortaWinHandle) {
-    if !handle.is_null() {
-        drop(Box::from_raw(handle));
-    }
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if !handle.is_null() {
+            let handle = Box::from_raw(handle);
+            // Allow in-flight tunnel teardown or WFP cleanup initiated by `quit`
+            // a brief window to finish before terminating the Tokio runtime.
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while Instant::now() < deadline {
+                let busy = handle
+                    .controller
+                    .state
+                    .lock()
+                    .map(|s| s.running || s.restoring)
+                    .unwrap_or(false);
+                if !busy {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            handle.runtime.shutdown_timeout(Duration::from_secs(2));
+        }
+    }));
 }
 
 /// Frees a C string allocated by this library.
@@ -1543,9 +1578,11 @@ pub unsafe extern "C" fn porta_win_destroy(handle: *mut PortaWinHandle) {
 /// `ptr` must be either null or a pointer returned by one of the `porta_win_*` functions.
 #[no_mangle]
 pub unsafe extern "C" fn porta_win_free_string(ptr: *mut c_char) {
-    if !ptr.is_null() {
-        drop(CString::from_raw(ptr));
-    }
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if !ptr.is_null() {
+            drop(CString::from_raw(ptr));
+        }
+    }));
 }
 
 struct ActivityLog {

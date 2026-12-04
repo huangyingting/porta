@@ -48,16 +48,17 @@ class LinuxSocketBackend extends PortaBackend {
     try {
       final snap = await _request(<String, dynamic>{'command': 'snapshot'});
       if (!_disposed) {
-        _snapshotController.add(snap);
-        _trafficController.add(
-          PortaTrafficSample(
-            timestamp: DateTime.now(),
-            bytesUploaded: snap.bytesUploaded,
-            bytesDownloaded: snap.bytesDownloaded,
-            uploadRate: snap.uploadRate,
-            downloadRate: snap.downloadRate,
-          ),
-        );
+        if (snap.connected || snap.uploadRate > 0 || snap.downloadRate > 0) {
+          _trafficController.add(
+            PortaTrafficSample(
+              timestamp: DateTime.now(),
+              bytesUploaded: snap.bytesUploaded,
+              bytesDownloaded: snap.bytesDownloaded,
+              uploadRate: snap.uploadRate,
+              downloadRate: snap.downloadRate,
+            ),
+          );
+        }
       }
     } catch (_) {
       // Errors are surfaced via explicit calls or next fetchSnapshot retry.
@@ -162,7 +163,8 @@ class LinuxSocketBackend extends PortaBackend {
 
   @override
   Future<String> exportActivityLog(String content) async {
-    final home = Platform.environment['HOME'] ?? '/tmp';
+    final rawHome = Platform.environment['HOME']?.trim() ?? '';
+    final home = rawHome.isEmpty ? Directory.systemTemp.path : rawHome;
     final downloads = Directory('$home/Downloads');
     final targetDir = downloads.existsSync() ? downloads.path : home;
     final stamp = DateTime.now()
@@ -171,8 +173,12 @@ class LinuxSocketBackend extends PortaBackend {
         .split('.')
         .first;
     final file = File('$targetDir/porta-activity-$stamp.log');
-    await file.writeAsString(content);
-    return file.path;
+    try {
+      await file.writeAsString(content);
+      return file.path;
+    } on FileSystemException catch (e) {
+      throw PortaBackendException('Could not export activity log: ${e.message}');
+    }
   }
 
   @override

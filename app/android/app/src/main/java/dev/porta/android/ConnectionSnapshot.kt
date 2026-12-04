@@ -18,6 +18,7 @@ internal data class ConnectionDetails(
     val routing: TunnelRouting = TunnelRouting(),
 )
 
+@ConsistentCopyVisibility
 internal data class ConnectionAttemptToken internal constructor(
     val generation: Long,
     val attemptId: Long,

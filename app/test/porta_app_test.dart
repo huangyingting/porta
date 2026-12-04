@@ -3,10 +3,13 @@ import 'dart:async';
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter_test/flutter_test.dart';
 
+import 'package:porta_app/l10n/strings.dart';
 import 'package:porta_app/main.dart';
 import 'package:porta_app/models/porta_models.dart';
 import 'package:porta_app/services/porta_backend.dart';
 import 'package:porta_app/services/porta_controller.dart';
+import 'package:porta_app/theme/porta_theme.dart';
+import 'package:porta_app/widgets/profile_editor_sheet.dart';
 
 class _FakeBackend extends PortaBackend {
   final _snapCtrl = StreamController<PortaSnapshot>.broadcast();
@@ -331,4 +334,116 @@ void main() {
 
     controller.dispose();
   });
+
+  test('normalizeTransport and normalizeBrowser canonicalize aliases safely', () {
+    expect(normalizeTransport('HTTP3'), 'h3');
+    expect(normalizeTransport('quic'), 'h3');
+    expect(normalizeTransport('http/2'), 'h2');
+    expect(normalizeTransport('prefer-h2'), 'h2');
+    expect(normalizeTransport('WebSocket'), 'ws');
+    expect(normalizeTransport('unknown-proto'), 'auto');
+
+    expect(normalizeBrowser('Chrome'), 'chrome');
+    expect(normalizeBrowser('FIREFOX'), 'firefox');
+    expect(normalizeBrowser('safari'), 'auto');
+
+    final parsed = ParsedProfileUri.tryParse(
+      'porta://profile?server=https://gw.example.com&token=tok&transport=WebSocket',
+    );
+    expect(parsed, isNotNull);
+    expect(parsed!.transport, 'ws');
+  });
+
+  test('PortaController tracks overlapping busy ops and tolerates early dispose',
+      () async {
+    final first = Completer<PortaSnapshot>();
+    final second = Completer<PortaSnapshot>();
+    var calls = 0;
+
+    final backend = _SlowBackend(
+      onConnect: () {
+        calls++;
+        return calls == 1 ? first.future : second.future;
+      },
+    );
+    final controller = PortaController(backend: backend);
+    await controller.start();
+
+    final f1 = controller.connectProfile('p1');
+    final f2 = controller.connectProfile('p1');
+    expect(controller.busy, isTrue);
+
+    first.complete(backend.state);
+    await f1;
+    expect(controller.busy, isTrue);
+
+    second.complete(backend.state);
+    await f2;
+    expect(controller.busy, isFalse);
+
+    // Disposing while an async operation is still pending must not throw.
+    final pending = Completer<PortaSnapshot>();
+    final backend2 = _SlowBackend(onConnect: () => pending.future);
+    final controller2 = PortaController(backend: backend2);
+    await controller2.start();
+    final inflight = controller2.connectProfile('p1');
+    controller2.dispose();
+    pending.complete(backend2.state);
+    await inflight;
+
+    controller.dispose();
+  });
+
+  testWidgets('ProfileEditorSheet normalizes URI transport and shows inline save error',
+      (WidgetTester tester) async {
+    tester.view.physicalSize = const Size(520, 960);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(() {
+      tester.view.resetPhysicalSize();
+      tester.view.resetDevicePixelRatio();
+    });
+
+    String? lastError;
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: buildPortaTheme(Brightness.dark),
+        home: Scaffold(
+          body: ProfileEditorSheet(
+            strings: const PortaStrings(PortaLocale.en),
+            supportsConnectAtLogin: false,
+            supportsQrScan: false,
+            onScanQr: () async => null,
+            getError: () => lastError,
+            onSave: (_) async {
+              lastError = 'Invalid access token format';
+              return false;
+            },
+          ),
+        ),
+      ),
+    );
+
+    await tester.enterText(
+      find.byType(TextField).first,
+      'porta://profile?server=https://edge.example.com&token=abc&transport=WebSocket&bypass_china=1&name=Edge',
+    );
+    await tester.tap(find.text('Apply Link'));
+    await tester.pumpAndSettle();
+
+    expect(find.text('WebSocket (CDN Rescue)'), findsOneWidget);
+
+    await tester.tap(find.widgetWithText(FilledButton, 'Save Profile'));
+    await tester.pumpAndSettle();
+
+    expect(find.text('Invalid access token format'), findsOneWidget);
+  });
+}
+
+class _SlowBackend extends _FakeBackend {
+  _SlowBackend({required this.onConnect});
+
+  final Future<PortaSnapshot> Function() onConnect;
+
+  @override
+  Future<PortaSnapshot> connect(String id) => onConnect();
 }

@@ -25,7 +25,8 @@ class PortaController extends ChangeNotifier {
       ListQueue<PortaTrafficSample>();
 
   bool _loading = true;
-  bool _busy = false;
+  int _busyCount = 0;
+  bool _disposed = false;
   bool _serviceUnavailable = false;
   String? _errorMessage;
   LogFilter _logFilter = LogFilter.all;
@@ -44,11 +45,17 @@ class PortaController extends ChangeNotifier {
       List<PortaTrafficSample>.unmodifiable(_trafficHistory);
 
   bool get loading => _loading;
-  bool get busy => _busy;
+  bool get busy => _busyCount > 0;
   bool get serviceUnavailable => _serviceUnavailable;
   String? get errorMessage => _errorMessage;
   LogFilter get logFilter => _logFilter;
   bool get confirmClearArmed => _confirmClearArmed;
+
+  void _notify() {
+    if (!_disposed) {
+      notifyListeners();
+    }
+  }
 
   int get peakRate {
     var peak = 0;
@@ -94,12 +101,14 @@ class PortaController extends ChangeNotifier {
   }
 
   Future<void> start() async {
+    if (_disposed) return;
     _loading = true;
     _errorMessage = null;
-    notifyListeners();
+    _notify();
 
     try {
       await backend.initialize();
+      if (_disposed) return;
       _snapSub?.cancel();
       _snapSub = backend.snapshots.listen(_applySnapshot);
       _trafficSub?.cancel();
@@ -112,18 +121,21 @@ class PortaController extends ChangeNotifier {
       _errorMessage = e.toString();
     } finally {
       _loading = false;
-      notifyListeners();
+      _notify();
     }
 
+    if (_disposed) return;
     _clockTimer?.cancel();
     _clockTimer = Timer.periodic(const Duration(seconds: 1), (_) {
+      if (_disposed) return;
       if (_snapshot.connected || _snapshot.isSigningIn) {
-        notifyListeners();
+        _notify();
       }
     });
   }
 
   void _applySnapshot(PortaSnapshot next) {
+    if (_disposed) return;
     final resetHistory =
         (_snapshot.connected && !next.connected) ||
         (_snapshot.activeProfileId != next.activeProfileId &&
@@ -133,16 +145,17 @@ class PortaController extends ChangeNotifier {
     if (resetHistory) {
       _trafficHistory.clear();
     }
-    notifyListeners();
+    _notify();
   }
 
   void _applyTraffic(PortaTrafficSample sample) {
+    if (_disposed) return;
     _snapshot = _snapshot.copyWithTraffic(sample);
     _trafficHistory.addLast(sample);
     while (_trafficHistory.length > maxTrafficSamples) {
       _trafficHistory.removeFirst();
     }
-    notifyListeners();
+    _notify();
   }
 
   Future<void> refresh() async {
@@ -188,39 +201,50 @@ class PortaController extends ChangeNotifier {
   }
 
   Future<bool> requestClearActivity() async {
+    if (_disposed) return false;
     if (!_confirmClearArmed) {
       _confirmClearArmed = true;
-      notifyListeners();
+      _notify();
       _clearConfirmTimer?.cancel();
       _clearConfirmTimer = Timer(const Duration(seconds: 4), () {
         _confirmClearArmed = false;
-        notifyListeners();
+        _notify();
       });
       return false;
     }
     _clearConfirmTimer?.cancel();
     _confirmClearArmed = false;
-    notifyListeners();
+    _notify();
     return _run(() => backend.clearActivity(), showBusy: false);
   }
 
   Future<String?> exportActivityLog() async {
+    if (_disposed) return null;
     try {
       final content = _snapshot.activity.join('\n');
       return await backend.exportActivityLog(content);
     } on PortaBackendException catch (e) {
       _errorMessage = e.message;
-      notifyListeners();
+      _notify();
+      return null;
+    } catch (e) {
+      _errorMessage = e.toString();
+      _notify();
       return null;
     }
   }
 
   Future<String?> scanQrCode() async {
+    if (_disposed) return null;
     try {
       return await backend.scanQrCode();
     } on PortaBackendException catch (e) {
       _errorMessage = e.message;
-      notifyListeners();
+      _notify();
+      return null;
+    } catch (e) {
+      _errorMessage = e.toString();
+      _notify();
       return null;
     }
   }
@@ -228,58 +252,61 @@ class PortaController extends ChangeNotifier {
   void setLogFilter(LogFilter filter) {
     if (_logFilter == filter) return;
     _logFilter = filter;
-    notifyListeners();
+    _notify();
   }
 
   void toggleTheme() {
     _themeMode =
         _themeMode == ThemeMode.dark ? ThemeMode.light : ThemeMode.dark;
-    notifyListeners();
+    _notify();
   }
 
   void toggleLocale() {
     _locale = _locale == PortaLocale.en ? PortaLocale.zh : PortaLocale.en;
-    notifyListeners();
+    _notify();
   }
 
   void clearError() {
     if (_errorMessage == null) return;
     _errorMessage = null;
-    notifyListeners();
+    _notify();
   }
 
   Future<bool> _run(
     Future<PortaSnapshot> Function() action, {
     bool showBusy = true,
   }) async {
+    if (_disposed) return false;
     if (showBusy) {
-      _busy = true;
-      notifyListeners();
+      _busyCount++;
+      _notify();
     }
     try {
       final next = await action();
+      if (_disposed) return false;
       _errorMessage = null;
       _applySnapshot(next);
       return true;
     } on PortaBackendException catch (e) {
       _serviceUnavailable = e.isServiceUnavailable;
       _errorMessage = e.message;
-      notifyListeners();
+      _notify();
       return false;
     } catch (e) {
       _errorMessage = e.toString();
-      notifyListeners();
+      _notify();
       return false;
     } finally {
       if (showBusy) {
-        _busy = false;
-        notifyListeners();
+        _busyCount = _busyCount > 0 ? _busyCount - 1 : 0;
+        _notify();
       }
     }
   }
 
   @override
   void dispose() {
+    _disposed = true;
     _clockTimer?.cancel();
     _clearConfirmTimer?.cancel();
     _snapSub?.cancel();

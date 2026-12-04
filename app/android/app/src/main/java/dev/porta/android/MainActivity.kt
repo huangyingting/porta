@@ -99,6 +99,15 @@ class MainActivity : FlutterActivity() {
         super.onStop()
     }
 
+    override fun onDestroy() {
+        pendingVpnProfile = null
+        pendingVpnResult?.error("CANCELLED", "Activity closed before VPN consent completed.", null)
+        pendingVpnResult = null
+        pendingQrResult?.success(null)
+        pendingQrResult = null
+        super.onDestroy()
+    }
+
     @Deprecated("Deprecated in Java")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
@@ -171,6 +180,7 @@ class MainActivity : FlutterActivity() {
                     store.select(profile.id)
                     val prepareIntent = VpnService.prepare(this)
                     if (prepareIntent != null) {
+                        pendingVpnResult?.error("SUPERSEDED", "A newer VPN connection request was started.", null)
                         pendingVpnProfile = profile
                         pendingVpnResult = result
                         @Suppress("DEPRECATION")
@@ -203,6 +213,7 @@ class MainActivity : FlutterActivity() {
                     result.success(outFile.absolutePath)
                 }
                 "scanQrCode" -> {
+                    pendingQrResult?.success(null)
                     pendingQrResult = result
                     @Suppress("DEPRECATION")
                     startActivityForResult(Intent(this, QrScannerActivity::class.java), REQUEST_QR_SCAN)
@@ -221,6 +232,7 @@ class MainActivity : FlutterActivity() {
         val rawToken = call.argument<String>("token")?.trim().orEmpty()
         val rawBackups = call.argument<List<String>>("backupServers").orEmpty()
         val rawTransport = call.argument<String>("transport")?.trim().orEmpty().ifEmpty { "auto" }
+        val normalizedTransport = normalizeProfileTransport(rawTransport)
         val allowLan = call.argument<Boolean>("allowLan") ?: false
         val autoConnect = call.argument<Boolean>("connectAtLogin") ?: false
         val bypassChinaArg = call.argument<Boolean>("bypassChina")
@@ -230,16 +242,23 @@ class MainActivity : FlutterActivity() {
         val parsedUri = ProfileQr.parse(rawServer)
         if (parsedUri != null) {
             val imported = parsedUri.newProfile()
-            return imported.copy(
+            val merged = imported.copy(
                 id = existing?.id ?: imported.id,
                 name = rawName.ifEmpty { imported.name },
                 token = rawToken.ifEmpty { imported.token.ifEmpty { existing?.token.orEmpty() } },
                 allowLan = allowLan,
                 autoConnect = autoConnect,
-                bypassChina = bypassChinaArg ?: imported.bypassChina,
-                transport = if (rawTransport == "auto") imported.transport else rawTransport,
+                bypassChina = if (existing == null) {
+                    (bypassChinaArg == true) || imported.bypassChina
+                } else {
+                    bypassChinaArg ?: imported.bypassChina
+                },
+                transport = if (normalizedTransport == "auto") imported.transport else normalizedTransport,
                 relay = rawRelay.ifEmpty { imported.relay },
             )
+            require(merged.hasEndpointOrManifest()) { "Enter a valid https:// gateway URL or porta://profile link." }
+            require(isValidToken(merged.token)) { "Enter a valid access token." }
+            return merged
         }
 
         val token = rawToken.ifEmpty { existing?.token.orEmpty() }
@@ -286,14 +305,13 @@ class MainActivity : FlutterActivity() {
     }
 
     private fun emitEvent(kind: String, payload: JSONObject) {
-        val sink = eventSink ?: return
+        if (eventSink == null) return
+        val encoded = JSONObject()
+            .put("event", kind)
+            .put("payload", payload)
+            .toString()
         runOnUiThread {
-            sink.success(
-                JSONObject()
-                    .put("event", kind)
-                    .put("payload", payload)
-                    .toString(),
-            )
+            eventSink?.success(encoded)
         }
     }
 

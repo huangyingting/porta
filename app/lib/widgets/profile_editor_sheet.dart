@@ -13,6 +13,7 @@ class ProfileEditorSheet extends StatefulWidget {
     required this.supportsQrScan,
     required this.onScanQr,
     required this.onSave,
+    this.getError,
     this.existing,
   });
 
@@ -21,6 +22,7 @@ class ProfileEditorSheet extends StatefulWidget {
   final bool supportsQrScan;
   final Future<String?> Function() onScanQr;
   final Future<bool> Function(ProfileDraft draft) onSave;
+  final String? Function()? getError;
   final PortaProfile? existing;
 
   @override
@@ -45,6 +47,7 @@ class _ProfileEditorSheetState extends State<ProfileEditorSheet> {
   bool _showAdvanced = false;
   bool _saving = false;
   String? _quickFeedback;
+  String? _saveError;
 
   bool get _isEdit => widget.existing != null;
 
@@ -60,8 +63,8 @@ class _ProfileEditorSheetState extends State<ProfileEditorSheet> {
       text: existing?.backupServers.join('\n') ?? '',
     );
     _relayCtrl = TextEditingController(text: existing?.relay ?? '');
-    _transport = existing?.transport.isNotEmpty == true ? existing!.transport : 'auto';
-    _browser = existing?.browser.isNotEmpty == true ? existing!.browser : 'auto';
+    _transport = normalizeTransport(existing?.transport ?? 'auto');
+    _browser = normalizeBrowser(existing?.browser ?? 'auto');
     _allowLan = existing?.allowLan ?? false;
     _bypassChina = existing?.bypassChina ?? false;
     _connectAtLogin = existing?.connectAtLogin ?? false;
@@ -103,8 +106,9 @@ class _ProfileEditorSheetState extends State<ProfileEditorSheet> {
         _backupsCtrl.text = parsed.backupServers.join('\n');
       }
       if (parsed.relay.isNotEmpty) _relayCtrl.text = parsed.relay;
-      _transport = parsed.transport;
+      _transport = normalizeTransport(parsed.transport);
       _bypassChina = parsed.bypassChina;
+      _saveError = null;
       _quickFeedback = widget.strings.t(
         'Profile link parsed — tap Save Profile to finish.',
         '已解析配置链接，点击“保存配置”完成导入。',
@@ -114,6 +118,7 @@ class _ProfileEditorSheetState extends State<ProfileEditorSheet> {
 
   Future<void> _pasteQuickUri() async {
     final data = await Clipboard.getData(Clipboard.kTextPlain);
+    if (!mounted) return;
     final text = data?.text?.trim() ?? '';
     if (text.isEmpty) return;
     _quickUriCtrl.text = text;
@@ -129,7 +134,10 @@ class _ProfileEditorSheetState extends State<ProfileEditorSheet> {
 
   Future<void> _submit() async {
     if (!(_formKey.currentState?.validate() ?? false)) return;
-    setState(() => _saving = true);
+    setState(() {
+      _saving = true;
+      _saveError = null;
+    });
     final backups = _backupsCtrl.text
         .split(RegExp(r'[\r\n,]+'))
         .map((s) => s.trim())
@@ -152,7 +160,16 @@ class _ProfileEditorSheetState extends State<ProfileEditorSheet> {
 
     final ok = await widget.onSave(draft);
     if (!mounted) return;
-    setState(() => _saving = false);
+    setState(() {
+      _saving = false;
+      _saveError = ok
+          ? null
+          : (widget.getError?.call() ??
+              widget.strings.t(
+                'Could not save profile. Check the server URL and token.',
+                '保存配置失败，请检查服务器地址和访问令牌。',
+              ));
+    });
     if (ok) {
       Navigator.of(context).pop(true);
     }
@@ -309,6 +326,7 @@ class _ProfileEditorSheetState extends State<ProfileEditorSheet> {
               ),
               const SizedBox(height: 12),
               DropdownButtonFormField<String>(
+                key: ValueKey<String>('transport-$_transport'),
                 initialValue: _transport,
                 decoration: InputDecoration(labelText: s.transport),
                 items: <DropdownMenuItem<String>>[
@@ -364,6 +382,7 @@ class _ProfileEditorSheetState extends State<ProfileEditorSheet> {
                 ),
                 const SizedBox(height: 12),
                 DropdownButtonFormField<String>(
+                  key: ValueKey<String>('browser-$_browser'),
                   initialValue: _browser,
                   decoration: InputDecoration(labelText: s.browserProfile),
                   items: const <DropdownMenuItem<String>>[
@@ -401,6 +420,32 @@ class _ProfileEditorSheetState extends State<ProfileEditorSheet> {
                     activeTrackColor: palette.accent,
                     onChanged: (v) => setState(() => _connectAtLogin = v),
                   ),
+              ],
+              if (_saveError != null) ...<Widget>[
+                const SizedBox(height: 12),
+                Container(
+                  width: double.infinity,
+                  padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                  decoration: BoxDecoration(
+                    color: palette.danger.withValues(alpha: 0.12),
+                    borderRadius: BorderRadius.circular(10),
+                    border: Border.all(
+                      color: palette.danger.withValues(alpha: 0.35),
+                    ),
+                  ),
+                  child: Row(
+                    children: <Widget>[
+                      Icon(Icons.error_outline_rounded, size: 18, color: palette.danger),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: Text(
+                          _saveError!,
+                          style: TextStyle(fontSize: 12.5, color: palette.danger),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
               ],
               const SizedBox(height: 16),
               Row(

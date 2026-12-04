@@ -370,6 +370,41 @@ class PortaSnapshot {
   }
 }
 
+/// Normalizes a transport value to one of the canonical UI codes (`auto`, `h3`, `h2`, `ws`).
+String normalizeTransport(String raw) {
+  switch (raw.trim().toLowerCase()) {
+    case 'h3':
+    case 'http3':
+    case 'http/3':
+    case 'quic':
+      return 'h3';
+    case 'h2':
+    case 'http2':
+    case 'http/2':
+    case 'prefer-h2':
+    case 'prefer_h2':
+      return 'h2';
+    case 'ws':
+    case 'websocket':
+    case 'websockets':
+      return 'ws';
+    default:
+      return 'auto';
+  }
+}
+
+/// Normalizes a browser fingerprint value to one of `auto`, `chrome`, or `firefox`.
+String normalizeBrowser(String raw) {
+  switch (raw.trim().toLowerCase()) {
+    case 'chrome':
+      return 'chrome';
+    case 'firefox':
+      return 'firefox';
+    default:
+      return 'auto';
+  }
+}
+
 /// Lightweight parser for `porta://profile?...` URIs used to preview or prefill
 /// the Flutter quick-setup form before handing the URI to the native backend.
 class ParsedProfileUri {
@@ -448,7 +483,7 @@ class ParsedProfileUri {
       backupServers: backups,
       manifestSources: manifests,
       token: token,
-      transport: transport.isEmpty ? 'auto' : transport.toLowerCase(),
+      transport: normalizeTransport(transport),
       relay: relay,
       bypassChina: bypassChina,
     );
