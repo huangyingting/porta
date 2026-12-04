@@ -30,13 +30,14 @@ typedef _FreeStringDart = void Function(Pointer<Utf8>);
 class WindowsFfiBackend extends PortaBackend {
   DynamicLibrary? _lib;
   Pointer<Void> _handle = nullptr;
+  bool _symbolsLoaded = false;
 
-  late final _CreateDart _create;
-  late final _LastInitErrorDart _lastInitError;
-  late final _CallJsonDart _callJson;
-  late final _PollEventDart _pollEvent;
-  late final _DestroyDart _destroy;
-  late final _FreeStringDart _freeString;
+  late _CreateDart _create;
+  late _LastInitErrorDart _lastInitError;
+  late _CallJsonDart _callJson;
+  late _PollEventDart _pollEvent;
+  late _DestroyDart _destroy;
+  late _FreeStringDart _freeString;
 
   final _snapshotController = StreamController<PortaSnapshot>.broadcast();
   final _trafficController = StreamController<PortaTrafficSample>.broadcast();
@@ -57,37 +58,40 @@ class WindowsFfiBackend extends PortaBackend {
 
   @override
   Future<void> initialize() async {
-    if (_handle != nullptr) return;
-    final exeDir = File(Platform.resolvedExecutable).parent.path;
-    final dllPath = '$exeDir\\porta_windows.dll';
-    try {
-      _lib = File(dllPath).existsSync()
-          ? DynamicLibrary.open(dllPath)
-          : DynamicLibrary.open('porta_windows.dll');
-    } catch (e) {
-      throw PortaBackendException(
-        'Unable to load porta_windows.dll: $e',
-        isServiceUnavailable: true,
-      );
-    }
+    if (_disposed || _handle != nullptr) return;
+    if (!_symbolsLoaded) {
+      final exeDir = File(Platform.resolvedExecutable).parent.path;
+      final dllPath = '$exeDir\\porta_windows.dll';
+      try {
+        _lib = File(dllPath).existsSync()
+            ? DynamicLibrary.open(dllPath)
+            : DynamicLibrary.open('porta_windows.dll');
+      } catch (e) {
+        throw PortaBackendException(
+          'Unable to load porta_windows.dll: $e',
+          isServiceUnavailable: true,
+        );
+      }
 
-    final lib = _lib!;
-    _create = lib.lookupFunction<_CreateNative, _CreateDart>('porta_win_create');
-    _lastInitError = lib.lookupFunction<_LastInitErrorNative, _LastInitErrorDart>(
-      'porta_win_last_init_error',
-    );
-    _callJson = lib.lookupFunction<_CallJsonNative, _CallJsonDart>(
-      'porta_win_call_json',
-    );
-    _pollEvent = lib.lookupFunction<_PollEventNative, _PollEventDart>(
-      'porta_win_poll_event_json',
-    );
-    _destroy = lib.lookupFunction<_DestroyNative, _DestroyDart>(
-      'porta_win_destroy',
-    );
-    _freeString = lib.lookupFunction<_FreeStringNative, _FreeStringDart>(
-      'porta_win_free_string',
-    );
+      final lib = _lib!;
+      _create = lib.lookupFunction<_CreateNative, _CreateDart>('porta_win_create');
+      _lastInitError = lib.lookupFunction<_LastInitErrorNative, _LastInitErrorDart>(
+        'porta_win_last_init_error',
+      );
+      _callJson = lib.lookupFunction<_CallJsonNative, _CallJsonDart>(
+        'porta_win_call_json',
+      );
+      _pollEvent = lib.lookupFunction<_PollEventNative, _PollEventDart>(
+        'porta_win_poll_event_json',
+      );
+      _destroy = lib.lookupFunction<_DestroyNative, _DestroyDart>(
+        'porta_win_destroy',
+      );
+      _freeString = lib.lookupFunction<_FreeStringNative, _FreeStringDart>(
+        'porta_win_free_string',
+      );
+      _symbolsLoaded = true;
+    }
 
     _handle = _create();
     if (_handle == nullptr) {
@@ -100,6 +104,7 @@ class WindowsFfiBackend extends PortaBackend {
       throw PortaBackendException(message, isServiceUnavailable: true);
     }
 
+    _eventTimer?.cancel();
     _eventTimer = Timer.periodic(const Duration(milliseconds: 250), (_) {
       _drainEvents();
     });

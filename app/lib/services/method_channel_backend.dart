@@ -27,7 +27,7 @@ class MethodChannelBackend extends PortaBackend {
   }
 
   @override
-  bool get supportsQrScan => Platform.isAndroid || Platform.isIOS;
+  bool get supportsQrScan => Platform.isAndroid;
 
   @override
   bool get supportsConnectAtLogin => Platform.isMacOS;

@@ -25,11 +25,17 @@ class MainFlutterWindow: NSWindow {
 }
 
 private enum PortaMacKeychain {
-  private static let service = "dev.porta.token"
+  static let tokenService = "dev.porta.token"
+  static let manifestSecretService = "dev.porta.manifest-secret"
 
-  static func save(token: String, profileID: String, accessGroup: String?) throws -> Data {
-    delete(profileID: profileID, accessGroup: accessGroup)
-    var attributes = query(profileID: profileID, accessGroup: accessGroup)
+  static func save(
+    token: String,
+    profileID: String,
+    accessGroup: String?,
+    service: String = tokenService
+  ) throws -> Data {
+    delete(profileID: profileID, accessGroup: accessGroup, service: service)
+    var attributes = query(profileID: profileID, accessGroup: accessGroup, service: service)
     attributes[kSecValueData as String] = Data(token.utf8)
     attributes[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
     attributes[kSecReturnPersistentRef as String] = true
@@ -37,17 +43,17 @@ private enum PortaMacKeychain {
     let status = SecItemAdd(attributes as CFDictionary, &ref)
     guard status == errSecSuccess, let data = ref as? Data else {
       throw NSError(domain: "dev.porta.keychain", code: Int(status), userInfo: [
-        NSLocalizedDescriptionKey: "Could not store access token in Keychain (\(status))."
+        NSLocalizedDescriptionKey: "Could not store secret in Keychain (\(status))."
       ])
     }
     return data
   }
 
-  static func delete(profileID: String, accessGroup: String?) {
-    SecItemDelete(query(profileID: profileID, accessGroup: accessGroup) as CFDictionary)
+  static func delete(profileID: String, accessGroup: String?, service: String = tokenService) {
+    SecItemDelete(query(profileID: profileID, accessGroup: accessGroup, service: service) as CFDictionary)
   }
 
-  private static func query(profileID: String, accessGroup: String?) -> [String: Any] {
+  private static func query(profileID: String, accessGroup: String?, service: String) -> [String: Any] {
     var q: [String: Any] = [
       kSecClass as String: kSecClassGenericPassword,
       kSecAttrService as String: service,
@@ -59,12 +65,104 @@ private enum PortaMacKeychain {
   }
 }
 
+private struct ParsedMacPortaProfileLink {
+  let name: String
+  let serverOrigin: String
+  let token: String
+  let backupServers: [String]
+  let manifestUrls: [String]
+  let manifestKey: String
+  let manifestSecret: String
+  let dohUrls: [String]
+  let wsPath: String
+  let tlsSni: String
+  let thumbprint: String
+  let relay: String
+  let transport: String
+  let bypassChina: Bool?
+
+  static func parse(_ raw: String) -> ParsedMacPortaProfileLink? {
+    let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard trimmed.lowercased().hasPrefix("porta://"),
+          let components = URLComponents(string: trimmed),
+          components.host?.lowercased() == "profile"
+    else { return nil }
+
+    let items = components.queryItems ?? []
+    func first(_ keys: [String]) -> String {
+      for key in keys {
+        if let value = items.first(where: { $0.name == key })?.value?
+          .trimmingCharacters(in: .whitespacesAndNewlines),
+          !value.isEmpty {
+          return value
+        }
+      }
+      return ""
+    }
+    func all(_ keys: [String]) -> [String] {
+      items.compactMap { item in
+        guard keys.contains(item.name),
+              let value = item.value?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !value.isEmpty
+        else { return nil }
+        return value
+      }
+    }
+
+    let bypassRaw = first(["bypass_china", "bypassChina"]).lowercased()
+    let bypassChina: Bool?
+    switch bypassRaw {
+    case "1", "true", "yes": bypassChina = true
+    case "0", "false", "no": bypassChina = false
+    default: bypassChina = nil
+    }
+
+    return ParsedMacPortaProfileLink(
+      name: first(["name"]),
+      serverOrigin: first(["server", "url"]),
+      token: first(["token", "t"]),
+      backupServers: all(["backup", "backups"]),
+      manifestUrls: all(["manifest", "manifests"]),
+      manifestKey: first(["manifest_key", "manifestKey"]),
+      manifestSecret: first(["manifest_secret", "manifestSecret"]),
+      dohUrls: all(["doh"]),
+      wsPath: first(["ws_path", "wsPath"]),
+      tlsSni: first(["sni", "tls_sni", "tlsSni"]),
+      thumbprint: first(["thumbprint", "sha256"]),
+      relay: first(["relay"]),
+      transport: first(["transport"]),
+      bypassChina: bypassChina
+    )
+  }
+}
+
+private func normalizeMacPortaTransport(_ raw: String) -> String {
+  switch raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+  case "h3", "http3", "http/3", "quic": return "h3"
+  case "h2", "http2", "http/2": return "h2"
+  case "prefer-h2", "prefer_h2": return "prefer-h2"
+  case "ws", "websocket", "websockets": return "ws"
+  default: return "auto"
+  }
+}
+
 private final class PortaMacBridge: NSObject, FlutterStreamHandler {
   private var eventSink: FlutterEventSink?
   private var managers: [String: NETunnelProviderManager] = [:]
   private var selectedProfileID: String = ""
   private var activity: [String] = []
   private var observer: NSObjectProtocol?
+  private let logTimeFormatter: DateFormatter = {
+    let f = DateFormatter()
+    f.locale = Locale(identifier: "en_US_POSIX")
+    f.dateFormat = "HH:mm:ss"
+    return f
+  }()
+  private let isoFormatter: ISO8601DateFormatter = {
+    let f = ISO8601DateFormatter()
+    f.formatOptions = [.withInternetDateTime]
+    return f
+  }()
 
   private var tunnelBundleID: String {
     (Bundle.main.bundleIdentifier ?? "dev.porta.app") + ".tunnel"
@@ -212,41 +310,121 @@ private final class PortaMacBridge: NSObject, FlutterStreamHandler {
   private func saveProfile(args: [String: Any], completion: @escaping (Error?) -> Void) {
     let rawID = (args["id"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
     let id = rawID.isEmpty ? UUID().uuidString : rawID
-    let name = ((args["name"] as? String) ?? "Porta").trimmingCharacters(in: .whitespacesAndNewlines)
+    let rawName = ((args["name"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
     let rawServer = ((args["serverUrl"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-    let backups = args["backupServers"] as? [String] ?? []
-    let transport = ((args["transport"] as? String) ?? "auto").trimmingCharacters(in: .whitespacesAndNewlines)
-    let token = ((args["token"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+    let rawBackups = (args["backupServers"] as? [String] ?? [])
+      .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+      .filter { !$0.isEmpty }
+    let rawTransport = ((args["transport"] as? String) ?? "auto").trimmingCharacters(in: .whitespacesAndNewlines)
+    let rawToken = ((args["token"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
     let allowLan = args["allowLan"] as? Bool ?? false
-    let bypassChina = args["bypassChina"] as? Bool ?? false
+    let bypassChinaArg = args["bypassChina"] as? Bool ?? false
     let connectAtLogin = args["connectAtLogin"] as? Bool ?? false
-    let relay = ((args["relay"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+    let rawRelay = ((args["relay"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
 
     let manager = managers[id] ?? NETunnelProviderManager()
     let previous = manager.protocolConfiguration as? NETunnelProviderProtocol
+    let prevOpts = previous?.providerConfiguration ?? [:]
+    let parsedLink = ParsedMacPortaProfileLink.parse(rawServer)
+
+    let serverOrigin: String
+    if let link = parsedLink {
+      serverOrigin = link.serverOrigin
+    } else if !rawServer.isEmpty {
+      serverOrigin = rawServer
+    } else {
+      serverOrigin = (prevOpts["serverOrigin"] as? String) ?? ""
+    }
+
+    let backups = rawBackups.isEmpty ? (parsedLink?.backupServers ?? []) : rawBackups
+    let manifestUrls: [String]
+    if let link = parsedLink, !link.manifestUrls.isEmpty {
+      manifestUrls = link.manifestUrls
+    } else {
+      manifestUrls = prevOpts["manifestUrls"] as? [String] ?? []
+    }
+    let manifestKey = (parsedLink?.manifestKey.isEmpty == false ? parsedLink?.manifestKey : nil)
+      ?? (prevOpts["manifestPublicKey"] as? String)
+    let dohUrls = (parsedLink?.dohUrls.isEmpty == false ? parsedLink?.dohUrls : nil)
+      ?? (prevOpts["dohUrls"] as? [String] ?? [])
+    let wsPath = (parsedLink?.wsPath.isEmpty == false ? parsedLink?.wsPath : nil)
+      ?? (prevOpts["wsPath"] as? String)
+    let tlsSni = (parsedLink?.tlsSni.isEmpty == false ? parsedLink?.tlsSni : nil)
+      ?? (prevOpts["tlsSni"] as? String)
+    let thumbprint = (parsedLink?.thumbprint.isEmpty == false ? parsedLink?.thumbprint : nil)
+      ?? (prevOpts["thumbprint"] as? String)
+    let relays = prevOpts["relays"] as? [String] ?? []
+    let relay = !rawRelay.isEmpty ? rawRelay : (parsedLink?.relay ?? "")
+    let normalizedArgTransport = normalizeMacPortaTransport(rawTransport)
+    let transport: String
+    if let link = parsedLink, !link.transport.isEmpty, normalizedArgTransport == "auto" {
+      transport = normalizeMacPortaTransport(link.transport)
+    } else {
+      transport = normalizedArgTransport
+    }
+    let bypassChina: Bool
+    if previous == nil, let linkBypass = parsedLink?.bypassChina {
+      bypassChina = bypassChinaArg || linkBypass
+    } else {
+      bypassChina = bypassChinaArg
+    }
+    let token = !rawToken.isEmpty ? rawToken : (parsedLink?.token ?? "")
+    let name: String
+    if !rawName.isEmpty {
+      name = rawName
+    } else if let linkName = parsedLink?.name, !linkName.isEmpty {
+      name = linkName
+    } else if !serverOrigin.isEmpty, let host = URL(string: serverOrigin)?.host, !host.isEmpty {
+      name = host
+    } else {
+      name = "Porta"
+    }
+
+    if serverOrigin.isEmpty && manifestUrls.isEmpty {
+      completion(NSError(domain: "dev.porta", code: 2, userInfo: [
+        NSLocalizedDescriptionKey: "Enter a valid https:// gateway URL or porta://profile link."
+      ]))
+      return
+    }
+    if token.isEmpty && previous?.passwordReference == nil {
+      completion(NSError(domain: "dev.porta", code: 3, userInfo: [
+        NSLocalizedDescriptionKey: "Enter a valid access token."
+      ]))
+      return
+    }
+
     let proto = NETunnelProviderProtocol()
     proto.providerBundleIdentifier = tunnelBundleID
-    proto.serverAddress = rawServer.isEmpty ? "porta" : rawServer
+    proto.serverAddress = serverOrigin.isEmpty ? "porta" : serverOrigin
 
+    var manifestSecretRef = prevOpts["manifestSecretReference"] as? Data
     do {
       if token.isEmpty, let prevRef = previous?.passwordReference {
         proto.passwordReference = prevRef
       } else if !token.isEmpty {
         proto.passwordReference = try PortaMacKeychain.save(token: token, profileID: id, accessGroup: keychainGroup)
       }
+      if let secret = parsedLink?.manifestSecret, !secret.isEmpty {
+        manifestSecretRef = try PortaMacKeychain.save(
+          token: secret,
+          profileID: id,
+          accessGroup: keychainGroup,
+          service: PortaMacKeychain.manifestSecretService
+        )
+      }
     } catch {
       completion(error)
       return
     }
 
-    let fullTunnel = previous?.providerConfiguration?["fullTunnel"] as? Bool ?? true
-    let excludeRoutes = previous?.providerConfiguration?["excludeRoutes"] as? [String] ?? []
+    let fullTunnel = prevOpts["fullTunnel"] as? Bool ?? true
+    let excludeRoutes = prevOpts["excludeRoutes"] as? [String] ?? []
     let hasBypassRoutes = bypassChina || !excludeRoutes.isEmpty
     var options: [String: Any] = [
       "profileID": id,
-      "serverOrigin": rawServer,
+      "serverOrigin": serverOrigin,
       "backupServers": backups,
-      "transport": transport.isEmpty ? "auto" : transport,
+      "transport": transport,
       "identityTag": "dev.porta.device-key",
       "connectAutomatically": connectAtLogin,
       "fullTunnel": fullTunnel,
@@ -254,6 +432,14 @@ private final class PortaMacBridge: NSObject, FlutterStreamHandler {
     ]
     if let group = keychainGroup { options["accessGroup"] = group }
     if !relay.isEmpty { options["relayAddress"] = relay }
+    if !relays.isEmpty { options["relays"] = relays }
+    if !manifestUrls.isEmpty { options["manifestUrls"] = manifestUrls }
+    if let manifestKey, !manifestKey.isEmpty { options["manifestPublicKey"] = manifestKey }
+    if let manifestSecretRef { options["manifestSecretReference"] = manifestSecretRef }
+    if !dohUrls.isEmpty { options["dohUrls"] = dohUrls }
+    if let wsPath, !wsPath.isEmpty { options["wsPath"] = wsPath }
+    if let tlsSni, !tlsSni.isEmpty { options["tlsSni"] = tlsSni }
+    if let thumbprint, !thumbprint.isEmpty { options["thumbprint"] = thumbprint }
     if !excludeRoutes.isEmpty { options["excludeRoutes"] = excludeRoutes }
 
     proto.providerConfiguration = options
@@ -261,7 +447,7 @@ private final class PortaMacBridge: NSObject, FlutterStreamHandler {
     proto.excludeLocalNetworks = allowLan
 
     manager.protocolConfiguration = proto
-    manager.localizedDescription = name.isEmpty ? "Porta" : name
+    manager.localizedDescription = name
     let rule = NEOnDemandRuleConnect()
     rule.interfaceTypeMatch = .any
     manager.onDemandRules = [rule]
@@ -286,10 +472,16 @@ private final class PortaMacBridge: NSObject, FlutterStreamHandler {
       completion(nil)
       return
     }
+    manager.connection.stopVPNTunnel()
     manager.removeFromPreferences { [weak self] error in
       DispatchQueue.main.async {
         if error == nil {
           PortaMacKeychain.delete(profileID: id, accessGroup: self?.keychainGroup)
+          PortaMacKeychain.delete(
+            profileID: id,
+            accessGroup: self?.keychainGroup,
+            service: PortaMacKeychain.manifestSecretService
+          )
           self?.appendLog("Deleted profile")
         }
         completion(error)
@@ -303,6 +495,11 @@ private final class PortaMacBridge: NSObject, FlutterStreamHandler {
         NSLocalizedDescriptionKey: "Profile not found."
       ]))
       return
+    }
+    for (otherID, otherManager) in managers where otherID != id {
+      if [.connecting, .connected, .reasserting].contains(otherManager.connection.status) {
+        otherManager.connection.stopVPNTunnel()
+      }
     }
     selectedProfileID = id
     manager.isEnabled = true
@@ -324,9 +521,7 @@ private final class PortaMacBridge: NSObject, FlutterStreamHandler {
   }
 
   private func appendLog(_ message: String) {
-    let formatter = DateFormatter()
-    formatter.dateFormat = "HH:mm:ss"
-    activity.append("\(formatter.string(from: Date())) \(message)")
+    activity.append("\(logTimeFormatter.string(from: Date())) \(message)")
     if activity.count > 200 { activity.removeFirst(activity.count - 200) }
   }
 
@@ -352,6 +547,7 @@ private final class PortaMacBridge: NSObject, FlutterStreamHandler {
   private func snapshotDictionary() -> [String: Any] {
     var activeID = ""
     var activeStatus: NEVPNStatus = .disconnected
+    var activeConnectedDate: Date?
     let sortedKeys = managers.keys.sorted()
     var profiles: [[String: Any]] = []
 
@@ -365,6 +561,7 @@ private final class PortaMacBridge: NSObject, FlutterStreamHandler {
       if isActive && activeID.isEmpty {
         activeID = id
         activeStatus = st
+        activeConnectedDate = m.connection.connectedDate
       }
       profiles.append([
         "id": id,
@@ -388,7 +585,8 @@ private final class PortaMacBridge: NSObject, FlutterStreamHandler {
     let running = [.connecting, .connected, .reasserting].contains(activeStatus)
     let disconnecting = activeStatus == .disconnecting
     let tone = connected ? "connected" : (running || disconnecting ? "working" : "offline")
-    let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.1.48"
+    let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.1.49"
+    let connectedAt = (connected ? activeConnectedDate : nil).map { isoFormatter.string(from: $0) } ?? ""
 
     return [
       "platform": "macos",
@@ -408,7 +606,7 @@ private final class PortaMacBridge: NSObject, FlutterStreamHandler {
       "address": "",
       "transport": "",
       "mtu": 0,
-      "connectedAt": "",
+      "connectedAt": connectedAt,
       "bytesUploaded": 0,
       "bytesDownloaded": 0,
       "uploadRate": 0,

@@ -1,26 +1,49 @@
 # Development and releases
 
+See the [documentation index](README.md#repository-structure) for the full
+repository map and [`app/README.md`](../app/README.md) /
+[`apple/README.md`](../apple/README.md) for client-specific details.
+
 ## Requirements
 
-All shipped binaries use the stable Rust toolchain with Cargo, Clippy, and
-rustfmt, and all graphical clients share the unified Flutter application in
-`app/`. Android builds additionally require JDK 17, Android SDK 36, and Android
-NDK 27.2.12479018. Distributable Windows builds use the MSVC Rust target and
-Flutter Windows on Windows; Linux cross-build checks use
-`x86_64-pc-windows-gnu` and MinGW-w64.
+All shipped server and tunnel engines use the stable Rust toolchain with Cargo,
+Clippy, and rustfmt (`rust/`), and all five graphical clients share the unified
+Flutter application in `app/`.
+
+| Component | Required Toolchains |
+| --- | --- |
+| **Server, CLIs & shared crates (`rust/`)** | Stable Rust (`cargo`, `clippy`, `rustfmt`), Python 3 (automation tests), Node.js (optional browser-JS syntax check) |
+| **Unified Flutter UI (`app/`)** | Flutter SDK (stable); Linux desktop builds additionally need `clang`, `cmake`, `ninja-build`, `libgtk-3-dev` |
+| **Android (`app/android/`, `rust/porta-android/`)** | JDK 17, Android SDK 36, Android NDK `27.2.12479018`, Rust Android targets |
+| **Windows (`app/windows/`, `rust/porta-windows/`)** | Distributable ZIP: MSVC Rust target + Flutter Windows on Windows; Linux cross-check: `x86_64-pc-windows-gnu` + MinGW-w64 |
+| **Apple (`app/ios/`, `app/macos/`, `apple/`, `rust/porta-apple/`)** | macOS with Xcode, Rust Apple targets, and Flutter SDK (Linux can run `make test-apple-ffi`) |
+| **Fuzzing (`rust/fuzz/`)** | Nightly Rust + `cargo-fuzz` |
 
 ## Local validation
 
+Targets are grouped by scope so you can run the narrowest check for a change
+before escalating to full Linux namespace integration suites:
+
 ```sh
+# 1. Version, dependency policy, shell scripts & Python automation (no sudo)
 make check-version
 make check-dependencies
 make lint-scripts
 make test-automation
+make test-server-web
+make vet
+
+# 2. Unified Flutter client (pub get, flutter analyze, widget/unit tests)
+make test-flutter
+
+# 3. Rust unit, cross-compile & Windows/Apple FFI checks
 make test
 make test-rust-server
 make test-rust-client
-make test-rust-interop
 make test-windows-cross
+
+# 4. Linux network-namespace integration suites (require passwordless sudo)
+make test-rust-interop
 make test-native-firewall
 make test-cascade
 make test-transport-relay
@@ -38,7 +61,8 @@ make test-peer-to-peer
 make test-standard-masque
 make test-apple-ffi
 make test-service-user
-make vet
+
+# 5. Build targets
 make build
 make build-windows
 make build-linux-desktop
@@ -205,7 +229,7 @@ complete during reconnects, while other applications remain routed through the V
 Run the policy and live certificate regressions on an Android device or emulator:
 
 ```sh
-cd android
+cd app/android
 ANDROID_SERIAL=emulator-5680 ./gradlew connectedDebugAndroidTest \
   -Pandroid.testInstrumentationRunnerArguments.class=dev.porta.android.CertificateVerificationTest \
   -Pandroid.testInstrumentationRunnerArguments.portaTlsOrigin=https://porta-dev.i-csu.org:8443
@@ -510,18 +534,31 @@ independent and changes only for compatibility-breaking protocol changes.
 ## Continuous integration and releases
 
 The promotion path is **`rust` -> `main`**. `main` is downstream of Rust and
-retains its Cargo, Flutter, Rust Android/JNI, native WFP, and Linux glibc-baseline
-workflows. `golang` is a separate implementation branch; do not merge its Go
-build/release workflows into `main`.
+retains its Cargo, Flutter, Rust Android/JNI, native WFP, Apple `PortaKit`, and
+Linux glibc-baseline workflows. `golang` is a separate implementation branch;
+do not merge its Go build/release workflows into `main`.
+
+All GitHub Actions workflows share three local composite setup actions to keep
+toolchain versions and caching consistent across CI and release jobs:
+
+- `.github/actions/setup-rust`: installs Rust targets and configures Cargo caching.
+- `.github/actions/setup-flutter`: installs the pinned stable Flutter SDK with cache.
+- `.github/actions/setup-android`: configures JDK 17, Android SDK/NDK, and Gradle caching.
+
+| Workflow | File | Purpose |
+| --- | --- | --- |
+| **CI** | `.github/workflows/ci.yml` | Runs `flutter` (`analyze` + `test`), `rust` (unit, clippy, fmt, automation, Linux namespace suites), `dependencies` (`cargo-deny`), `fuzz`, `windows` (WFP tests + `porta_windows.dll` + Flutter Windows ZIP), `masque-interop`, `android` (Rust JNI + Flutter debug APKs + unit tests), and `apple` (`Porta.xcframework` + Swift tests + unsigned Flutter iOS/macOS builds), aggregated by **Rust PR required** / **Rust CI required**. |
+| **Release** | `.github/workflows/release.yml` | Triggered only by successful push CI on `main` (`workflow_run`); builds, signs, and publishes all Linux, Windows, Android, and deployment artifacts to a GitHub release. |
+| **Apple release** | `.github/workflows/apple-release.yml` | Manual workflow on `main` that builds `Porta.xcframework`, archives and signs the Flutter iOS and macOS apps, and uploads them to App Store Connect / TestFlight. |
+| **Live diagnostics** | `.github/workflows/live.yml` | Daily and post-`main`-push credential-free TLS probes (Windows + Android emulator) and credentialed Linux full-tunnel E2E test (`vpn-e2e-linux`). |
 
 **CI** builds and tests branch pushes, PRs targeting `main`, and manual runs.
-Linux/Rust, the dependency policy, fuzzing, the standard CONNECT-IP interop
-job, the macOS job that builds and tests PortaKit, native Windows, and
-Android must all pass. The stable
-**Rust PR required** check rejects failed, cancelled or skipped jobs and rejects
-promotion PRs whose source is not this repository's `rust` branch. Branch/main
-and manual runs use **Rust CI required**, so they cannot substitute for the
-PR merge check. Branch and PR runs have separate cancellation groups.
+The Flutter client, Linux/Rust, dependency policy, fuzzing, standard CONNECT-IP
+interop, Apple `PortaKit`/apps, native Windows, and Android jobs must all pass.
+The stable **Rust PR required** check rejects failed, cancelled or skipped jobs
+and rejects promotion PRs whose source is not this repository's `rust` branch.
+Branch/main and manual runs use **Rust CI required**, so they cannot substitute
+for the PR merge check. Branch and PR runs have separate cancellation groups.
 
 `main` requires an up-to-date **Rust PR required** result from GitHub Actions,
 a PR, and resolved conversations. Administrator bypass, force pushes and
@@ -541,10 +578,11 @@ workflows. **Live diagnostics** remains separate and main-only.
 
 The release workflow publishes:
 
-- Linux AMD64 and ARM64 servers, clients, and key generators;
-- the Windows desktop and CLI ZIP;
-- per-architecture Android APKs;
-- the deployment bundle;
+- Linux AMD64 and ARM64 servers, CLI clients, and key generators;
+- the Linux AMD64 unified Flutter desktop tarball (`porta-desktop-linux-amd64.tar.gz`);
+- the Windows unified Flutter desktop and CLI ZIP (`porta-client-windows-amd64.zip`);
+- per-architecture Android APKs (`arm64-v8a`, `armeabi-v7a`, `x86_64`);
+- the deployment bundle (`porta-deploy.tar.gz`);
 - `SHA256SUMS`, `SHA256SUMS.sig`, and `release-signing-cert.der`.
 
 Artifacts are uploaded to a draft release before it becomes visible as a

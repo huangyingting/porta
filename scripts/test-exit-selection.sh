@@ -187,13 +187,27 @@ admin_api() {
   in_ns relay curl -fsS --max-time 10 -H "Authorization: Bearer $admin_token" \
     -H "Content-Type: application/json" "$@"
 }
-in_ns relay curl -fsS --max-time 10 -H "Authorization: Bearer $admin_token" \
-  http://127.0.0.1:9090/api/gateway | python3 -c '
+exits_ready=false
+for _ in $(seq 1 30); do
+  if admin_api http://127.0.0.1:9090/api/gateway 2>/dev/null | python3 -c '
 import json, sys
 status = json.load(sys.stdin)
-assert status["exits"] == ["local", "us"], status
-assert [upstream.get("name", "") for upstream in status["upstreams"]] == ["", "us"], status
-assert all(upstream["connected"] for upstream in status["upstreams"]), status'
+ok = (
+    status.get("exits") == ["local", "us"]
+    and [upstream.get("name", "") for upstream in status.get("upstreams", [])] == ["", "us"]
+    and all(upstream.get("connected") for upstream in status.get("upstreams", []))
+)
+sys.exit(0 if ok else 1)'; then
+    exits_ready=true
+    break
+  fi
+  sleep 0.5
+done
+if [[ $exits_ready != true ]]; then
+  admin_api http://127.0.0.1:9090/api/gateway >&2 || true
+  echo "relay did not connect all configured exits in time" >&2
+  exit 1
+fi
 echo "the admin API reports both next hops and the selectable exits"
 
 install -d "$work/bin"

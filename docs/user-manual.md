@@ -75,7 +75,7 @@ account's status and limits under **Your access** (such as expiry date,
 monthly data allowance, or speed limit), and gives you everything needed to
 set up Porta under **Set up your profile**:
 
-- a **profile QR code** to scan from the Android or iPhone/iPad app;
+- a **profile QR code** to scan from the Android app;
 - **Copy setup**, which copies a complete `porta://profile?...` setup link you
   can paste into **Porta on Windows, Linux, Android, iPhone/iPad, or Mac**;
 - the **Server** address and your **Token** (under **Reveal token** and **Copy
@@ -96,7 +96,7 @@ device:
 | Android emulators and x86-64 Chromebooks | **Android x86-64**, `porta-android-x86_64.apk` |
 | Linux PC with a desktop (x86-64) | **Linux desktop app**, `porta-desktop-linux-amd64.tar.gz` |
 | Linux server or terminal (x86-64 / ARM64) | **Linux command line client**, `porta-client-linux-amd64` or `porta-client-linux-arm64` |
-| iPhone, iPad, or Mac | Install **Porta** via your organisation's TestFlight / MDM / signed `.ipa` or `.app` distribution, then scan the QR code or use **Copy setup** |
+| iPhone, iPad, or Mac | Install **Porta** via your organisation's TestFlight / MDM / signed `.ipa` or `.app` distribution, then use **Copy setup** → **Paste setup** (or open a `porta://profile?...` link directly) |
 
 At the bottom of the Downloads page, **SHA256SUMS** lets you verify that your
 downloaded installer has not been modified in transit.
@@ -173,10 +173,11 @@ separate country profiles:
 
 Good to know on Windows:
 
-- **Closing the window keeps your VPN connected.** Porta continues running in
-  the system tray by the clock. Right-click the tray icon to open the window,
-  connect or disconnect, view the log, restore the network, or **Quit** (which
-  cleanly disconnects first).
+- **Clean shutdown & recovery:** Closing `porta.exe` gracefully disconnects any
+  active tunnel and restores your Windows routes, DNS, and WFP firewall rules.
+  If a crash or error ever leaves leak protection active, reopen Porta, open
+  **Log**, and click **Restore network** (or run
+  `porta-cli.exe --cleanup-network` in an Administrator terminal).
 - **Click your assigned tunnel IP** in the connection footer to copy it to the
   clipboard.
 - To edit or delete a profile, disconnect first and click the **pencil** icon
@@ -308,9 +309,8 @@ IPv6-only mobile carriers.
 
 1. **Add your profile**: Open **Porta** and tap **+** in the top-right corner,
    or open a `porta://profile?...` setup link directly:
-   - **Scan QR code**: Scan the **profile QR code** from your Downloads page.
-   - **Paste setup**: Tap **Copy setup** on your Downloads page in Safari, then
-     choose **Paste setup** in Porta.
+   - **Paste setup (recommended)**: Tap **Copy setup** on your Downloads page
+     in Safari, then choose **Paste setup** in Porta.
    - **Enter manually**: Enter a **Profile name**, **Gateway** URL, and
      **Access token**.
 
@@ -361,12 +361,12 @@ system `NEPacketTunnelProvider` framework.
 
 Good to know on Mac:
 
-- **Native Menu Bar quick controls**: Porta adds a shield icon to the macOS
-  menu bar showing live connection state, active transport, and throughput—click
-  it to **Connect** or **Disconnect**, open the main window, or quit Porta
-  without switching windows.
-- Click the **pencil** icon on any disconnected profile (or **Control-click**
-  it) in the **VPN profiles** list to **Edit** or **Delete** it.
+- **Background VPN service:** Because macOS runs the tunnel inside Apple's
+  `NEPacketTunnelProvider` network extension, your VPN stays connected even if
+  you close or minimize the Porta window; reopen Porta (or use **System
+  Settings → VPN**) to inspect traffic or disconnect.
+- Click the **pencil** icon on any disconnected profile in the **VPN profiles**
+  list to **Edit** or **Delete** it.
 - Once saved, your Porta profile also appears in **System Settings → VPN**.
 - Click **Log** in the toolbar to search, inspect, or copy tunnel diagnostics
   for your administrator.
@@ -556,8 +556,7 @@ IP leaks. When that happens, the app displays **Network recovery available**:
 
 - **To resume protected access**: Turn your profile's switch back on.
 - **To browse normally without Porta**: Open **Log** (the list icon in the top
-  bar) and click **Restore network**, or right-click the system tray icon and
-  choose **Restore network**.
+  bar) and click **Restore network**.
 
 <p>
 <img src="images/desktop-recovery.png" alt="Network recovery available after an error" width="320">
