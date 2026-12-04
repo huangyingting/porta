@@ -590,7 +590,7 @@ private final class PortaAppleBridge: NSObject, FlutterStreamHandler {
     let running = [.connecting, .connected, .reasserting].contains(activeStatus)
     let disconnecting = activeStatus == .disconnecting
     let tone = connected ? "connected" : (running || disconnecting ? "working" : "offline")
-    let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.1.48"
+    let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.1.49"
     let connectedAt = (connected ? activeConnectedDate : nil).map { isoFormatter.string(from: $0) } ?? ""
 
     return [
