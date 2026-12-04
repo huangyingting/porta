@@ -41,7 +41,7 @@ curl -sf http://127.0.0.1:9090/readyz
 
 - **活跃会话与容量：** `porta_active_sessions`（按 `h3` / `h2` / `ws` / `proxy` 维度）、`porta_sessions_rejected_total`（超载、配额耗尽、鉴权失败）。
 - **流量与成本：** `porta_bytes_rx_total`、`porta_bytes_tx_total`、`porta_monthly_egress_bytes`、`porta_monthly_egress_budget_bytes`。
-- **延迟与错误：** 隧道握手失败率、上游 DNS 解析错误率、证书到期剩余天数（`porta_tls_cert_expiry_seconds`）。
+- **延迟与错误：** 隧道握手失败率、上游 DNS 解析错误率、证书到期时间（`porta_tls_certificate_expiry_timestamp_seconds`）与弃用 CA 链检测（`porta_tls_chain_deprecated_ca`）。
 - **联邦同步：** 边缘副本距上次成功同步主节点的时长（`porta_federation_last_sync_age_seconds`）。
 
 **高频告警排查：**
@@ -49,6 +49,7 @@ curl -sf http://127.0.0.1:9090/readyz
 | 告警场景 | 首选排查与处理 |
 | --- | --- |
 | **证书剩余有效期 < 14 天** | 检查 TCP 80 是否可达及 `journalctl -u porta` 中的 ACME 续期日志；若使用外部证书，更新文件后向进程发送 `SIGHUP` 热加载。 |
+| **证书链包含弃用 P-256 CA（`PortaCertificateChainDeprecatedCa`）** | 外部 `--cert` 链中包含 Chrome 将于 2027-03-15 起不再信任的 ECDSA P-256 中间/根 CA；更换为 P-384 或 RSA 签发链（内置 Let's Encrypt ACME 默认已使用 P-384 CA，不受影响）。 |
 | **节点出口预算接近 100%** | 确认 `/v1/manifest` 权重已自动降为 `0` 排空新流量；核实异常高流量账户并在控制台调低限速或配额。 |
 | **联邦同步陈旧（边缘副本）** | 验证边缘节点到主网关网络连通性及 `/etc/porta/federation.token` 未被吊销；缓存期内既有设备不受影响。 |
 | **UDP/H3 比例骤降** | 检查云安全组 UDP 443 规则或上游运营商 UDP 限速；客户端会自动无感回退至多通道 HTTP/2 或 WebSocket。 |

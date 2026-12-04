@@ -37,6 +37,14 @@ groups:
         annotations:
           summary: "TLS certificate of {{ $labels.instance }} expires in {{ $value | humanizeDuration }}; clients will stop connecting"
 
+      - alert: PortaCertificateChainDeprecatedCa
+        expr: porta_tls_chain_deprecated_ca == 1
+        for: 1h
+        labels:
+          severity: warning
+        annotations:
+          summary: "TLS certificate chain of {{ $labels.instance }} includes an ECDSA P-256 CA certificate that Chrome will distrust starting March 15, 2027"
+
       - alert: PortaUpstreamDisconnected
         # Only relays have ever connected upstream.
         expr: porta_upstream_connected == 0 and porta_upstream_connections_total > 0

@@ -1,8 +1,8 @@
 //! OpenID Connect sign-in for administrators and users: the authorization
-//! code flow with PKCE (S256) and a nonce. The ID token's signature (RS256 or
-//! ES256 from the issuer's JWKS), issuer, audience, expiry and nonce are
-//! verified before its verified email is mapped to an administrator or, for
-//! users, to the account provisioned for it.
+//! code flow with PKCE (S256) and a nonce. The ID token's signature (RS256,
+//! RS384, ES256, or ES384 from the issuer's JWKS), issuer, audience, expiry and
+//! nonce are verified before its verified email is mapped to an administrator
+//! or, for users, to the account provisioned for it.
 
 use aws_lc_rs::digest;
 use aws_lc_rs::rand::SecureRandom;
@@ -324,12 +324,33 @@ fn verify_id_token(
     }
     let header: Header =
         serde_json::from_slice(&decode(header)?).map_err(|_| invalid("invalid JWT header"))?;
-    let (kty, algorithm): (&str, &'static dyn signature::VerificationAlgorithm) =
-        match header.alg.as_str() {
-            "RS256" => ("RSA", &signature::RSA_PKCS1_2048_8192_SHA256),
-            "ES256" => ("EC", &signature::ECDSA_P256_SHA256_FIXED),
-            other => return Err(invalid(format!("unsupported ID token algorithm {other}"))),
-        };
+    enum JwtAlgorithm {
+        Rsa(&'static signature::RsaParameters),
+        Ec {
+            curve: &'static str,
+            coord_len: usize,
+            algorithm: &'static signature::EcdsaVerificationAlgorithm,
+        },
+    }
+    let jwt_alg = match header.alg.as_str() {
+        "RS256" => JwtAlgorithm::Rsa(&signature::RSA_PKCS1_2048_8192_SHA256),
+        "RS384" => JwtAlgorithm::Rsa(&signature::RSA_PKCS1_2048_8192_SHA384),
+        "ES256" => JwtAlgorithm::Ec {
+            curve: "P-256",
+            coord_len: 32,
+            algorithm: &signature::ECDSA_P256_SHA256_FIXED,
+        },
+        "ES384" => JwtAlgorithm::Ec {
+            curve: "P-384",
+            coord_len: 48,
+            algorithm: &signature::ECDSA_P384_SHA384_FIXED,
+        },
+        other => return Err(invalid(format!("unsupported ID token algorithm {other}"))),
+    };
+    let kty = match jwt_alg {
+        JwtAlgorithm::Rsa(_) => "RSA",
+        JwtAlgorithm::Ec { .. } => "EC",
+    };
     let candidates = keys
         .iter()
         .filter(|key| key.kty == kty)
@@ -342,8 +363,8 @@ fn verify_id_token(
     };
     let message = format!("{}.{}", parts[0], parts[1]);
     let signature = decode(signature)?;
-    let verified = match kty {
-        "RSA" => {
+    let verified = match jwt_alg {
+        JwtAlgorithm::Rsa(algorithm) => {
             let (Some(n), Some(e)) = (&key.n, &key.e) else {
                 return Err(invalid("incomplete RSA signing key"));
             };
@@ -351,20 +372,31 @@ fn verify_id_token(
                 n: decode(n)?,
                 e: decode(e)?,
             }
-            .verify(
-                &signature::RSA_PKCS1_2048_8192_SHA256,
-                message.as_bytes(),
-                &signature,
-            )
+            .verify(algorithm, message.as_bytes(), &signature)
             .is_ok()
         }
-        _ => {
-            let (Some("P-256"), Some(x), Some(y)) = (key.crv.as_deref(), &key.x, &key.y) else {
+        JwtAlgorithm::Ec {
+            curve,
+            coord_len,
+            algorithm,
+        } => {
+            let (Some(crv), Some(x), Some(y)) = (key.crv.as_deref(), &key.x, &key.y) else {
                 return Err(invalid("unsupported EC signing key"));
             };
-            let mut point = vec![0x04];
-            point.extend(decode(x)?);
-            point.extend(decode(y)?);
+            if crv != curve {
+                return Err(invalid(
+                    "EC signing key curve does not match token algorithm",
+                ));
+            }
+            let x = decode(x)?;
+            let y = decode(y)?;
+            if x.len() != coord_len || y.len() != coord_len {
+                return Err(invalid("invalid EC signing key coordinates"));
+            }
+            let mut point = Vec::with_capacity(1 + coord_len * 2);
+            point.push(0x04);
+            point.extend(x);
+            point.extend(y);
             UnparsedPublicKey::new(algorithm, point)
                 .verify(message.as_bytes(), &signature)
                 .is_ok()
@@ -552,6 +584,64 @@ mod tests {
         );
         assert!(matches!(
             verify_id_token(&parts.join("."), &[jwk], &config(), "n1", now),
+            Err(KeyLookup::Invalid(_))
+        ));
+    }
+
+    #[test]
+    fn verifies_es384_p384_id_tokens_and_rejects_curve_mismatches() {
+        use aws_lc_rs::signature::ECDSA_P384_SHA384_FIXED_SIGNING;
+
+        let rng = aws_lc_rs::rand::SystemRandom::new();
+        let p384_doc =
+            EcdsaKeyPair::generate_pkcs8(&ECDSA_P384_SHA384_FIXED_SIGNING, &rng).unwrap();
+        let p384_key =
+            EcdsaKeyPair::from_pkcs8(&ECDSA_P384_SHA384_FIXED_SIGNING, p384_doc.as_ref()).unwrap();
+        let point = p384_key.public_key().as_ref();
+        assert_eq!(point.len(), 1 + 48 * 2);
+        let p384_jwk = Jwk {
+            kty: "EC".into(),
+            kid: Some("k-p384".into()),
+            n: None,
+            e: None,
+            crv: Some("P-384".into()),
+            x: Some(URL_SAFE_NO_PAD.encode(&point[1..49])),
+            y: Some(URL_SAFE_NO_PAD.encode(&point[49..97])),
+        };
+        let now = 1_900_000_000;
+        let claims = serde_json::json!({
+            "iss": "https://id.example",
+            "sub": "user-384",
+            "aud": "porta",
+            "exp": now + 300,
+            "iat": now,
+            "nonce": "n384",
+            "email": "Bob@Example.com",
+            "email_verified": true,
+        });
+        let header = URL_SAFE_NO_PAD
+            .encode(serde_json::json!({"alg": "ES384", "kid": "k-p384"}).to_string());
+        let payload = URL_SAFE_NO_PAD.encode(claims.to_string());
+        let message = format!("{header}.{payload}");
+        let sig = p384_key.sign(&rng, message.as_bytes()).unwrap();
+        let token = format!("{message}.{}", URL_SAFE_NO_PAD.encode(sig.as_ref()));
+
+        let identity = verify_id_token(
+            &token,
+            std::slice::from_ref(&p384_jwk),
+            &config(),
+            "n384",
+            now,
+        )
+        .ok()
+        .unwrap();
+        assert_eq!(identity.subject, "user-384");
+        assert_eq!(identity.email, "bob@example.com");
+
+        // Reject ES256 header paired with a P-384 JWK.
+        let wrong_alg_token = sign(&p384_key, "k-p384", claims);
+        assert!(matches!(
+            verify_id_token(&wrong_alg_token, &[p384_jwk], &config(), "n384", now),
             Err(KeyLookup::Invalid(_))
         ));
     }
