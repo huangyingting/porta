@@ -721,11 +721,21 @@ capture newer browsers and compare Porta with them.
 ## Platform clients
 
 All five graphical clients (Linux desktop, Windows desktop, Android, iOS, and
-macOS) share a single unified **Flutter** UI codebase in `app/` (zero
-third-party native Flutter UI plugins, bilingual EN/zh-CN, Dark/Light themes,
-60-second live cubic-Bézier traffic chart, one-step `porta://profile` import,
-and filterable Connection Log). Each platform wires the shared UI directly to
-its native Rust/OS tunnel engine over a thin JSON bridge:
+macOS) share a single unified **Flutter** UI codebase in [`app/`](../app/README.md)
+(zero third-party native Flutter UI plugins, bilingual EN/zh-CN, Dark/Light
+themes, 60-second live cubic-Bézier traffic chart, one-step `porta://profile`
+import, and filterable Connection Log). Each platform wires the shared UI
+directly to its native Rust/OS tunnel engine over one of three thin JSON
+bridges:
+
+| Platform | Shared UI Bridge (`app/lib/services/`) | Native Engine & Transport | Secret & Identity Store |
+| --- | --- | --- | --- |
+| **Linux desktop** | `LinuxSocketBackend` (`dart:io` Unix socket) | `porta-client --daemon` (`/run/porta-client/control.sock`) | Root-only `/var/lib/porta-client/profiles.json` + `/var/lib/porta/client-identity.json` (or TPM) |
+| **Windows desktop** | `WindowsFfiBackend` (`dart:ffi`) | `porta_windows.dll` (`rust/porta-windows`, `catch_unwind` C ABI + bounded `shutdown_timeout` teardown) | Windows DPAPI + TPM 2.0 (`%ProgramData%\Porta\`) |
+| **Android** | `MethodChannelBackend` (`dev.porta/tunnel`, `dev.porta/events`) | `MainActivity.kt` + `TunnelService` + `libporta_android.so` (JNI) | Android Keystore (`porta-device-auth-v2`, TEE/StrongBox) |
+| **iOS & macOS** | `MethodChannelBackend` (`dev.porta/tunnel`, `dev.porta/events`) | `AppDelegate.swift` / `MainFlutterWindow.swift` → `NETunnelProviderManager` + `PortaKit` (`libporta.a`) | Shared App Group Keychain (`dev.porta.token`, `dev.porta.manifest-secret`, Secure Enclave) |
+
+Platform-specific networking and leak-protection behavior:
 
 - **Linux** (`app/` Flutter desktop + `porta-client --daemon` over Unix socket
   + `porta-client` CLI) configures the TUN, endpoint escape, full- or

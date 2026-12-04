@@ -2,8 +2,10 @@
 
 Porta is a dual-stack VPN and authenticated HTTPS forward proxy built on MASQUE
 `CONNECT-IP`. One gateway serves HTTP/3 over QUIC/UDP, multi-lane HTTP/2 over
-TCP, and CDN-compatible RFC 6455 WebSocket rescue on the same port, with native
-clients for **Windows, Linux, Android, macOS, and iOS** ([PortaKit](apple/README.md)).
+TCP, and CDN-compatible RFC 6455 WebSocket rescue on the same port, with a
+unified Flutter client ([`app/`](app/README.md)) and native Rust/OS tunnel
+engines for **Windows, Linux, Android, macOS, and iOS**
+([`PortaKit`](apple/README.md)).
 
 <p>
 <img src="docs/images/desktop-connected.png" alt="Porta for Windows and Linux Desktop, connected" height="360">
@@ -36,11 +38,12 @@ admin console.
   camouflage reverse proxy (`--camouflage-upstream`), TLS SNI cloaking + SHA-256
   leaf thumbprint pinning, and Mainland China direct split-routing
   (`--bypass-china` + `--dns-china-upstream`).
-- **Native clients across 5 platforms:** desktop apps for Windows and Linux
-  with system tray and live throughput, command-line clients for Linux and
-  Windows, an Android app with QR setup and per-app tunnelling, and macOS + iOS
-  apps built on `NEPacketTunnelProvider` (`PortaKit`), in English and
-  Simplified Chinese.
+- **Unified clients across 5 platforms:** one shared Flutter interface in
+  `app/` backed by native Rust/OS tunnel engines for Windows (`porta_windows.dll`
+  Wintun + WFP), Linux (`porta-client --daemon` over Unix socket), Android
+  (`VpnService` + JNI with QR setup and per-app tunnelling), and macOS + iOS
+  (`NEPacketTunnelProvider` / `PortaKit`), plus standalone CLIs for Linux and
+  Windows, in English and Simplified Chinese.
 - **Fail-closed leak protection:** clients block traffic outside the tunnel
   while connecting, reconnecting, and after errors (including IPv6 leak
   shielding on IPv4-only full tunnels), and let users sign in to hotel and
@@ -292,12 +295,18 @@ for fallback, IPv4 handling, and nested-VPN limits.
 
 ## Documentation
 
-- [User manual](docs/user-manual.md)
-- [Administrator guide](docs/admin-guide.md)
-- [Production deployment](docs/deployment.md)
-- [Operations: monitoring, backups, upgrades](docs/operations.md)
-- [Client guide](docs/clients.md)
-- [Architecture and protocol compatibility](docs/architecture.md)
-- [Endpoint reference](docs/endpoints.md)
-- [Development and releases](docs/development.md)
-- [Threat model](docs/threat-model.md)
+Browse the full [documentation index & repository map](docs/README.md), or jump
+directly to a guide by role:
+
+| Audience | Guide | Summary |
+| --- | --- | --- |
+| **End Users** | [User manual](docs/user-manual.md) | Step-by-step setup with screenshots, `porta://profile` links, and troubleshooting |
+| **End Users** | [Client guide](docs/clients.md) | Platform details for Linux, Windows, Android, macOS, iOS, CLIs, and forward proxy |
+| **Operators** | [Production deployment](docs/deployment.md) | Installation, federation, manifests, relays, split-horizon DNS, and cost controls |
+| **Operators** | [Administrator guide](docs/admin-guide.md) | Accounts, devices, quotas, roles, 2FA/SSO, and audit logs in Porta Control |
+| **Operators** | [Operations](docs/operations.md) | Monitoring, Prometheus alerts, backups, zero-downtime upgrades, and maintenance |
+| **Architecture** | [Architecture](docs/architecture.md) | Protocol design, global fleet topology, browser profiles, and Flutter/native bridges |
+| **Architecture** | [Endpoint reference](docs/endpoints.md) | HTTP, MASQUE, manifest, federation, attestation, and loopback API routes |
+| **Security** | [Threat model](docs/threat-model.md) | Protected properties, operator duties, and network observability boundaries |
+| **Developers** | [Development and releases](docs/development.md) | Local validation matrix, Android signing, fuzzing, and unified CI/release workflows |
+| **Developers** | [Flutter client (`app/`)](app/README.md) & [`PortaKit` (`apple/`)](apple/README.md) | Unified UI codebase, platform bridges, and Apple Network Extension packaging |

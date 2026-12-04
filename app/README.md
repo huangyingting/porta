@@ -1,17 +1,83 @@
 # Porta App (Unified Flutter Client)
 
-Unified cross-platform Flutter UI for Porta across **Linux, Windows, Android, iOS, and macOS**, wired to each platform's native Rust/OS tunnel engine:
+`app/` is the single cross-platform **Flutter** graphical client for Porta
+across **Linux, Windows, Android, iOS, and macOS**. It renders one shared
+bilingual (`en` / `zh-CN`), Dark/Light UI with zero third-party Flutter UI
+plugins and communicates with each platform's native Rust/OS tunnel engine over
+a thin, strongly-typed backend contract (`app/lib/services/porta_backend.dart`).
 
-- **Linux**: `dart:io` Unix socket bridge to `porta-client --daemon` (`app/lib/services/linux_backend.dart`).
-- **Windows**: `dart:ffi` bridge to `porta_windows.dll` (`rust/porta-windows`, `app/lib/services/windows_backend.dart`).
-- **Android**: `MethodChannel`/`EventChannel` bridge to `MainActivity` + `TunnelService` + `libporta_android.so` (`app/android/`).
-- **iOS & macOS**: `MethodChannel`/`EventChannel` bridge to `NETunnelProviderManager` + Keychain + `PortaKit` (`app/ios/`, `app/macos/`, `apple/`).
+## Platform Bridges
 
-## Development
+| Platform | Dart Backend | Native Host & Tunnel Engine | Secret / Profile Storage | Setup Import |
+| --- | --- | --- | --- | --- |
+| **Linux** | `app/lib/services/linux_backend.dart` | Unix socket (`/run/porta-client/control.sock`) → `porta-client --daemon` | Root-only `/var/lib/porta-client/profiles.json` | Paste `porta://profile`, manual |
+| **Windows** | `app/lib/services/windows_backend.dart` | `dart:ffi` → `porta_windows.dll` (`rust/porta-windows`, Wintun + WFP) | Windows DPAPI + TPM 2.0 (`%ProgramData%\Porta\`) | Paste `porta://profile`, manual |
+| **Android** | `app/lib/services/method_channel_backend.dart` | `MethodChannel`/`EventChannel` (`dev.porta/tunnel`, `dev.porta/events`) → `MainActivity.kt` + `TunnelService` + `libporta_android.so` | Android Keystore (`porta-device-auth-v2`) | Camera QR scan, Paste `porta://profile`, manual |
+| **iOS** | `app/lib/services/method_channel_backend.dart` | `MethodChannel`/`EventChannel` → `AppDelegate.swift` → `NETunnelProviderManager` + `PortaKit` | Shared App Group Keychain (`dev.porta.token`, `dev.porta.manifest-secret`) | Paste `porta://profile`, URL open, manual |
+| **macOS** | `app/lib/services/method_channel_backend.dart` | `MethodChannel`/`EventChannel` → `MainFlutterWindow.swift` → `NETunnelProviderManager` + `PortaKit` | Shared App Group Keychain (`dev.porta.token`, `dev.porta.manifest-secret`) | Paste `porta://profile`, URL open, manual |
+
+## Runtime Invariants & Safety
+
+- **Controller lifecycle (`app/lib/state/porta_controller.dart`):** Tracks
+  concurrent operations with a reference-counted busy counter so overlapping
+  actions never prematurely clear busy state, and guards asynchronous updates
+  and `notifyListeners()` against post-`dispose` emissions.
+- **Profile editor (`app/lib/widgets/profile_editor_sheet.dart`):** Parses and
+  previews `porta://profile?...` links (including manifest/fleet and China
+  direct flags), normalizes transport/browser values to prevent dropdown
+  crashes on unknown values, validates edits before closing, and surfaces save
+  failures inline inside the modal sheet.
+- **Windows FFI safety (`rust/porta-windows/src/desktop.rs`, `windows_backend.dart`):**
+  Every `extern "C"` entry point is wrapped in `std::panic::catch_unwind` to
+  prevent UB across the FFI boundary. `porta_win_destroy` triggers graceful
+  disconnect/cleanup and bounds runtime teardown with `shutdown_timeout`. FFI
+  symbol loading retries cleanly if initial lookup fails.
+- **Linux daemon bridge (`linux_backend.dart`):** Emits traffic chart samples
+  only while connected or when bytes transfer (preventing flatline zero-traffic
+  samples while disconnected) and wraps log-export I/O failures into structured
+  UI errors.
+- **Mobile & Apple bridges (`MainActivity.kt`, `AppDelegate.swift`, `MainFlutterWindow.swift`):**
+  - Camera QR scanning (`supportsQrScan`) is enabled on Android only; Paste
+    setup works identically on all 5 platforms.
+  - Android completes or cleans up pending `MethodChannel.Result` callbacks on
+    duplicate VPN/QR requests and `onDestroy`, normalizes URI transport values,
+    validates tokens, and serializes `EventChannel` emissions on the main thread.
+  - iOS and macOS parse full `porta://profile?...` URIs (never leaking tokens
+    into `serverAddress` / `serverOrigin`), store optional `manifest_secret`
+    values in Keychain (`manifestSecretReference`), preserve fleet/censorship
+    fields across edits, report `connectedAt` in ISO-8601 format, and stop any
+    other active Porta tunnel before activating a different profile.
+
+## Directory Layout
+
+```text
+app/
+├── lib/
+│   ├── l10n/         English & Simplified Chinese strings
+│   ├── models/       Profile, Snapshot, LogEntry, AccountLimits models
+│   ├── services/     PortaBackend interface + Linux, Windows, MethodChannel implementations
+│   ├── state/        PortaController (ChangeNotifier)
+│   ├── theme/        Material 3 Dark/Light design tokens
+│   └── widgets/      Status card, Profile cards, ProfileEditorSheet, TrafficChart, Activity view
+├── test/             Widget, controller, and backend regression tests
+├── android/          Android runner, TunnelService, Keystore, QR scanner, Gradle build
+├── ios/              iOS runner & AppDelegate MethodChannel/EventChannel bridge
+├── macos/            macOS runner & MainFlutterWindow MethodChannel/EventChannel bridge
+├── linux/            Linux GTK 3 runner
+└── windows/          Windows Win32 runner
+```
+
+## Build & Test
 
 ```sh
-make test-flutter         # flutter pub get, analyze, and widget/unit tests
+make test-flutter         # flutter pub get, flutter analyze, and flutter test
 make build-linux-desktop  # builds bin/porta-desktop release bundle
 make android-debug        # builds and tests Android APK + Rust JNI libs
+make android              # builds signed per-ABI Android release APKs
 make build-apple-apps     # builds iOS and macOS apps on macOS with Xcode
 ```
+
+See also: [Documentation Hub](../docs/README.md) ·
+[Client Guide](../docs/clients.md) ·
+[Development & Releases](../docs/development.md) ·
+[`PortaKit` (`apple/`)](../apple/README.md)

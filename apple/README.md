@@ -29,22 +29,30 @@ Windows, and Android, backed by native `NETunnelProviderManager` + Keychain
 storage and `PortaKit`:
 
 - **Profiles** are system VPN configurations, so they also appear under
-  Settings → VPN. Each profile's token is in the keychain, shared only with
-  the tunnel extension. Add one by scanning the downloads page's profile QR
-  code (iOS), with **Paste setup** after **Copy setup**, by opening a
-  `porta://profile` link, or by entering it manually.
+  Settings → VPN. Each profile's access token (`dev.porta.token`) and optional
+  manifest decryption secret (`dev.porta.manifest-secret`) are stored in the
+  shared App Group Keychain, accessible only to Porta and its packet tunnel
+  extension. Add a profile with **Paste setup** after **Copy setup**, by
+  opening a `porta://profile?...` link directly, or by entering fields
+  manually. Full `porta://profile?...` parsing supports manifest mirrors,
+  `manifest_key`, `manifest_secret`, `doh`, `sni`, `thumbprint`, `ws_path`,
+  `bypass_china`, `exclude_routes`, `relays`, and `browser` while preserving
+  all fleet/censorship-resistance options across edits.
 - **Options:** backup gateways, a relay address, **Allow local network**
-  (`excludeLocalNetworks`) and **Connect automatically** (connect on demand
-  on any network; one profile at most).
+  (`excludeLocalNetworks`), and **Connect automatically** (connect on demand
+  on any network; one profile at most). Activating a profile automatically
+  stops any other active Porta tunnel first.
 - **Fail closed:** full tunnels set `includeAllNetworks`, so nothing leaves
-  outside the tunnel while it reconnects. When a gateway turns out to use a
-  split tunnel, the app saves the profile without it and reconnects once, so
-  other traffic keeps using the local network.
-- **Status:** the connection, transport, MTU, routing and account limits,
-  live traffic, and a log combining the app's and the extension's events.
-  The extension answers `TunnelReport.request` messages; why a tunnel
-  stopped reaches the app through `fetchLastDisconnectError`, with the same
-  denial messages as the other clients.
+  outside the tunnel while it reconnects (plus an explicit IPv6 blackhole
+  shield on IPv4-only gateways). When a gateway turns out to use a split
+  tunnel, the app saves the profile without `includeAllNetworks` and reconnects
+  once so non-tunnelled traffic keeps using the local network.
+- **Status:** connection state, ISO-8601 `connectedAt` timestamp, transport,
+  MTU, routing and account limits, live traffic, and a log combining the app's
+  and the extension's events. The extension answers `TunnelReport.request`
+  messages; why a tunnel stopped reaches the app through
+  `fetchLastDisconnectError`, with the same denial messages as the other
+  clients.
 - English and Simplified Chinese.
 
 The device key is a P-256 key in the Secure Enclave where available,
@@ -157,6 +165,10 @@ tunnel.providerConfiguration = [
 tunnel.includeAllNetworks = true   // fail closed for a full tunnel
 tunnel.excludeLocalNetworks = true // the "Allow local network" option
 ```
+
+See also: [Documentation Hub](../docs/README.md) ·
+[Unified Flutter App (`app/`)](../app/README.md) ·
+[Client Guide: macOS and iOS](../docs/clients.md#macos-and-ios)
 
 The extension's principal class is `PortaPacketTunnelProvider` (or a
 subclass). It loads the device key, connects to the first gateway that

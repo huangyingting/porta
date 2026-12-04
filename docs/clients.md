@@ -1,9 +1,13 @@
 # Client guide
 
 Porta releases provide Linux CLI clients, a Linux desktop app, a Windows
-desktop and CLI package, per-architecture Android APKs, and native macOS and
-iOS apps built on [`PortaKit`](../apple/README.md). The deployed browser portal
+desktop and CLI package, per-architecture Android APKs, and macOS and iOS apps
+built on [`PortaKit`](../apple/README.md). All five graphical clients share the
+unified **Flutter** application in [`app/`](../app/README.md), wired directly
+to each platform's native Rust/OS tunnel engine. The deployed browser portal
 mirrors the matching release artifacts so end users do not need GitHub access.
+See the [documentation index](README.md#client-platform-matrix) for a side-by-side
+platform comparison.
 
 ## Get a client
 
@@ -436,13 +440,14 @@ do not disable verification in production.
 
 ## Linux desktop app
 
-The Linux desktop app is the Windows app's window and tray on Linux. Because
-networking needs root, the window runs as your user and controls a root
-service, `porta-client --daemon`, through the Unix socket
-`/run/porta-client/control.sock`. The service keeps the profiles, with their
-tokens, in the root-only `/var/lib/porta-client/profiles.json` and owns the
-tunnel, so closing or quitting the window leaves the connection up; only
-root and members of the `porta-client` group may use the socket.
+The Linux desktop app runs the unified **Flutter** interface (`app/`) backed by
+a privileged background service. Because networking needs root, the window runs
+as your user and controls `porta-client --daemon` through the Unix socket
+`/run/porta-client/control.sock` (`app/lib/services/linux_backend.dart`). The
+service keeps profiles and tokens in the root-only
+`/var/lib/porta-client/profiles.json` and owns the tunnel, so closing or
+quitting the window leaves the connection up; only root and members of the
+`porta-client` group may use the socket.
 
 Download `porta-desktop-linux-amd64.tar.gz` from the gateway's downloads
 page or the GitHub release, check it against `SHA256SUMS`, and install it.
@@ -463,22 +468,22 @@ make build build-linux-desktop
 sudo ./scripts/install-linux-desktop.sh
 ```
 
-The installer copies `porta-client` and `porta-desktop` to
+The installer copies `porta-client` and the Flutter bundle (`porta-desktop`) to
 `/usr/local/bin`, creates the `porta-client` group and adds the invoking
 user (sign out and in again for it to apply), enables `porta-client.service`,
-and adds **Porta** to the applications menu. The app then adds, edits and
-deletes profiles, connects and disconnects, shows live traffic, the
-address, account limits and split routes, and restores the network after a
-failure, like the Windows app. The tray icon needs a status-notifier host
-and `libayatana-appindicator3`; without one, closing the window quits the
-app. For a gateway with a private certificate, add `--ca PATH` or
+and adds **Porta** to the applications menu. The app adds, edits, and
+deletes profiles (including one-step `porta://profile?...` paste import),
+connects and disconnects, plots live throughput while connected, shows the
+assigned address, account limits, and split routes, and restores the network
+after a failure. For a gateway with a private certificate, add `--ca PATH` or
 `--thumbprint SHA256` to the service's `ExecStart` line.
 
 ## Windows
 
 Extract `porta-client-windows-amd64.zip`. It contains:
 
-- `porta.exe`: the desktop client
+- `porta.exe`: the unified Flutter desktop client (plus its bundled Flutter runtime
+  and `porta_windows.dll` Rust FFI tunnel engine)
 - `porta-cli.exe`: the command-line client
 - `wintun.dll`: the pinned official Wintun driver library, verified by SHA-256
   before loading
@@ -486,33 +491,26 @@ Extract `porta-client-windows-amd64.zip`. It contains:
 Launch `porta.exe` for normal use. It requests administrator access, stores
 multiple profiles under the current Windows account, protects tokens with
 DPAPI, configures routes, DNS, and the negotiated Windows IP-interface MTU,
-and restores Porta-owned network state on intentional disconnect. An
-interrupted run keeps the guard active; a reconnect
-resumes the protected tunnel, while explicit cleanup removes the guard.
-The desktop uses the same task-focused hierarchy as Android: connection
-summary, real-time traffic, and VPN profile cards. A profile's switch is the
-single connection control; Porta chooses HTTP/3 with HTTP/2 fallback
-automatically. Profile editing stays within the main window rather than opening
-another dialog. The compact Log view can clear its local history or export it
-to `%APPDATA%\Porta\exports`; network recovery appears only when retained state
-actually needs attention.
+and restores Porta-owned network state on intentional disconnect or clean
+window exit (bounded by a graceful shutdown timeout in `porta_windows.dll`).
+Every exported C-FFI entry point in `porta_windows.dll` is guarded with
+`std::panic::catch_unwind` so Rust panics cannot cross the FFI boundary. An
+interrupted run keeps the WFP guard active; a reconnect resumes the protected
+tunnel, while explicit cleanup removes the guard.
 
-The window opens at a comfortable dashboard size, can be resized or minimized,
-and keeps readable spacing at its compact minimum. Closing it hides Porta in
-the notification area instead of ending the tunnel. Its native tray menu can
-open the window, connect or disconnect, show the connection log, restore
-retained network state, or quit safely. The interface supports English and
-Simplified Chinese, initially follows the Windows language, and provides a
-persistent language switch in the header. The tray follows the Windows
-language.
+The desktop uses the same unified Flutter interface across all platforms:
+connection summary, live throughput chart, VPN profile cards with one-step
+`porta://profile?...` paste import, and an inline profile editor modal that
+surfaces validation and save errors in place. The **Log** view supports
+searching, copying, clearing, exporting to `%APPDATA%\Porta\exports`, and
+**Restore network** whenever retained recovery state needs attention. The
+interface supports English and Simplified Chinese, follows the system locale
+initially, and provides a persistent language and theme toggle in the header.
+No external browser or WebView runtime is required.
 
 Porta snapshots, applies, and restores the Wintun IPv4 MTU through the native
 Windows IP Helper API. This avoids depending on PowerShell's `NlMtuBytes`
 projection, which can be empty for otherwise usable Wintun adapters.
-
-The desktop interface is built with the unified Flutter client in `app/` and
-talks directly to the native `porta_windows.dll` Rust tunnel engine over C FFI.
-No external browser or WebView runtime is required.
 
 For terminal automation with the same automatic networking and protection:
 
@@ -769,12 +767,35 @@ share them privately.
 
 ## macOS and iOS
 
-There is no macOS or iOS app release yet. [apple/](../apple/README.md) holds
-PortaKit, the Swift package the apps will build on: the Rust tunnel behind a
-C interface, a Secure Enclave device identity with the same `d-...` IDs and
-approval flow as the other clients, `porta://profile` setup links, and a
-packet tunnel provider that applies the gateway's addresses, routes, IPv6
-and DNS and reconnects across backup gateways.
+The macOS and iOS apps share the unified **Flutter** client (`app/ios/`,
+`app/macos/`) backed by [`PortaKit`](../apple/README.md) (`apple/`) and the
+Rust `porta-apple` C-ABI static library (`Porta.xcframework`):
+
+- **System VPN integration:** Each profile is stored as a native
+  `NETunnelProviderManager` configuration (also visible in **Settings → VPN** /
+  **System Settings → VPN**). Switching profiles automatically stops any other
+  active Porta tunnel first.
+- **Keychain & Secure Enclave storage:** Access tokens (`dev.porta.token`),
+  optional manifest decryption secrets (`dev.porta.manifest-secret`), and the
+  device's ECDSA P-256 `d-...` identity (Secure Enclave where available) live
+  in the App Group Keychain shared only between the app and its
+  `NEPacketTunnelProvider` extension.
+- **Full `porta://profile?...` onboarding:** Use **Paste setup** (after **Copy
+  setup** on the Downloads page) or open a `porta://profile?...` link directly
+  to import single-profile global discovery (`manifests`, `manifest_key`,
+  `manifest_secret`, `doh`, `sni`, `thumbprint`, `ws_path`, `bypass_china`,
+  `exclude_routes`, `relays`, and `browser`). Editing an existing profile
+  preserves all saved manifest and censorship-resistance fields.
+- **Fail-closed protection:** Full tunnels enable `includeAllNetworks` and add
+  an IPv6 blackhole shield when connected to IPv4-only gateways; split tunnels
+  automatically clear `includeAllNetworks` so non-tunnelled traffic stays on
+  the local network.
+- **Distribution:** CI validates `Porta.xcframework`, Swift tests, and unsigned
+  Flutter iOS/macOS builds on every push, and the **Apple release** workflow
+  archives, signs, and uploads both apps to App Store Connect / TestFlight
+  (see [`apple/README.md`](../apple/README.md#releasing)). Apple does not
+  expose device-key hardware attestation to servers, so accounts requiring
+  hardware-protected devices refuse Apple clients.
 
 ## Forward proxy clients
 
