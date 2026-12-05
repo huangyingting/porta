@@ -81,34 +81,42 @@ PORTA_SERVER_ARGS="--camouflage-upstream https://example.org --ws-path /cdn-cgi/
 当需要在香港、新加坡、东京、法兰克福、美西等多地部署多个廉价 VPS 实现跨境加速、容灾和负载均衡时，推荐使用 **主控制台 + 无密钥边缘副本 + 签名清单** 架构：
 
 1. **边缘节点零数据库、无明文私钥：**
-   - 在主节点上打开管理后台签发联邦拉取密钥，在各边缘副本上配置 `--federation-upstream https://primary.example.com --federation-token-file /etc/porta/federation.token`。
-   - 边缘节点周期性拉取非敏感的账户散列、设备公钥、配额状态与吊销表，并在本地维护只读缓存；即使主节点暂时不可达，边缘副本仍可凭最后已知状态继续为现有用户提供隧道服务。
+   - 在主节点部署时指定 `PORTA_FEDERATION_TOKEN`；在各边缘副本上通过 `--federation-primary` 连接主节点（可选搭配 `--federation-backups`、`--federation-dials` 与 `--federation-proxy-enrollment`）：
+     ```sh
+     # 主节点
+     sudo PORTA_FEDERATION_TOKEN=... ./scripts/deploy.sh --domain eu.example.com
+
+     # 无密钥边缘副本
+     sudo PORTA_FEDERATION_TOKEN=... ./scripts/deploy.sh \
+       --domain hk.example.com \
+       --federation-primary https://eu.example.com
+     ```
+   - 边缘节点周期性拉取非敏感的账户散列、设备公钥、全局配额汇总与已签名清单，并在本地保留只读缓存；即使主节点暂时不可达，已预热的边缘副本仍可继续服务既有设备。
 2. **使用 `porta-keygen` 生成离线签名清单：**
    ```sh
-   # 1. 生成一次离线 ECDSA P-256 签名密钥与可选 AES-256-GCM 加密密钥
-   porta-keygen init --out-dir ./manifest-keys
+   # 1. 生成一次离线 ECDSA P-256 签名私钥与 Base64URL SPKI 公钥
+   porta-keygen --manifest-signing-key ./manifest.key --manifest-public-key ./manifest.pub
 
-   # 2. 对多区域节点列表（nodes.json）签名并可选加密生成 manifest.json
-   porta-keygen sign \
-     --key ./manifest-keys/signing.key \
-     --secret-file ./manifest-keys/manifest.secret \
-     --input nodes.json \
-     --output manifest.json
-
-   # 3. 导出多段 DNS TXT 记录，防止 HTTPS 镜像域名被阻断
-   porta-keygen dns-txt --input manifest.json --domain m.example.com
+   # 2. 对节点清单（manifest.unsigned.json）签名、可选加密并导出 DNS TXT 记录
+   porta-keygen \
+     --manifest-signing-key ./manifest.key \
+     --sign-manifest ./manifest.unsigned.json \
+     --manifest-secret-file ./manifest.secret \
+     --manifest-output ./manifest.signed.json \
+     --manifest-dns-txt _porta.example.com
    ```
+   如需在网关上动态生成并签名清单，可搭配 `--manifest-signing-key`、`--manifest-gateways`、`--manifest-bootstrap-urls` 与 `--manifest-export-path`；密钥轮换时使用 `--manifest-extra-signing-key` 双签平滑过渡。
 3. **多通道零成本分发清单：**
-   - 将 `manifest.json` 托管到 Cloudflare R2 / Workers / GitHub Releases / Pages（免费额度极高），同时通过主/边缘网关的 `/v1/manifest` 与 `dns:m.example.com` TXT 记录冗余分发，还可在配置链接中嵌入 `inline:` 初始种子实现零外部依赖冷启动。
+   - 将签名后的 `manifest.signed.json` 托管到 Cloudflare R2 / Workers / GitHub Releases / Pages（免费额度极高），同时通过主/边缘网关的 `/v1/manifest`（可由 `--manifest-path` 自定义）与 `dns:_porta.example.com` TXT 记录冗余分发，还可在配置中启用 `--profile-inline-manifest` 内联种子实现零外部依赖冷启动。
    - 节点权重（`weight`）支持按地区成本或出口带宽灵活调节；维护某节点前将 `weight` 设为 `0`，客户端会在下一次静默刷新时平滑排空流量，零掉线切至其他健康节点。
 
 ## 出口成本与负载护栏
 
-为防止廉价按量计费 VPS 产生意外高额流量费，每台网关均内置独立成本与容量护栏（通过 `PORTA_SERVER_ARGS` 配置）：
+为防止廉价按量计费 VPS 产生意外高额流量费，每台网关均内置独立成本与容量护栏（通过 `deploy.sh` 标志或 `PORTA_SERVER_ARGS` 配置）：
 
-- `--max-sessions N`：活跃隧道数达到上限后对新建连接返回 `503`（`Retry-After`）触发客户端自动切换至其他区域节点，同时保持已有活跃会话不断线。
-- `--monthly-egress-budget-gb G`：按月统计本机出口总流量，接近预算时在 `/v1/manifest` 汇报低权重，达到预算后自动将本节点权重降至 `0` 排空新流量。
-- `--egress-rate-limit-mbps M`：限制网关整体总出口速率，避免突发流量打满 VPS 带宽触发运营商限速或超额计费。
+- `--max-tunnels COUNT`：活跃隧道数达到上限后对新设备返回 `503 Service Unavailable`（`Retry-After: 5`、`X-Porta-Reason: server-overloaded`）触发客户端自动切换至其他区域节点，同时保持已有活跃会话不断线。
+- `--max-monthly-bytes BYTES`：按 UTC 自然月统计本机总流量，超过 80% 时在 `/v1/manifest` 逐步调低对外权重直至 `0`，达到 100% 时拒绝新会话防止云厂商出口超额计费。
+- `--max-egress-mbps MBPS`（`PORTA_MAX_EGRESS_MBPS`）：限制网关整体总出口速率，避免突发流量打满 VPS 带宽触发运营商限速或峰值超额计费。
 - **每账户月流量配额与限速：** 在 Porta Control 控制台按客户设置月总流量上限与单账户带宽上限。
 
 ## 级联中继（多跳）
@@ -147,17 +155,15 @@ flowchart LR
 ```
 
 ```sh
-sudo ./scripts/deploy-relay.sh \
-  --listen 0.0.0.0:443 \
-  --upstream vpn.example.com:443
+sudo ./scripts/relay.sh up 203.0.113.10:8443 --port 8443 --allow 198.51.100.0/24 --persist
 ```
 
-客户端只需在配置中填入中继 `IP:443`（或 CLI `--relay-address`），TLS 握手和证书校验依然直达主网关。
+客户端只需在配置中填入中继 `IP:端口`（或 CLI `--relay-address`），TLS 握手和证书校验依然直达主网关。
 
 ## 组织 SSO（OIDC）、分流隧道与内网 DNS
 
-- **OIDC 单点登录：** 配置 `--oidc-issuer`、`--oidc-client-id`、`--oidc-client-secret-file` 与可选 `--oidc-allowed-domain` 后，终端用户可在门户页直接通过 Google / Microsoft Entra / Okta / Authentik 登录并自动获得个人 Porta 账户与下载页。
-- **企业分流与内网 DNS：** 配置 `--split-route 10.0.0.0/8`（可重复指定多条 IPv4/IPv6 CIDR）即可将网关切换为分流模式；配合 `--dns-upstream`、`--dns-domain corp.internal=10.0.0.53` 可在网关内置 DNS 转发器中按域名将企业内部解析路由至内网 DNS，外网解析继续走上游加密/公共 DNS。
+- **OIDC 单点登录：** 配置 `--oidc-issuer`、`--oidc-client-id`、环境变量 `PORTA_OIDC_CLIENT_SECRET` 与可选 `--sso-user-domains`（以及 `--sso-max-devices`）后，终端用户可在门户页直接通过 Google / Microsoft Entra / Okta / Authentik 登录并自动获得个人 Porta 账户与下载页。
+- **企业分流与内网 DNS：** 在 `deploy.sh` 中配置 `--routes 10.20.0.0/16,192.168.5.0/24 --dns 10.20.0.53 --dns-domains corp.example`（服务端参数为可重复的 `--route` 与 `--dns-domain`）即可切换为企业分流模式；配合 `--dns-resolver`、`--dns-upstreams`（服务端 `--dns-upstream`）与 `--dns-forward corp.example=10.20.0.53` 可按域名将企业内部解析路由至内网 DNS，外网解析继续走上游解析器（并可用 `--dns-china-upstreams auto` 与 `--bypass-china` 优化国内直连体验）。
 - **子网路由器：** 在管理后台为某台运行 Linux CLI `--subnet-router` 的内网机器授权宣告特定 CIDR（如办公室局域网 `192.168.50.0/24`），网关即可将授权用户的流量精准转发至该内网子网。
 
 ## 防火墙、内核调优与升级

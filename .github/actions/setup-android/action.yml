@@ -26,12 +26,16 @@ runs:
       run: |
         if [[ -d app/android && ! -f app/android/local.properties ]]; then
           {
-            [[ -n "${ANDROID_HOME:-}" ]] && printf 'sdk.dir=%s\n' "$ANDROID_HOME"
+            if [[ -n "${ANDROID_HOME:-}" ]]; then
+              printf 'sdk.dir=%s\n' "$ANDROID_HOME"
+            fi
             flutter_sdk="${FLUTTER_ROOT:-}"
             if [[ -z "$flutter_sdk" ]] && command -v flutter >/dev/null 2>&1; then
               flutter_sdk="$(dirname "$(dirname "$(readlink -f "$(command -v flutter)")")")"
             fi
-            [[ -n "$flutter_sdk" ]] && printf 'flutter.sdk=%s\n' "$flutter_sdk"
+            if [[ -n "$flutter_sdk" ]]; then
+              printf 'flutter.sdk=%s\n' "$flutter_sdk"
+            fi
           } > app/android/local.properties
         fi
     - uses: gradle/actions/setup-gradle@ed408507eac070d1f99cc633dbcf757c94c7933a # v4

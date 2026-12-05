@@ -24,9 +24,9 @@ flowchart TB
     Dev --> Tunnel
 
     subgraph Transports["Adaptive Single-Port Transports"]
-        H3["HTTP/3 MASQUE Datagrams\n(/.well-known/masque/ip/*/*/)"]
-        H2["Multi-Lane HTTP/2\n(POST /v1/tunnel)"]
-        WS["RFC 6455 WebSocket Rescue\n(GET /v1/ws CDN/WAF)"]
+        H3["HTTP/3 MASQUE Datagrams<br/>(/.well-known/masque/ip/*/*/)"]
+        H2["Multi-Lane HTTP/2<br/>(POST /v1/tunnel)"]
+        WS["RFC 6455 WebSocket Rescue<br/>(GET /v1/ws CDN/WAF)"]
     end
 
     Tunnel --> H3
@@ -459,13 +459,13 @@ nodes (`federation.rs`):
 ```mermaid
 flowchart TB
     subgraph Control["Primary Control Plane (Hidden)"]
-        P["Primary Gateway\nAccounts · SSO · Audit · Manifest Signing Key"]
+        P["Primary Gateway<br/>Accounts · SSO · Audit · Manifest Signing Key"]
     end
 
     subgraph Mirrors["Signed & Encrypted Manifest Distribution"]
-        M1["HTTPS Mirrors\n(R2 / S3 / Pages / CDN)"]
-        M2["DNS TXT over DoH\n(dns:domain chunks)"]
-        M3["Inline Cold-Boot Seed\n(inline:base64url)"]
+        M1["HTTPS Mirrors<br/>(R2 / S3 / Pages / CDN)"]
+        M2["DNS TXT over DoH<br/>(dns:domain chunks)"]
+        M3["Inline Cold-Boot Seed<br/>(inline:base64url)"]
     end
 
     subgraph Replicas["Keyless Regional Edge Replicas"]
@@ -474,7 +474,7 @@ flowchart TB
         R3["Frankfurt / US West Edge"]
     end
 
-    C["Single-Profile Client\n(porta://profile)"]
+    C["Single-Profile Client<br/>(porta://profile)"]
 
     P -->|"Signed + AES-256-GCM Manifest"| Mirrors
     P <-->|"/federation/v1/* (ETag + gzip + usage deltas)"| R1
@@ -551,10 +551,10 @@ Porta gateway can serve as a next hop, and relays chain to any depth.
 
 ```mermaid
 flowchart LR
-    C["Client"] -->|"MASQUE / H2 / WS"| P0["Relay TUN\n(porta0)"]
+    C["Client"] -->|"MASQUE / H2 / WS"| P0["Relay TUN<br/>(porta0)"]
     subgraph Relay["Cascade Relay Host"]
-        P0 --> PR["Policy Route\n(table 10066)"]
-        PR --> PU["Upstream TUN\n(porta-up0)"]
+        P0 --> PR["Policy Route<br/>(table 10066)"]
+        PR --> PU["Upstream TUN<br/>(porta-up0)"]
     end
     PU -->|"MASQUE / H2 / WS"| NH["Next-Hop Gateway"]
     NH --> Net(("Internet"))
@@ -615,7 +615,7 @@ gateway unchanged. It holds no tokens or keys and sees only TLS and QUIC.
 
 ```mermaid
 flowchart LR
-    C["Client"] -->|"TLS / QUIC (gateway SNI + cert pin)"| R["Transport Relay\n(nftables DNAT + Masquerade)"]
+    C["Client"] -->|"TLS / QUIC (gateway SNI + cert pin)"| R["Transport Relay<br/>(nftables DNAT + Masquerade)"]
     R -->|"Forwarded TCP / UDP"| G["Porta Gateway"]
 ```
 

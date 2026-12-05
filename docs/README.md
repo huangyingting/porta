@@ -43,19 +43,19 @@ straight to the reference they need.
 
 ```mermaid
 flowchart TB
-    UI["Unified Flutter UI (app/lib/)\nEN & 简体中文 · Dark/Light · Live Traffic · Quick Setup"]
+    UI["Unified Flutter UI (app/lib/)<br/>EN & 简体中文 · Dark/Light · Live Traffic · Quick Setup"]
 
     subgraph Bridges["Thin Native Platform Bridges (app/lib/services/)"]
-        LB["LinuxSocketBackend\ndart:io Unix Socket"]
-        WB["WindowsFfiBackend\ndart:ffi (catch_unwind)"]
-        MB["MethodChannelBackend\ndev.porta/tunnel & events"]
+        LB["LinuxSocketBackend<br/>dart:io Unix Socket"]
+        WB["WindowsFfiBackend<br/>dart:ffi (catch_unwind)"]
+        MB["MethodChannelBackend<br/>dev.porta/tunnel & events"]
     end
 
     subgraph Engines["Native Rust & OS Tunnel Engines"]
-        LD["porta-client --daemon\nLinux TUN + nftables"]
-        WD["porta_windows.dll\nWintun + WFP + DPAPI/TPM"]
-        AD["TunnelService + libporta_android.so\nAndroid VpnService + Keystore"]
-        AP["PortaKit + libporta.a\nNEPacketTunnelProvider + Keychain"]
+        LD["porta-client --daemon<br/>Linux TUN + nftables"]
+        WD["porta_windows.dll<br/>Wintun + WFP + DPAPI/TPM"]
+        AD["TunnelService + libporta_android.so<br/>Android VpnService + Keystore"]
+        AP["PortaKit + libporta.a<br/>NEPacketTunnelProvider + Keychain"]
     end
 
     UI --> LB --> LD
@@ -63,7 +63,7 @@ flowchart TB
     UI --> MB --> AD
     UI --> MB --> AP
 
-    GW["Porta Gateway Fleet (rust/porta-server)\nHTTP/3 MASQUE · Multi-lane HTTP/2 · WebSocket Rescue"]
+    GW["Porta Gateway Fleet (rust/porta-server)<br/>HTTP/3 MASQUE · Multi-lane HTTP/2 · WebSocket Rescue"]
 
     LD --> GW
     WD --> GW

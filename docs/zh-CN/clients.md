@@ -108,7 +108,7 @@ macOS 与 iOS 共用统一 **Flutter** 界面（`app/ios/`、`app/macos/`），�
 
 - **系统 VPN 集成：** 每个配置保存为原生 `NETunnelProviderManager`（同步显示在系统 VPN 设置中），切换配置前自动停止其他活跃 Porta 隧道。
 - **钥匙串与安全隔区：** 访问令牌（`dev.porta.token`）、可选清单密钥（`dev.porta.manifest-secret`）及设备 `d-...` 密钥均存于 App 与扩展共享的 App Group Keychain。
-- **完整 `porta://profile?...` 解析：** 支持清单镜像、`manifest_key`、`manifest_secret`、`doh`、`sni`、`thumbprint`、`ws_path`、`bypass_china`、`exclude_routes`、`relays` 与 `browser`，并在编辑已有配置时完整保留所有高级字段。
+- **完整 `porta://profile?...` 解析：** 支持清单镜像、`manifest_key`、`manifest_secret`、`doh`、`sni`、`thumbprint`、`ws_path`、`bypass_china`、`exclude`、`relay` 与 `backup`，并在编辑已有配置时完整保留所有高级字段。
 - **Fail-closed 与 IPv6 盾牌：** 全隧道启用 `includeAllNetworks`，连接 IPv4-only 网关时自动安装 IPv6 黑洞防泄漏盾牌；分流隧道自动取消 `includeAllNetworks` 保持本地直连。
 
 ## HTTPS 正向代理客户端

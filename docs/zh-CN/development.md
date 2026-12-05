@@ -32,8 +32,8 @@ Porta 在整个仓库内保持严格单一版本号（例如 `0.1.49`），涵�
 
 ```mermaid
 flowchart LR
-    V1["0.1.48\n（上一正式发布版）"] -->|"合入改动并同步 19 处版本号"| V2["0.1.49\n（新版本 PR · check-version.sh 通过）"]
-    V2 -->|"合并至 main 并触发 Release"| T2["GitHub Release v0.1.49\n（签名产物 + 全平台安装包）"]
+    V1["0.1.48<br/>（上一正式发布版）"] -->|"合入改动并同步 19 处版本号"| V2["0.1.49<br/>（新版本 PR · check-version.sh 通过）"]
+    V2 -->|"合并至 main 并触发 Release"| T2["GitHub Release v0.1.49<br/>（签名产物 + 全平台安装包）"]
 ```
 
 每次准备发布新版本时：
@@ -61,8 +61,8 @@ flowchart TB
 
     subgraph CIJobs["并行质量门禁"]
         direction LR
-        RustCI["Rust Check / Clippy / Test\n（Linux + Windows FFI + Android JNI）"]
-        FlutterCI["统一 Flutter Analyze & Test\n（桌面 + 移动桥接回归）"]
+        RustCI["Rust Check / Clippy / Test<br/>（Linux + Windows FFI + Android JNI）"]
+        FlutterCI["统一 Flutter Analyze & Test<br/>（桌面 + 移动桥接回归）"]
         AppleCI["Apple PortaKit Swift / XCFramework 检查"]
         AutoCI["脚本契约 + 文档链接/锚点 + 版本门禁"]
     end
@@ -74,15 +74,15 @@ flowchart TB
 
     subgraph RelBuild["全平台签名构建矩阵"]
         direction LR
-        LinuxRel["Linux 服务端 / CLI / 桌面端\n（amd64 + arm64）"]
-        WinRel["Windows 桌面 + CLI + Wintun\n（amd64 ZIP）"]
-        AndroidRel["Android 分架构签名 APK\n（arm64 / armv7 / x86_64）"]
-        Sign["生成 SHA256SUMS + OpenSSL 签名\n打包 porta-deploy.tar.gz"]
+        LinuxRel["Linux 服务端 / CLI / 桌面端<br/>（amd64 + arm64）"]
+        WinRel["Windows 桌面 + CLI + Wintun<br/>（amd64 ZIP）"]
+        AndroidRel["Android 分架构签名 APK<br/>（arm64 / armv7 / x86_64）"]
+        Sign["生成 SHA256SUMS + OpenSSL 签名<br/>打包 porta-deploy.tar.gz"]
     end
 
     Rel --> RelBuild --> GHRel["GitHub Release vX.Y.Z"]
     Main -.->|"可选 Apple 签名分发"| AppleRel["Apple Release（TestFlight / App Store）"]
-    GHRel --> Deploy["网关原地部署\nsudo ./scripts/deploy.sh --release vX.Y.Z"]
+    GHRel --> Deploy["网关原地部署<br/>sudo ./scripts/deploy.sh --release vX.Y.Z"]
 ```
 
 - **统一复用的复合安装 Action（`.github/actions/`）：** Rust 工具链、Flutter SDK 与 Android NDK 安装缓存已抽离为共享复合 Action，确保 PR CI 与 Release 构建环境完全一致。
