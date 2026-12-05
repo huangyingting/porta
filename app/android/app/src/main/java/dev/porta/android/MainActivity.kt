@@ -375,7 +375,7 @@ class MainActivity : FlutterActivity() {
         val versionName = try {
             packageManager.getPackageInfo(packageName, 0).versionName.orEmpty()
         } catch (_: Exception) {
-            "0.1.49"
+            "0.1.50"
         }
 
         return JSONObject()

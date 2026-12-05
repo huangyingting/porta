@@ -1,5 +1,7 @@
 # Operations
 
+**English** | [简体中文](zh-CN/operations.md) · [Documentation Hub](README.md)
+
 This guide covers running a Porta gateway in production: what to monitor,
 what to back up, and how to upgrade, roll back and recover. Deployment itself
 is in [deployment.md](deployment.md).
@@ -52,6 +54,13 @@ What to do when an alert fires:
   - With `--cert`, renew the file; the gateway reloads it within a second,
     and `porta-cert-sync.timer` copies renewed certificates from their
     source.
+- **PortaCertificateChainDeprecatedCa**
+  - The served TLS certificate chain (`porta_tls_chain_deprecated_ca == 1`)
+    includes a CA certificate using ECDSA P-256, which Chrome intends to
+    distrust starting March 15, 2027.
+  - Switch `--cert` to a certificate issued by a CA with P-384 or RSA keys
+    (such as Let's Encrypt's default P-384 intermediates); built-in ACME is
+    unaffected.
 - **PortaUpstreamDisconnected**
   - The relay's next hop is unreachable or refused it. Relayed clients lose
     service; they do not leak.

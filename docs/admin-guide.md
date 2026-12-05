@@ -1,5 +1,7 @@
 # Administrator guide
 
+**English** | [简体中文](zh-CN/admin-guide.md) · [Documentation Hub](README.md)
+
 This guide walks through **Porta Control**, the gateway's web console, for
 the people who manage accounts and devices. To install and run the gateway,
 see [production deployment](deployment.md) and [operations](operations.md);

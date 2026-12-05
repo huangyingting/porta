@@ -9,7 +9,7 @@ use rustls::version::TLS13;
 use sha2::{Digest, Sha256};
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 use tokio_util::sync::CancellationToken;
@@ -20,6 +20,8 @@ use zeroize::Zeroizing;
 pub struct CertificateExpiry {
     /// Unix seconds; zero until a certificate is known.
     not_after: AtomicI64,
+    /// Whether any CA certificate in the served chain uses ECDSA P-256.
+    deprecated_ca: AtomicBool,
     /// The certificate last recorded, to parse each one only once.
     recorded: AtomicUsize,
 }
@@ -27,6 +29,10 @@ pub struct CertificateExpiry {
 impl CertificateExpiry {
     pub fn not_after(&self) -> Option<i64> {
         Some(self.not_after.load(Ordering::Relaxed)).filter(|seconds| *seconds != 0)
+    }
+
+    pub fn has_deprecated_ca(&self) -> bool {
+        self.deprecated_ca.load(Ordering::Relaxed)
     }
 
     /// Records the leaf certificate of `key` if it is not the last one seen.
@@ -37,6 +43,15 @@ impl CertificateExpiry {
         }
         if let Some(not_after) = key.end_entity_cert().ok().and_then(certificate_not_after) {
             self.not_after.store(not_after, Ordering::Relaxed);
+        }
+        let p256_cas = p256_ca_certificates_in_chain(&key.cert);
+        let has_deprecated = !p256_cas.is_empty();
+        self.deprecated_ca.store(has_deprecated, Ordering::Relaxed);
+        if has_deprecated {
+            tracing::warn!(
+                ca_subjects = ?p256_cas,
+                "TLS certificate chain includes an ECDSA P-256 CA certificate; Chrome will distrust P-256 CA keys starting March 15, 2027 — switch to a P-384 or RSA CA chain"
+            );
         }
     }
 
@@ -52,9 +67,45 @@ impl CertificateExpiry {
                     "When the TLS certificate the gateway serves expires, in Unix seconds.",
                     not_after,
                 );
+                crate::ops::metrics::metric(
+                    output,
+                    "porta_tls_chain_deprecated_ca",
+                    "gauge",
+                    "1 when any CA certificate in the served TLS chain uses a deprecated key algorithm (ECDSA P-256), 0 otherwise.",
+                    u64::from(expiry.has_deprecated_ca()),
+                );
             }
         }));
     }
+}
+
+/// Returns the subjects of any CA certificates (index 1+) in `chain` whose
+/// public key uses ECDSA P-256 (`secp256r1` / `prime256v1`).
+///
+/// Chrome intends to stop trusting TLS certificate chains containing ECDSA
+/// P-256 CA keys on March 15, 2027. Leaf certificates using P-256 (index 0)
+/// are intentionally excluded.
+pub fn p256_ca_certificates_in_chain(chain: &[CertificateDer<'_>]) -> Vec<String> {
+    const OID_EC_PUBLIC_KEY: &str = "1.2.840.10045.2.1";
+    const OID_PRIME256V1: &str = "1.2.840.10045.3.1.7";
+
+    chain
+        .iter()
+        .skip(1)
+        .filter_map(|cert| {
+            let (_, parsed) = x509_parser::parse_x509_certificate(cert.as_ref()).ok()?;
+            let alg = &parsed.subject_pki.algorithm;
+            if alg.algorithm.to_id_string() != OID_EC_PUBLIC_KEY {
+                return None;
+            }
+            let curve_oid = alg.parameters.as_ref()?.as_oid().ok()?;
+            if curve_oid.to_id_string() == OID_PRIME256V1 {
+                Some(parsed.subject().to_string())
+            } else {
+                None
+            }
+        })
+        .collect()
 }
 
 /// The Unix time at which `certificate` stops being valid.
@@ -712,5 +763,68 @@ mod tests {
         )
         .unwrap();
         assert!(ip_resolver.allowed_sni().is_empty());
+    }
+
+    #[test]
+    fn detects_p256_ca_certificates_in_chain_without_flagging_p384_ca_or_p256_leaf() {
+        use rcgen::{
+            BasicConstraints, CertificateParams, DistinguishedName, DnType, IsCa, Issuer, KeyPair,
+            PKCS_ECDSA_P256_SHA256, PKCS_ECDSA_P384_SHA384,
+        };
+
+        let make_ca = |cn: &str, alg: &'static rcgen::SignatureAlgorithm| {
+            let mut params = CertificateParams::default();
+            params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+            let mut dn = DistinguishedName::new();
+            dn.push(DnType::CommonName, cn);
+            params.distinguished_name = dn;
+            let key = KeyPair::generate_for(alg).unwrap();
+            let cert = params.self_signed(&key).unwrap();
+            (cert, params, key)
+        };
+
+        // 1. P-256 leaf signed by a P-384 CA (like Let's Encrypt YE1): must NOT trigger warning.
+        let (p384_ca, p384_params, p384_ca_key) = make_ca("Test P384 CA", &PKCS_ECDSA_P384_SHA384);
+        let p384_issuer = Issuer::from_params(&p384_params, &p384_ca_key);
+        let leaf_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
+        let leaf_params = CertificateParams::new(vec!["safe.example.com".to_owned()]).unwrap();
+        let p384_leaf = leaf_params.signed_by(&leaf_key, &p384_issuer).unwrap();
+
+        let directory = tempfile::tempdir().unwrap();
+        let safe_chain = directory.path().join("safe-fullchain.pem");
+        let safe_key = directory.path().join("safe-key.pem");
+        std::fs::write(&safe_chain, format!("{}{}", p384_leaf.pem(), p384_ca.pem())).unwrap();
+        std::fs::write(&safe_key, leaf_key.serialize_pem()).unwrap();
+
+        let safe_resolver = StaticCertificateResolver::open(&safe_chain, &safe_key).unwrap();
+        assert!(!safe_resolver.expiry().has_deprecated_ca());
+        let metrics = crate::ops::metrics::Metrics::default();
+        safe_resolver.expiry().export(&metrics);
+        assert!(metrics
+            .render_prometheus()
+            .contains("porta_tls_chain_deprecated_ca 0"));
+
+        // 2. Leaf signed by an ECDSA P-256 CA: MUST detect CA subject and set gauge to 1.
+        let (p256_ca, p256_params, p256_ca_key) =
+            make_ca("Deprecated P256 CA", &PKCS_ECDSA_P256_SHA256);
+        let p256_issuer = Issuer::from_params(&p256_params, &p256_ca_key);
+        let deprecated_leaf = leaf_params.signed_by(&leaf_key, &p256_issuer).unwrap();
+        let flagged =
+            p256_ca_certificates_in_chain(&[deprecated_leaf.der().clone(), p256_ca.der().clone()]);
+        assert_eq!(flagged, vec!["CN=Deprecated P256 CA".to_owned()]);
+
+        let dep_chain = directory.path().join("dep-fullchain.pem");
+        std::fs::write(
+            &dep_chain,
+            format!("{}{}", deprecated_leaf.pem(), p256_ca.pem()),
+        )
+        .unwrap();
+        let dep_resolver = StaticCertificateResolver::open(&dep_chain, &safe_key).unwrap();
+        assert!(dep_resolver.expiry().has_deprecated_ca());
+        let dep_metrics = crate::ops::metrics::Metrics::default();
+        dep_resolver.expiry().export(&dep_metrics);
+        assert!(dep_metrics
+            .render_prometheus()
+            .contains("porta_tls_chain_deprecated_ca 1"));
     }
 }

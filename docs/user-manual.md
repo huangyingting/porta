@@ -1,5 +1,7 @@
 # Porta user manual
 
+**English** | [简体中文](zh-CN/user-manual.md) · [Documentation Hub](README.md)
+
 Porta connects your computer, phone, or tablet to your organisation's private
 network and global internet exits through an encrypted tunnel, and protects
 your traffic on untrusted or restricted networks—from hotel and airport Wi-Fi

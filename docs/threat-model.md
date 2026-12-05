@@ -1,5 +1,7 @@
 # Threat model and operating boundaries
 
+**English** | [简体中文](zh-CN/threat-model.md) · [Documentation Hub](README.md)
+
 ## Protected properties
 
 - TLS 1.3 protects HTTP/3 traffic; the TLS configuration also permits the TLS
