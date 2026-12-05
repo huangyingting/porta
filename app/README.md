@@ -10,12 +10,12 @@ a thin, strongly-typed backend contract (`app/lib/services/porta_backend.dart`).
 
 ```mermaid
 flowchart LR
-    UI["Flutter UI & PortaController\n(app/lib/)"]
-    UI --> L["LinuxSocketBackend"] --> LD["porta-client --daemon\n(/run/porta-client/control.sock)"]
-    UI --> W["WindowsFfiBackend"] --> WD["porta_windows.dll\n(Wintun + WFP + DPAPI/TPM)"]
-    UI --> M["MethodChannelBackend"] --> AD["Android MainActivity +\nTunnelService + libporta_android.so"]
-    M --> IOS["iOS AppDelegate +\nNETunnelProviderManager + PortaKit"]
-    M --> MAC["macOS MainFlutterWindow +\nNETunnelProviderManager + PortaKit"]
+    UI["Flutter UI & PortaController<br/>(app/lib/)"]
+    UI --> L["LinuxSocketBackend"] --> LD["porta-client --daemon<br/>(/run/porta-client/control.sock)"]
+    UI --> W["WindowsFfiBackend"] --> WD["porta_windows.dll<br/>(Wintun + WFP + DPAPI/TPM)"]
+    UI --> M["MethodChannelBackend"] --> AD["Android MainActivity +<br/>TunnelService + libporta_android.so"]
+    M --> IOS["iOS AppDelegate +<br/>NETunnelProviderManager + PortaKit"]
+    M --> MAC["macOS MainFlutterWindow +<br/>NETunnelProviderManager + PortaKit"]
 ```
 
 | Platform | Dart Backend | Native Host & Tunnel Engine | Secret / Profile Storage | Setup Import |

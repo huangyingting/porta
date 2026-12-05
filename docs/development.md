@@ -543,12 +543,12 @@ do not merge its Go build/release workflows into `main`.
 
 ```mermaid
 flowchart LR
-    R["rust branch"] --> PR["Promotion PR -> main\n(Rust PR required)"]
-    PR --> M["main push CI\n(Rust CI required)"]
-    M -->|"workflow_run"| REL["Release Workflow\n(Linux · Windows · Android · Deploy Bundle)"]
-    REL --> GH["Signed GitHub Release\n(SHA256SUMS.sig)"]
-    M -.->|"manual dispatch"| APL["Apple Release Workflow\n(App Store Connect / TestFlight)"]
-    M -.->|"push & daily schedule"| LIVE["Live Diagnostics\n(TLS Probes + Linux VPN E2E)"]
+    R["rust branch"] --> PR["Promotion PR -> main<br/>(Rust PR required)"]
+    PR --> M["main push CI<br/>(Rust CI required)"]
+    M -->|"workflow_run"| REL["Release Workflow<br/>(Linux · Windows · Android · Deploy Bundle)"]
+    REL --> GH["Signed GitHub Release<br/>(SHA256SUMS.sig)"]
+    M -.->|"manual dispatch"| APL["Apple Release Workflow<br/>(App Store Connect / TestFlight)"]
+    M -.->|"push & daily schedule"| LIVE["Live Diagnostics<br/>(TLS Probes + Linux VPN E2E)"]
 ```
 
 All GitHub Actions workflows share three local composite setup actions to keep

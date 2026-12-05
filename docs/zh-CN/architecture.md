@@ -10,19 +10,19 @@ Porta 将双栈（IPv4 + IPv6）三层加密隧道与认证 HTTPS 正向代理�
 flowchart LR
     subgraph Client["客户端（Linux / Windows / Android / iOS / macOS）"]
         Apps["应用程序"] --> TunC["虚拟网卡（TUN / Wintun / VpnService / NEPacketTunnel）"]
-        TunC --> Core["porta-client 核心引擎\n（浏览指纹 · DoH · 选路 · MTU/MSS）"]
+        TunC --> Core["porta-client 核心引擎<br/>（浏览指纹 · DoH · 选路 · MTU/MSS）"]
     end
 
     subgraph Wire["单端口 TLS 1.3 自适应传输"]
-        H3["HTTP/3 MASQUE CONNECT-IP\n（QUIC / UDP 数据报）"]
-        H2["4 通道 HTTP/2 扩展 CONNECT\n（TCP 长度前缀帧）"]
-        WS["RFC 6455 WebSocket 救援\n（兼容 CDN / 反代）"]
+        H3["HTTP/3 MASQUE CONNECT-IP<br/>（QUIC / UDP 数据报）"]
+        H2["4 通道 HTTP/2 扩展 CONNECT<br/>（TCP 长度前缀帧）"]
+        WS["RFC 6455 WebSocket 救援<br/>（兼容 CDN / 反代）"]
     end
 
     subgraph Server["Porta 网关（rust/porta-server）"]
-        Auth["TLS 终止 + 伪装反代\n设备签名 / 硬件证明鉴权"]
-        Policy["配额 · 限速 · ACL\n内网分流 DNS · P2P 信令"]
-        TunS["Linux TUN + BBR + MSS 钳制\nIPv4/IPv6 NAT 与路由"]
+        Auth["TLS 终止 + 伪装反代<br/>设备签名 / 硬件证明鉴权"]
+        Policy["配额 · 限速 · ACL<br/>内网分流 DNS · P2P 信令"]
+        TunS["Linux TUN + BBR + MSS 钳制<br/>IPv4/IPv6 NAT 与路由"]
         Auth --> Policy --> TunS
     end
 
@@ -49,24 +49,24 @@ flowchart LR
 
 ```mermaid
 flowchart TB
-    Ops["离线运维工具\n（porta-keygen）"] -->|"ECDSA P-256 签名\n+ 可选 AES-256-GCM 加密"| Manifest["manifest.json"]
+    Ops["离线运维工具<br/>（porta-keygen）"] -->|"ECDSA P-256 签名<br/>+ 可选 AES-256-GCM 加密"| Manifest["manifest.json"]
 
     subgraph Mirrors["多通道抗封锁清单分发"]
-        R2["HTTPS 对象存储 / CDN\n（R2 / Pages / Releases）"]
-        DNS["DoH TXT 分片记录\n（dns:m.example.com）"]
-        Inline["配置内联种子\n（inline:...）"]
-        Gossip["隧道内静默 Gossip 刷新\n（/v1/manifest）"]
+        R2["HTTPS 对象存储 / CDN<br/>（R2 / Pages / Releases）"]
+        DNS["DoH TXT 分片记录<br/>（dns:m.example.com）"]
+        Inline["配置内联种子<br/>（inline:...）"]
+        Gossip["隧道内静默 Gossip 刷新<br/>（/v1/manifest）"]
     end
 
     Manifest --> R2
     Manifest --> DNS
     Manifest --> Inline
 
-    Primary["主网关控制台\n（SQLite + 管理后台 + 审计）"]
-    Edge1["边缘副本 · 香港/新加坡\n（无明文私钥 · 只读缓存）"]
-    Edge2["边缘副本 · 东京/法兰克福\n（无明文私钥 · 只读缓存）"]
+    Primary["主网关控制台<br/>（原子状态存储 + 管理后台 + 审计）"]
+    Edge1["边缘副本 · 香港/新加坡<br/>（无明文私钥 · 只读缓存）"]
+    Edge2["边缘副本 · 东京/法兰克福<br/>（无明文私钥 · 只读缓存）"]
 
-    Primary -->|"周期联邦拉取\n（散列令牌 + 公钥 + 配额 + 吊销表）"| Edge1
+    Primary -->|"周期联邦拉取<br/>（散列令牌 + 公钥 + 配额 + 吊销表）"| Edge1
     Primary -->|"周期联邦拉取"| Edge2
 
     Client["统一客户端（单 porta://profile）"]

@@ -41,19 +41,19 @@
 
 ```mermaid
 flowchart TB
-    UI["统一 Flutter UI（app/lib/）\n中英双语 · 深浅主题 · 实时流量图 · 快速导入"]
+    UI["统一 Flutter UI（app/lib/）<br/>中英双语 · 深浅主题 · 实时流量图 · 快速导入"]
 
     subgraph Bridges["轻量原生平台桥接层（app/lib/services/）"]
-        LB["LinuxSocketBackend\ndart:io Unix Socket"]
-        WB["WindowsFfiBackend\ndart:ffi（catch_unwind）"]
-        MB["MethodChannelBackend\ndev.porta/tunnel & events"]
+        LB["LinuxSocketBackend<br/>dart:io Unix Socket"]
+        WB["WindowsFfiBackend<br/>dart:ffi（catch_unwind）"]
+        MB["MethodChannelBackend<br/>dev.porta/tunnel & events"]
     end
 
     subgraph Engines["原生 Rust 与操作系统隧道引擎"]
-        LD["porta-client --daemon\nLinux TUN + nftables"]
-        WD["porta_windows.dll\nWintun + WFP + DPAPI/TPM"]
-        AD["TunnelService + libporta_android.so\nAndroid VpnService + Keystore"]
-        AP["PortaKit + libporta.a\nNEPacketTunnelProvider + Keychain"]
+        LD["porta-client --daemon<br/>Linux TUN + nftables"]
+        WD["porta_windows.dll<br/>Wintun + WFP + DPAPI/TPM"]
+        AD["TunnelService + libporta_android.so<br/>Android VpnService + Keystore"]
+        AP["PortaKit + libporta.a<br/>NEPacketTunnelProvider + Keychain"]
     end
 
     UI --> LB --> LD
@@ -61,7 +61,7 @@ flowchart TB
     UI --> MB --> AD
     UI --> MB --> AP
 
-    GW["Porta 网关集群（rust/porta-server）\nHTTP/3 MASQUE · 多通道 HTTP/2 · WebSocket 救援"]
+    GW["Porta 网关集群（rust/porta-server）<br/>HTTP/3 MASQUE · 多通道 HTTP/2 · WebSocket 救援"]
 
     LD --> GW
     WD --> GW

@@ -11,12 +11,14 @@
 | 路径 | 用途与权限 |
 | --- | --- |
 | `/usr/local/bin/porta-server` | 网关可执行二进制文件 |
-| `/etc/porta/porta.env` | 服务环境变量（`0600`，含初始管理员/客户端令牌、证书路径、`PORTA_SERVER_ARGS`） |
+| `/etc/porta/porta.env` | 服务环境变量（`0600`，含管理员、客户端、指标、联邦与清单密钥） |
+| `/etc/porta/deploy.conf` · `/etc/porta/tls/` · `/etc/porta/manifest-signing.key` | 升级复用部署配置、静态证书与清单签名私钥 |
 | `/etc/systemd/system/porta.service` | 带最小权限沙箱加固的 systemd 服务单元 |
-| `/var/lib/porta/state.db`（及 `-wal` / `-shm`） | SQLite 主状态库（账户、设备、配额、审计、管理员与 2FA） |
+| `/var/lib/porta/clients.json` · `leases.json` · `usage.json` · `admins.json` · `sso-users.json` · `audit.log*` | 原子写入的状态文件（账户、设备、租约、月度流量、管理员、SSO 与审计日志） |
+| `/var/lib/porta/federation-usage.json` · `replica.id` · `upstream-identity.json` | 联邦副本用量汇总、副本 ID 与级联中继身份密钥 |
 | `/var/lib/porta/acme/` | 内置 Let's Encrypt 账户密钥与自动续期证书缓存 |
-| `/var/lib/porta/downloads/` | 供浏览器门户直接分发的客户端安装包镜像与 `SHA256SUMS` |
-| `/var/backups/porta/` | 每日定时与升级前自动创建的完整加密/归档快照（`porta-*.tar.gz`） |
+| `/var/lib/porta/downloads/` · `/var/lib/porta/tpm-ca/` | 客户端安装包镜像（升级时自动拉取）与 TPM 厂商 CA 缓存 |
+| `/var/backups/porta/` | `porta-backup` 每日定时与升级前自动创建的归档快照（默认保留最新 14 份） |
 
 ## 健康检查与基础运维命令
 
@@ -33,51 +35,48 @@ curl -sf http://127.0.0.1:9090/readyz
 /usr/local/bin/porta-server --version
 ```
 
-> 切勿将 `127.0.0.1:9090` 暴露到公网网卡；如需由外部 Prometheus 抓取，请通过内网管理 VPN、SSH 隧道或带 mTLS 的本机反向代理转发 `/metrics`。
+> 切勿将 `127.0.0.1:9090` 暴露到公网网卡；`/metrics` 仅在配置 `PORTA_METRICS_TOKEN` 后启用并要求 Bearer 令牌鉴权。
 
 ## Prometheus 指标与告警处置
 
-网关在 `http://127.0.0.1:9090/metrics` 暴露标准 Prometheus 文本指标，开箱即用的告警规则位于仓库 [`deploy/prometheus/porta-alerts.yml`](../../deploy/prometheus/porta-alerts.yml)。核心观测维度包括：
+配置 `PORTA_METRICS_TOKEN` 后，网关在 `http://127.0.0.1:9090/metrics` 暴露标准 Prometheus 文本指标，开箱即用的告警规则位于仓库 [`deploy/prometheus/porta-alerts.yml`](../../deploy/prometheus/porta-alerts.yml)。核心观测维度包括：
 
-- **活跃会话与容量：** `porta_active_sessions`（按 `h3` / `h2` / `ws` / `proxy` 维度）、`porta_sessions_rejected_total`（超载、配额耗尽、鉴权失败）。
-- **流量与成本：** `porta_bytes_rx_total`、`porta_bytes_tx_total`、`porta_monthly_egress_bytes`、`porta_monthly_egress_budget_bytes`。
-- **延迟与错误：** 隧道握手失败率、上游 DNS 解析错误率、证书到期时间（`porta_tls_certificate_expiry_timestamp_seconds`）与弃用 CA 链检测（`porta_tls_chain_deprecated_ca`）。
-- **联邦同步：** 边缘副本距上次成功同步主节点的时长（`porta_federation_last_sync_age_seconds`）。
+- **活跃会话与容量：** `porta_active_tunnels`、`porta_max_tunnels`、`porta_websocket_tunnels_active`、`porta_tunnel_capacity_rejections_total`、`porta_public_connection_rejections_total`、`porta_auth_failures_total`。
+- **流量与成本：** `porta_traffic_bytes_total{direction}`、`porta_node_monthly_transfer_bytes`、`porta_node_monthly_limit_bytes`、`porta_node_egress_shaped_packets_total`。
+- **延迟与错误：** 上游 DNS 失败率（`porta_dns_answers_total`）、队列丢包（`porta_router_dropped_packets_total`）、证书到期时间（`porta_tls_certificate_expiry_timestamp_seconds`）与弃用 CA 链检测（`porta_tls_chain_deprecated_ca`）。
+- **联邦同步：** 边缘副本上次同步时间戳（`porta_federation_last_sync_timestamp_seconds`）与主节点陈旧副本计数（`porta_federation_replicas_stale`）。
 
 **高频告警排查：**
 
 | 告警场景 | 首选排查与处理 |
 | --- | --- |
-| **证书剩余有效期 < 14 天** | 检查 TCP 80 是否可达及 `journalctl -u porta` 中的 ACME 续期日志；若使用外部证书，更新文件后向进程发送 `SIGHUP` 热加载。 |
+| **证书剩余有效期 < 14 天（`PortaCertificateExpiresSoon`）** | 检查 TCP 80 是否可达及 `journalctl -u porta` 中的 ACME 续期日志；若使用 `--cert`，更新证书文件后网关会在 1 秒内自动热重载。 |
 | **证书链包含弃用 P-256 CA（`PortaCertificateChainDeprecatedCa`）** | 外部 `--cert` 链中包含 Chrome 将于 2027-03-15 起不再信任的 ECDSA P-256 中间/根 CA；更换为 P-384 或 RSA 签发链（内置 Let's Encrypt ACME 默认已使用 P-384 CA，不受影响）。 |
-| **节点出口预算接近 100%** | 确认 `/v1/manifest` 权重已自动降为 `0` 排空新流量；核实异常高流量账户并在控制台调低限速或配额。 |
-| **联邦同步陈旧（边缘副本）** | 验证边缘节点到主网关网络连通性及 `/etc/porta/federation.token` 未被吊销；缓存期内既有设备不受影响。 |
-| **UDP/H3 比例骤降** | 检查云安全组 UDP 443 规则或上游运营商 UDP 限速；客户端会自动无感回退至多通道 HTTP/2 或 WebSocket。 |
+| **节点月流量预算接近/耗尽（`PortaMonthlyBandwidthHigh` / `Exhausted`）** | 超过 80% 时 `/v1/manifest` 会自动调低权重并在 100% 排空新连接（返回 `503`）；核实高流量账户或上调 `--max-monthly-bytes`。 |
+| **联邦同步陈旧（`PortaFederationStale` / `PortaFederationReplicaStale`）** | 检查 `GET /api/gateway` 错误详情、`PORTA_FEDERATION_TOKEN` 及 `--federation-backups` / `--federation-dials` 连通性；已预热副本缓存期内既有设备不受影响。 |
+| **UDP/H3 比例骤降** | 检查云安全组 UDP 端口规则或上游运营商 UDP 限速；客户端会自动无感回退至多通道 HTTP/2 或 WebSocket。 |
 
 ## 备份与恢复
 
 ### 自动与手动备份
 
-`deploy.sh` 默认安装 `porta-backup.timer`（每日执行）并在每次原地升级前自动创建一致性快照（使用 SQLite 在线备份 API，无需停服）：
+`deploy.sh` 默认安装 `porta-backup` 与每日执行的 `porta-backup.timer`（自动保留最新 14 份归档），并在每次原地升级前自动创建完整备份：
 
 ```sh
-# 手动触发一次立即备份
-sudo /usr/local/sbin/porta-backup.sh
-ls -lh /var/backups/porta/
+sudo porta-backup create             # 立即创建备份
+sudo porta-backup list               # 按时间倒序列出备份
+sudo porta-backup verify /var/backups/porta/porta-20261124T030000Z.tar.gz
 ```
 
-建议配合定时任务将 `/var/backups/porta/` 同步至加密异地对象存储（如 S3/R2），并妥善备份离线清单签名密钥（单独保管，切勿留在网关服务器上）。
+建议先使用 `age` 等工具加密后再同步至异地对象存储（如 S3/R2），并单独离线保管清单签名私钥。
 
 ### 从快照恢复
 
 ```sh
-sudo systemctl stop porta
-sudo tar -xzf /var/backups/porta/porta-YYYYMMDDTHHMMSSZ.tar.gz -C /
-sudo systemctl start porta
-curl -sf http://127.0.0.1:9090/readyz
+sudo porta-backup restore /var/backups/porta/porta-20261124T030000Z.tar.gz
 ```
 
-恢复后请检查 `/etc/porta/porta.env` 权限为 `0600`、数据目录属主为 `porta:porta`，并核对概览页面账户与设备数量。
+`porta-backup restore` 会自动校验归档摘要、停止服务、将旧状态保留至 `/var/lib/porta/restore-replaced-<time>`、还原配置与状态文件并启动服务等待 `/readyz` 就绪。
 
 ## 零停机升级与回滚
 
@@ -89,21 +88,21 @@ curl -sf http://127.0.0.1:9090/readyz
 # 升级至最新正式发布版
 sudo --preserve-env=GH_TOKEN ./scripts/deploy.sh
 
-# 或升级至指定版本（例如 v0.1.49）
-sudo --preserve-env=GH_TOKEN ./scripts/deploy.sh --release v0.1.49
+# 或升级至指定版本（例如 v0.1.50）
+sudo --preserve-env=GH_TOKEN ./scripts/deploy.sh --release v0.1.50
 ```
 
 升级流程会自动：
 
-1. 将当前配置、SQLite 状态库与二进制完整备份至 `/var/backups/porta/`；
+1. 调用 `porta-backup` 将当前配置与状态完整备份至 `/var/backups/porta/`；
 2. 下载并校验新版本发布包签名与客户端门户镜像；
-3. 替换二进制并重载服务，等待 `/readyz` 返回 `ready` 后确认升级成功。
+3. 替换二进制并重启验证，等待 `/readyz` 返回就绪后确认升级成功。
 
-如果仅更新了 TLS 证书文件（外部 certbot/CA 签发），无需重启服务，执行 `sudo systemctl reload porta`（向主进程发送 `SIGHUP`）即可零中断热加载新证书。
+如果仅更新外部 `--cert` / `--key` TLS 证书文件，无需重启服务，网关会自动检测文件变更并在约 1 秒内无感热重载。
 
 ### 版本回滚
 
-若新版本出现非预期行为，可用目标版本号直接重新运行 `deploy.sh --release vX.Y.Z` 降级二进制；若涉及数据库结构回退，则按“从快照恢复”步骤还原升级前自动生成的 `/var/backups/porta/porta-*.tar.gz` 备份包再启动对应版本二进制。
+若新版本出现非预期行为，可用目标版本号运行 `deploy.sh --release vX.Y.Z` 回退二进制；如需连同状态一并回滚，使用 `sudo porta-backup restore /var/backups/porta/porta-*.tar.gz` 即可。
 
 ## 日常巡检清单
 

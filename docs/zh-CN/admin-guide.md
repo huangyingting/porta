@@ -15,7 +15,7 @@
 
 ## 1. 登录管理控制台
 
-在浏览器打开网关地址并点击右上角 **Admin**（或直接访问 `https://vpn.example.com/admin/`）。首次部署后可使用初始引导管理员令牌登录（保存在服务器 `/etc/porta/porta.env` 中的 `PORTA_ADMIN_TOKEN`）。
+在浏览器打开网关地址并点击右上角 **Admin**（或直接访问 `https://vpn.example.com/portal/admin`）。首次部署后可使用初始引导管理员令牌登录（保存在服务器 `/etc/porta/porta.env` 中的 `PORTA_ADMIN_TOKEN`）。
 
 > 生产环境建议登录后立即在 **Admins（管理员）** 页面创建个人命名管理员账户、开启 TOTP 双因素认证（2FA），并尽量减少日常直接使用引导令牌。
 
