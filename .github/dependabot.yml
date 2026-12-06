@@ -13,6 +13,14 @@ updates:
     groups:
       rust:
         update-types: [minor, patch]
+  - package-ecosystem: cargo
+    directory: /rust/fuzz
+    target-branch: rust
+    schedule:
+      interval: monthly
+    groups:
+      rust-fuzz:
+        update-types: [minor, patch]
   - package-ecosystem: gradle
     directory: /app/android
     target-branch: rust
@@ -39,3 +47,6 @@ updates:
     target-branch: rust
     schedule:
       interval: monthly
+    groups:
+      masque-interop:
+        update-types: [minor, patch]

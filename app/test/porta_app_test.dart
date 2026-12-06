@@ -437,6 +437,53 @@ void main() {
 
     expect(find.text('Invalid access token format'), findsOneWidget);
   });
+
+  test('PortaController re-initializes and subscribes on refresh after startup failure',
+      () async {
+    var initAttempts = 0;
+    final backend = _FlakyInitBackend(
+      onInitialize: () async {
+        initAttempts++;
+        if (initAttempts == 1) {
+          throw const PortaBackendException(
+            'Daemon starting up',
+            isServiceUnavailable: true,
+          );
+        }
+      },
+    );
+
+    final controller = PortaController(backend: backend);
+    await controller.start();
+
+    expect(initAttempts, 1);
+    expect(controller.serviceUnavailable, isTrue);
+    expect(controller.errorMessage, 'Daemon starting up');
+
+    // Retry via refresh() must re-run initialize() and attach live streams.
+    await controller.refresh();
+    expect(initAttempts, 2);
+    expect(controller.serviceUnavailable, isFalse);
+    expect(controller.errorMessage, isNull);
+    expect(controller.snapshot.profiles, isNotEmpty);
+
+    // Live traffic stream must be subscribed after recovery.
+    backend.emitTraffic(4096, 1024);
+    await Future<void>.delayed(Duration.zero);
+    expect(controller.trafficHistory, hasLength(1));
+    expect(controller.trafficHistory.first.downloadRate, 4096);
+
+    controller.dispose();
+  });
+}
+
+class _FlakyInitBackend extends _FakeBackend {
+  _FlakyInitBackend({required this.onInitialize});
+
+  final Future<void> Function() onInitialize;
+
+  @override
+  Future<void> initialize() => onInitialize();
 }
 
 class _SlowBackend extends _FakeBackend {

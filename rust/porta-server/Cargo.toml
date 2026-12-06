@@ -1,8 +1,8 @@
 [package]
 name = "porta-server-rust"
-version = "0.1.52"
-edition = "2021"
-publish = false
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
 
 [[bin]]
 name = "porta-server"
@@ -10,53 +10,53 @@ path = "src/main.rs"
 
 [dependencies]
 aes-gcm = "0.11.1"
-anyhow = "1.0.100"
+anyhow.workspace = true
 arc-swap = "1.7.1"
-aws-lc-rs = "1.18.1"
-base64 = "0.23.1"
-bytes = "1.12.1"
-clap = { version = "4.5.53", features = ["derive"] }
-futures-util = "0.3.31"
-h2 = "0.4.12"
-h3 = { git = "https://github.com/hyperium/h3.git", rev = "1f3d5295833ad454343f25d55633fb6bee1027b2" }
-h3-datagram = { git = "https://github.com/hyperium/h3.git", rev = "1f3d5295833ad454343f25d55633fb6bee1027b2" }
-h3-quinn = { git = "https://github.com/hyperium/h3.git", rev = "1f3d5295833ad454343f25d55633fb6bee1027b2", features = ["datagram"] }
-hex = "0.4.3"
+aws-lc-rs = { workspace = true, features = ["alloc", "ring-io", "ring-sig-verify"] }
+base64.workspace = true
+bytes.workspace = true
+clap.workspace = true
+futures-util.workspace = true
+h2.workspace = true
+h3.workspace = true
+h3-datagram.workspace = true
+h3-quinn.workspace = true
+hex.workspace = true
 hmac = "0.13.0"
-http = "1.3.1"
+http.workspace = true
 http-body-util = "0.1.3"
 hyper = { version = "1.8.1", features = ["http1", "http2", "server"] }
 hyper-util = { version = "0.1.19", features = ["server-auto", "tokio"] }
-ipnet = { version = "2.11.0", features = ["serde"] }
-libc = "0.2.178"
+ipnet = { workspace = true, features = ["serde"] }
+libc.workspace = true
 parking_lot = "0.13.0"
-p256 = { version = "0.14.0", features = ["ecdsa", "getrandom", "pkcs8"] }
+p256 = { workspace = true, features = ["ecdsa", "getrandom", "pkcs8"] }
 pem = "4.0.0"
-porta-client-rust = { path = "../porta-client" }
-porta-wire = { path = "../porta-wire" }
-quinn = { version = "0.11.9", default-features = false, features = ["bloom", "runtime-tokio", "rustls-aws-lc-rs"] }
-rand = "0.10.4"
+porta-client-rust.workspace = true
+porta-wire.workspace = true
+quinn.workspace = true
+rand.workspace = true
 reqwest = { version = "0.13.4", default-features = false, features = ["rustls"] }
-rustls = "0.23.35"
+rustls.workspace = true
 rustls-acme = { version = "0.15.4", default-features = false, features = ["aws-lc-rs", "tls12", "webpki-roots"] }
-serde = { version = "1.0.228", features = ["derive"] }
-serde_json = "1.0.145"
-sha2 = "0.11.1"
-socket2 = "0.6.1"
-subtle = "2.6.1"
-thiserror = "2.0.17"
-time = { version = "0.3.44", features = ["formatting", "parsing", "serde"] }
-x509-parser = "0.18.1"
-tokio = { version = "1.48.0", features = ["fs", "io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
-tokio-rustls = "0.26.4"
-tokio-util = { version = "0.7.17", features = ["io", "rt"] }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+socket2.workspace = true
+subtle.workspace = true
+thiserror.workspace = true
+time = { workspace = true, features = ["formatting", "parsing", "serde"] }
+x509-parser.workspace = true
+tokio = { workspace = true, features = ["fs", "io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
+tokio-rustls.workspace = true
+tokio-util = { workspace = true, features = ["io", "rt"] }
 tracing = "0.1.43"
 tracing-subscriber = { version = "0.3.22", features = ["env-filter", "fmt", "json"] }
 uuid = { version = "1.19.0", features = ["serde", "v4"] }
-zeroize = { version = "1.8.2", features = ["derive"] }
+zeroize = { workspace = true, features = ["derive"] }
 httpdate = "1.0.3"
 
 [dev-dependencies]
-time = { version = "0.3.44", features = ["macros"] }
-rcgen = { version = "0.14.5", features = ["aws_lc_rs"] }
-tempfile = "3.23.0"
+time = { workspace = true, features = ["macros"] }
+rcgen.workspace = true
+tempfile.workspace = true

@@ -25,6 +25,7 @@ class PortaController extends ChangeNotifier {
       ListQueue<PortaTrafficSample>();
 
   bool _loading = true;
+  bool _initialized = false;
   int _busyCount = 0;
   bool _disposed = false;
   bool _serviceUnavailable = false;
@@ -113,6 +114,7 @@ class PortaController extends ChangeNotifier {
       _snapSub = backend.snapshots.listen(_applySnapshot);
       _trafficSub?.cancel();
       _trafficSub = backend.traffic.listen(_applyTraffic);
+      _initialized = true;
       await refresh();
     } on PortaBackendException catch (e) {
       _serviceUnavailable = e.isServiceUnavailable;
@@ -159,6 +161,10 @@ class PortaController extends ChangeNotifier {
   }
 
   Future<void> refresh() async {
+    if (!_initialized) {
+      await start();
+      return;
+    }
     await _run(() => backend.fetchSnapshot(), showBusy: false);
   }
 
