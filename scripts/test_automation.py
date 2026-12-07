@@ -626,13 +626,156 @@ class AutomationTests(unittest.TestCase):
 
     def test_rust_package_versions_match_application_version(self):
         version = (ROOT / "VERSION").read_text().strip()
-        for manifest in (ROOT / "rust").glob("*/Cargo.toml"):
+        workspace_toml = (ROOT / "rust" / "Cargo.toml").read_text()
+        workspace_pkg = workspace_toml.split("[workspace.package]", 1)
+        self.assertEqual(len(workspace_pkg), 2, "rust/Cargo.toml missing [workspace.package]")
+        ws_match = re.search(r'(?m)^version = "([^"]+)"$', workspace_pkg[1])
+        self.assertIsNotNone(ws_match, "rust/Cargo.toml missing workspace version")
+        self.assertEqual(ws_match.group(1), version, "rust/Cargo.toml")
+
+        for manifest in sorted((ROOT / "rust").glob("*/Cargo.toml")):
             package = manifest.read_text().split("[package]", 1)
             if len(package) != 2:
                 continue
-            match = re.search(r'(?m)^version = "([^"]+)"$', package[1])
+            section = package[1].split("\n[", 1)[0]
+            if re.search(r"(?m)^version\.workspace = true$", section):
+                self.assertNotEqual(
+                    manifest.parent.name,
+                    "fuzz",
+                    "standalone fuzz crate cannot inherit workspace version",
+                )
+                continue
+            match = re.search(r'(?m)^version = "([^"]+)"$', section)
             self.assertIsNotNone(match, manifest)
             self.assertEqual(match.group(1), version, manifest)
+
+    def test_cross_platform_versions_match_application_version(self):
+        version = (ROOT / "VERSION").read_text().strip()
+
+        pubspec = (ROOT / "app/pubspec.yaml").read_text()
+        self.assertRegex(
+            pubspec,
+            rf"(?m)^version:\s*{re.escape(version)}\+[0-9]+$",
+            "app/pubspec.yaml version must match VERSION",
+        )
+
+        dart_models = (ROOT / "app/lib/models/porta_models.dart").read_text()
+        self.assertIn(f"this.version = '{version}'", dart_models)
+        self.assertIn(f"fallback: '{version}'", dart_models)
+
+        android_main = (
+            ROOT / "app/android/app/src/main/java/dev/porta/android/MainActivity.kt"
+        ).read_text()
+        self.assertRegex(
+            android_main,
+            rf'catch \(_: Exception\) \{{\n\s*"{re.escape(version)}"',
+            "Android fallback versionName must match VERSION",
+        )
+
+        for swift_rel in (
+            "app/ios/Runner/AppDelegate.swift",
+            "app/macos/Runner/MainFlutterWindow.swift",
+        ):
+            swift_text = (ROOT / swift_rel).read_text()
+            self.assertIn(
+                f'CFBundleShortVersionString") as? String ?? "{version}"',
+                swift_text,
+                f"{swift_rel} fallback version must match VERSION",
+            )
+
+    def test_fuzz_cargo_lock_matches_manifest(self):
+        cargo_bin = shutil.which("cargo") or str(Path.home() / ".cargo/bin/cargo")
+        result = subprocess.run(
+            [
+                cargo_bin,
+                "metadata",
+                "--manifest-path",
+                str(ROOT / "rust/fuzz/Cargo.toml"),
+                "--locked",
+                "--format-version",
+                "1",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(
+            result.returncode,
+            0,
+            f"rust/fuzz/Cargo.lock is out of sync with rust/fuzz/Cargo.toml:\n{result.stderr}",
+        )
+
+    def test_bump_version_script_updates_all_versioned_files(self):
+        version = (ROOT / "VERSION").read_text().strip()
+        cur_patch = int(version.rsplit(".", 1)[1])
+        next_ver = f"0.1.{cur_patch + 1}"
+        target_ver = f"0.1.{cur_patch + 3}"
+
+        files = (
+            "VERSION",
+            "rust/Cargo.toml",
+            "rust/fuzz/Cargo.toml",
+            "app/pubspec.yaml",
+            "app/lib/models/porta_models.dart",
+            "app/test/porta_app_test.dart",
+            "app/android/app/src/main/java/dev/porta/android/MainActivity.kt",
+            "app/ios/Runner/AppDelegate.swift",
+            "app/macos/Runner/MainFlutterWindow.swift",
+        )
+        sandbox = self.root / "bump-sandbox"
+        for rel in files:
+            dst = sandbox / rel
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(ROOT / rel, dst)
+
+        pubspec_before = (sandbox / "app/pubspec.yaml").read_text()
+        build_match = re.search(rf"(?m)^version:\s*{re.escape(version)}\+([0-9]+)$", pubspec_before)
+        self.assertIsNotNone(build_match)
+        build_before = int(build_match.group(1))
+
+        script = ROOT / "scripts/bump-version.sh"
+
+        # Invalid version is rejected without modifying VERSION.
+        bad = subprocess.run(
+            ["bash", str(script), "--skip-lock", "1.2.3"],
+            cwd=sandbox,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertNotEqual(bad.returncode, 0)
+        self.assertEqual((sandbox / "VERSION").read_text().strip(), version)
+
+        # Default (next) increments patch by 1 and pubspec build number by 1.
+        auto_bump = subprocess.run(
+            ["bash", str(script), "--skip-lock"],
+            cwd=sandbox,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(auto_bump.returncode, 0, auto_bump.stderr)
+        self.assertEqual((sandbox / "VERSION").read_text().strip(), next_ver)
+        self.assertIn(f"version: {next_ver}+{build_before + 1}\n", (sandbox / "app/pubspec.yaml").read_text())
+        self.assertIn(f'version = "{next_ver}"', (sandbox / "rust/Cargo.toml").read_text())
+        self.assertIn(f'version = "{next_ver}"', (sandbox / "rust/fuzz/Cargo.toml").read_text())
+        self.assertIn(f"this.version = '{next_ver}'", (sandbox / "app/lib/models/porta_models.dart").read_text())
+        self.assertIn(f"fallback: '{next_ver}'", (sandbox / "app/lib/models/porta_models.dart").read_text())
+        self.assertIn(f'?? "{next_ver}"', (sandbox / "app/ios/Runner/AppDelegate.swift").read_text())
+        self.assertIn(f'?? "{next_ver}"', (sandbox / "app/macos/Runner/MainFlutterWindow.swift").read_text())
+        self.assertIn(f'"{next_ver}"', (sandbox / "app/android/app/src/main/java/dev/porta/android/MainActivity.kt").read_text())
+
+        # Explicit target version advances both patch and pubspec build number.
+        explicit = subprocess.run(
+            ["bash", str(script), "--skip-lock", target_ver],
+            cwd=sandbox,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(explicit.returncode, 0, explicit.stderr)
+        self.assertEqual((sandbox / "VERSION").read_text().strip(), target_ver)
+        self.assertIn(f"version: {target_ver}+{build_before + 3}\n", (sandbox / "app/pubspec.yaml").read_text())
 
     def test_version_advances_above_global_tags_and_allows_release_reruns(self):
         self.update_state(previous_version="0.1.29",

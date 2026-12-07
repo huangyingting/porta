@@ -1755,9 +1755,9 @@ checksum = "9b4f627cb1b25917193a259e49bdad08f671f8d9708acfd5fe0a8c1455d87220"
 
 [[package]]
 name = "pin-project-lite"
-version = "0.2.18"
+version = "0.2.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c938015719552d665fd0553b90d96cd7ff58e83e4c061ca99e6bb78865a72752"
+checksum = "f120c8d5021b34abd2f2ffd7ee96687cbcd6c54a3e68d86b6169f4a5cd480ffe"
 
 [[package]]
 name = "piper"
@@ -1813,7 +1813,7 @@ dependencies = [
 
 [[package]]
 name = "porta-android"
-version = "0.1.52"
+version = "0.1.53"
 dependencies = [
  "base64 0.23.1",
  "jni",
@@ -1830,7 +1830,7 @@ dependencies = [
 
 [[package]]
 name = "porta-apple"
-version = "0.1.52"
+version = "0.1.53"
 dependencies = [
  "base64 0.23.1",
  "p256",
@@ -1846,7 +1846,7 @@ dependencies = [
 
 [[package]]
 name = "porta-client-rust"
-version = "0.1.52"
+version = "0.1.53"
 dependencies = [
  "async-trait",
  "aws-lc-rs",
@@ -1892,7 +1892,7 @@ dependencies = [
 
 [[package]]
 name = "porta-keygen"
-version = "0.1.52"
+version = "0.1.53"
 dependencies = [
  "aws-lc-rs",
  "base64 0.23.1",
@@ -1910,7 +1910,7 @@ dependencies = [
 
 [[package]]
 name = "porta-loadgen"
-version = "0.1.52"
+version = "0.1.53"
 dependencies = [
  "anyhow",
  "p256",
@@ -1924,7 +1924,7 @@ dependencies = [
 
 [[package]]
 name = "porta-server-rust"
-version = "0.1.52"
+version = "0.1.53"
 dependencies = [
  "aes-gcm",
  "anyhow",
@@ -1978,7 +1978,7 @@ dependencies = [
 
 [[package]]
 name = "porta-windows"
-version = "0.1.52"
+version = "0.1.53"
 dependencies = [
  "chrono",
  "porta-client-rust",
@@ -1993,7 +1993,7 @@ dependencies = [
 
 [[package]]
 name = "porta-windows-package"
-version = "0.1.52"
+version = "0.1.53"
 dependencies = [
  "tempfile",
  "zip",
@@ -2001,7 +2001,7 @@ dependencies = [
 
 [[package]]
 name = "porta-wire"
-version = "0.1.52"
+version = "0.1.53"
 dependencies = [
  "base64 0.23.1",
  "hex",
@@ -2191,7 +2191,6 @@ checksum = "8774e05a7d0de114588e6a28fe7e71694b82614ed569d86d8b389dfbc98b8ad8"
 dependencies = [
  "aws-lc-rs",
  "pem 4.0.0",
- "ring",
  "rustls-pki-types",
  "time",
  "x509-parser",
@@ -3447,7 +3446,6 @@ dependencies = [
  "lazy_static",
  "nom",
  "oid-registry",
- "ring",
  "rusticata-macros",
  "thiserror 2.0.21",
  "time",

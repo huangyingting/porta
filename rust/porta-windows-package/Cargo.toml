@@ -1,8 +1,8 @@
 [package]
 name = "porta-windows-package"
-version = "0.1.52"
-edition = "2021"
-publish = false
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
 
 [[bin]]
 name = "porta-package-windows"
@@ -12,4 +12,4 @@ path = "src/main.rs"
 zip = { version = "9.8.2", default-features = false, features = ["deflate"] }
 
 [dev-dependencies]
-tempfile = "3.23.0"
+tempfile.workspace = true
