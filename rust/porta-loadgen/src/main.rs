@@ -411,6 +411,7 @@ async fn connect_all(
                 socket_protector: None,
                 cancellation: connection_cancellation,
                 browser: porta_client::fingerprint::Browser::platform_default(),
+                evasion: Default::default(),
             };
             (index, tunnel::connect(config).await)
         });

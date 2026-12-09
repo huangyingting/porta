@@ -149,12 +149,26 @@ conceal the tunnel from network inspection.
   enrollment. Modified clients, compromised endpoints, local privilege, and
   server compromise remain outside the guarantee. Device quotas count enrolled
   keys, not physical chassis.
-- TLS SNI overrides (`sni=`) place an operator-chosen hostname in the outer TLS
-  `ClientHello` while still verifying the gateway's certificate against the
-  system trust store (when the certificate covers that SAN) or against an
-  explicit SHA-256 X.509 leaf `thumbprint` pin (`thumbprint=`). Never use
-  `--allow-any-sni` on a gateway unless clients authenticate its certificate via
-  either matching SANs or a pinned leaf `thumbprint`.
+- TLS SNI overrides (`sni=`) and opt-in DPI evasion (`--evasion auto|aggressive`,
+  `--tls-fragment`, `--tls-sni-mode`, `--tls-padding`, `--quic-evasion`) carry
+  explicit operational trade-offs:
+  - Leaving evasion at its default (`off`) preserves exact browser JA4, TLS
+    record framing, and QUIC Initial framing parity with Chrome/Edge/Firefox.
+  - Enabling non-default TLS record fragmentation, RFC 7685 ClientHello padding,
+    SNI omission/trailing-dot, or QUIC decoy `CRYPTO` framing intentionally
+    alters handshake wire shapes to defeat stateless SNI/DPI matchers, which
+    makes the handshake distinguishable from an unmodified stock browser to a
+    stateful traffic classifier. Prefer `--evasion auto` so clean paths keep
+    unmodified browser handshakes and only blocked endpoints escalate.
+  - `sni=` overrides and `--tls-sni-mode omit` / `trailing_dot` still require
+    strict certificate authentication against the system trust store (when the
+    certificate covers the verified identity) or an explicit SHA-256 X.509 leaf
+    `thumbprint` pin (`thumbprint=`). Never enable `--allow-any-sni` on a
+    gateway unless clients authenticate its certificate via matching SANs or a
+    pinned leaf `thumbprint`.
+  - Porta intentionally excludes RFC-violating and root-only raw-socket
+    techniques (such as TTL-limited bad-checksum fake packets) to avoid
+    fragile middlebox breakage and maintain unprivileged client safety.
 - Mainland China direct bypass (`--bypass-china` / `bypass_china=1`) and custom
   excluded prefixes (`--exclude-route` / `exclude=`) intentionally route matching
   destination CIDRs directly over the local ISP interface outside the VPN tunnel

@@ -34,7 +34,7 @@ Porta 无法替代基础主机与账户卫生，以下环节需由运维与用�
 在本地 ISP、企业防火墙或国家级审查边界上，被动或主动网络观察者仍然可以观测到：
 
 - **通信端点与时序：** 客户端出口 IP、所连接网关或中继/CDN 的 IP 与端口、连接建立/断开时间以及报文到达时间与包长统计。
-- **TLS 握手明文元信息：** 若未使用 CDN 或自选 SNI，TLS ClientHello 中的 SNI 与证书链主体可见（可通过 `--camouflage-upstream`、自定义 `--tls-sni` + `--thumbprint` 及 CDN WebSocket 救援降低特征暴露）。
+- **TLS 握手明文元信息与可选 DPI 规避权衡：** 若未使用 CDN 或自选 SNI，TLS ClientHello 中的 SNI 与证书链主体可见（可通过 `--camouflage-upstream`、自定义 `--tls-sni` + `--thumbprint`、CDN WebSocket 救援及可选 `--evasion auto|aggressive` 降低特征暴露或绕过 SNI DPI）。需注意默认 `off` 可完整保留与 Chrome/Edge/Firefox 一致的 JA4 与 QUIC 握手特征，而启用非默认分片、填充、省略 SNI 或 QUIC 诱饵 `CRYPTO` 帧会在有状态流量分类器眼中偏离标准浏览器帧形态；因此推荐优先使用 `auto` 仅对被阻断节点按需升级，并在启用 `--tls-sni-mode omit` 与服务端 `--allow-any-sni` 时始终配合客户端证书指纹锁定（`thumbprint=`）。
 - **DNS 与分流直连流量：** 若启用 `--bypass-china`、企业分流或 `--allow-lan`，绕过隧道直连本地网卡的流量按正常明文/HTTPS 访问目标站，不经 Porta 加密封装（但所有 DNS 查询仍优先走隧道或 DoH 保护）。
 
 ## 明确的非目标与运行边界

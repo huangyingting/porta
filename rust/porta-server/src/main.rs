@@ -692,6 +692,11 @@ async fn run() -> Result<Stop> {
         }),
         tls_sni: config.profile_tls_sni.clone(),
         thumbprint: config.profile_thumbprint.clone(),
+        evasion: config
+            .profile_evasion
+            .as_deref()
+            .and_then(|preset| porta_wire::evasion::EvasionConfig::from_preset(preset).ok())
+            .unwrap_or_default(),
     });
     if let Some(key_path) = &config.manifest_signing_key {
         let raw_key = std::fs::read_to_string(key_path)

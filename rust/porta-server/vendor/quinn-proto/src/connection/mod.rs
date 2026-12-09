@@ -3301,6 +3301,7 @@ impl Connection {
         let shaped = space_id == SpaceId::Initial
             && self.side.is_client()
             && !space.pending.crypto.is_empty();
+        let decoy_crypto = self.config.handshake_shape.decoy_crypto_frame;
         let chaos = shaped
             && if self.config.handshake_shape.chaos_protection {
                 chaos::populate_crypto(
@@ -3310,17 +3311,23 @@ impl Connection {
                     &mut self.stats.frame_tx,
                     buf,
                     max_size,
+                    decoy_crypto,
                 )
             } else {
                 self.config.handshake_shape.sni_slicing
                     && chaos::populate_sliced(
+                        &mut self.rng,
                         space,
                         &mut sent,
                         &mut self.stats.frame_tx,
                         buf,
                         max_size,
+                        decoy_crypto,
                     )
             };
+        if shaped && !chaos && decoy_crypto {
+            chaos::emit_decoy_crypto(&mut self.rng, space, &mut self.stats.frame_tx, buf, max_size);
+        }
         while !chaos && buf.len() + frame::Crypto::SIZE_BOUND < max_size && !is_0rtt {
             let mut frame = match space.pending.crypto.pop_front() {
                 Some(x) => x,

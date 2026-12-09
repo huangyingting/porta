@@ -114,13 +114,18 @@ including `1.0.0.1`, `9.9.9.9`, `223.5.5.5`, `119.29.29.29`, and `1.1.1.1` with
 shared HTTP/2 sessions across lookups, retries alternate IPs on TLS resets, cools down
 unreachable/poisoned resolvers for 90s without penalizing slower peers, and filters sinkholed/bogon responses,
 including NAT64-embedded bogons), `--tls-sni HOST` (`PORTA_TLS_SNI`),
-`--thumbprint SHA256_HEX` (`PORTA_THUMBPRINT`), repeatable `--relay ORIGIN=IP:PORT` mappings,
+`--thumbprint SHA256_HEX` (`PORTA_THUMBPRINT`), `--evasion off|auto|aggressive`
+(`PORTA_EVASION`, default `off`, plus fine-grained `--tls-fragment
+off|auto|sni|header|version_split`, `--tls-sni-mode normal|omit|trailing_dot`,
+`--tls-padding 0..=4096`, and `--quic-evasion off|auto|decoy_crypto`), repeatable
+`--relay ORIGIN=IP:PORT` mappings,
 repeatable `--exclude-route CIDR`, and `--bypass-china` (to bypass Mainland
 China domestic prefixes locally in full-tunnel mode while keeping DNS protected
 inside the tunnel—including IPv6 leak-shielding on IPv4-only gateways across
 macOS and iOS). Linux and Windows desktop apps, Android, and Apple clients
 support the same fields in saved profiles and `porta://profile` setup links
-(`sni=HOST` and `thumbprint=SHA256_HEX`).
+(`sni=HOST`, `thumbprint=SHA256_HEX`, `evasion=`, `tls_fragment=`,
+`tls_sni_mode=`, `tls_padding=`, and `quic_evasion=`).
 
 Before connecting, clients resolve hostnames via DoH when configured (caching
 positive answers in memory, serving 24-hour RFC 8767 `stale-if-error` DNS records

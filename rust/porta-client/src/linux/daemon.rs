@@ -90,6 +90,11 @@ struct StoredProfile {
     tls_sni: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     thumbprint: String,
+    #[serde(
+        default,
+        skip_serializing_if = "porta_wire::evasion::EvasionConfig::is_off"
+    )]
+    evasion: porta_wire::evasion::EvasionConfig,
     /// The browser whose handshakes connections copy; empty for the default.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     browser: String,
@@ -530,6 +535,7 @@ impl Daemon {
             ws_path,
             tls_sni,
             thumbprint,
+            evasion,
             uri_transport,
             uri_token,
         ) = if raw_server_url.starts_with("porta://") {
@@ -562,6 +568,7 @@ impl Daemon {
                 parsed.ws_path,
                 parsed.sni,
                 parsed.thumbprint,
+                parsed.evasion,
                 Some(parsed.transport.as_str().to_owned()),
                 Some(parsed.token),
             )
@@ -628,6 +635,9 @@ impl Daemon {
                 existing_profile
                     .as_ref()
                     .map_or_else(String::new, |p| p.thumbprint.clone()),
+                existing_profile
+                    .as_ref()
+                    .map_or_else(Default::default, |p| p.evasion),
                 None,
                 None,
             )
@@ -705,6 +715,7 @@ impl Daemon {
             ws_path,
             tls_sni,
             thumbprint,
+            evasion,
             browser,
         };
         let previous_profiles = store.profiles.clone();
@@ -867,6 +878,7 @@ impl Daemon {
                 }),
                 tls_sni: (!profile.tls_sni.is_empty()).then(|| profile.tls_sni.clone()),
                 ws_path: (!profile.ws_path.is_empty()).then(|| profile.ws_path.clone()),
+                evasion: profile.evasion,
                 insecure: false,
                 reconnect: true,
                 reconnect_max_delay: Duration::from_secs(30),
@@ -886,6 +898,7 @@ impl Daemon {
                 gateway_transports: Vec::new(),
                 gateway_snis: Vec::new(),
                 gateway_ws_paths: Vec::new(),
+                gateway_evasions: Vec::new(),
                 exclude_routes,
                 hardware_key: self.config.hardware_key,
             },

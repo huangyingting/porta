@@ -1303,3 +1303,178 @@ pub(crate) fn quic_extensions(browser: Browser) -> BTreeSet<u16> {
         Browser::Firefox => firefox::QUIC_EXTENSIONS.into_iter().collect(),
     }
 }
+
+fn client_config_with_evasion(
+    browser: Browser,
+    quic: bool,
+    evasion: porta_wire::evasion::EvasionConfig,
+) -> Arc<rustls::ClientConfig> {
+    Arc::new(browser.tls_with_evasion(
+        &crate::tls::config(None, None, true).unwrap(),
+        quic,
+        evasion,
+    ))
+}
+
+#[test]
+fn evasion_default_preserves_browser_hello_and_tier2_modifies_sni_and_padding() {
+    use porta_wire::evasion::{EvasionConfig, TlsSniMode};
+
+    const SERVER_NAME: u16 = 0x0000;
+    const PADDING: u16 = 0x0015;
+
+    for browser in Browser::ALL {
+        // Default evasion must preserve the browser's exact extension set and SNI.
+        let baseline = new_tcp_hello(browser);
+        let default_evasion = tcp_hello(
+            &mut ClientConnection::new(
+                client_config_with_evasion(browser, false, EvasionConfig::default()),
+                server_name(),
+            )
+            .unwrap(),
+        );
+        assert_eq!(baseline.real_types(), default_evasion.real_types());
+        assert_eq!(
+            baseline.extension(SERVER_NAME),
+            default_evasion.extension(SERVER_NAME)
+        );
+        assert!(!default_evasion.has(PADDING));
+
+        // TlsSniMode::Omit strips extension 0x0000 and still completes a TLS handshake.
+        let omit_cfg = EvasionConfig {
+            tls_sni_mode: TlsSniMode::Omit,
+            ..Default::default()
+        };
+        let mut client = ClientConnection::new(
+            client_config_with_evasion(browser, false, omit_cfg),
+            server_name(),
+        )
+        .unwrap();
+        let mut server = ServerConnection::new(server_config(None)).unwrap();
+        let hellos = handshake(&mut client, &mut server);
+        assert_eq!(hellos.len(), 1);
+        assert!(!hellos[0].has(SERVER_NAME), "{browser} should omit SNI");
+
+        // TlsSniMode::TrailingDot appends '.' to the SNI hostname.
+        let dot_cfg = EvasionConfig {
+            tls_sni_mode: TlsSniMode::TrailingDot,
+            ..Default::default()
+        };
+        let dot_hello = tcp_hello(
+            &mut ClientConnection::new(
+                client_config_with_evasion(browser, false, dot_cfg),
+                server_name(),
+            )
+            .unwrap(),
+        );
+        let sni_ext = dot_hello.extension(SERVER_NAME);
+        let name_len = usize::from(u16::from_be_bytes([sni_ext[3], sni_ext[4]]));
+        assert_eq!(&sni_ext[5..5 + name_len], b"gateway.example.com.");
+
+        // RFC 7685 tls_padding inserts an exact zero-filled 0x0015 extension and completes handshake.
+        let pad_cfg = EvasionConfig {
+            tls_padding: 256,
+            ..Default::default()
+        };
+        let mut client = ClientConnection::new(
+            client_config_with_evasion(browser, false, pad_cfg),
+            server_name(),
+        )
+        .unwrap();
+        let mut server = ServerConnection::new(server_config(None)).unwrap();
+        let hellos = handshake(&mut client, &mut server);
+        assert_eq!(hellos.len(), 1);
+        assert_eq!(hellos[0].extension(PADDING), vec![0u8; 256].as_slice());
+    }
+}
+
+#[tokio::test]
+async fn quic_decoy_crypto_emits_bounded_leading_decoy_for_all_browsers() {
+    use porta_wire::evasion::{EvasionConfig, QuicEvasionMode};
+
+    for browser in Browser::ALL {
+        let evasion = EvasionConfig {
+            quic_evasion: QuicEvasionMode::DecoyCrypto,
+            ..Default::default()
+        };
+        let tls = browser.tls_with_evasion(
+            &crate::tls::config(None, None, true).unwrap(),
+            true,
+            evasion,
+        );
+        let crypto = quinn::crypto::rustls::QuicClientConfig::try_from(tls).unwrap();
+        let mut config = quinn::ClientConfig::new(Arc::new(crypto));
+        let mut transport = quinn::TransportConfig::default();
+        transport.datagram_receive_buffer_size(Some(1 << 20));
+        browser.quic_client_with_idle_and_decoy(
+            &mut config,
+            &mut transport,
+            quinn::VarInt::from_u32(30_000).into(),
+            true,
+        );
+        config.transport_config(Arc::new(transport));
+
+        let server = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let endpoint = quinn::Endpoint::new(
+            browser.quic_endpoint(),
+            None,
+            socket,
+            Arc::new(quinn::TokioRuntime),
+        )
+        .unwrap();
+        let connecting = endpoint
+            .connect_with(config, server.local_addr().unwrap(), "gateway.example.com")
+            .unwrap();
+        let mut datagrams = Vec::new();
+        let mut buffer = [0; 2048];
+        while datagrams.len() < 2 {
+            let len = server.recv(&mut buffer).await.unwrap();
+            datagrams.push(buffer[..len].to_vec());
+        }
+        drop(connecting);
+        endpoint.close(0_u32.into(), b"");
+
+        let initials: Vec<_> = datagrams.iter().map(|d| open_initial(d)).collect();
+        let first_frames = crypto_frames(&initials[0]);
+        assert!(
+            first_frames.len() >= 2,
+            "{browser}: expected decoy plus real CRYPTO frames in packet 1"
+        );
+        // The first CRYPTO frame in packet 1 must be the decoy at an out-of-order offset.
+        let (decoy_offset, decoy_data) = &first_frames[0];
+        assert!(
+            (24..=48).contains(&decoy_data.len()),
+            "{browser}: decoy length {} out of 24..=48",
+            decoy_data.len()
+        );
+        assert!(
+            *decoy_offset as usize + decoy_data.len() <= 12_288,
+            "{browser}: decoy end exceeds 12 KiB safe margin"
+        );
+        // Reassembling all remaining CRYPTO frames (excluding the decoy) must yield a valid ClientHello.
+        let mut real_pieces: Vec<(u64, Vec<u8>)> = initials
+            .iter()
+            .flat_map(crypto_frames)
+            .filter(|(offset, _)| *offset != *decoy_offset)
+            .collect();
+        real_pieces.sort_by_key(|(offset, _)| *offset);
+        let mut real_hello = Vec::new();
+        for (offset, data) in real_pieces {
+            assert_eq!(
+                offset as usize,
+                real_hello.len(),
+                "{browser}: real CRYPTO gap"
+            );
+            real_hello.extend_from_slice(&data);
+        }
+        assert!(
+            *decoy_offset as usize >= real_hello.len() * 2 + 1024,
+            "{browser}: decoy offset {} too close to ClientHello length {}",
+            decoy_offset,
+            real_hello.len()
+        );
+        let parsed = Hello::parse(0, &real_hello);
+        assert_eq!(parsed.extension(ALPN), b"\x00\x03\x02h3");
+    }
+}

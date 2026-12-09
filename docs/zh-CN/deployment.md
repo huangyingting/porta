@@ -74,7 +74,7 @@ PORTA_SERVER_ARGS="--camouflage-upstream https://example.org --ws-path /cdn-cgi/
 
 - `--camouflage-upstream`：未认证请求透明代理到真实上游站并剔除内部指纹头。
 - `--ws-path`：自定义 WebSocket 救援路径（默认 `/v1/ws`），便于隐藏在 Cloudflare/Fastly 等 CDN 与反向代理之后。
-- **TLS SNI 伪装 + 指纹锁定：** 客户端侧可通过 `--tls-sni` 与 `--thumbprint`（或配置链接参数 `sni` / `thumbprint`）对外呈现自定义 SNI，同时以 SPKI SHA-256 指纹强锁定网关真实证书。
+- **TLS SNI 伪装、指纹锁定与按节点 DPI 规避：** 客户端侧可通过 `--tls-sni` 与 `--thumbprint`（或配置链接参数 `sni` / `thumbprint`）对外呈现自定义 SNI 并以 SHA-256 指纹强锁定网关证书；服务端支持 `--profile-evasion off|auto|aggressive` 在下发 `porta://profile` 链接中内嵌默认规避策略，并可在 `--manifest-gateways` 中按节点附加 `+evasion=`、`+tls_fragment=`、`+tls_sni_mode=`、`+tls_padding=` 与 `+quic_evasion=` 属性（服务端 SNI 校验自动归一化 `trailing_dot` 末尾点；使用 `omit` 模式时需配合服务端 `--allow-any-sni` 与客户端 `thumbprint` 锁定）。
 
 ## 多区域低成本全球集群（无密钥联邦 + 签名清单）
 

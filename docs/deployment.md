@@ -591,7 +591,14 @@ sudo --preserve-env=PORTA_MANIFEST_SECRET ./scripts/deploy.sh \
     port 443 while keeping management on loopback `--admin-port`; static X.509
     certificates automatically reject mismatched TLS/QUIC SNI probes unless
     opted out via `--allow-any-sni` (`PORTA_ALLOW_ANY_SNI`) for SNI-cloaked
-    thumbprint-pinned relays; `--ws-path PATH` (`--profile-ws-path`,
+    or SNI-omitted (`--tls-sni-mode omit`) thumbprint-pinned relays; Porta's
+    SNI matcher automatically normalizes RFC 1034 trailing-dot SNI values
+    (`--tls-sni-mode trailing_dot`); `--profile-evasion off|auto|aggressive`
+    sets the default DPI evasion preset embedded in generated `porta://profile`
+    links and per-gateway `+evasion=`, `+tls_fragment=`, `+tls_sni_mode=`,
+    `+tls_padding=`, and `+quic_evasion=` attributes in `--manifest-gateways`
+    distribute per-region evasion policies centrally without client re-import;
+    `--ws-path PATH` (`--profile-ws-path`,
     `--upstream-ws-path`, or `+ws_path=PATH` per gateway) and `--manifest-path
     PATH` relocate `/v1/ws` and `/v1/manifest` behind arbitrary CDN-friendly URI
     paths so default endpoints fall through to the decoy site; and

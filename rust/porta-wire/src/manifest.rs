@@ -11,6 +11,7 @@ use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::str::FromStr;
 
+use crate::evasion::EvasionConfig;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
 use p256::ecdsa::signature::hazmat::{PrehashSigner as _, PrehashVerifier as _};
@@ -130,6 +131,9 @@ pub struct ManifestGateway {
     /// the default `/v1/ws` path to blend into site/CDN URL namespaces.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub ws_path: String,
+    /// Optional wire-level DPI evasion hint for reaching this gateway.
+    #[serde(default, skip_serializing_if = "EvasionConfig::is_default")]
+    pub evasion: EvasionConfig,
 }
 
 /// Verified dynamic endpoint manifest payload.
@@ -229,6 +233,8 @@ pub enum ManifestError {
     InvalidGatewaySni,
     #[error("manifest gateway WebSocket path is invalid")]
     InvalidGatewayWsPath,
+    #[error("manifest gateway evasion configuration is invalid")]
+    InvalidGatewayEvasion,
     #[error("manifest transport is invalid")]
     InvalidTransport,
     #[error("manifest bootstrap or DoH URL list is invalid")]
@@ -287,6 +293,10 @@ impl Manifest {
             if !gateway.ws_path.is_empty() && !valid_ws_path(&gateway.ws_path) {
                 return Err(ManifestError::InvalidGatewayWsPath);
             }
+            gateway
+                .evasion
+                .validate()
+                .map_err(|_| ManifestError::InvalidGatewayEvasion)?;
         }
         if self.bootstrap_urls.len() > MAX_BOOTSTRAP_URLS
             || self
@@ -906,6 +916,7 @@ xZ8H6Y5t7N2mK0qP4vR8sC1jF9ehRANCAATk9u7L4mP2xQ8vW1nK5rT9yH3jC6fD
                     thumbprint: String::new(),
                     sni: "cdn.benign.example.com".into(),
                     ws_path: String::new(),
+                    evasion: Default::default(),
                 },
                 ManifestGateway {
                     url: "https://cdn.example.com".into(),
@@ -916,6 +927,7 @@ xZ8H6Y5t7N2mK0qP4vR8sC1jF9ehRANCAATk9u7L4mP2xQ8vW1nK5rT9yH3jC6fD
                     thumbprint: String::new(),
                     sni: String::new(),
                     ws_path: "/api/v2/realtime".into(),
+                    evasion: Default::default(),
                 },
             ],
             bootstrap_urls: vec![
@@ -977,6 +989,7 @@ xZ8H6Y5t7N2mK0qP4vR8sC1jF9ehRANCAATk9u7L4mP2xQ8vW1nK5rT9yH3jC6fD
                     thumbprint: String::new(),
                     sni: String::new(),
                     ws_path: String::new(),
+                    evasion: Default::default(),
                 },
                 ManifestGateway {
                     url: "https://jp1.example.com".into(),
@@ -987,6 +1000,7 @@ xZ8H6Y5t7N2mK0qP4vR8sC1jF9ehRANCAATk9u7L4mP2xQ8vW1nK5rT9yH3jC6fD
                     thumbprint: String::new(),
                     sni: String::new(),
                     ws_path: String::new(),
+                    evasion: Default::default(),
                 },
             ],
             bootstrap_urls: Vec::new(),

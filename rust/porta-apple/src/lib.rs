@@ -480,6 +480,7 @@ unsafe fn connect(
         socket_protector: None,
         cancellation: cancellation.clone(),
         browser: porta_client::fingerprint::Browser::platform_default(),
+        evasion: Default::default(),
     };
     let runtime = runtime().map_err(permanent)?;
     let mut connection = runtime

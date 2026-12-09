@@ -542,6 +542,7 @@ fn dial_with_transport(
         socket_protector: Some(socket_protector),
         cancellation: dialer.cancellation.clone(),
         browser: porta_client::fingerprint::Browser::platform_default(),
+        evasion: Default::default(),
     };
     let mut connection = runtime()?.block_on(porta_client::tunnel::connect(config))?;
     if !client_excludes.is_empty() {
@@ -890,6 +891,7 @@ fn attest_with_options(
         socket_protector: Some(socket_protector),
         cancellation: dialer.cancellation.clone(),
         browser: porta_client::fingerprint::Browser::platform_default(),
+        evasion: Default::default(),
     };
     let request = porta_wire::attestation::AttestationRequest::Android { certificates };
     let result = runtime()?.block_on(porta_client::tunnel::attest(&config, &request))?;

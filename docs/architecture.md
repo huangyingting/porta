@@ -217,6 +217,50 @@ against both passive fingerprinting and active probing:
   relocate `/v1/ws` and `/v1/manifest` behind arbitrary CDN-cacheable paths, and
   `--disable-public-portal` removes all bundled portal/admin HTML from the
   public port while keeping administration on loopback `--admin-listen`.
+- **Opt-in RFC-compatible TLS/QUIC DPI evasion (`EvasionConfig`)**: Inspired by
+  the RFC-compliant findings of *Circumvolve* (ACM CCS 2026), Porta provides an
+  explicitly opt-in 4-tier DPI evasion layer configured per client, profile URI,
+  or signed gateway manifest (`--evasion off|auto|aggressive` or fine-grained
+  `--tls-fragment`, `--tls-sni-mode`, `--tls-padding`, and `--quic-evasion`).
+  The default is `off`, keeping the exact Chrome/Edge/Firefox JA4, HTTP/2,
+  HTTP/3, and QUIC handshakes untouched when no SNI-blocking middlebox is
+  present:
+  - **Tier 1 (TCP/TLS record & ClientHello shaping):**
+    - `tls_fragment`: splits the initial TLS `ClientHello` across RFC 8446
+      valid TLS records before the socket write—`sni` splits directly across
+      the SNI extension payload, `header` splits across the TLS/handshake
+      header boundary, and `version_split` writes the first record with a
+      1-byte/2-byte header split (`TLS 1.0` legacy record version on the outer
+      record header).
+    - `tls_sni_mode`: `normal` (default), `trailing_dot` (RFC 1034 FQDN trailing
+      `.` accepted by `rustls`/OpenSSL servers and normalized by Porta's SNI
+      matcher), or `omit` (omits the `server_name` extension; requires server
+      `--allow-any-sni` and client leaf `thumbprint` pinning or IP-SAN certs).
+    - `tls_padding` (`0..=4096`): appends an RFC 7685 (`0x0015`) zero-padding
+      extension to the `ClientHello` to shift SNI offsets past fixed-window DPI
+      scanners.
+  - **Tier 2 (Adaptive per-endpoint escalation):** `evasion=auto` (or
+    `tls_fragment=auto` / `quic_evasion=auto`) dials with a clean browser
+    handshake first and only escalates on a per-`(host, port)` TTL cache when
+    the handshake encounters a DPI-indicative failure (unexpected EOF, TCP
+    reset, or handshake timeout). TLS escalates `off -> sni -> header ->
+    version_split`, while QUIC escalates `off -> decoy_crypto`, and cached
+    entries expire automatically after 30 minutes (or on network change).
+  - **Tier 3 (QUIC Initial decoy `CRYPTO` framing):** `quic_evasion=decoy_crypto`
+    extends Porta's vendored `quinn-proto` Initial packet shaper to emit
+    RFC 9000 valid fragmented/reordered `CRYPTO` frames interleaved with decoy
+    offset/padding frames so stateless QUIC Initial SNI parsers fail to
+    reassemble the `ClientHello` while compliant QUIC stacks (including
+    `quinn`/OpenSSL/BoringSSL) reassemble the stream cleanly.
+  - **Tier 4 (OpenGFW regression harness):** `scripts/test-opengfw.sh`
+    (`make test-opengfw`) boots an isolated 3-container Docker topology
+    (`porta-client` <-> `OpenGFW` NFQUEUE router <-> `porta-server`) to verify
+    that baseline handshakes are actively blocked and each evasion tier bypasses
+    TLS and QUIC SNI rules end to end.
+  - Raw-socket / RFC-violating tricks (such as TTL-limited bad-checksum fake
+    packets or TCB desynchronization) are intentionally excluded so Porta
+    remains portable across unprivileged mobile/desktop sandboxes and compliant
+    with enterprise firewalls and CDN edges.
 
 ### Stable per-connection MTU selection
 

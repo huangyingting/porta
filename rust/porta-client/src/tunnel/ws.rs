@@ -18,15 +18,13 @@ use http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
 use porta_wire::frame;
 use porta_wire::ws::{decode_frame, encode_frame, Opcode, WS_GUID, WS_TUNNEL_PATH};
 use rand::Rng as _;
-use rustls::pki_types::ServerName;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::sync::{mpsc, Mutex};
 use tokio::time::{sleep_until, timeout, Instant as TokioInstant};
-use tokio_rustls::TlsConnector;
 use tokio_util::task::TaskTracker;
 use url::Url;
 
-use super::h2::{classify_tls_error, dial_tcp, insert_proof, lease_from_headers};
+use super::h2::{dial_and_handshake_tls, insert_proof, lease_from_headers};
 use super::{
     account_denial, parse_account_status, parse_routing, CancellationGuard, ClientConfig,
     ClientError, Connection, ConnectionInner, DeliveryMode, FailureSignal, Inbound, Outbound,
@@ -91,32 +89,20 @@ pub(super) async fn connect(config: ClientConfig) -> Result<Connection, ClientEr
     let mut setup_guard = CancellationGuard::new(cancellation.clone());
 
     let established = timeout(config.timeout, async {
-        let (tcp, remote_address) = dial_tcp(
+        let (mut stream, remote_address) = dial_and_handshake_tls(
             &host,
             port,
             config.dial_address,
             &config.doh_urls,
+            &config.tls,
             config.browser,
+            true,
+            config.tls_sni.as_deref(),
+            config.evasion,
             config.socket_protector.as_ref(),
             &cancellation,
         )
         .await?;
-        tcp.set_nodelay(true).map_err(ClientError::unavailable)?;
-
-        let (tls_cfg, wire_sni) = super::prepare_tls_and_sni(
-            &config.tls,
-            config.browser,
-            false,
-            true,
-            &host,
-            config.tls_sni.as_deref(),
-        )?;
-        let server_name = ServerName::try_from(wire_sni)
-            .map_err(|_| ClientError::permanent("gateway hostname is invalid for TLS"))?;
-        let mut stream = TlsConnector::from(Arc::new(tls_cfg))
-            .connect(server_name, tcp)
-            .await
-            .map_err(classify_tls_error)?;
         if let Some(alpn) = stream.get_ref().1.alpn_protocol() {
             if alpn != b"http/1.1" {
                 return Err(ClientError::unavailable(

@@ -11,7 +11,7 @@ WINTUN_SHA256 := 07c256185d6ee3652e09fa55c0b673e2624b565e02c4b9091c79ca7d2f24ef5
 
 .PHONY: all build build-rust-server build-rust-clients build-windows build-linux-desktop build-masque-probe build-apple build-apple-apps android android-debug \
 	bump-version check-version check-dependencies lint-scripts fuzz clean test test-automation test-flutter test-rust test-rust-server test-rust-client \
-	test-rust-interop test-live-vpn test-cascade test-transport-relay test-tpm-attestation test-split-tunnel test-subnet-router test-exit-selection test-dns-resolver test-admin-identity test-gateway-failover test-ipv6 test-graceful-restart test-client-daemon test-peer-to-peer test-standard-masque test-apple-ffi test-apple test-service-user test-windows-cross test-native-firewall test-server-web \
+	test-rust-interop test-live-vpn test-cascade test-transport-relay test-tpm-attestation test-split-tunnel test-subnet-router test-exit-selection test-dns-resolver test-admin-identity test-gateway-failover test-opengfw test-ipv6 test-graceful-restart test-client-daemon test-peer-to-peer test-standard-masque test-apple-ffi test-apple test-service-user test-windows-cross test-native-firewall test-server-web \
 	verify-wintun vet
 
 all: build
@@ -127,6 +127,11 @@ test-gateway-failover:
 	sudo -n ./scripts/test-gateway-failover.sh $(RUST_TARGET)/debug/porta-server $(RUST_TARGET)/debug/porta-client
 	sudo -n env PORTA_FAILOVER_TRANSPORT=h2 ./scripts/test-gateway-failover.sh \
 		$(RUST_TARGET)/debug/porta-server $(RUST_TARGET)/debug/porta-client
+
+test-opengfw:
+	$(CARGO) build --manifest-path $(RUST_MANIFEST) \
+		--package porta-server-rust --package porta-client-rust --locked
+	./scripts/test-opengfw.sh $(RUST_TARGET)/debug/porta-server $(RUST_TARGET)/debug/porta-client
 
 test-ipv6:
 	$(CARGO) build --manifest-path $(RUST_MANIFEST) \

@@ -41,9 +41,19 @@ flowchart LR
 3. **穿透救援：RFC 6455 WebSocket（默认 `/v1/ws` 或自定义 `--ws-path`）：** 严格遵循标准 HTTP/1.1 Upgrade 语义，可直接挂载在 Cloudflare、Fastly 等商业 CDN 或常规 Nginx/Caddy 反向代理之后，在极端审查或严格企业代理环境下保持连通。
 4. **运行期 QUIC QoS 静默丢包自愈：** 若客户端成功建立 HTTP/3 隧道但在 45 秒内出现持续单向无回包（典型运营商 UDP 限速/丢弃），自动将该网关标记为 TCP 优先并无感重连至多通道 HTTP/2 保持 10 分钟，避免反复卡顿。
 
-## 真实浏览器握手指纹模拟
+## 真实浏览器握手指纹模拟与可选 DPI 规避
 
 常规加密客户端容易因标准 TLS 库（如 Go/Rust 默认配置）的 JA3/JA4 与 HTTP/2 `SETTINGS` 特征被精准识别。Porta 客户端内置基于真实抓取样本（Chrome、Edge、Firefox）构建的传输指纹配置，可在 TLS ClientHello（密码套件顺序、扩展顺序、GREASE、ALPN）、QUIC 传输参数与 HTTP/2/HTTP/3 帧特征上贴合主流浏览器行为，并与服务端主动探测反代伪装（`--camouflage-upstream`）形成双向隐蔽。
+
+在面对基于 SNI 关键词阻断的深度包检测（DPI / OpenGFW）链路时，Porta 额外提供参考 *Circumvolve*（ACM CCS 2026）研究实现的 **4 层纯 RFC 兼容、默认关闭（`--evasion off`）的可选规避策略**（支持 CLI 参数、`porta://profile` 配置参数与签名清单按节点下发）：
+
+- **第 1 层（TCP/TLS 记录与 ClientHello 整形）：**
+  - `--tls-fragment`：`off`（默认）、`sni`（在 SNI 扩展中间切分 TLS 记录）、`header`（在 TLS/握手头部边界切分）与 `version_split`（首条记录极短切分）；
+  - `--tls-sni-mode`：`normal`（默认）、`trailing_dot`（追加 RFC 1034 末尾点 `.`，网关 SNI 校验自动归一化）与 `omit`（省略 `server_name` 扩展，需配合服务端 `--allow-any-sni` 与客户端 `thumbprint` 指纹锁定）；
+  - `--tls-padding 0..=4096`：注入 RFC 7685（`0x0015`）零填充扩展，将 SNI 偏移推移至固定窗口解析器之外。
+- **第 2 层（按节点自适应升级 `auto`）：** `evasion=auto` 优先尝试完全干净的浏览器握手，仅在单个 `(host, port)` 遭遇典型 DPI 阻断（握手期 EOF、TCP RST 或超时）时在内存 TTL 缓存内逐级升级（TLS：`off -> sni -> header -> version_split`；QUIC：`off -> decoy_crypto`），在畅通网络下保持零指纹变动。
+- **第 3 层（QUIC Initial 诱饵 `CRYPTO` 分片）：** `--quic-evasion decoy_crypto` 在内置 `quinn-proto` 中对 Initial 数据报的 `CRYPTO` 帧执行 RFC 9000 合法乱序切分与诱饵/填充混排，破坏无状态 QUIC SNI 解析器而不影响标准 QUIC 协议栈重组。
+- **第 4 层（OpenGFW 容器化 DPI 回归测试）：** `scripts/test-opengfw.sh`（`make test-opengfw`）通过三容器 Docker 拓扑（`porta-client` ↔ `OpenGFW` NFQUEUE 路由 ↔ `porta-server`）端到端验证基线被阻断及各规避层级成功穿透。Porta 有意排除依赖 root 原始套接字或违反 RFC 的假包/校验和破坏手法，以保证移动端/桌面端无特权沙箱与商业 CDN 的兼容性。
 
 ## 全球多区域联邦与签名加密清单
 

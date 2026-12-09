@@ -1202,6 +1202,7 @@ async fn fetch_https_manifest(
         false,
         &host,
         origin_hint.and_then(|h| h.sni.as_deref()),
+        porta_wire::evasion::EvasionConfig::default(),
     )
     .map_err(|err| ManifestClientError::Fetch(err.to_string()))?;
     let server_name = ServerName::try_from(wire_sni)
@@ -1531,6 +1532,7 @@ mod tests {
                     thumbprint: String::new(),
                     sni: String::new(),
                     ws_path: String::new(),
+                    evasion: Default::default(),
                 },
                 ManifestGateway {
                     url: "https://sg1.vpn.example.com".to_owned(),
@@ -1541,6 +1543,7 @@ mod tests {
                     thumbprint: String::new(),
                     sni: String::new(),
                     ws_path: "/api/v2/realtime".to_owned(),
+                    evasion: Default::default(),
                 },
             ],
             bootstrap_urls: Vec::new(),
@@ -2334,6 +2337,7 @@ mod tests {
             thumbprint: thumbprint_hex,
             sni: decoy_sni.to_owned(),
             ws_path: String::new(),
+            evasion: Default::default(),
         };
         let seed_manifest = Manifest {
             version: 1,

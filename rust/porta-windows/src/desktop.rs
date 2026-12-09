@@ -413,6 +413,7 @@ impl Controller {
             profile.ws_path = parsed.ws_path;
             profile.tls_sni = parsed.sni;
             profile.thumbprint = parsed.thumbprint;
+            profile.evasion = parsed.evasion;
             profile
         } else {
             let has_saved_manifest = existing
@@ -708,6 +709,7 @@ impl Controller {
                     tls,
                     tls_sni: (!profile.tls_sni.is_empty()).then(|| profile.tls_sni.clone()),
                     ws_path: (!profile.ws_path.is_empty()).then(|| profile.ws_path.clone()),
+                    evasion: profile.evasion,
                     transport: profile.transport,
                     browser: profile.browser(),
                     interface_name: "Porta".to_owned(),
@@ -732,6 +734,7 @@ impl Controller {
                     gateway_transports: Vec::new(),
                     gateway_snis: Vec::new(),
                     gateway_ws_paths: Vec::new(),
+                    gateway_evasions: Vec::new(),
                     exclude_routes,
                 },
                 cancellation,

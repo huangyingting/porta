@@ -29,6 +29,8 @@ pub struct Config {
     pub tls: Arc<RustlsClientConfig>,
     pub tls_sni: Option<String>,
     pub ws_path: Option<String>,
+    /// Optional DPI evasion settings (default: off — clean browser mimicry).
+    pub evasion: porta_wire::evasion::EvasionConfig,
     pub transport: Transport,
     /// The browser whose handshakes the connections copy.
     pub browser: crate::fingerprint::Browser,
@@ -67,6 +69,8 @@ pub struct Config {
     pub gateway_snis: Vec<Option<String>>,
     /// Optional per-gateway WebSocket upgrade path overrides (index-aligned with `servers`).
     pub gateway_ws_paths: Vec<Option<String>>,
+    /// Optional per-gateway DPI evasion hints (index-aligned with `servers`).
+    pub gateway_evasions: Vec<porta_wire::evasion::EvasionConfig>,
     /// Full-tunnel prefixes bypassed locally (`--exclude-route`, `--bypass-china`).
     pub exclude_routes: Vec<ipnet::IpNet>,
 }
@@ -215,6 +219,7 @@ pub async fn run(
     let mut gateway_transports = config.gateway_transports.clone();
     let mut gateway_snis = config.gateway_snis.clone();
     let mut gateway_ws_paths = config.gateway_ws_paths.clone();
+    let mut gateway_evasions = config.gateway_evasions.clone();
     let mut gateway_tls: Vec<Option<Arc<RustlsClientConfig>>> = vec![None; servers.len()];
     let mut relay_mappings = config.relays.clone();
     let mut doh_urls = crate::doh::parse_doh_urls(&config.doh_urls).map_err(RunError::Invalid)?;
@@ -272,6 +277,7 @@ pub async fn run(
                 let mut m_transports = Vec::new();
                 let mut m_snis = Vec::new();
                 let mut m_ws_paths = Vec::new();
+                let mut m_evasions = Vec::new();
                 let mut m_tls = Vec::new();
                 for gw in &manifest.gateways {
                     let parsed = Url::parse(&gw.url).map_err(|error| {
@@ -317,6 +323,7 @@ pub async fn run(
                     } else {
                         Some(ws.to_owned())
                     });
+                    m_evasions.push(gw.evasion);
                     m_tls.push(gw_tls);
                 }
                 let has_bare_relay = config
@@ -337,6 +344,7 @@ pub async fn run(
                             m_transports.push(gateway_transports.get(idx).copied().flatten());
                             m_snis.push(gateway_snis.get(idx).and_then(|s| s.clone()));
                             m_ws_paths.push(gateway_ws_paths.get(idx).and_then(|p| p.clone()));
+                            m_evasions.push(gateway_evasions.get(idx).copied().unwrap_or_default());
                             m_tls.push(None);
                         }
                     }
@@ -346,6 +354,7 @@ pub async fn run(
                 gateway_transports = m_transports;
                 gateway_snis = m_snis;
                 gateway_ws_paths = m_ws_paths;
+                gateway_evasions = m_evasions;
                 gateway_tls = m_tls;
             }
             Err(error) if !servers.is_empty() => {
@@ -383,6 +392,7 @@ pub async fn run(
                 &servers,
                 &gateway_tls,
                 &gateway_snis,
+                &gateway_evasions,
                 &gateway_weights,
                 &relay_mappings,
                 &doh_urls,
@@ -400,6 +410,7 @@ pub async fn run(
             &servers,
             &gateway_tls,
             &gateway_snis,
+            &gateway_evasions,
             &gateway_weights,
             &relay_mappings,
             &doh_urls,
@@ -438,6 +449,7 @@ pub async fn run(
             gateway_transports = refreshed.transports;
             gateway_snis = refreshed.snis;
             gateway_ws_paths = refreshed.ws_paths;
+            gateway_evasions = refreshed.evasions;
             gateway_tls = refreshed.tls;
             doh_urls = refreshed.doh_urls;
             if relay.is_none() && !refreshed.endpoints.is_empty() {
@@ -493,6 +505,11 @@ pub async fn run(
             .get(candidate.gateway)
             .and_then(|ws| ws.clone())
             .or_else(|| config.ws_path.clone());
+        let effective_evasion = gateway_evasions
+            .get(candidate.gateway)
+            .copied()
+            .map(|gw| gw.merge(config.evasion))
+            .unwrap_or(config.evasion);
 
         let tunnel_config = tunnel::ClientConfig {
             url: gateway.to_string(),
@@ -508,6 +525,7 @@ pub async fn run(
             socket_protector: None,
             cancellation: cancellation.child_token(),
             browser: config.browser,
+            evasion: effective_evasion,
         };
         let attestation_config = tunnel_config.clone();
         let connected = tunnel::connect(tunnel_config).await;
@@ -834,6 +852,7 @@ struct RefreshedWindowsPool {
     transports: Vec<Option<Transport>>,
     snis: Vec<Option<String>>,
     ws_paths: Vec<Option<String>>,
+    evasions: Vec<porta_wire::evasion::EvasionConfig>,
     tls: Vec<Option<Arc<RustlsClientConfig>>>,
     doh_urls: Vec<Url>,
     endpoints: Vec<Candidate>,
@@ -911,6 +930,7 @@ async fn refresh_windows_manifest_in_tunnel(
         let mut next_transports = Vec::new();
         let mut next_snis = Vec::new();
         let mut next_ws_paths = Vec::new();
+        let mut next_evasions = Vec::new();
         let mut next_tls = Vec::new();
         let mut next_relays = config.relays.clone();
 
@@ -951,6 +971,7 @@ async fn refresh_windows_manifest_in_tunnel(
             } else {
                 Some(ws.to_owned())
             });
+            next_evasions.push(gw.evasion);
             next_tls.push(gw_tls);
         }
         let has_bare_relay = config
@@ -972,6 +993,13 @@ async fn refresh_windows_manifest_in_tunnel(
                     next_transports.push(config.gateway_transports.get(idx).copied().flatten());
                     next_snis.push(config.gateway_snis.get(idx).and_then(|s| s.clone()));
                     next_ws_paths.push(config.gateway_ws_paths.get(idx).and_then(|p| p.clone()));
+                    next_evasions.push(
+                        config
+                            .gateway_evasions
+                            .get(idx)
+                            .copied()
+                            .unwrap_or_default(),
+                    );
                     next_tls.push(None);
                 }
             }
@@ -983,6 +1011,7 @@ async fn refresh_windows_manifest_in_tunnel(
             &next_servers,
             &next_tls,
             &next_snis,
+            &next_evasions,
             &next_weights,
             &next_relays,
             &current_doh,
@@ -1008,6 +1037,7 @@ async fn refresh_windows_manifest_in_tunnel(
                 transports: next_transports,
                 snis: next_snis,
                 ws_paths: next_ws_paths,
+                evasions: next_evasions,
                 tls: next_tls,
                 doh_urls: current_doh.clone(),
                 endpoints: next_endpoints,
@@ -1185,6 +1215,7 @@ async fn ordered_candidates(
     gateways: &[Url],
     gateway_tls: &[Option<Arc<RustlsClientConfig>>],
     gateway_snis: &[Option<String>],
+    gateway_evasions: &[porta_wire::evasion::EvasionConfig],
     gateway_weights: &[u16],
     relay_mappings: &[String],
     doh_urls: &[Url],
@@ -1255,7 +1286,7 @@ async fn ordered_candidates(
             gateway_weights,
         ));
     }
-    let mut latencies = failover::probe_with_options_and_sni(
+    let mut latencies = failover::probe_with_options_sni_and_evasion(
         gateways,
         &candidates,
         &config.tls,
@@ -1263,6 +1294,8 @@ async fn ordered_candidates(
         config.tls_sni.as_deref(),
         gateway_snis,
         config.browser,
+        config.evasion,
+        gateway_evasions,
         None,
         failover::PROBE_TIMEOUT,
         cancellation,
@@ -1286,7 +1319,7 @@ async fn ordered_candidates(
             if candidates.len() == 1 {
                 return Ok(candidates);
             }
-            latencies = failover::probe_with_options_and_sni(
+            latencies = failover::probe_with_options_sni_and_evasion(
                 gateways,
                 &candidates,
                 &config.tls,
@@ -1294,6 +1327,8 @@ async fn ordered_candidates(
                 config.tls_sni.as_deref(),
                 gateway_snis,
                 config.browser,
+                config.evasion,
+                gateway_evasions,
                 None,
                 failover::PROBE_TIMEOUT,
                 cancellation,

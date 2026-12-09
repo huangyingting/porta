@@ -178,6 +178,36 @@ mod linux {
         relay_address: Option<String>,
         #[arg(
             long,
+            value_name = "PRESET",
+            help = "DPI evasion preset: off (default clean browser mimicry), auto (clean first, adaptive fallback), or aggressive (header TLS fragmentation + trailing-dot SNI + QUIC decoy CRYPTO)"
+        )]
+        evasion: Option<String>,
+        #[arg(
+            long,
+            value_name = "MODE",
+            help = "TLS ClientHello record fragmentation: off, auto, sni, header, or version_split"
+        )]
+        tls_fragment: Option<String>,
+        #[arg(
+            long,
+            value_name = "MODE",
+            help = "TLS ClientHello SNI shaping: normal, omit, or trailing_dot"
+        )]
+        tls_sni_mode: Option<String>,
+        #[arg(
+            long,
+            value_name = "BYTES",
+            help = "RFC 7685 TLS ClientHello zero-padding length in bytes (0..=4096)"
+        )]
+        tls_padding: Option<u16>,
+        #[arg(
+            long,
+            value_name = "MODE",
+            help = "QUIC Initial DPI evasion: off, auto, or decoy_crypto"
+        )]
+        quic_evasion: Option<String>,
+        #[arg(
+            long,
             action = ArgAction::SetTrue,
             help = "Keep the device key in this computer's TPM, for accounts that require hardware-protected devices; an existing key is replaced and the device enrolls again"
         )]
@@ -291,6 +321,7 @@ mod linux {
             .ws_path
             .map(|p| p.trim().to_owned())
             .filter(|p| !p.is_empty());
+        let mut profile_evasion = porta_wire::evasion::EvasionConfig::default();
 
         if let Some(p) = profile {
             if token.is_empty() {
@@ -339,7 +370,16 @@ mod linux {
             }
             bypass_china |= p.bypass_china;
             profile_excludes = p.exclude_routes;
+            profile_evasion = p.evasion;
         }
+        let evasion = super::resolve_cli_evasion(
+            profile_evasion,
+            arguments.evasion.as_deref(),
+            arguments.tls_fragment.as_deref(),
+            arguments.tls_sni_mode.as_deref(),
+            arguments.tls_padding,
+            arguments.quic_evasion.as_deref(),
+        )?;
 
         let mut raw_exclude_nets = arguments.exclude_routes;
         for cidr in &profile_excludes {
@@ -362,6 +402,7 @@ mod linux {
             thumbprint,
             tls_sni,
             ws_path,
+            evasion,
             insecure: arguments.insecure,
             reconnect: arguments.reconnect,
             reconnect_max_delay: arguments.reconnect_max_delay,
@@ -379,6 +420,7 @@ mod linux {
             gateway_transports: Vec::new(),
             gateway_snis: Vec::new(),
             gateway_ws_paths: Vec::new(),
+            gateway_evasions: Vec::new(),
             exclude_routes,
             hardware_key: arguments.hardware_key,
         })
@@ -673,6 +715,36 @@ mod windows {
         manifest_secret_file: Option<PathBuf>,
         #[arg(
             long,
+            value_name = "PRESET",
+            help = "DPI evasion preset: off (default clean browser mimicry), auto (clean first, adaptive fallback), or aggressive (header TLS fragmentation + trailing-dot SNI + QUIC decoy CRYPTO)"
+        )]
+        evasion: Option<String>,
+        #[arg(
+            long,
+            value_name = "MODE",
+            help = "TLS ClientHello record fragmentation: off, auto, sni, header, or version_split"
+        )]
+        tls_fragment: Option<String>,
+        #[arg(
+            long,
+            value_name = "MODE",
+            help = "TLS ClientHello SNI shaping: normal, omit, or trailing_dot"
+        )]
+        tls_sni_mode: Option<String>,
+        #[arg(
+            long,
+            value_name = "BYTES",
+            help = "RFC 7685 TLS ClientHello zero-padding length in bytes (0..=4096)"
+        )]
+        tls_padding: Option<u16>,
+        #[arg(
+            long,
+            value_name = "MODE",
+            help = "QUIC Initial DPI evasion: off, auto, or decoy_crypto"
+        )]
+        quic_evasion: Option<String>,
+        #[arg(
+            long,
             action = ArgAction::SetTrue,
             help = "Restore Porta networking and exit"
         )]
@@ -728,6 +800,7 @@ mod windows {
                 )));
             }
         }
+        let mut profile_evasion = porta_wire::evasion::EvasionConfig::default();
         if let Some(p) = profile {
             if token.is_empty() {
                 token = p.token;
@@ -773,7 +846,17 @@ mod windows {
             }
             bypass_china |= p.bypass_china;
             profile_excludes = p.exclude_routes;
+            profile_evasion = p.evasion;
         }
+        let evasion = super::resolve_cli_evasion(
+            profile_evasion,
+            arguments.evasion.as_deref(),
+            arguments.tls_fragment.as_deref(),
+            arguments.tls_sni_mode.as_deref(),
+            arguments.tls_padding,
+            arguments.quic_evasion.as_deref(),
+        )
+        .map_err(client::RunError::Invalid)?;
         if raw_servers.is_empty() && manifest_sources.is_empty() {
             return Err(client::RunError::Invalid(
                 "--server or --manifest (or PORTA_PROFILE) is required".to_owned(),
@@ -819,6 +902,7 @@ mod windows {
                 tls,
                 tls_sni,
                 ws_path,
+                evasion,
                 transport,
                 browser: arguments.browser,
                 interface_name: arguments.interface,
@@ -841,6 +925,7 @@ mod windows {
                 gateway_transports: Vec::new(),
                 gateway_snis: Vec::new(),
                 gateway_ws_paths: Vec::new(),
+                gateway_evasions: Vec::new(),
                 exclude_routes,
             },
             cancellation,
@@ -1094,6 +1179,47 @@ fn load_profile_uri(
         .map_err(|error| error.to_string())
 }
 
+#[cfg(any(
+    all(target_os = "linux", not(target_os = "android")),
+    target_os = "windows"
+))]
+fn resolve_cli_evasion(
+    profile_evasion: porta_wire::evasion::EvasionConfig,
+    preset: Option<&str>,
+    tls_fragment: Option<&str>,
+    tls_sni_mode: Option<&str>,
+    tls_padding: Option<u16>,
+    quic_evasion: Option<&str>,
+) -> Result<porta_wire::evasion::EvasionConfig, String> {
+    let mut evasion = match preset {
+        Some(raw) => porta_wire::evasion::EvasionConfig::from_preset(raw)
+            .map_err(|err| format!("--evasion {raw:?}: {err}"))?,
+        None => profile_evasion,
+    };
+    if let Some(raw) = tls_fragment {
+        evasion.tls_fragment = raw
+            .parse()
+            .map_err(|err| format!("--tls-fragment {raw:?}: {err}"))?;
+    }
+    if let Some(raw) = tls_sni_mode {
+        evasion.tls_sni_mode = raw
+            .parse()
+            .map_err(|err| format!("--tls-sni-mode {raw:?}: {err}"))?;
+    }
+    if let Some(pad) = tls_padding {
+        evasion.tls_padding = pad;
+    }
+    if let Some(raw) = quic_evasion {
+        evasion.quic_evasion = raw
+            .parse()
+            .map_err(|err| format!("--quic-evasion {raw:?}: {err}"))?;
+    }
+    evasion
+        .validate()
+        .map_err(|err| format!("invalid evasion settings: {err}"))?;
+    Ok(evasion)
+}
+
 #[cfg(all(test, target_os = "linux"))]
 mod account_tests {
     use porta_client::tunnel::AccountStatus;
@@ -1135,6 +1261,49 @@ mod token_tests {
             .unwrap_err()
             .contains("exactly one token"));
         assert!(super::token(Some(&directory.path().join("missing"))).is_err());
+    }
+
+    #[test]
+    fn cli_evasion_presets_and_overrides_resolve_correctly() {
+        use porta_wire::evasion::{EvasionConfig, QuicEvasionMode, TlsFragmentMode, TlsSniMode};
+
+        let inherited =
+            super::resolve_cli_evasion(EvasionConfig::adaptive(), None, None, None, None, None)
+                .unwrap();
+        assert_eq!(inherited, EvasionConfig::adaptive());
+
+        let overridden = super::resolve_cli_evasion(
+            EvasionConfig::default(),
+            Some("aggressive"),
+            Some("version-split"),
+            Some("omit"),
+            Some(512),
+            Some("decoy"),
+        )
+        .unwrap();
+        assert_eq!(overridden.tls_fragment, TlsFragmentMode::VersionSplit);
+        assert_eq!(overridden.tls_sni_mode, TlsSniMode::Omit);
+        assert_eq!(overridden.tls_padding, 512);
+        assert_eq!(overridden.quic_evasion, QuicEvasionMode::DecoyCrypto);
+
+        assert!(super::resolve_cli_evasion(
+            EvasionConfig::default(),
+            Some("unknown"),
+            None,
+            None,
+            None,
+            None,
+        )
+        .is_err());
+        assert!(super::resolve_cli_evasion(
+            EvasionConfig::default(),
+            None,
+            None,
+            None,
+            Some(9999),
+            None,
+        )
+        .is_err());
     }
 }
 

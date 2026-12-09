@@ -149,6 +149,9 @@ pub struct ClientConfig {
     pub ws_path: Option<String>,
     /// Optional RFC 8484 DNS-over-HTTPS resolver URLs used when `dial_address` is `None`.
     pub doh_urls: Vec<url::Url>,
+    /// Optional wire-level TLS/QUIC DPI evasion settings (defaults to all-off,
+    /// preserving Porta's exact browser fingerprint).
+    pub evasion: porta_wire::evasion::EvasionConfig,
     pub timeout: Duration,
     pub dial_address: Option<SocketAddr>,
     pub proof: Arc<dyn ProofProvider>,
@@ -957,11 +960,40 @@ pub async fn measure_with_sni(
     timeout: Duration,
     cancellation: &CancellationToken,
 ) -> Option<Duration> {
+    measure_with_sni_and_evasion(
+        url,
+        address,
+        tls,
+        tls_sni,
+        porta_wire::evasion::EvasionConfig::default(),
+        browser,
+        protector,
+        timeout,
+        cancellation,
+    )
+    .await
+}
+
+/// Like [`measure_with_sni`], applying wire-level TLS evasion (`evasion`) so
+/// pre-connect probes match tunnel ClientHello shaping and fragmentation.
+#[allow(clippy::too_many_arguments)]
+pub async fn measure_with_sni_and_evasion(
+    url: &url::Url,
+    address: SocketAddr,
+    tls: &Arc<RustlsClientConfig>,
+    tls_sni: Option<&str>,
+    evasion: porta_wire::evasion::EvasionConfig,
+    browser: crate::fingerprint::Browser,
+    protector: Option<&Arc<dyn SocketProtector>>,
+    timeout: Duration,
+    cancellation: &CancellationToken,
+) -> Option<Duration> {
     h2::measure(
         url,
         address,
         tls,
         tls_sni,
+        evasion,
         browser,
         protector,
         timeout,
@@ -977,11 +1009,15 @@ pub(crate) fn prepare_tls_and_sni(
     http1_only: bool,
     url_host: &str,
     tls_sni: Option<&str>,
+    evasion: porta_wire::evasion::EvasionConfig,
 ) -> Result<(RustlsClientConfig, String), ClientError> {
+    evasion
+        .validate()
+        .map_err(|err| ClientError::permanent(err.to_string()))?;
     let mut tls = if http1_only {
-        browser.tls_http1(base_tls)
+        browser.tls_http1_with_evasion(base_tls, evasion)
     } else {
-        browser.tls(base_tls, quic)
+        browser.tls_with_evasion(base_tls, quic, evasion)
     };
     let clean_host = url_host.trim().trim_matches(['[', ']']);
     if let Some(raw_sni) = tls_sni.map(str::trim).filter(|s| !s.is_empty()) {
@@ -1050,6 +1086,34 @@ pub async fn probe_with_dial_and_options(
     timeout: Duration,
     cancellation: &CancellationToken,
 ) -> Result<(), ClientError> {
+    probe_with_dial_options_and_evasion(
+        url,
+        tls,
+        tls_sni,
+        dial_addresses,
+        doh_urls,
+        porta_wire::evasion::EvasionConfig::default(),
+        browser,
+        timeout,
+        cancellation,
+    )
+    .await
+}
+
+/// Like [`probe_with_dial_and_options`], applying wire-level TLS evasion
+/// settings (`evasion`).
+#[allow(clippy::too_many_arguments)]
+pub async fn probe_with_dial_options_and_evasion(
+    url: &str,
+    tls: &Arc<RustlsClientConfig>,
+    tls_sni: Option<&str>,
+    dial_addresses: &[SocketAddr],
+    doh_urls: Option<&[url::Url]>,
+    evasion: porta_wire::evasion::EvasionConfig,
+    browser: crate::fingerprint::Browser,
+    timeout: Duration,
+    cancellation: &CancellationToken,
+) -> Result<(), ClientError> {
     let url = url::Url::parse(url).map_err(ClientError::permanent)?;
     if url.scheme() != "https" {
         return Err(ClientError::permanent("gateway URL must use https"));
@@ -1062,6 +1126,7 @@ pub async fn probe_with_dial_and_options(
             tls_sni,
             dial_addresses,
             doh_urls,
+            evasion,
             browser,
             cancellation,
         ),
@@ -1078,6 +1143,10 @@ pub async fn connect(config: ClientConfig) -> Result<Connection, ClientError> {
     if config.url.is_empty() || config.token.is_empty() {
         return Err(ClientError::permanent("gateway URL and token are required"));
     }
+    config
+        .evasion
+        .validate()
+        .map_err(|err| ClientError::permanent(err.to_string()))?;
     if let Some(address) = config.dial_address {
         if address.port() == 0 || address.ip().is_unspecified() || address.ip().is_multicast() {
             return Err(ClientError::permanent(

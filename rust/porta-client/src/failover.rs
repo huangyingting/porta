@@ -68,10 +68,21 @@ struct PersistedLkgState {
     origins: HashMap<String, LkgEndpointEntry>,
 }
 
+/// Retention window for per-endpoint adaptive TLS/QUIC evasion escalation
+/// triggered when an initial clean handshake fails with DPI-indicative errors
+/// under `auto` mode. Cleared automatically on network roam.
+const EVASION_ESCALATION_TTL: Duration = Duration::from_secs(900);
+
 static ENDPOINT_COOLDOWNS: LazyLock<Mutex<HashMap<String, EndpointPenalty>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
 static QUIC_DEMOTIONS: LazyLock<Mutex<HashMap<String, Instant>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+static TLS_EVASION_ESCALATIONS: LazyLock<Mutex<HashMap<SocketAddr, Instant>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+static QUIC_EVASION_ESCALATIONS: LazyLock<Mutex<HashMap<SocketAddr, Instant>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
 static LAST_KNOWN_GOOD: LazyLock<Mutex<HashMap<String, LkgEndpointEntry>>> =
@@ -87,14 +98,87 @@ fn now_unix_secs() -> u64 {
         .unwrap_or(0)
 }
 
-/// Resets transient network-path failover penalties and QUIC blackhole
-/// demotions when the client roams across Wi-Fi / cellular networks.
+/// Resets transient network-path failover penalties, QUIC blackhole demotions,
+/// and adaptive TLS/QUIC evasion escalations when the client roams across
+/// Wi-Fi / cellular networks.
 pub fn clear_runtime_endpoint_state() {
     if let Ok(mut cooldowns) = ENDPOINT_COOLDOWNS.lock() {
         cooldowns.clear();
     }
     if let Ok(mut demotions) = QUIC_DEMOTIONS.lock() {
         demotions.clear();
+    }
+    if let Ok(mut tls_esc) = TLS_EVASION_ESCALATIONS.lock() {
+        tls_esc.clear();
+    }
+    if let Ok(mut quic_esc) = QUIC_EVASION_ESCALATIONS.lock() {
+        quic_esc.clear();
+    }
+}
+
+/// Returns true if `addr` recently experienced a DPI-indicative TLS handshake
+/// failure and is currently escalated to fragmented ClientHello mode under
+/// `TlsFragmentMode::Auto`.
+pub fn is_tls_evasion_escalated(addr: SocketAddr) -> bool {
+    let now = Instant::now();
+    let Ok(mut map) = TLS_EVASION_ESCALATIONS.lock() else {
+        return false;
+    };
+    match map.get(&addr).copied() {
+        Some(expires_at) if expires_at > now => true,
+        Some(_) => {
+            map.remove(&addr);
+            false
+        }
+        None => false,
+    }
+}
+
+/// Records a transient adaptive TLS fragmentation escalation for `addr`
+/// lasting [`EVASION_ESCALATION_TTL`].
+pub fn record_tls_evasion_escalation(addr: SocketAddr) {
+    let now = Instant::now();
+    if let Ok(mut map) = TLS_EVASION_ESCALATIONS.lock() {
+        map.retain(|_, expires_at| *expires_at > now);
+        if map.len() >= MAX_PENALTY_ENTRIES && !map.contains_key(&addr) {
+            if let Some(oldest) = map.iter().min_by_key(|(_, exp)| *exp).map(|(key, _)| *key) {
+                map.remove(&oldest);
+            }
+        }
+        map.insert(addr, now + EVASION_ESCALATION_TTL);
+    }
+}
+
+/// Returns true if `addr` recently experienced a clean QUIC Initial handshake
+/// timeout/failure and is currently escalated to bounded decoy CRYPTO framing
+/// under `QuicEvasionMode::Auto`.
+pub fn is_quic_evasion_escalated(addr: SocketAddr) -> bool {
+    let now = Instant::now();
+    let Ok(mut map) = QUIC_EVASION_ESCALATIONS.lock() else {
+        return false;
+    };
+    match map.get(&addr).copied() {
+        Some(expires_at) if expires_at > now => true,
+        Some(_) => {
+            map.remove(&addr);
+            false
+        }
+        None => false,
+    }
+}
+
+/// Records a transient adaptive QUIC decoy CRYPTO escalation for `addr`
+/// lasting [`EVASION_ESCALATION_TTL`].
+pub fn record_quic_evasion_escalation(addr: SocketAddr) {
+    let now = Instant::now();
+    if let Ok(mut map) = QUIC_EVASION_ESCALATIONS.lock() {
+        map.retain(|_, expires_at| *expires_at > now);
+        if map.len() >= MAX_PENALTY_ENTRIES && !map.contains_key(&addr) {
+            if let Some(oldest) = map.iter().min_by_key(|(_, exp)| *exp).map(|(key, _)| *key) {
+                map.remove(&oldest);
+            }
+        }
+        map.insert(addr, now + EVASION_ESCALATION_TTL);
     }
 }
 
@@ -608,6 +692,40 @@ pub async fn probe_with_options_and_sni(
     timeout: Duration,
     cancellation: &CancellationToken,
 ) -> Vec<Option<Duration>> {
+    probe_with_options_sni_and_evasion(
+        gateways,
+        candidates,
+        default_tls,
+        gateway_tls,
+        default_sni,
+        gateway_snis,
+        porta_wire::evasion::EvasionConfig::default(),
+        &[],
+        browser,
+        protector,
+        timeout,
+        cancellation,
+    )
+    .await
+}
+
+/// Like [`probe_with_options_and_sni`], also applying per-gateway wire-level
+/// TLS evasion (`gateway_evasions`, merged over `default_evasion`).
+#[allow(clippy::too_many_arguments)]
+pub async fn probe_with_options_sni_and_evasion(
+    gateways: &[Url],
+    candidates: &[Candidate],
+    default_tls: &Arc<RustlsClientConfig>,
+    gateway_tls: &[Option<Arc<RustlsClientConfig>>],
+    default_sni: Option<&str>,
+    gateway_snis: &[Option<String>],
+    default_evasion: porta_wire::evasion::EvasionConfig,
+    gateway_evasions: &[porta_wire::evasion::EvasionConfig],
+    browser: Browser,
+    protector: Option<&Arc<dyn SocketProtector>>,
+    timeout: Duration,
+    cancellation: &CancellationToken,
+) -> Vec<Option<Duration>> {
     let semaphore = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_PROBES));
     let jitters_ms: Vec<u64> = (0..candidates.len())
         .map(|idx| {
@@ -641,11 +759,17 @@ pub async fn probe_with_options_and_sni(
                 .get(candidate.gateway)
                 .and_then(|s| s.as_deref())
                 .or(default_sni);
-            crate::tunnel::measure_with_sni(
+            let evasion = gateway_evasions
+                .get(candidate.gateway)
+                .copied()
+                .map(|gw| gw.merge(default_evasion))
+                .unwrap_or(default_evasion);
+            crate::tunnel::measure_with_sni_and_evasion(
                 url,
                 candidate.address,
                 tls,
                 sni,
+                evasion,
                 browser,
                 protector,
                 timeout,
@@ -1709,6 +1833,7 @@ mod tests {
                     thumbprint: String::new(),
                     sni: String::new(),
                     ws_path: String::new(),
+                    evasion: Default::default(),
                 },
                 porta_wire::manifest::ManifestGateway {
                     url: "https://active-sg.porta-edge.io:8443".to_owned(),
@@ -1719,6 +1844,7 @@ mod tests {
                     thumbprint: String::new(),
                     sni: "cdn.benign.example.com".to_owned(),
                     ws_path: "/api/v2/realtime".to_owned(),
+                    evasion: Default::default(),
                 },
             ],
             bootstrap_urls: Vec::new(),
