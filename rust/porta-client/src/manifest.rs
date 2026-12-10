@@ -1234,7 +1234,7 @@ async fn fetch_https_manifest(
         None,
         &host,
         doh_urls,
-        tls,
+        None,
         browser,
         protector,
         cancellation,

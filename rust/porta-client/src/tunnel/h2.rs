@@ -986,13 +986,12 @@ pub(super) async fn dial_and_handshake_tls(
     ),
     ClientError,
 > {
-    let base_tls_arc = Arc::new(base_tls.clone());
     let resolved_ech = super::resolve_ech_config_bytes(
         evasion,
         ech_config,
         host,
         doh_urls,
-        &base_tls_arc,
+        None,
         browser,
         protector,
         cancellation,
@@ -1111,6 +1110,7 @@ pub(super) async fn probe(
     dial_addresses: &[SocketAddr],
     doh_urls: Option<&[Url]>,
     evasion: porta_wire::evasion::EvasionConfig,
+    ech_config: Option<&[u8]>,
     browser: Browser,
     cancellation: &CancellationToken,
 ) -> Result<(), ClientError> {
@@ -1121,8 +1121,27 @@ pub(super) async fn probe(
     let port = url
         .port_or_known_default()
         .ok_or_else(|| ClientError::permanent("gateway URL has no port"))?;
-    let (tls_cfg, sni_host) =
-        super::prepare_tls_and_sni(tls, browser, false, false, host, tls_sni, evasion)?;
+    let resolved_ech = super::resolve_ech_config_bytes(
+        evasion,
+        ech_config,
+        host,
+        doh_urls.unwrap_or(&[]),
+        None,
+        browser,
+        None,
+        cancellation,
+    )
+    .await?;
+    let (tls_cfg, sni_host) = super::prepare_tls_and_sni_with_ech(
+        tls,
+        browser,
+        false,
+        false,
+        host,
+        tls_sni,
+        evasion,
+        resolved_ech.as_deref(),
+    )?;
     let server_name = ServerName::try_from(sni_host)
         .map_err(|_| ClientError::permanent("gateway hostname is invalid for TLS"))?;
     let connector = TlsConnector::from(Arc::new(tls_cfg));
@@ -1208,6 +1227,8 @@ pub(super) async fn measure(
     tls: &Arc<rustls::ClientConfig>,
     tls_sni: Option<&str>,
     evasion: porta_wire::evasion::EvasionConfig,
+    ech_config: Option<&[u8]>,
+    doh_urls: &[Url],
     browser: Browser,
     protector: Option<&Arc<dyn super::SocketProtector>>,
     limit: Duration,
@@ -1215,8 +1236,33 @@ pub(super) async fn measure(
 ) -> Option<Duration> {
     let deadline = Instant::now() + limit;
     let host = url.host_str()?.trim_matches(['[', ']']).to_owned();
-    let (tls_cfg, wire_sni) =
-        super::prepare_tls_and_sni(tls, browser, false, false, &host, tls_sni, evasion).ok()?;
+    let resolved_ech = tokio::time::timeout_at(
+        deadline,
+        super::resolve_ech_config_bytes(
+            evasion,
+            ech_config,
+            &host,
+            doh_urls,
+            None,
+            browser,
+            protector,
+            cancellation,
+        ),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    let (tls_cfg, wire_sni) = super::prepare_tls_and_sni_with_ech(
+        tls,
+        browser,
+        false,
+        false,
+        &host,
+        tls_sni,
+        evasion,
+        resolved_ech.as_deref(),
+    )
+    .ok()?;
     let server_name = ServerName::try_from(wire_sni).ok()?;
     let socket = match address {
         SocketAddr::V4(_) => TcpSocket::new_v4(),

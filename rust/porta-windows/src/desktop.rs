@@ -486,12 +486,25 @@ impl Controller {
                     .to_owned();
             }
         }
+        let imported_from_uri = raw_server_url.starts_with("porta://");
         if let Some(raw_evasion) = input.evasion.as_deref().map(str::trim) {
             let preserved_ech = profile.evasion.tls_ech;
-            if raw_evasion.is_empty() {
+            let preserve_uri_evasion = imported_from_uri
+                && (raw_evasion.is_empty()
+                    || (raw_evasion.eq_ignore_ascii_case("auto")
+                        && (profile.evasion.tls_fragment
+                            != porta_wire::evasion::TlsFragmentMode::Off
+                            || profile.evasion.tls_sni_mode
+                                != porta_wire::evasion::TlsSniMode::Normal
+                            || profile.evasion.tls_padding != 0
+                            || profile.evasion.quic_evasion
+                                != porta_wire::evasion::QuicEvasionMode::Off)));
+            if preserve_uri_evasion || raw_evasion.eq_ignore_ascii_case("custom") {
+                // Keep evasion imported from the URI or custom profile settings.
+            } else if raw_evasion.is_empty() {
                 profile.evasion = porta_wire::evasion::EvasionConfig::default();
                 profile.evasion.tls_ech = preserved_ech;
-            } else if raw_evasion != "custom" {
+            } else {
                 let mut next = porta_wire::evasion::EvasionConfig::from_preset(raw_evasion)
                     .map_err(|error| error.to_string())?;
                 next.tls_ech = preserved_ech;
@@ -499,20 +512,28 @@ impl Controller {
             }
         }
         if let Some(raw_tls_ech) = input.tls_ech.as_deref().map(str::trim) {
-            profile.evasion.tls_ech = if raw_tls_ech.is_empty() {
-                porta_wire::evasion::TlsEchMode::Off
-            } else {
-                raw_tls_ech
-                    .parse()
-                    .map_err(|error: porta_wire::evasion::EvasionParseError| error.to_string())?
-            };
+            let preserve_uri_ech = imported_from_uri
+                && (raw_tls_ech.is_empty()
+                    || (raw_tls_ech.eq_ignore_ascii_case("auto")
+                        && profile.evasion.tls_ech != porta_wire::evasion::TlsEchMode::Off));
+            if !preserve_uri_ech {
+                profile.evasion.tls_ech = if raw_tls_ech.is_empty() {
+                    porta_wire::evasion::TlsEchMode::Off
+                } else {
+                    raw_tls_ech.parse().map_err(
+                        |error: porta_wire::evasion::EvasionParseError| error.to_string(),
+                    )?
+                };
+            }
         }
         if let Some(raw_ech_config) = input.ech_config.as_deref().map(str::trim) {
             if !raw_ech_config.is_empty() {
                 porta_wire::evasion::decode_ech_config_base64(raw_ech_config)
                     .map_err(|error| error.to_string())?;
+                profile.ech_config = raw_ech_config.to_owned();
+            } else if !imported_from_uri {
+                profile.ech_config.clear();
             }
-            profile.ech_config = raw_ech_config.to_owned();
         }
         profile
             .evasion

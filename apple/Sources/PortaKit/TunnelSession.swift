@@ -164,6 +164,50 @@ public enum TunnelTransport: UInt32 {
     }
 }
 
+private enum RawJsonValue: Codable, Equatable {
+    case string(String)
+    case integer(Int64)
+    case number(Double)
+    case bool(Bool)
+    case array([RawJsonValue])
+    case object([String: RawJsonValue])
+    case null
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        if container.decodeNil() {
+            self = .null
+        } else if let value = try? container.decode(Bool.self) {
+            self = .bool(value)
+        } else if let value = try? container.decode(Int64.self) {
+            self = .integer(value)
+        } else if let value = try? container.decode(Double.self) {
+            self = .number(value)
+        } else if let value = try? container.decode(String.self) {
+            self = .string(value)
+        } else if let value = try? container.decode([RawJsonValue].self) {
+            self = .array(value)
+        } else if let value = try? container.decode([String: RawJsonValue].self) {
+            self = .object(value)
+        } else {
+            throw DecodingError.dataCorruptedError(in: container, debugDescription: "Unsupported JSON value")
+        }
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.singleValueContainer()
+        switch self {
+        case .string(let value): try container.encode(value)
+        case .integer(let value): try container.encode(value)
+        case .number(let value): try container.encode(value)
+        case .bool(let value): try container.encode(value)
+        case .array(let value): try container.encode(value)
+        case .object(let value): try container.encode(value)
+        case .null: try container.encodeNil()
+        }
+    }
+}
+
 /// An ordered gateway endpoint resolved from manifests, DoH, latency probes, and weights.
 public struct ResolvedCandidate: Codable, Equatable {
     public var server: String
@@ -173,10 +217,11 @@ public struct ResolvedCandidate: Codable, Equatable {
     public var sni: String
     public var wsPath: String
     public var echConfig: String
+    public var evasionJson: String
     public var weight: UInt16
 
     private enum CodingKeys: String, CodingKey {
-        case server, remoteAddress, transport, thumbprint, sni, wsPath, echConfig, weight
+        case server, remoteAddress, transport, thumbprint, sni, wsPath, echConfig, evasion, weight
     }
 
     public init(
@@ -187,6 +232,7 @@ public struct ResolvedCandidate: Codable, Equatable {
         sni: String = "",
         wsPath: String = "",
         echConfig: String = "",
+        evasionJson: String = "",
         weight: UInt16 = 100
     ) {
         self.server = server
@@ -196,6 +242,7 @@ public struct ResolvedCandidate: Codable, Equatable {
         self.sni = sni
         self.wsPath = wsPath
         self.echConfig = echConfig
+        self.evasionJson = evasionJson
         self.weight = weight
     }
 
@@ -208,7 +255,33 @@ public struct ResolvedCandidate: Codable, Equatable {
         sni = try container.decodeIfPresent(String.self, forKey: .sni) ?? ""
         wsPath = try container.decodeIfPresent(String.self, forKey: .wsPath) ?? ""
         echConfig = try container.decodeIfPresent(String.self, forKey: .echConfig) ?? ""
+        if let evasionObj = try container.decodeIfPresent([String: RawJsonValue].self, forKey: .evasion),
+           !evasionObj.isEmpty {
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.sortedKeys]
+            let data = try encoder.encode(evasionObj)
+            evasionJson = String(data: data, encoding: .utf8) ?? ""
+        } else {
+            evasionJson = ""
+        }
         weight = try container.decodeIfPresent(UInt16.self, forKey: .weight) ?? 100
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(server, forKey: .server)
+        try container.encode(remoteAddress, forKey: .remoteAddress)
+        try container.encode(transport, forKey: .transport)
+        try container.encode(thumbprint, forKey: .thumbprint)
+        if !sni.isEmpty { try container.encode(sni, forKey: .sni) }
+        if !wsPath.isEmpty { try container.encode(wsPath, forKey: .wsPath) }
+        if !echConfig.isEmpty { try container.encode(echConfig, forKey: .echConfig) }
+        if !evasionJson.isEmpty,
+           let data = evasionJson.data(using: .utf8),
+           let evasionObj = try? JSONDecoder().decode([String: RawJsonValue].self, from: data) {
+            try container.encode(evasionObj, forKey: .evasion)
+        }
+        try container.encode(weight, forKey: .weight)
     }
 
     public static func shouldMigrateDrainingGateway(

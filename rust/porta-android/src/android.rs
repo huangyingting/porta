@@ -468,10 +468,15 @@ fn parse_evasion_settings(
 ) -> Result<porta_wire::evasion::EvasionConfig, BridgeError> {
     let mut evasion = match evasion_raw.map(str::trim) {
         None | Some("") => porta_wire::evasion::EvasionConfig::default(),
-        Some(raw) if raw.starts_with('{') => serde_json::from_str::<
-            porta_wire::evasion::EvasionConfig,
-        >(raw)
-        .map_err(|error| BridgeError::Message(format!("invalid evasion config JSON: {error}")))?,
+        Some(raw) if raw.starts_with('{') => {
+            let parsed = serde_json::from_str::<porta_wire::evasion::EvasionConfig>(raw).map_err(
+                |error| BridgeError::Message(format!("invalid evasion config JSON: {error}")),
+            )?;
+            parsed
+                .validate()
+                .map_err(|error| BridgeError::Message(error.to_string()))?;
+            return Ok(parsed);
+        }
         Some(preset) => porta_wire::evasion::EvasionConfig::from_preset(preset)
             .map_err(|error| BridgeError::Message(error.to_string()))?,
     };
@@ -1291,6 +1296,21 @@ pub extern "system" fn Java_portamobile_Portamobile_nativeSessionMTU(
         Ok(get_session(id)?.connection.lease.mtu.into())
     })
     .resolve::<jni::errors::ThrowRuntimeExAndDefault>()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_evasion_settings_preserves_json_tls_ech() {
+        let auto = parse_evasion_settings(Some("auto"), Some("require")).unwrap();
+        assert_eq!(auto.tls_ech, porta_wire::evasion::TlsEchMode::Require);
+        let json = serde_json::to_string(&auto).unwrap();
+        let preserved = parse_evasion_settings(Some(&json), Some("off")).unwrap();
+        assert_eq!(preserved, auto);
+        assert!(parse_evasion_settings(Some("bogus"), None).is_err());
+    }
 }
 
 #[unsafe(no_mangle)]

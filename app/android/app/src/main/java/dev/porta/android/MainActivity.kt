@@ -258,12 +258,22 @@ class MainActivity : FlutterActivity() {
         if (parsedUri != null) {
             val imported = parsedUri.newProfile()
             val mergedEvasion = if (evasionArg != null) {
-                normalizeProfileEvasion(evasionArg).ifEmpty { imported.evasion }
+                val normalized = normalizeProfileEvasion(evasionArg)
+                if (normalized.isEmpty() || (normalized == "auto" && imported.evasion.isNotEmpty())) {
+                    imported.evasion
+                } else {
+                    normalized
+                }
             } else {
                 imported.evasion
             }
             val mergedTlsEch = if (tlsEchArg != null) {
-                normalizeProfileTlsEch(tlsEchArg).ifEmpty { imported.tlsEch }
+                val normalized = normalizeProfileTlsEch(tlsEchArg)
+                if (normalized.isEmpty() || (normalized == "auto" && imported.tlsEch.isNotEmpty())) {
+                    imported.tlsEch
+                } else {
+                    normalized
+                }
             } else {
                 imported.tlsEch
             }
@@ -388,8 +398,8 @@ class MainActivity : FlutterActivity() {
                     .put("allowLan", p.allowLan)
                     .put("connectAtLogin", p.autoConnect)
                     .put("relay", p.relay)
-                    .put("evasion", p.evasion)
-                    .put("tlsEch", p.tlsEch)
+                    .put("evasion", p.evasion.ifEmpty { "off" })
+                    .put("tlsEch", p.tlsEch.ifEmpty { "off" })
                     .put("echConfig", p.echConfig)
                     .put("browser", "auto")
                     .put("selected", p.id == selectedId)

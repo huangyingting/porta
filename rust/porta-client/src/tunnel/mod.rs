@@ -971,6 +971,8 @@ pub async fn measure_with_sni(
         tls,
         tls_sni,
         porta_wire::evasion::EvasionConfig::default(),
+        None,
+        &[],
         browser,
         protector,
         timeout,
@@ -979,8 +981,9 @@ pub async fn measure_with_sni(
     .await
 }
 
-/// Like [`measure_with_sni`], applying wire-level TLS evasion (`evasion`) so
-/// pre-connect probes match tunnel ClientHello shaping and fragmentation.
+/// Like [`measure_with_sni`], applying wire-level TLS evasion (`evasion`) and
+/// optional ECH (`ech_config` / `doh_urls`) so pre-connect probes match tunnel
+/// ClientHello shaping, fragmentation, and ECH policy.
 #[allow(clippy::too_many_arguments)]
 pub async fn measure_with_sni_and_evasion(
     url: &url::Url,
@@ -988,6 +991,8 @@ pub async fn measure_with_sni_and_evasion(
     tls: &Arc<RustlsClientConfig>,
     tls_sni: Option<&str>,
     evasion: porta_wire::evasion::EvasionConfig,
+    ech_config: Option<&[u8]>,
+    doh_urls: &[url::Url],
     browser: crate::fingerprint::Browser,
     protector: Option<&Arc<dyn SocketProtector>>,
     timeout: Duration,
@@ -999,6 +1004,8 @@ pub async fn measure_with_sni_and_evasion(
         tls,
         tls_sni,
         evasion,
+        ech_config,
+        doh_urls,
         browser,
         protector,
         timeout,
@@ -1007,31 +1014,20 @@ pub async fn measure_with_sni_and_evasion(
     .await
 }
 
-pub(crate) fn prepare_tls_and_sni(
-    base_tls: &RustlsClientConfig,
-    browser: crate::fingerprint::Browser,
-    quic: bool,
-    http1_only: bool,
-    url_host: &str,
-    tls_sni: Option<&str>,
-    evasion: porta_wire::evasion::EvasionConfig,
-) -> Result<(RustlsClientConfig, String), ClientError> {
-    prepare_tls_and_sni_with_ech(
-        base_tls, browser, quic, http1_only, url_host, tls_sni, evasion, None,
-    )
-}
-
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn resolve_ech_config_bytes(
     evasion: porta_wire::evasion::EvasionConfig,
     explicit_ech: Option<&[u8]>,
     host: &str,
     doh_urls: &[url::Url],
-    tls: &Arc<rustls::ClientConfig>,
+    doh_tls: Option<&Arc<rustls::ClientConfig>>,
     browser: crate::fingerprint::Browser,
     protector: Option<&Arc<dyn SocketProtector>>,
     cancellation: &CancellationToken,
 ) -> Result<Option<Vec<u8>>, ClientError> {
+    if evasion.tls_ech == porta_wire::evasion::TlsEchMode::Off {
+        return Ok(None);
+    }
     let clean_host = host.trim().trim_end_matches('.').trim_matches(['[', ']']);
     if let Some(bytes) = explicit_ech.filter(|b| !b.is_empty()) {
         if !porta_wire::evasion::valid_ech_config_list_bytes(bytes) {
@@ -1053,10 +1049,18 @@ pub(crate) async fn resolve_ech_config_bytes(
                 crate::evasion::record_ech_fallback();
                 return Ok(None);
             }
+            let default_tls;
+            let effective_doh_tls = match doh_tls {
+                Some(cfg) => cfg,
+                None => {
+                    default_tls = crate::doh::default_doh_tls()?;
+                    &default_tls
+                }
+            };
             match crate::doh::resolve_ech_config_with_protector(
                 doh_urls,
                 clean_host,
-                tls,
+                effective_doh_tls,
                 browser,
                 protector,
                 cancellation,
@@ -1074,6 +1078,7 @@ pub(crate) async fn resolve_ech_config_bytes(
                         Ok(None)
                     }
                 }
+                Err(ClientError::Closed) => Err(ClientError::Closed),
                 Err(err) => {
                     if evasion.tls_ech == porta_wire::evasion::TlsEchMode::Require {
                         Err(ClientError::unavailable(format!(
@@ -1202,6 +1207,7 @@ pub async fn probe_with_dial_and_options(
         dial_addresses,
         doh_urls,
         porta_wire::evasion::EvasionConfig::default(),
+        None,
         browser,
         timeout,
         cancellation,
@@ -1210,7 +1216,7 @@ pub async fn probe_with_dial_and_options(
 }
 
 /// Like [`probe_with_dial_and_options`], applying wire-level TLS evasion
-/// settings (`evasion`).
+/// settings (`evasion`) and optional ECH configuration (`ech_config`).
 #[allow(clippy::too_many_arguments)]
 pub async fn probe_with_dial_options_and_evasion(
     url: &str,
@@ -1219,6 +1225,7 @@ pub async fn probe_with_dial_options_and_evasion(
     dial_addresses: &[SocketAddr],
     doh_urls: Option<&[url::Url]>,
     evasion: porta_wire::evasion::EvasionConfig,
+    ech_config: Option<&[u8]>,
     browser: crate::fingerprint::Browser,
     timeout: Duration,
     cancellation: &CancellationToken,
@@ -1236,6 +1243,7 @@ pub async fn probe_with_dial_options_and_evasion(
             dial_addresses,
             doh_urls,
             evasion,
+            ech_config,
             browser,
             cancellation,
         ),
@@ -1786,5 +1794,47 @@ mod tests {
             pending.await.unwrap(),
             Err(ClientError::Permanent(message)) if message == "invalid tunnel response"
         ));
+    }
+
+    #[tokio::test]
+    async fn resolve_ech_config_bytes_respects_off_mode_and_cancellation() {
+        let cancel = CancellationToken::new();
+        let off = porta_wire::evasion::EvasionConfig {
+            tls_ech: porta_wire::evasion::TlsEchMode::Off,
+            ..Default::default()
+        };
+        let explicit = porta_wire::evasion::decode_ech_config_base64("AAT+DQAA").unwrap();
+        let off_result = resolve_ech_config_bytes(
+            off,
+            Some(&explicit),
+            "gw.example.com",
+            &[],
+            None,
+            crate::fingerprint::Browser::Chrome,
+            None,
+            &cancel,
+        )
+        .await
+        .unwrap();
+        assert_eq!(off_result, None);
+
+        let auto = porta_wire::evasion::EvasionConfig {
+            tls_ech: porta_wire::evasion::TlsEchMode::Auto,
+            ..Default::default()
+        };
+        let cancelled = CancellationToken::new();
+        cancelled.cancel();
+        let closed_result = resolve_ech_config_bytes(
+            auto,
+            None,
+            "gw.porta.dev",
+            &[],
+            None,
+            crate::fingerprint::Browser::Chrome,
+            None,
+            &cancelled,
+        )
+        .await;
+        assert!(matches!(closed_result, Err(ClientError::Closed)));
     }
 }

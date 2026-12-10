@@ -720,8 +720,10 @@ fn parse_evasion_settings(
     let mut evasion = match evasion_raw.map(str::trim) {
         None | Some("") => porta_wire::evasion::EvasionConfig::default(),
         Some(raw) if raw.starts_with('{') => {
-            serde_json::from_str::<porta_wire::evasion::EvasionConfig>(raw)
-                .map_err(|error| format!("invalid evasion config JSON: {error}"))?
+            let parsed = serde_json::from_str::<porta_wire::evasion::EvasionConfig>(raw)
+                .map_err(|error| format!("invalid evasion config JSON: {error}"))?;
+            parsed.validate().map_err(|error| error.to_string())?;
+            return Ok(parsed);
         }
         Some(preset) => porta_wire::evasion::EvasionConfig::from_preset(preset)
             .map_err(|error| error.to_string())?,
@@ -1119,6 +1121,8 @@ mod tests {
         let serialized = serde_json::to_string(&auto).unwrap();
         let roundtrip = parse_evasion_settings(Some(&serialized), None).unwrap();
         assert_eq!(roundtrip, auto);
+        let preserved = parse_evasion_settings(Some(&serialized), Some("off")).unwrap();
+        assert_eq!(preserved.tls_ech, porta_wire::evasion::TlsEchMode::Require);
 
         assert!(parse_evasion_settings(Some("bogus"), None).is_err());
         assert!(parse_evasion_settings(Some("auto"), Some("bogus")).is_err());

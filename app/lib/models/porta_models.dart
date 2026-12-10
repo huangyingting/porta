@@ -584,8 +584,14 @@ class ParsedProfileUri {
     final bypassRaw = firstOf(<String>['bypass_china', 'bypassChina']).toLowerCase();
     final bypassChina = bypassRaw == '1' || bypassRaw == 'true' || bypassRaw == 'yes';
     final evasionRaw = firstOf(<String>['evasion']);
-    final tlsEchRaw = firstOf(<String>['tls_ech', 'tlsEch']);
+    final tlsEchRaw = firstOf(<String>['tls_ech', 'ech', 'tlsEch']);
     final echConfig = firstOf(<String>['ech_config', 'echConfig']);
+    final normalizedEvasion = evasionRaw.isEmpty ? '' : normalizeEvasion(evasionRaw);
+    final normalizedTlsEch = tlsEchRaw.isNotEmpty
+        ? normalizeTlsEch(tlsEchRaw)
+        : (normalizedEvasion == 'off'
+            ? 'off'
+            : (echConfig.isNotEmpty ? 'auto' : ''));
     var name = firstOf(<String>['name']);
     if (name.isEmpty && server.isNotEmpty) {
       final serverUri = Uri.tryParse(server);
@@ -603,8 +609,8 @@ class ParsedProfileUri {
       transport: normalizeTransport(transport),
       relay: relay,
       bypassChina: bypassChina,
-      evasion: evasionRaw.isEmpty ? '' : normalizeEvasion(evasionRaw),
-      tlsEch: tlsEchRaw.isEmpty ? '' : normalizeTlsEch(tlsEchRaw),
+      evasion: normalizedEvasion,
+      tlsEch: normalizedTlsEch,
       echConfig: echConfig,
     );
   }

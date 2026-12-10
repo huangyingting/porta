@@ -281,6 +281,7 @@ impl ProfileUri {
         };
         let mut profile = Self::default();
         let mut version = None;
+        let mut explicit_tls_ech = false;
         for pair in query.split('&') {
             if pair.is_empty() {
                 continue;
@@ -368,6 +369,9 @@ impl ProfileUri {
                 "evasion" => {
                     let preset = EvasionConfig::from_preset(&value)
                         .map_err(|_| ProfileUriError::InvalidEvasion)?;
+                    if value.trim().eq_ignore_ascii_case("off") {
+                        explicit_tls_ech = true;
+                    }
                     profile.evasion = preset.merge(profile.evasion);
                 }
                 "tls_fragment" => {
@@ -393,6 +397,7 @@ impl ProfileUri {
                 "tls_ech" | "ech" => {
                     profile.evasion.tls_ech =
                         value.parse().map_err(|_| ProfileUriError::InvalidEvasion)?;
+                    explicit_tls_ech = true;
                 }
                 "ech_config" => {
                     let trimmed_ech = value.trim();
@@ -405,6 +410,12 @@ impl ProfileUri {
                 }
                 _ => {}
             }
+        }
+        if !profile.ech_config.is_empty()
+            && !explicit_tls_ech
+            && profile.evasion.tls_ech == crate::evasion::TlsEchMode::Off
+        {
+            profile.evasion.tls_ech = crate::evasion::TlsEchMode::Auto;
         }
         if let Some(v) = version.as_deref() {
             if v != "1" {
@@ -593,5 +604,31 @@ mod tests {
             max_fleet.validate(),
             Err(ProfileUriError::InvalidExcludeRoute)
         );
+    }
+
+    #[test]
+    fn ech_config_promotes_tls_ech_to_auto_unless_disabled() {
+        let valid_ech = "AAj-DQAEAQIDBA";
+        let promoted = ProfileUri::parse(&format!(
+            "porta://profile?v=1&server=https%3A%2F%2Fgw.example.com&token=secret&ech_config={valid_ech}"
+        ))
+        .unwrap();
+        assert_eq!(promoted.evasion.tls_ech, crate::evasion::TlsEchMode::Auto);
+        assert_eq!(promoted.ech_config, valid_ech);
+
+        let explicit_off = ProfileUri::parse(&format!(
+            "porta://profile?v=1&server=https%3A%2F%2Fgw.example.com&token=secret&tls_ech=off&ech_config={valid_ech}"
+        ))
+        .unwrap();
+        assert_eq!(
+            explicit_off.evasion.tls_ech,
+            crate::evasion::TlsEchMode::Off
+        );
+
+        let evasion_off = ProfileUri::parse(&format!(
+            "porta://profile?v=1&server=https%3A%2F%2Fgw.example.com&token=secret&evasion=off&ech_config={valid_ech}"
+        ))
+        .unwrap();
+        assert_eq!(evasion_off.evasion.tls_ech, crate::evasion::TlsEchMode::Off);
     }
 }

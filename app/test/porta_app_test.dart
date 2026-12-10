@@ -384,10 +384,25 @@ void main() {
     expect(normalizeBrowser('safari'), 'auto');
 
     final parsed = ParsedProfileUri.tryParse(
-      'porta://profile?server=https://gw.example.com&token=tok&transport=WebSocket',
+      'porta://profile?server=https://gw.example.com&token=tok&transport=WebSocket&ech=require',
     );
     expect(parsed, isNotNull);
     expect(parsed!.transport, 'ws');
+    expect(parsed.tlsEch, 'require');
+
+    final promoted = ParsedProfileUri.tryParse(
+      'porta://profile?server=https://gw.example.com&token=tok&ech_config=AAT%2BDQAA',
+    );
+    expect(promoted, isNotNull);
+    expect(promoted!.tlsEch, 'auto');
+    expect(promoted.echConfig, 'AAT+DQAA');
+
+    final disabled = ParsedProfileUri.tryParse(
+      'porta://profile?server=https://gw.example.com&token=tok&evasion=off&ech_config=AAT%2BDQAA',
+    );
+    expect(disabled, isNotNull);
+    expect(disabled!.evasion, 'off');
+    expect(disabled.tlsEch, 'off');
   });
 
   test('PortaController tracks overlapping busy ops and tolerates early dispose',

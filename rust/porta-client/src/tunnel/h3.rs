@@ -265,7 +265,7 @@ async fn connect_address(
         config.ech_config.as_deref(),
         host,
         &config.doh_urls,
-        &config.tls,
+        None,
         config.browser,
         config.socket_protector.as_ref(),
         &cancellation,

@@ -407,13 +407,20 @@ impl EvasionConfig {
         Ok(())
     }
 
-    /// Overlays explicit non-default fields from `override_cfg` on top of `self`.
+    /// Overlays fields from `override_cfg` on top of `self` with specificity
+    /// precedence: an explicit concrete mode in `override_cfg` overrides `self`,
+    /// an adaptive (`Auto`) mode in `override_cfg` preserves a more specific
+    /// concrete mode in `self` (for example, per-gateway manifest settings), and
+    /// `Off` / `Normal` / `0` falls back to `self`.
     pub const fn merge(self, override_cfg: Self) -> Self {
         Self {
-            tls_fragment: if override_cfg.tls_fragment.is_default() {
-                self.tls_fragment
-            } else {
-                override_cfg.tls_fragment
+            tls_fragment: match (self.tls_fragment, override_cfg.tls_fragment) {
+                (_, TlsFragmentMode::Off) => self.tls_fragment,
+                (
+                    TlsFragmentMode::Sni | TlsFragmentMode::Header | TlsFragmentMode::VersionSplit,
+                    TlsFragmentMode::Auto,
+                ) => self.tls_fragment,
+                (_, ov) => ov,
             },
             tls_sni_mode: if override_cfg.tls_sni_mode.is_default() {
                 self.tls_sni_mode
@@ -425,15 +432,15 @@ impl EvasionConfig {
             } else {
                 override_cfg.tls_padding
             },
-            quic_evasion: if override_cfg.quic_evasion.is_default() {
-                self.quic_evasion
-            } else {
-                override_cfg.quic_evasion
+            quic_evasion: match (self.quic_evasion, override_cfg.quic_evasion) {
+                (_, QuicEvasionMode::Off) => self.quic_evasion,
+                (QuicEvasionMode::DecoyCrypto, QuicEvasionMode::Auto) => self.quic_evasion,
+                (_, ov) => ov,
             },
-            tls_ech: if override_cfg.tls_ech.is_default() {
-                self.tls_ech
-            } else {
-                override_cfg.tls_ech
+            tls_ech: match (self.tls_ech, override_cfg.tls_ech) {
+                (_, TlsEchMode::Off) => self.tls_ech,
+                (TlsEchMode::Require, TlsEchMode::Auto) => self.tls_ech,
+                (_, ov) => ov,
             },
         }
     }
@@ -533,5 +540,33 @@ mod tests {
             ..EvasionConfig::default()
         };
         assert_eq!(cfg.validate(), Err(EvasionParseError::InvalidTlsPadding));
+    }
+
+    #[test]
+    fn merge_preserves_concrete_gateway_settings_under_auto_profile() {
+        let gateway = EvasionConfig {
+            tls_fragment: TlsFragmentMode::Header,
+            tls_sni_mode: TlsSniMode::Omit,
+            tls_padding: 256,
+            quic_evasion: QuicEvasionMode::DecoyCrypto,
+            tls_ech: TlsEchMode::Require,
+        };
+        let merged = gateway.merge(EvasionConfig::adaptive());
+        assert_eq!(merged, gateway);
+
+        let user_override = EvasionConfig {
+            tls_fragment: TlsFragmentMode::VersionSplit,
+            tls_sni_mode: TlsSniMode::TrailingDot,
+            tls_padding: 512,
+            quic_evasion: QuicEvasionMode::DecoyCrypto,
+            tls_ech: TlsEchMode::Require,
+        };
+        assert_eq!(gateway.merge(user_override), user_override);
+
+        assert_eq!(
+            EvasionConfig::default().merge(EvasionConfig::adaptive()),
+            EvasionConfig::adaptive()
+        );
+        assert_eq!(gateway.merge(EvasionConfig::default()), gateway);
     }
 }

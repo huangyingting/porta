@@ -53,6 +53,18 @@ final class ProfileTests: XCTestCase {
         XCTAssertEqual(echAlias.tlsEch, "auto")
         XCTAssertEqual(echAlias.echConfig, "AAQBAgME")
 
+        let echPromoted = try Profile(
+            setupLink: "porta://profile?v=1&server=https%3A%2F%2F203.0.113.10&ech_config=AAQBAgME&token=t0ken"
+        )
+        XCTAssertEqual(echPromoted.tlsEch, "auto")
+        XCTAssertEqual(echPromoted.echConfig, "AAQBAgME")
+
+        let evasionOff = try Profile(
+            setupLink: "porta://profile?v=1&server=https%3A%2F%2F203.0.113.10&evasion=off&ech_config=AAQBAgME&token=t0ken"
+        )
+        XCTAssertEqual(evasionOff.evasion, "off")
+        XCTAssertEqual(evasionOff.tlsEch, "off")
+
         let sixteenBackups = (1...16)
             .map { "backup=https%3A%2F%2Fgw\($0).example.com" }
             .joined(separator: "&")
@@ -202,15 +214,18 @@ final class ProfileTests: XCTestCase {
             [ResolvedCandidate].self,
             from: Data("""
             [
-              {"server":"https://jp1.porta-edge.io","remoteAddress":"198.51.100.20:443","transport":"auto","thumbprint":"","echConfig":"AAQBAgME","weight":100},
+              {"server":"https://jp1.porta-edge.io","remoteAddress":"198.51.100.20:443","transport":"auto","thumbprint":"","echConfig":"AAQBAgME","evasion":{"tls_fragment":"sni","tls_ech":"require"},"weight":100},
               {"server":"https://hk1.porta-edge.io","remoteAddress":"198.51.100.10:443","transport":"auto","thumbprint":"","weight":0}
             ]
             """.utf8)
         )
         XCTAssertEqual(decoded[0].weight, 100)
         XCTAssertEqual(decoded[0].echConfig, "AAQBAgME")
+        XCTAssertTrue(decoded[0].evasionJson.contains("\"tls_fragment\":\"sni\""))
+        XCTAssertTrue(decoded[0].evasionJson.contains("\"tls_ech\":\"require\""))
         XCTAssertEqual(decoded[1].weight, 0)
         XCTAssertEqual(decoded[1].echConfig, "")
+        XCTAssertEqual(decoded[1].evasionJson, "")
         XCTAssertTrue(
             ResolvedCandidate.shouldMigrateDrainingGateway(
                 activeServer: "https://HK1.porta-edge.io:443",

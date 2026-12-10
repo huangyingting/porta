@@ -1557,6 +1557,9 @@ pub async fn resolve_ech_config_with_protector(
     if domain.is_empty() || domain.parse::<IpAddr>().is_ok() {
         return Ok(None);
     }
+    if doh_urls.is_empty() && is_local_or_reserved_domain(domain) {
+        return Ok(None);
+    }
     let fallback;
     let active_urls: &[Url] = if doh_urls.is_empty() {
         fallback = builtin_doh_urls();
@@ -3173,5 +3176,18 @@ mod tests {
         let (configs, ttl) = decode_dns_https_ech_with_ttl(&msg).unwrap();
         assert_eq!(configs, vec![ech_payload]);
         assert_eq!(ttl, Some(300));
+    }
+
+    #[tokio::test]
+    async fn resolve_ech_config_skips_local_and_ip_hosts_without_network() {
+        let tls = default_doh_tls().unwrap();
+        let cancel = CancellationToken::new();
+        for host in ["localhost", "gw.local", "edge.internal", "127.0.0.1", "::1"] {
+            let res =
+                resolve_ech_config_with_protector(&[], host, &tls, Browser::Chrome, None, &cancel)
+                    .await
+                    .unwrap();
+            assert_eq!(res, None, "expected no ECH DoH lookup for {host}");
+        }
     }
 }

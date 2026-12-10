@@ -833,17 +833,31 @@ async fn tls_ech_auto_falls_back_while_require_fails_without_ech_config() {
         "expected ECH error, got: {err}"
     );
 
-    // 3. Malformed explicit ECH config bytes are rejected cleanly.
-    let mut bad_ech_cfg = server.client_config(server.address, EvasionConfig::default());
+    // 3. Malformed explicit ECH config bytes are rejected cleanly when ECH is enabled.
+    let mut bad_ech_cfg = server.client_config(
+        server.address,
+        EvasionConfig {
+            tls_ech: TlsEchMode::Auto,
+            ..Default::default()
+        },
+    );
     bad_ech_cfg.ech_config = Some(vec![0x00, 0x01, 0xff]);
     let bad_err = tunnel::connect(bad_ech_cfg)
         .await
         .err()
-        .expect("malformed ECHConfigList bytes must be rejected");
+        .expect("malformed ECHConfigList bytes must be rejected when ECH is enabled");
     assert!(
         bad_err.to_string().contains("ECHConfigList"),
         "expected malformed ECHConfigList error, got: {bad_err}"
     );
+
+    // 4. TlsEchMode::Off disables ECH even when explicit ECH bytes are attached.
+    let mut off_ech_cfg = server.client_config(server.address, EvasionConfig::default());
+    off_ech_cfg.ech_config = Some(vec![0x00, 0x01, 0xff]);
+    let off_client = tunnel::connect(off_ech_cfg)
+        .await
+        .expect("TlsEchMode::Off should ignore explicit ECH config bytes");
+    off_client.close().await;
 
     server.close().await;
 }

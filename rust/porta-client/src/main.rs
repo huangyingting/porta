@@ -394,6 +394,10 @@ mod linux {
             arguments.tls_padding,
             arguments.quic_evasion.as_deref(),
             arguments.tls_ech.as_deref(),
+            arguments
+                .ech_config
+                .as_deref()
+                .is_some_and(|v| !v.trim().is_empty()),
         )?;
         let ech_config =
             super::resolve_cli_ech_config(&profile_ech_config, arguments.ech_config.as_deref())?;
@@ -890,6 +894,10 @@ mod windows {
             arguments.tls_padding,
             arguments.quic_evasion.as_deref(),
             arguments.tls_ech.as_deref(),
+            arguments
+                .ech_config
+                .as_deref()
+                .is_some_and(|v| !v.trim().is_empty()),
         )
         .map_err(client::RunError::Invalid)?;
         let ech_config =
@@ -1223,6 +1231,7 @@ fn load_profile_uri(
     all(target_os = "linux", not(target_os = "android")),
     target_os = "windows"
 ))]
+#[allow(clippy::too_many_arguments)]
 fn resolve_cli_evasion(
     profile_evasion: porta_wire::evasion::EvasionConfig,
     preset: Option<&str>,
@@ -1231,6 +1240,7 @@ fn resolve_cli_evasion(
     tls_padding: Option<u16>,
     quic_evasion: Option<&str>,
     tls_ech: Option<&str>,
+    has_cli_ech_config: bool,
 ) -> Result<porta_wire::evasion::EvasionConfig, String> {
     let mut evasion = match preset {
         Some(raw) => porta_wire::evasion::EvasionConfig::from_preset(raw)
@@ -1259,6 +1269,13 @@ fn resolve_cli_evasion(
         evasion.tls_ech = raw
             .parse()
             .map_err(|err| format!("--tls-ech {raw:?}: {err}"))?;
+    } else if has_cli_ech_config
+        && preset
+            .map(|p| !p.trim().eq_ignore_ascii_case("off"))
+            .unwrap_or(true)
+        && evasion.tls_ech == porta_wire::evasion::TlsEchMode::Off
+    {
+        evasion.tls_ech = porta_wire::evasion::TlsEchMode::Auto;
     }
     evasion
         .validate()
@@ -1367,9 +1384,49 @@ mod token_tests {
             None,
             None,
             None,
+            false,
         )
         .unwrap();
         assert_eq!(inherited, EvasionConfig::adaptive());
+
+        let auto_ech = super::resolve_cli_evasion(
+            EvasionConfig::default(),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            true,
+        )
+        .unwrap();
+        assert_eq!(auto_ech.tls_ech, TlsEchMode::Auto);
+
+        let explicit_off_ech = super::resolve_cli_evasion(
+            EvasionConfig::adaptive(),
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some("off"),
+            true,
+        )
+        .unwrap();
+        assert_eq!(explicit_off_ech.tls_ech, TlsEchMode::Off);
+
+        let preset_off_ech = super::resolve_cli_evasion(
+            EvasionConfig::adaptive(),
+            Some("off"),
+            None,
+            None,
+            None,
+            None,
+            None,
+            true,
+        )
+        .unwrap();
+        assert_eq!(preset_off_ech.tls_ech, TlsEchMode::Off);
 
         let overridden = super::resolve_cli_evasion(
             EvasionConfig::default(),
@@ -1379,6 +1436,7 @@ mod token_tests {
             Some(512),
             Some("decoy"),
             Some("require"),
+            false,
         )
         .unwrap();
         assert_eq!(overridden.tls_fragment, TlsFragmentMode::VersionSplit);
@@ -1395,6 +1453,7 @@ mod token_tests {
             None,
             None,
             None,
+            false,
         )
         .is_err());
         assert!(super::resolve_cli_evasion(
@@ -1405,6 +1464,7 @@ mod token_tests {
             Some(9999),
             None,
             None,
+            false,
         )
         .is_err());
         assert!(super::resolve_cli_evasion(
@@ -1415,6 +1475,7 @@ mod token_tests {
             None,
             None,
             Some("bogus"),
+            false,
         )
         .is_err());
 

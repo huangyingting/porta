@@ -420,6 +420,7 @@ open class PortaPacketTunnelProvider: NEPacketTunnelProvider {
             let candidateSni = candidate.sni.isEmpty ? profileTlsSni : candidate.sni
             let candidateWsPath = candidate.wsPath.isEmpty ? profileWsPath : candidate.wsPath
             let candidateEchConfig = candidate.echConfig.isEmpty ? profileEchConfig : candidate.echConfig
+            let candidateEvasion = candidate.evasionJson.isEmpty ? profileEvasion : candidate.evasionJson
             record("Connecting to \(candidate.server) (\(candidate.remoteAddress))")
             do {
                 let session = try TunnelSession.connect(
@@ -434,7 +435,7 @@ open class PortaPacketTunnelProvider: NEPacketTunnelProvider {
                     dohUrls: dohUrls,
                     bypassChina: bypassChina,
                     transport: candidateTransport,
-                    evasion: profileEvasion,
+                    evasion: candidateEvasion,
                     tlsEch: profileTlsEch,
                     echConfig: candidateEchConfig
                 )

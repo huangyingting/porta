@@ -400,6 +400,8 @@ private final class PortaAppleBridge: NSObject, FlutterStreamHandler {
     let tlsEch: String
     if let link = parsedLink, !link.tlsEch.isEmpty, normalizedArgTlsEch == "auto" {
       tlsEch = normalizePortaTlsEch(link.tlsEch)
+    } else if let link = parsedLink, link.tlsEch.isEmpty, evasion == "off", normalizedArgTlsEch == "auto" {
+      tlsEch = "off"
     } else {
       tlsEch = normalizedArgTlsEch
     }
@@ -657,8 +659,8 @@ private final class PortaAppleBridge: NSObject, FlutterStreamHandler {
         "connectAtLogin": opts["connectAutomatically"] as? Bool ?? false,
         "relay": opts["relayAddress"] as? String ?? "",
         "browser": "auto",
-        "evasion": opts["evasion"] as? String ?? "auto",
-        "tlsEch": opts["tlsEch"] as? String ?? "auto",
+        "evasion": opts["evasion"] as? String ?? "off",
+        "tlsEch": opts["tlsEch"] as? String ?? "off",
         "echConfig": opts["echConfig"] as? String ?? "",
         "selected": id == selectedProfileID,
         "active": isActive,

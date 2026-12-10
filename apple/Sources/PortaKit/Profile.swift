@@ -230,15 +230,6 @@ public struct Profile: Equatable {
         if fields["tls_ech"] != nil && fields["ech"] != nil {
             throw invalid("duplicate field tls_ech")
         }
-        let normalizedTlsEch: String?
-        if let rawTlsEch = fields["tls_ech"] ?? fields["ech"] {
-            guard let cleanTlsEch = Profile.normalizeTlsEch(rawTlsEch) else {
-                throw invalid("unsupported tls_ech \(rawTlsEch)")
-            }
-            normalizedTlsEch = cleanTlsEch
-        } else {
-            normalizedTlsEch = nil
-        }
         let normalizedEchConfig: String?
         if let rawEchConfig = fields["ech_config"] {
             guard let cleanEchConfig = Profile.normalizeEchConfig(rawEchConfig) else {
@@ -247,6 +238,19 @@ public struct Profile: Equatable {
             normalizedEchConfig = cleanEchConfig
         } else {
             normalizedEchConfig = nil
+        }
+        let normalizedTlsEch: String?
+        if let rawTlsEch = fields["tls_ech"] ?? fields["ech"] {
+            guard let cleanTlsEch = Profile.normalizeTlsEch(rawTlsEch) else {
+                throw invalid("unsupported tls_ech \(rawTlsEch)")
+            }
+            normalizedTlsEch = cleanTlsEch
+        } else if normalizedEvasion == "off" {
+            normalizedTlsEch = "off"
+        } else if normalizedEchConfig != nil {
+            normalizedTlsEch = "auto"
+        } else {
+            normalizedTlsEch = nil
         }
         let bypassChina: Bool
         if let rawBypass = fields["bypass_china"] {

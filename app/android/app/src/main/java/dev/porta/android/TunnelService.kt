@@ -599,6 +599,7 @@ class TunnelService : VpnService() {
                 val candidateSni = candidate.sni.ifEmpty { currentTlsSni }
                 val candidateWsPath = candidate.wsPath.ifEmpty { currentWsPath }
                 val candidateEchConfig = candidate.echConfig.ifEmpty { currentEchConfig }
+                val candidateEvasion = candidate.evasion.ifEmpty { currentEvasion }
                 try {
                     if (!isRunActive(runGeneration)) throw InterruptedException("Tunnel stopped")
                     if (!attemptActive.get()) {
@@ -618,7 +619,7 @@ class TunnelService : VpnService() {
                             currentBypassChina,
                             currentExcludeRoutes,
                             currentDohUrls,
-                            currentEvasion,
+                            candidateEvasion,
                             currentTlsEch,
                             candidateEchConfig,
                         )
@@ -637,7 +638,7 @@ class TunnelService : VpnService() {
                             candidateSni,
                             candidateThumbprint,
                             currentDohUrls,
-                            currentEvasion,
+                            candidateEvasion,
                             currentTlsEch,
                             candidateEchConfig,
                         )?.let { failure -> throw PermanentTunnelException(failure) }
@@ -654,7 +655,7 @@ class TunnelService : VpnService() {
                             currentBypassChina,
                             currentExcludeRoutes,
                             currentDohUrls,
-                            currentEvasion,
+                            candidateEvasion,
                             currentTlsEch,
                             candidateEchConfig,
                         )
@@ -673,7 +674,7 @@ class TunnelService : VpnService() {
                             candidateSni,
                             candidateThumbprint,
                             currentDohUrls,
-                            currentEvasion,
+                            candidateEvasion,
                             currentTlsEch,
                             candidateEchConfig,
                         )

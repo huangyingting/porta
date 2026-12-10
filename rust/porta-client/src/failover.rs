@@ -731,6 +731,9 @@ pub async fn probe_with_options_and_sni(
         gateway_snis,
         porta_wire::evasion::EvasionConfig::default(),
         &[],
+        None,
+        &[],
+        &[],
         browser,
         protector,
         timeout,
@@ -740,7 +743,8 @@ pub async fn probe_with_options_and_sni(
 }
 
 /// Like [`probe_with_options_and_sni`], also applying per-gateway wire-level
-/// TLS evasion (`gateway_evasions`, merged over `default_evasion`).
+/// TLS evasion (`gateway_evasions`, merged over `default_evasion`) and optional
+/// ECH (`gateway_ech_configs` / `default_ech_config` / `doh_urls`).
 #[allow(clippy::too_many_arguments)]
 pub async fn probe_with_options_sni_and_evasion(
     gateways: &[Url],
@@ -751,6 +755,9 @@ pub async fn probe_with_options_sni_and_evasion(
     gateway_snis: &[Option<String>],
     default_evasion: porta_wire::evasion::EvasionConfig,
     gateway_evasions: &[porta_wire::evasion::EvasionConfig],
+    default_ech_config: Option<&[u8]>,
+    gateway_ech_configs: &[Option<Vec<u8>>],
+    doh_urls: &[Url],
     browser: Browser,
     protector: Option<&Arc<dyn SocketProtector>>,
     timeout: Duration,
@@ -794,12 +801,18 @@ pub async fn probe_with_options_sni_and_evasion(
                 .copied()
                 .map(|gw| gw.merge(default_evasion))
                 .unwrap_or(default_evasion);
+            let ech_config = gateway_ech_configs
+                .get(candidate.gateway)
+                .and_then(|e| e.as_deref())
+                .or(default_ech_config);
             crate::tunnel::measure_with_sni_and_evasion(
                 url,
                 candidate.address,
                 tls,
                 sni,
                 evasion,
+                ech_config,
+                doh_urls,
                 browser,
                 protector,
                 timeout,
@@ -1265,6 +1278,16 @@ pub async fn resolve_profile_candidates(
         if input.skip_probes {
             order_unprobed_weighted(&gateways, &candidates, &weights)
         } else {
+            let default_ech_bytes = default_ech_config
+                .and_then(|raw| porta_wire::evasion::decode_ech_config_base64(raw).ok());
+            let gateway_ech_bytes: Vec<Option<Vec<u8>>> = gateway_ech_configs
+                .iter()
+                .map(|entry| {
+                    entry
+                        .as_deref()
+                        .and_then(|raw| porta_wire::evasion::decode_ech_config_base64(raw).ok())
+                })
+                .collect();
             let mut latencies = probe_with_options_sni_and_evasion(
                 &gateways,
                 &candidates,
@@ -1274,6 +1297,9 @@ pub async fn resolve_profile_candidates(
                 &gateway_snis,
                 input.evasion,
                 &gateway_evasions,
+                default_ech_bytes.as_deref(),
+                &gateway_ech_bytes,
+                &doh_urls,
                 input.browser,
                 protector,
                 PROBE_TIMEOUT,
@@ -1305,6 +1331,9 @@ pub async fn resolve_profile_candidates(
                             &gateway_snis,
                             input.evasion,
                             &gateway_evasions,
+                            default_ech_bytes.as_deref(),
+                            &gateway_ech_bytes,
+                            &doh_urls,
                             input.browser,
                             protector,
                             PROBE_TIMEOUT,

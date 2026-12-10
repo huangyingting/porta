@@ -206,14 +206,18 @@ internal class ProfileQr private constructor(
                 ""
             }
             if ("tls_ech" in parameters && "ech" in parameters) return null
-            val rawTlsEch = parameters["tls_ech"] ?: parameters["ech"]
-            val tlsEch = if (rawTlsEch != null) {
-                normalizeProfileTlsEch(rawTlsEch).takeIf { it.isNotEmpty() } ?: return null
+            val echConfig = if ("ech_config" in parameters) {
+                normalizeEchConfig(parameters.getValue("ech_config")) ?: return null
             } else {
                 ""
             }
-            val echConfig = if ("ech_config" in parameters) {
-                normalizeEchConfig(parameters.getValue("ech_config")) ?: return null
+            val rawTlsEch = parameters["tls_ech"] ?: parameters["ech"]
+            val tlsEch = if (rawTlsEch != null) {
+                normalizeProfileTlsEch(rawTlsEch).takeIf { it.isNotEmpty() } ?: return null
+            } else if (evasion == "off") {
+                "off"
+            } else if (echConfig.isNotEmpty()) {
+                "auto"
             } else {
                 ""
             }

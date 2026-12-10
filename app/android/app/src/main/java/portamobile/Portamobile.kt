@@ -37,6 +37,7 @@ data class ResolvedEndpoint(
     val sni: String = "",
     val wsPath: String = "",
     val echConfig: String = "",
+    val evasion: String = "",
     val weight: Int = 100,
 )
 
@@ -63,6 +64,7 @@ class Dialer internal constructor(handle: Long) : AutoCloseable {
                 sni = obj.optString("sni"),
                 wsPath = obj.optString("wsPath"),
                 echConfig = obj.optString("echConfig"),
+                evasion = obj.optJSONObject("evasion")?.toString() ?: "",
                 weight = obj.optInt("weight", 100),
             )
         }

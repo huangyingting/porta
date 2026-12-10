@@ -544,6 +544,7 @@ impl Daemon {
             found
         };
         let raw_server_url = input.server_url.trim().to_owned();
+        let imported_from_uri = raw_server_url.starts_with("porta://");
         let (
             server_url,
             backup_servers,
@@ -671,7 +672,16 @@ impl Daemon {
             )
         };
         if let Some(raw_evasion) = input.evasion.as_deref().map(str::trim) {
-            if !raw_evasion.is_empty() && !raw_evasion.eq_ignore_ascii_case("custom") {
+            let preserve_uri_evasion = imported_from_uri
+                && raw_evasion.eq_ignore_ascii_case("auto")
+                && (evasion.tls_fragment != porta_wire::evasion::TlsFragmentMode::Off
+                    || evasion.tls_sni_mode != porta_wire::evasion::TlsSniMode::Normal
+                    || evasion.tls_padding != 0
+                    || evasion.quic_evasion != porta_wire::evasion::QuicEvasionMode::Off);
+            if !raw_evasion.is_empty()
+                && !raw_evasion.eq_ignore_ascii_case("custom")
+                && !preserve_uri_evasion
+            {
                 let mut parsed = porta_wire::evasion::EvasionConfig::from_preset(raw_evasion)
                     .map_err(|error| error.to_string())?;
                 parsed.tls_ech = evasion.tls_ech;
@@ -679,13 +689,21 @@ impl Daemon {
             }
         }
         if let Some(raw_ech) = input.tls_ech.as_deref().map(str::trim) {
-            evasion.tls_ech = raw_ech
-                .parse()
-                .map_err(|error: porta_wire::evasion::EvasionParseError| error.to_string())?;
+            let preserve_uri_ech = imported_from_uri
+                && (raw_ech.is_empty()
+                    || (raw_ech.eq_ignore_ascii_case("auto")
+                        && evasion.tls_ech != porta_wire::evasion::TlsEchMode::Off));
+            if !preserve_uri_ech && !raw_ech.is_empty() {
+                evasion.tls_ech = raw_ech
+                    .parse()
+                    .map_err(|error: porta_wire::evasion::EvasionParseError| error.to_string())?;
+            }
         }
         if let Some(raw_ech_config) = input.ech_config.as_deref().map(str::trim) {
             if raw_ech_config.is_empty() {
-                ech_config.clear();
+                if !imported_from_uri {
+                    ech_config.clear();
+                }
             } else {
                 porta_wire::evasion::decode_ech_config_base64(raw_ech_config)
                     .map_err(|error| error.to_string())?;
