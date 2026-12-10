@@ -60,9 +60,10 @@ flowchart LR
   `inline:` cold-boot seeds, in-tunnel gossip), anti-poisoning DoH + Happy
   Eyeballs v2 + NAT64, active-probe camouflage (`--camouflage-upstream`), TLS
   SNI cloaking + leaf thumbprint pinning, opt-in RFC-compatible DPI evasion
-  (`--evasion off|auto|aggressive` with TLS `ClientHello` record fragmentation,
-  SNI modes, RFC 7685 padding, and QUIC decoy `CRYPTO` frames), and Mainland
-  China direct bypass (`--bypass-china`).
+  (`--evasion off|auto|aggressive` with paced TLS `ClientHello` record
+  fragmentation, SNI modes, RFC 7685 padding, RFC 9849 TLS ECH with DoH `HTTPS`
+  RR discovery, QUIC decoy `CRYPTO` frames, and live evasion telemetry), and
+  Mainland China direct bypass (`--bypass-china`).
 - **Unified clients across 5 platforms:** shared Flutter UI in `app/` wired to
   native engines (Wintun/WFP on Windows, `porta-client --daemon` on Linux,
   `VpnService`/JNI on Android, `PortaKit`/`NEPacketTunnelProvider` on iOS &

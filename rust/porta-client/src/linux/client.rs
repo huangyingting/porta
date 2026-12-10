@@ -44,6 +44,8 @@ pub struct Config {
     pub ws_path: Option<String>,
     /// Optional DPI evasion settings (default: off — clean browser mimicry).
     pub evasion: porta_wire::evasion::EvasionConfig,
+    /// Optional explicit RFC 9849 `ECHConfigList` bytes (overrides DoH `HTTPS` RR discovery).
+    pub ech_config: Option<Vec<u8>>,
     pub insecure: bool,
     pub reconnect: bool,
     pub reconnect_max_delay: Duration,
@@ -78,6 +80,8 @@ pub struct Config {
     pub gateway_ws_paths: Vec<Option<String>>,
     /// Optional per-gateway DPI evasion hints from a manifest.
     pub gateway_evasions: Vec<porta_wire::evasion::EvasionConfig>,
+    /// Optional per-gateway explicit `ECHConfigList` bytes from a manifest.
+    pub gateway_ech_configs: Vec<Option<Vec<u8>>>,
     /// Full-tunnel prefixes bypassed locally (`--exclude-route`, `--bypass-china`).
     pub exclude_routes: Vec<ipnet::IpNet>,
     /// Keep the device key in the computer's TPM, so that the gateway can
@@ -405,6 +409,7 @@ pub async fn run(
     let mut gateway_snis = config.gateway_snis.clone();
     let mut gateway_ws_paths = config.gateway_ws_paths.clone();
     let mut gateway_evasions = config.gateway_evasions.clone();
+    let mut gateway_ech_configs = config.gateway_ech_configs.clone();
     let mut gateway_tls: Vec<Option<Arc<rustls::ClientConfig>>> = Vec::new();
     let mut manifest_bootstrapped = false;
 
@@ -427,7 +432,7 @@ pub async fn run(
             .filter(|s| !s.is_empty())
             .map(|s| s.as_bytes().to_vec());
         let cache = crate::manifest::ManifestCache::beside(&config.network_state, raw_key);
-        match crate::manifest::resolve_manifest(
+        match crate::manifest::resolve_manifest_with_protector_and_evasion(
             &config.manifest_sources,
             raw_key,
             secret_bytes.as_deref(),
@@ -435,6 +440,8 @@ pub async fn run(
             &doh_urls,
             &bootstrap_tls,
             config.browser,
+            config.evasion,
+            None,
             cancellation,
         )
         .await
@@ -455,6 +462,7 @@ pub async fn run(
                 gateway_snis.clear();
                 gateway_ws_paths.clear();
                 gateway_evasions.clear();
+                gateway_ech_configs.clear();
                 gateway_tls.clear();
                 for gw in &manifest.gateways {
                     effective_server_urls.push(gw.url.clone());
@@ -477,6 +485,12 @@ pub async fn run(
                         Some(ws.to_owned())
                     });
                     gateway_evasions.push(gw.evasion);
+                    let ech_b64 = gw.ech_config.trim();
+                    gateway_ech_configs.push(if ech_b64.is_empty() {
+                        None
+                    } else {
+                        porta_wire::evasion::decode_ech_config_base64(ech_b64).ok()
+                    });
                     let tp = gw.thumbprint.trim();
                     if tp.is_empty() {
                         gateway_tls.push(None);
@@ -526,6 +540,8 @@ pub async fn run(
                                     .copied()
                                     .unwrap_or_default(),
                             );
+                            gateway_ech_configs
+                                .push(config.gateway_ech_configs.get(idx).and_then(|e| e.clone()));
                             gateway_tls.push(None);
                         }
                     }
@@ -689,6 +705,7 @@ pub async fn run(
         cancellation: cancellation.clone(),
         browser: config.browser,
         evasion: config.evasion,
+        ech_config: config.ech_config.clone(),
     };
 
     let result = run_loop(
@@ -703,6 +720,7 @@ pub async fn run(
         &mut gateway_snis,
         &mut gateway_ws_paths,
         &mut gateway_evasions,
+        &mut gateway_ech_configs,
         &mut gateway_tls,
         &mut gateways,
         manifest_bootstrapped,
@@ -775,6 +793,7 @@ struct RefreshedManifestPool {
     snis: Vec<Option<String>>,
     ws_paths: Vec<Option<String>>,
     evasions: Vec<porta_wire::evasion::EvasionConfig>,
+    ech_configs: Vec<Option<Vec<u8>>>,
     tls: Vec<Option<Arc<rustls::ClientConfig>>>,
     mapped_relays: Vec<Vec<SocketAddr>>,
     doh_urls: Vec<Url>,
@@ -826,7 +845,7 @@ async fn refresh_manifest_pool_in_tunnel(
             &config.manifest_sources,
             Some(active_gateway.as_str()),
         );
-        let Ok(manifest) = crate::manifest::resolve_manifest(
+        let Ok(manifest) = crate::manifest::resolve_manifest_with_protector_and_evasion(
             &refresh_sources,
             &raw_key,
             secret_bytes.as_deref(),
@@ -834,6 +853,8 @@ async fn refresh_manifest_pool_in_tunnel(
             &current_doh,
             &bootstrap_tls,
             config.browser,
+            config.evasion,
+            None,
             &cancellation,
         )
         .await
@@ -852,6 +873,7 @@ async fn refresh_manifest_pool_in_tunnel(
         let mut next_snis = Vec::new();
         let mut next_ws_paths = Vec::new();
         let mut next_evasions = Vec::new();
+        let mut next_ech_configs = Vec::new();
         let mut next_tls = Vec::new();
         let mut next_relays = config.relays.clone();
 
@@ -894,6 +916,12 @@ async fn refresh_manifest_pool_in_tunnel(
                 Some(ws.to_owned())
             });
             next_evasions.push(gw.evasion);
+            let ech_b64 = gw.ech_config.trim();
+            next_ech_configs.push(if ech_b64.is_empty() {
+                None
+            } else {
+                porta_wire::evasion::decode_ech_config_base64(ech_b64).ok()
+            });
             next_tls.push(gw_tls);
         }
         let has_bare_relay = config
@@ -925,6 +953,8 @@ async fn refresh_manifest_pool_in_tunnel(
                             .copied()
                             .unwrap_or_default(),
                     );
+                    next_ech_configs
+                        .push(config.gateway_ech_configs.get(idx).and_then(|e| e.clone()));
                     next_tls.push(None);
                 }
             }
@@ -965,6 +995,7 @@ async fn refresh_manifest_pool_in_tunnel(
                 snis: next_snis,
                 ws_paths: next_ws_paths,
                 evasions: next_evasions,
+                ech_configs: next_ech_configs,
                 tls: next_tls,
                 mapped_relays: next_mapped,
                 doh_urls: current_doh.clone(),
@@ -996,6 +1027,7 @@ async fn run_loop(
     gateway_snis: &mut Vec<Option<String>>,
     gateway_ws_paths: &mut Vec<Option<String>>,
     gateway_evasions: &mut Vec<porta_wire::evasion::EvasionConfig>,
+    gateway_ech_configs: &mut Vec<Option<Vec<u8>>>,
     gateway_tls: &mut Vec<Option<Arc<rustls::ClientConfig>>>,
     gateways: &mut Vec<Url>,
     manifest_bootstrapped: bool,
@@ -1052,6 +1084,7 @@ async fn run_loop(
             *gateway_snis = refreshed.snis;
             *gateway_ws_paths = refreshed.ws_paths;
             *gateway_evasions = refreshed.evasions;
+            *gateway_ech_configs = refreshed.ech_configs;
             *gateway_tls = refreshed.tls;
             *mapped_relays = refreshed.mapped_relays;
             *doh_urls = refreshed.doh_urls;
@@ -1203,6 +1236,9 @@ async fn run_loop(
         }
         if let Some(gw_evasion) = gateway_evasions.get(gateway).copied() {
             tunnel_config.evasion = gw_evasion.merge(base_tunnel_config.evasion);
+        }
+        if let Some(Some(custom_ech)) = gateway_ech_configs.get(gateway) {
+            tunnel_config.ech_config = Some(custom_ech.clone());
         }
         if tunnel_config.transport == Transport::Auto {
             if let Some(Some(override_transport)) = gateway_transports.get(gateway) {

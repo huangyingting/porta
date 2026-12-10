@@ -38,10 +38,20 @@ final class ProfileTests: XCTestCase {
         let colonFp = "SHA256:" + Array(repeating: "AB", count: 32).joined(separator: ":")
         let expectedFp = String(repeating: "ab", count: 32)
         let cloaked = try Profile(
-            setupLink: "porta://profile?v=1&server=https%3A%2F%2F203.0.113.10%3A8443&sni=CDN.Example.COM.&thumbprint=\(colonFp.replacingOccurrences(of: ":", with: "%3A"))&token=t0ken"
+            setupLink: "porta://profile?v=1&server=https%3A%2F%2F203.0.113.10%3A8443&sni=CDN.Example.COM.&thumbprint=\(colonFp.replacingOccurrences(of: ":", with: "%3A"))&evasion=aggressive&tls_ech=require&ech_config=AAQBAgME&token=t0ken"
         )
         XCTAssertEqual(cloaked.tlsSni, "cdn.example.com")
         XCTAssertEqual(cloaked.thumbprint, expectedFp)
+        XCTAssertEqual(cloaked.evasion, "aggressive")
+        XCTAssertEqual(cloaked.tlsEch, "require")
+        XCTAssertEqual(cloaked.echConfig, "AAQBAgME")
+
+        let echAlias = try Profile(
+            setupLink: "porta://profile?v=1&server=https%3A%2F%2F203.0.113.10&evasion=off&ech=auto&ech_config=AAQBAgME&token=t0ken"
+        )
+        XCTAssertEqual(echAlias.evasion, "off")
+        XCTAssertEqual(echAlias.tlsEch, "auto")
+        XCTAssertEqual(echAlias.echConfig, "AAQBAgME")
 
         let sixteenBackups = (1...16)
             .map { "backup=https%3A%2F%2Fgw\($0).example.com" }
@@ -72,6 +82,10 @@ final class ProfileTests: XCTestCase {
             "porta://profile?v=1&server=https%3A%2F%2Fa.example&token=t&sni=203.0.113.10",
             "porta://profile?v=1&server=https%3A%2F%2Fa.example&token=t&sni=-bad.example.com",
             "porta://profile?v=1&server=https%3A%2F%2Fa.example&token=t&thumbprint=not-hex",
+            "porta://profile?v=1&server=https%3A%2F%2Fa.example&token=t&evasion=stealth",
+            "porta://profile?v=1&server=https%3A%2F%2Fa.example&token=t&tls_ech=strict",
+            "porta://profile?v=1&server=https%3A%2F%2Fa.example&token=t&tls_ech=auto&ech=require",
+            "porta://profile?v=1&server=https%3A%2F%2Fa.example&token=t&ech_config=AAAA",
             "porta://profile?v=1&server=https%3A%2F%2Fa.example&token=t&exclude=0.0.0.0%2F0",
             " porta://profile?v=1&server=https%3A%2F%2Fa.example&token=t",
             "https://profile?v=1&server=https%3A%2F%2Fa.example&token=t",
@@ -188,13 +202,15 @@ final class ProfileTests: XCTestCase {
             [ResolvedCandidate].self,
             from: Data("""
             [
-              {"server":"https://jp1.porta-edge.io","remoteAddress":"198.51.100.20:443","transport":"auto","thumbprint":"","weight":100},
+              {"server":"https://jp1.porta-edge.io","remoteAddress":"198.51.100.20:443","transport":"auto","thumbprint":"","echConfig":"AAQBAgME","weight":100},
               {"server":"https://hk1.porta-edge.io","remoteAddress":"198.51.100.10:443","transport":"auto","thumbprint":"","weight":0}
             ]
             """.utf8)
         )
         XCTAssertEqual(decoded[0].weight, 100)
+        XCTAssertEqual(decoded[0].echConfig, "AAQBAgME")
         XCTAssertEqual(decoded[1].weight, 0)
+        XCTAssertEqual(decoded[1].echConfig, "")
         XCTAssertTrue(
             ResolvedCandidate.shouldMigrateDrainingGateway(
                 activeServer: "https://HK1.porta-edge.io:443",
@@ -226,5 +242,44 @@ final class ProfileTests: XCTestCase {
                 "inline:eyJzZXF1ZW5jZSI6MX0",
             ]
         )
+    }
+
+    func testDecodesSessionInfoWithEvasionTelemetry() throws {
+        let json = """
+        {
+          "address": "10.66.0.2/32",
+          "gateway": "10.66.0.1",
+          "address6": null,
+          "dns": "10.66.0.1",
+          "mtu": 1400,
+          "transport": "h2",
+          "routes": [],
+          "routes6": [],
+          "dnsDomains": [],
+          "fullTunnel": true,
+          "account": {},
+          "evasionTelemetry": {
+            "tlsFragmentedHandshakes": 3,
+            "tlsAutoEscalations": 1,
+            "quicDecoyHandshakes": 2,
+            "quicAutoEscalations": 1,
+            "echHandshakes": 4,
+            "echFallbacks": 1,
+            "dohFragmentRetries": 2,
+            "activeTlsEscalations": 1,
+            "activeQuicEscalations": 0
+          }
+        }
+        """
+        let info = try JSONDecoder().decode(SessionInfo.self, from: Data(json.utf8))
+        XCTAssertEqual(info.evasionTelemetry?.tlsFragmentedHandshakes, 3)
+        XCTAssertEqual(info.evasionTelemetry?.tlsAutoEscalations, 1)
+        XCTAssertEqual(info.evasionTelemetry?.quicDecoyHandshakes, 2)
+        XCTAssertEqual(info.evasionTelemetry?.quicAutoEscalations, 1)
+        XCTAssertEqual(info.evasionTelemetry?.echHandshakes, 4)
+        XCTAssertEqual(info.evasionTelemetry?.echFallbacks, 1)
+        XCTAssertEqual(info.evasionTelemetry?.dohFragmentRetries, 2)
+        XCTAssertEqual(info.evasionTelemetry?.activeTlsEscalations, 1)
+        XCTAssertEqual(info.evasionTelemetry?.activeQuicEscalations, 0)
     }
 }

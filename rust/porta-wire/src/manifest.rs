@@ -134,6 +134,10 @@ pub struct ManifestGateway {
     /// Optional wire-level DPI evasion hint for reaching this gateway.
     #[serde(default, skip_serializing_if = "EvasionConfig::is_default")]
     pub evasion: EvasionConfig,
+    /// Optional base64-encoded RFC 9849 `ECHConfigList` for encrypting the
+    /// TLS ClientHello SNI without relying on DNS `HTTPS` RR discovery.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub ech_config: String,
 }
 
 /// Verified dynamic endpoint manifest payload.
@@ -297,6 +301,11 @@ impl Manifest {
                 .evasion
                 .validate()
                 .map_err(|_| ManifestError::InvalidGatewayEvasion)?;
+            if !gateway.ech_config.is_empty()
+                && !crate::evasion::valid_ech_config_base64(&gateway.ech_config)
+            {
+                return Err(ManifestError::InvalidGatewayEvasion);
+            }
         }
         if self.bootstrap_urls.len() > MAX_BOOTSTRAP_URLS
             || self
@@ -917,6 +926,7 @@ xZ8H6Y5t7N2mK0qP4vR8sC1jF9ehRANCAATk9u7L4mP2xQ8vW1nK5rT9yH3jC6fD
                     sni: "cdn.benign.example.com".into(),
                     ws_path: String::new(),
                     evasion: Default::default(),
+                    ech_config: String::new(),
                 },
                 ManifestGateway {
                     url: "https://cdn.example.com".into(),
@@ -928,6 +938,7 @@ xZ8H6Y5t7N2mK0qP4vR8sC1jF9ehRANCAATk9u7L4mP2xQ8vW1nK5rT9yH3jC6fD
                     sni: String::new(),
                     ws_path: "/api/v2/realtime".into(),
                     evasion: Default::default(),
+                    ech_config: String::new(),
                 },
             ],
             bootstrap_urls: vec![
@@ -990,6 +1001,7 @@ xZ8H6Y5t7N2mK0qP4vR8sC1jF9ehRANCAATk9u7L4mP2xQ8vW1nK5rT9yH3jC6fD
                     sni: String::new(),
                     ws_path: String::new(),
                     evasion: Default::default(),
+                    ech_config: String::new(),
                 },
                 ManifestGateway {
                     url: "https://jp1.example.com".into(),
@@ -1001,6 +1013,7 @@ xZ8H6Y5t7N2mK0qP4vR8sC1jF9ehRANCAATk9u7L4mP2xQ8vW1nK5rT9yH3jC6fD
                     sni: String::new(),
                     ws_path: String::new(),
                     evasion: Default::default(),
+                    ech_config: String::new(),
                 },
             ],
             bootstrap_urls: Vec::new(),

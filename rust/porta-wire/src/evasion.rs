@@ -10,12 +10,16 @@
 use std::fmt;
 use std::str::FromStr;
 
+use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD};
+use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 /// Upper bound on RFC 7685 TLS `ClientHello` padding bytes so the handshake
 /// message stays safely inside a single 16 KiB TLS record.
 pub const MAX_TLS_PADDING: u16 = 4096;
+/// Upper bound on decoded RFC 9849 `ECHConfigList` wire bytes.
+pub const MAX_ECH_CONFIG_BYTES: usize = 8192;
 
 /// TLS `ClientHello` record-layer fragmentation strategy (CircumVolve Tier 1).
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
@@ -176,6 +180,91 @@ impl FromStr for QuicEvasionMode {
     }
 }
 
+/// RFC 9849 TLS Encrypted Client Hello (ECH) mode.
+///
+/// When `Off`, browser-native GREASE ECH (`0xfe0d`) remains active in the
+/// Chrome/Firefox `ClientHello` customizer. When `Auto`, the client uses an
+/// explicit `ech_config` or queries DoH `HTTPS` (`QTYPE=65`, SvcParamKey `5`)
+/// and enables real ECH when published, falling back cleanly otherwise. When
+/// `Require`, the handshake fails closed if no valid `ECHConfigList` is
+/// available.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TlsEchMode {
+    #[default]
+    Off,
+    Auto,
+    Require,
+}
+
+impl TlsEchMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Auto => "auto",
+            Self::Require => "require",
+        }
+    }
+
+    pub const fn is_default(&self) -> bool {
+        matches!(self, Self::Off)
+    }
+}
+
+impl fmt::Display for TlsEchMode {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
+impl FromStr for TlsEchMode {
+    type Err = EvasionParseError;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "" | "off" | "none" | "false" | "0" => Ok(Self::Off),
+            "auto" | "adaptive" | "prefer" | "true" | "1" => Ok(Self::Auto),
+            "require" | "required" | "strict" | "force" => Ok(Self::Require),
+            _ => Err(EvasionParseError::InvalidTlsEchMode),
+        }
+    }
+}
+
+/// Decodes a base64 or base64url encoded RFC 9849 `ECHConfigList` wire payload
+/// and verifies its outer 2-byte big-endian length prefix.
+pub fn decode_ech_config_base64(value: &str) -> Result<Vec<u8>, EvasionParseError> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() || trimmed.len() > MAX_ECH_CONFIG_BYTES * 4 / 3 + 8 {
+        return Err(EvasionParseError::InvalidEchConfig);
+    }
+    let decoded = STANDARD
+        .decode(trimmed)
+        .or_else(|_| STANDARD_NO_PAD.decode(trimmed))
+        .or_else(|_| URL_SAFE.decode(trimmed))
+        .or_else(|_| URL_SAFE_NO_PAD.decode(trimmed))
+        .map_err(|_| EvasionParseError::InvalidEchConfig)?;
+    if !valid_ech_config_list_bytes(&decoded) {
+        return Err(EvasionParseError::InvalidEchConfig);
+    }
+    Ok(decoded)
+}
+
+/// Validates raw RFC 9849 `ECHConfigList` bytes (outer 2-byte length prefix
+/// matching payload length, bounded to [`MAX_ECH_CONFIG_BYTES`]).
+pub fn valid_ech_config_list_bytes(bytes: &[u8]) -> bool {
+    if bytes.len() < 4 || bytes.len() > MAX_ECH_CONFIG_BYTES {
+        return false;
+    }
+    let declared = u16::from_be_bytes([bytes[0], bytes[1]]) as usize;
+    declared >= 2 && declared + 2 == bytes.len()
+}
+
+/// Returns true when `value` is a structurally valid base64/base64url
+/// `ECHConfigList`.
+pub fn valid_ech_config_base64(value: &str) -> bool {
+    decode_ech_config_base64(value).is_ok()
+}
+
 const fn is_zero_u16(value: &u16) -> bool {
     *value == 0
 }
@@ -193,6 +282,8 @@ pub struct EvasionConfig {
     pub tls_padding: u16,
     #[serde(default, skip_serializing_if = "QuicEvasionMode::is_default")]
     pub quic_evasion: QuicEvasionMode,
+    #[serde(default, skip_serializing_if = "TlsEchMode::is_default")]
+    pub tls_ech: TlsEchMode,
 }
 
 impl EvasionConfig {
@@ -204,6 +295,7 @@ impl EvasionConfig {
             tls_sni_mode: TlsSniMode::Normal,
             tls_padding: 0,
             quic_evasion: QuicEvasionMode::Auto,
+            tls_ech: TlsEchMode::Off,
         }
     }
 
@@ -215,6 +307,67 @@ impl EvasionConfig {
             tls_sni_mode: TlsSniMode::TrailingDot,
             tls_padding: 0,
             quic_evasion: QuicEvasionMode::DecoyCrypto,
+            tls_ech: TlsEchMode::Off,
+        }
+    }
+
+    /// Returns the preset label matching the non-ECH DPI evasion fields
+    /// (`"off"`, `"auto"`, `"aggressive"`, or `"custom"`).
+    pub const fn preset_label(&self) -> &'static str {
+        let base = Self {
+            tls_fragment: self.tls_fragment,
+            tls_sni_mode: self.tls_sni_mode,
+            tls_padding: self.tls_padding,
+            quic_evasion: self.quic_evasion,
+            tls_ech: TlsEchMode::Off,
+        };
+        if matches!(
+            (
+                base.tls_fragment,
+                base.tls_sni_mode,
+                base.tls_padding,
+                base.quic_evasion
+            ),
+            (
+                TlsFragmentMode::Off,
+                TlsSniMode::Normal,
+                0,
+                QuicEvasionMode::Off
+            )
+        ) {
+            "off"
+        } else if matches!(
+            (
+                base.tls_fragment,
+                base.tls_sni_mode,
+                base.tls_padding,
+                base.quic_evasion
+            ),
+            (
+                TlsFragmentMode::Auto,
+                TlsSniMode::Normal,
+                0,
+                QuicEvasionMode::Auto
+            )
+        ) {
+            "auto"
+        } else if matches!(
+            (
+                base.tls_fragment,
+                base.tls_sni_mode,
+                base.tls_padding,
+                base.quic_evasion
+            ),
+            (
+                TlsFragmentMode::Header,
+                TlsSniMode::TrailingDot,
+                0,
+                QuicEvasionMode::DecoyCrypto
+            )
+        ) {
+            "aggressive"
+        } else {
+            "custom"
         }
     }
 
@@ -233,6 +386,7 @@ impl EvasionConfig {
             && self.tls_sni_mode.is_default()
             && self.tls_padding == 0
             && self.quic_evasion.is_default()
+            && self.tls_ech.is_default()
     }
 
     /// Alias for [`Self::is_default`].
@@ -276,6 +430,11 @@ impl EvasionConfig {
             } else {
                 override_cfg.quic_evasion
             },
+            tls_ech: if override_cfg.tls_ech.is_default() {
+                self.tls_ech
+            } else {
+                override_cfg.tls_ech
+            },
         }
     }
 }
@@ -292,6 +451,10 @@ pub enum EvasionParseError {
     InvalidTlsPadding,
     #[error("invalid quic_evasion mode (expected off, auto, or decoy_crypto)")]
     InvalidQuicEvasionMode,
+    #[error("invalid tls_ech mode (expected off, auto, or require)")]
+    InvalidTlsEchMode,
+    #[error("invalid RFC 9849 ECHConfigList base64 payload")]
+    InvalidEchConfig,
 }
 
 #[cfg(test)]
@@ -329,15 +492,38 @@ mod tests {
             "decoy-crypto".parse::<QuicEvasionMode>().unwrap(),
             QuicEvasionMode::DecoyCrypto
         );
+        assert_eq!(
+            "require".parse::<TlsEchMode>().unwrap(),
+            TlsEchMode::Require
+        );
         let cfg = EvasionConfig {
             tls_fragment: TlsFragmentMode::Header,
             tls_sni_mode: TlsSniMode::TrailingDot,
             tls_padding: 512,
             quic_evasion: QuicEvasionMode::DecoyCrypto,
+            tls_ech: TlsEchMode::Auto,
         };
         assert!(cfg.validate().is_ok());
         let json = serde_json::to_string(&cfg).unwrap();
         assert_eq!(serde_json::from_str::<EvasionConfig>(&json).unwrap(), cfg);
+    }
+
+    #[test]
+    fn validates_ech_config_list_base64() {
+        let valid = STANDARD.encode([0x00, 0x04, 0xfe, 0x0d, 0x00, 0x00]);
+        assert_eq!(
+            decode_ech_config_base64(&valid).unwrap(),
+            vec![0x00, 0x04, 0xfe, 0x0d, 0x00, 0x00]
+        );
+        let valid_url = URL_SAFE_NO_PAD.encode([0x00, 0x04, 0xfe, 0x0d, 0x00, 0x00]);
+        assert!(valid_ech_config_base64(&valid_url));
+        // Wrong length prefix
+        let bad_len = STANDARD.encode([0x00, 0x08, 0xfe, 0x0d, 0x00, 0x00]);
+        assert_eq!(
+            decode_ech_config_base64(&bad_len),
+            Err(EvasionParseError::InvalidEchConfig)
+        );
+        assert!(!valid_ech_config_base64("not-valid-base64!!!"));
     }
 
     #[test]

@@ -78,6 +78,9 @@ private struct ParsedPortaProfileLink {
   let thumbprint: String
   let relay: String
   let transport: String
+  let evasion: String
+  let tlsEch: String
+  let echConfig: String
   let bypassChina: Bool?
 
   static func parse(_ raw: String) -> ParsedPortaProfileLink? {
@@ -130,6 +133,9 @@ private struct ParsedPortaProfileLink {
       thumbprint: first(["thumbprint", "sha256"]),
       relay: first(["relay"]),
       transport: first(["transport"]),
+      evasion: first(["evasion"]),
+      tlsEch: first(["tls_ech", "ech", "tlsEch"]),
+      echConfig: first(["ech_config", "echConfig"]),
       bypassChina: bypassChina
     )
   }
@@ -145,12 +151,29 @@ private func normalizePortaTransport(_ raw: String) -> String {
   }
 }
 
+private func normalizePortaEvasion(_ raw: String) -> String {
+  switch raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+  case "off": return "off"
+  case "aggressive": return "aggressive"
+  default: return "auto"
+  }
+}
+
+private func normalizePortaTlsEch(_ raw: String) -> String {
+  switch raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+  case "off": return "off"
+  case "require": return "require"
+  default: return "auto"
+  }
+}
+
 private final class PortaAppleBridge: NSObject, FlutterStreamHandler {
   private let platform: String
   private var eventSink: FlutterEventSink?
   private var managers: [String: NETunnelProviderManager] = [:]
   private var selectedProfileID: String = ""
   private var activity: [String] = []
+  private var latestReportInfo: [String: Any]?
   private var observer: NSObjectProtocol?
   private let logTimeFormatter: DateFormatter = {
     let f = DateFormatter()
@@ -317,6 +340,9 @@ private final class PortaAppleBridge: NSObject, FlutterStreamHandler {
       .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
       .filter { !$0.isEmpty }
     let rawTransport = ((args["transport"] as? String) ?? "auto").trimmingCharacters(in: .whitespacesAndNewlines)
+    let rawEvasion = ((args["evasion"] as? String) ?? "auto").trimmingCharacters(in: .whitespacesAndNewlines)
+    let rawTlsEch = ((args["tlsEch"] as? String) ?? "auto").trimmingCharacters(in: .whitespacesAndNewlines)
+    let rawEchConfig = ((args["echConfig"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
     let rawToken = ((args["token"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
     let allowLan = args["allowLan"] as? Bool ?? false
     let bypassChinaArg = args["bypassChina"] as? Bool ?? false
@@ -363,6 +389,21 @@ private final class PortaAppleBridge: NSObject, FlutterStreamHandler {
     } else {
       transport = normalizedArgTransport
     }
+    let normalizedArgEvasion = normalizePortaEvasion(rawEvasion)
+    let evasion: String
+    if let link = parsedLink, !link.evasion.isEmpty, normalizedArgEvasion == "auto" {
+      evasion = normalizePortaEvasion(link.evasion)
+    } else {
+      evasion = normalizedArgEvasion
+    }
+    let normalizedArgTlsEch = normalizePortaTlsEch(rawTlsEch)
+    let tlsEch: String
+    if let link = parsedLink, !link.tlsEch.isEmpty, normalizedArgTlsEch == "auto" {
+      tlsEch = normalizePortaTlsEch(link.tlsEch)
+    } else {
+      tlsEch = normalizedArgTlsEch
+    }
+    let echConfig = !rawEchConfig.isEmpty ? rawEchConfig : (parsedLink?.echConfig ?? "")
     let bypassChina: Bool
     if previous == nil, let linkBypass = parsedLink?.bypassChina {
       bypassChina = bypassChinaArg || linkBypass
@@ -426,12 +467,15 @@ private final class PortaAppleBridge: NSObject, FlutterStreamHandler {
       "serverOrigin": serverOrigin,
       "backupServers": backups,
       "transport": transport,
+      "evasion": evasion,
+      "tlsEch": tlsEch,
       "identityTag": "dev.porta.device-key",
       "connectAutomatically": connectAtLogin,
       "fullTunnel": fullTunnel,
       "bypassChina": bypassChina,
     ]
     if let group = keychainGroup { options["accessGroup"] = group }
+    if !echConfig.isEmpty { options["echConfig"] = echConfig }
     if !relay.isEmpty { options["relayAddress"] = relay }
     if !relays.isEmpty { options["relays"] = relays }
     if !manifestUrls.isEmpty { options["manifestUrls"] = manifestUrls }
@@ -530,7 +574,40 @@ private final class PortaAppleBridge: NSObject, FlutterStreamHandler {
     loadManagers { [weak self] in self?.emitSnapshot() }
   }
 
+  private func refreshActiveReport(completion: (() -> Void)? = nil) {
+    guard let manager = managers.values.first(where: { $0.connection.status == .connected }),
+          let session = manager.connection as? NETunnelProviderSession
+    else {
+      latestReportInfo = nil
+      completion?()
+      return
+    }
+    do {
+      try session.sendProviderMessage(Data("report".utf8)) { [weak self] data in
+        DispatchQueue.main.async {
+          if let data,
+             let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+             let info = json["info"] as? [String: Any] {
+            self?.latestReportInfo = info
+          }
+          completion?()
+        }
+      }
+    } catch {
+      completion?()
+    }
+  }
+
   private func emitSnapshot() {
+    if managers.values.contains(where: { $0.connection.status == .connected }) {
+      refreshActiveReport { [weak self] in self?.sendSnapshotNow() }
+    } else {
+      latestReportInfo = nil
+      sendSnapshotNow()
+    }
+  }
+
+  private func sendSnapshotNow() {
     guard let sink = eventSink else { return }
     let payload: [String: Any] = [
       "event": "snapshot",
@@ -580,6 +657,9 @@ private final class PortaAppleBridge: NSObject, FlutterStreamHandler {
         "connectAtLogin": opts["connectAutomatically"] as? Bool ?? false,
         "relay": opts["relayAddress"] as? String ?? "",
         "browser": "auto",
+        "evasion": opts["evasion"] as? String ?? "auto",
+        "tlsEch": opts["tlsEch"] as? String ?? "auto",
+        "echConfig": opts["echConfig"] as? String ?? "",
         "selected": id == selectedProfileID,
         "active": isActive,
         "status": statusString(st),
@@ -592,8 +672,9 @@ private final class PortaAppleBridge: NSObject, FlutterStreamHandler {
     let tone = connected ? "connected" : (running || disconnecting ? "working" : "offline")
     let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.1.53"
     let connectedAt = (connected ? activeConnectedDate : nil).map { isoFormatter.string(from: $0) } ?? ""
+    let reportInfo = connected ? latestReportInfo : nil
 
-    return [
+    var snapshot: [String: Any] = [
       "platform": platform,
       "version": version,
       "profiles": profiles,
@@ -608,9 +689,9 @@ private final class PortaAppleBridge: NSObject, FlutterStreamHandler {
       "disconnecting": disconnecting,
       "recoveryAvailable": false,
       "startupBlocked": false,
-      "address": "",
-      "transport": "",
-      "mtu": 0,
+      "address": (reportInfo?["address"] as? String) ?? "",
+      "transport": (reportInfo?["transport"] as? String) ?? "",
+      "mtu": (reportInfo?["mtu"] as? Int) ?? 0,
       "connectedAt": connectedAt,
       "bytesUploaded": 0,
       "bytesDownloaded": 0,
@@ -627,6 +708,10 @@ private final class PortaAppleBridge: NSObject, FlutterStreamHandler {
       "signInSuggested": false,
       "activity": activity,
     ]
+    if let telemetry = reportInfo?["evasionTelemetry"] as? [String: Any] {
+      snapshot["evasionTelemetry"] = telemetry
+    }
+    return snapshot
   }
 
   private func statusString(_ status: NEVPNStatus) -> String {

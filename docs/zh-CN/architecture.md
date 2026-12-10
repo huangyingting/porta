@@ -47,13 +47,14 @@ flowchart LR
 
 在面对基于 SNI 关键词阻断的深度包检测（DPI / OpenGFW）链路时，Porta 额外提供参考 *Circumvolve*（ACM CCS 2026）研究实现的 **4 层纯 RFC 兼容、默认关闭（`--evasion off`）的可选规避策略**（支持 CLI 参数、`porta://profile` 配置参数与签名清单按节点下发）：
 
-- **第 1 层（TCP/TLS 记录与 ClientHello 整形）：**
-  - `--tls-fragment`：`off`（默认）、`sni`（在 SNI 扩展中间切分 TLS 记录）、`header`（在 TLS/握手头部边界切分）与 `version_split`（首条记录极短切分）；
+- **第 1 层（TCP/TLS 记录、ClientHello 整形与 TLS ECH）：**
+  - `--tls-fragment`：`off`（默认）、`sni`（在 SNI 扩展中间切分 TLS 记录）、`header`（在 TLS/握手头部边界切分）与 `version_split`（首条记录极短切分），并启用 `TCP_NODELAY` 与微步距 TCP 分段刷新避免被内核重新粘包；
   - `--tls-sni-mode`：`normal`（默认）、`trailing_dot`（追加 RFC 1034 末尾点 `.`，网关 SNI 校验自动归一化）与 `omit`（省略 `server_name` 扩展，需配合服务端 `--allow-any-sni` 与客户端 `thumbprint` 指纹锁定）；
-  - `--tls-padding 0..=4096`：注入 RFC 7685（`0x0015`）零填充扩展，将 SNI 偏移推移至固定窗口解析器之外。
-- **第 2 层（按节点自适应升级 `auto`）：** `evasion=auto` 优先尝试完全干净的浏览器握手，仅在单个 `(host, port)` 遭遇典型 DPI 阻断（握手期 EOF、TCP RST 或超时）时在内存 TTL 缓存内逐级升级（TLS：`off -> sni -> header -> version_split`；QUIC：`off -> decoy_crypto`），在畅通网络下保持零指纹变动。
+  - `--tls-padding 0..=4096`：注入 RFC 7685（`0x0015`）零填充扩展，将 SNI 偏移推移至固定窗口解析器之外；
+  - `--tls-ech off|auto|require` 与 `--ech-config BASE64`：支持 RFC 9849 TLS Encrypted Client Hello（加密内层 SNI），可直接使用显式 `ECHConfigList` 或经 DoH 自动发现 RFC 9460 DNS `HTTPS` 记录（`QTYPE=65`，SvcParamKey `5`）；`auto` 在无 ECH 配置时平滑回退，`require` 严格 fail-closed。
+- **第 2 层（按节点自适应升级 `auto` 与实时遥测）：** `evasion=auto` 覆盖 HTTP/2、WebSocket 救援、QUIC 以及隧道建立前的 DoH/清单 HTTPS 引导请求，优先尝试完全干净的浏览器握手，仅在单个 `(host, port)` 遭遇典型 DPI 阻断（握手期 EOF、TCP RST 或超时）时在内存 TTL 缓存内逐级升级（TLS：`off -> sni -> header -> version_split`；QUIC：`off -> decoy_crypto`），在畅通网络下保持零指纹变动。客户端全平台暴露实时规避计数（`evasionTelemetry`），网关同步向 Prometheus 导出 `porta_tls_evasion_sni_total`。
 - **第 3 层（QUIC Initial 诱饵 `CRYPTO` 分片）：** `--quic-evasion decoy_crypto` 在内置 `quinn-proto` 中对 Initial 数据报的 `CRYPTO` 帧执行 RFC 9000 合法乱序切分与诱饵/填充混排，破坏无状态 QUIC SNI 解析器而不影响标准 QUIC 协议栈重组。
-- **第 4 层（OpenGFW 容器化 DPI 回归测试）：** `scripts/test-opengfw.sh`（`make test-opengfw`）通过三容器 Docker 拓扑（`porta-client` ↔ `OpenGFW` NFQUEUE 路由 ↔ `porta-server`）端到端验证基线被阻断及各规避层级成功穿透。Porta 有意排除依赖 root 原始套接字或违反 RFC 的假包/校验和破坏手法，以保证移动端/桌面端无特权沙箱与商业 CDN 的兼容性。
+- **第 4 层（OpenGFW 容器化 DPI 回归测试）：** `scripts/test-opengfw.sh`（`make test-opengfw`，并已纳入 `.github/workflows/ci.yml` 必需 `opengfw` CI 任务）通过三容器 Docker 拓扑（`porta-client` ↔ `OpenGFW` NFQUEUE 路由 ↔ `porta-server`）端到端验证基线被阻断及各规避层级成功穿透。Porta 有意排除依赖 root 原始套接字或违反 RFC 的假包/校验和破坏手法，以保证移动端/桌面端无特权沙箱与商业 CDN 的兼容性。
 
 ## 全球多区域联邦与签名加密清单
 

@@ -57,6 +57,12 @@ internal data class VpnProfile(
     val bypassChina: Boolean = false,
     /** Explicit IPv4/IPv6 CIDRs bypassed outside a full tunnel. */
     val excludeRoutes: List<String> = emptyList(),
+    /** Optional DPI evasion preset (`off`, `auto`, `aggressive`, or empty for default). */
+    val evasion: String = "",
+    /** Optional TLS ECH mode (`off`, `auto`, `require`, or empty for default). */
+    val tlsEch: String = "",
+    /** Optional base64-encoded RFC 9849 ECHConfigList. */
+    val echConfig: String = "",
 )
 
 internal fun VpnProfile.hasEndpointOrManifest(): Boolean =
@@ -204,6 +210,9 @@ internal class VpnProfileStore(private val context: Context) {
             .put(KEY_THUMBPRINT, profile.thumbprint)
             .put(KEY_BYPASS_CHINA, profile.bypassChina)
             .put(KEY_EXCLUDE_ROUTES, org.json.JSONArray(profile.excludeRoutes))
+            .put(KEY_EVASION, profile.evasion)
+            .put(KEY_TLS_ECH, profile.tlsEch)
+            .put(KEY_ECH_CONFIG, profile.echConfig)
             .put(KEY_IV, Base64.encodeToString(cipher.iv, Base64.NO_WRAP))
             .put(KEY_TOKEN, Base64.encodeToString(encrypted, Base64.NO_WRAP))
         if (profile.manifestSecret.isNotEmpty()) {
@@ -262,6 +271,9 @@ internal class VpnProfileStore(private val context: Context) {
                     (0 until array.length()).map { array.getString(it).trim() }
                         .filter(::isExcludedPrefix)
                 }.orEmpty().take(64),
+                evasion = normalizeProfileEvasion(entry.optString(KEY_EVASION)),
+                tlsEch = normalizeProfileTlsEch(entry.optString(KEY_TLS_ECH)),
+                echConfig = normalizeEchConfig(entry.optString(KEY_ECH_CONFIG).trim()).orEmpty(),
             )
             val secretKey = encryptionKey(keyAlias, create = false)
             val cipher = Cipher.getInstance(TRANSFORMATION)
@@ -355,6 +367,9 @@ internal class VpnProfileStore(private val context: Context) {
         private const val KEY_THUMBPRINT = "thumbprint"
         private const val KEY_BYPASS_CHINA = "bypassChina"
         private const val KEY_EXCLUDE_ROUTES = "excludeRoutes"
+        private const val KEY_EVASION = "evasion"
+        private const val KEY_TLS_ECH = "tlsEch"
+        private const val KEY_ECH_CONFIG = "echConfig"
         private const val KEY_TRANSPORT = "transport"
         private const val KEY_VERSION = "version"
         private const val KEY_AUTO_CONNECT = "auto_connect"
@@ -369,6 +384,37 @@ internal fun normalizeProfileTransport(value: String?): String = when (value?.tr
     "h2" -> "h2"
     "ws" -> "ws"
     else -> "auto"
+}
+
+internal fun normalizeProfileEvasion(value: String?): String = when (value?.trim()?.lowercase()) {
+    "off" -> "off"
+    "auto" -> "auto"
+    "aggressive" -> "aggressive"
+    else -> ""
+}
+
+internal fun normalizeProfileTlsEch(value: String?): String = when (value?.trim()?.lowercase()) {
+    "off" -> "off"
+    "auto" -> "auto"
+    "require" -> "require"
+    else -> ""
+}
+
+internal fun normalizeEchConfig(value: String): String? {
+    if (value.isEmpty() || value != value.trim() || value.length > 4096) return null
+    val decoded = try {
+        if (value.contains('-') || value.contains('_')) {
+            java.util.Base64.getUrlDecoder().decode(value)
+        } else {
+            java.util.Base64.getDecoder().decode(value)
+        }
+    } catch (_: IllegalArgumentException) {
+        return null
+    }
+    if (decoded.size < 6 || decoded.size > 4096) return null
+    val declared = ((decoded[0].toInt() and 0xff) shl 8) or (decoded[1].toInt() and 0xff)
+    if (declared < 4 || declared + 2 != decoded.size) return null
+    return value
 }
 
 internal fun profileName(server: String): String = try {

@@ -87,6 +87,7 @@ fn test_pair_with_limits(
         cancellation: CancellationToken::new(),
         browser: porta_client::fingerprint::Browser::Chrome,
         evasion: Default::default(),
+        ech_config: None,
     };
     (server, config, proof_calls)
 }

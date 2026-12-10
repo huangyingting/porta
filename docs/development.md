@@ -77,7 +77,8 @@ make android
 under `bin/`. Rust is the only supported implementation for shipped server and
 client components.
 
-`make test-opengfw` builds the debug server and client and runs
+`make test-opengfw` (also enforced in CI by the required `opengfw` job in
+`.github/workflows/ci.yml`) builds the debug server and client and runs
 `scripts/test-opengfw.sh` (requires Docker): a 3-container topology
 (`porta-client` <-> `OpenGFW` NFQUEUE DPI router <-> `porta-server`) validates
 that baseline TLS and QUIC handshakes to a blocked SNI are dropped by OpenGFW,

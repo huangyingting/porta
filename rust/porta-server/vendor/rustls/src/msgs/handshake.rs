@@ -265,8 +265,9 @@ impl TlsListElement for SignatureScheme {
 
 #[derive(Clone, Debug)]
 pub(crate) enum ServerNamePayload<'a> {
-    /// A successfully decoded value:
-    SingleDnsName(DnsName<'a>),
+    /// A successfully decoded value (second field records whether the raw wire
+    /// SNI ended with a trailing dot before `DnsName` normalized it).
+    SingleDnsName(DnsName<'a>, bool),
 
     /// A DNS name which was actually an IP address
     IpAddress,
@@ -278,7 +279,9 @@ pub(crate) enum ServerNamePayload<'a> {
 impl ServerNamePayload<'_> {
     fn into_owned(self) -> ServerNamePayload<'static> {
         match self {
-            Self::SingleDnsName(d) => ServerNamePayload::SingleDnsName(d.to_owned()),
+            Self::SingleDnsName(d, trailing_dot) => {
+                ServerNamePayload::SingleDnsName(d.to_owned(), trailing_dot)
+            }
             Self::IpAddress => ServerNamePayload::IpAddress,
             Self::Invalid => ServerNamePayload::Invalid,
         }
@@ -301,7 +304,7 @@ impl<'a> Codec<'a> for ServerNamePayload<'a> {
     fn encode(&self, bytes: &mut Vec<u8>) {
         let server_name_list = LengthPrefixedBuffer::new(Self::SIZE_LEN, bytes);
 
-        let ServerNamePayload::SingleDnsName(dns_name) = self else {
+        let ServerNamePayload::SingleDnsName(dns_name, _) = self else {
             return;
         };
 
@@ -340,8 +343,8 @@ impl<'a> Codec<'a> for ServerNamePayload<'a> {
             }
 
             found = match payload {
-                HostNamePayload::HostName(dns_name) => {
-                    Some(Self::SingleDnsName(dns_name.to_owned()))
+                HostNamePayload::HostName(dns_name, trailing_dot) => {
+                    Some(Self::SingleDnsName(dns_name.to_owned(), trailing_dot))
                 }
 
                 HostNamePayload::IpAddress(_invalid) => {
@@ -367,13 +370,13 @@ impl<'a> Codec<'a> for ServerNamePayload<'a> {
 
 impl<'a> From<&DnsName<'a>> for ServerNamePayload<'static> {
     fn from(value: &DnsName<'a>) -> Self {
-        Self::SingleDnsName(trim_hostname_trailing_dot_for_sni(value))
+        Self::SingleDnsName(trim_hostname_trailing_dot_for_sni(value), false)
     }
 }
 
 #[derive(Clone, Debug)]
 pub(crate) enum HostNamePayload {
-    HostName(DnsName<'static>),
+    HostName(DnsName<'static>, bool),
     IpAddress(PayloadU16<NonEmpty>),
     Invalid(PayloadU16<NonEmpty>),
 }
@@ -382,9 +385,10 @@ impl HostNamePayload {
     fn read(r: &mut Reader<'_>) -> Result<Self, InvalidMessage> {
         use pki_types::ServerName;
         let raw = PayloadU16::<NonEmpty>::read(r)?;
+        let trailing_dot = raw.0.ends_with(b".");
 
         match ServerName::try_from(raw.0.as_slice()) {
-            Ok(ServerName::DnsName(d)) => Ok(Self::HostName(d.to_owned())),
+            Ok(ServerName::DnsName(d)) => Ok(Self::HostName(d.to_owned(), trailing_dot)),
             Ok(ServerName::IpAddress(_)) => Ok(Self::IpAddress(raw)),
             Ok(_) | Err(_) => Ok(Self::Invalid(raw)),
         }

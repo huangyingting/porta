@@ -11,13 +11,19 @@
 # OpenGFW enforces both TLS SNI and QUIC SNI blocking rules on
 # `edge.blocked.test`. The script verifies that:
 #   1. Baseline H2 (`--evasion=off`) is blocked by OpenGFW.
-#   2. Tier 1 H2 (`--tls-fragment=header`) bypasses OpenGFW.
-#   3. Adaptive H2 (`--evasion=auto`) detects the reset and bypasses OpenGFW.
-#   4. Tier 2 H2 (`--tls-sni-mode=trailing-dot`) bypasses OpenGFW while
+#   2. Tier 1 H2 (`--tls-fragment=sni`, `header`, `version_split`) bypasses
+#      OpenGFW with `tls_frag > 0`.
+#   3. Adaptive H2 (`--evasion=auto`) detects the reset and escalates
+#      (`active_tls > 0`) to bypass OpenGFW.
+#   4. Tier 2 H2 (`--tls-sni-mode=trailing_dot`) bypasses OpenGFW while
 #      `porta-server` accepts the normalized FQDN SNI.
-#   5. Baseline H3 (`--evasion=off`) is blocked by OpenGFW.
-#   6. Tier 3 H3 (`--quic-evasion=decoy_crypto`) bypasses OpenGFW.
-#   7. Combined preset (`--evasion=aggressive`) bypasses OpenGFW.
+#   5. H3 PQ baseline (`--transport=h3 --evasion=off`) completes end-to-end
+#      through OpenGFW (Porta's X25519MLKEM768 ClientHello spans two QUIC
+#      Initial packets, naturally defeating single-packet QUIC DPI).
+#   6. Tier 3 H3 (`--quic-evasion=decoy_crypto`) injects decoy CRYPTO packets
+#      (`quic_decoy > 0`) and completes end-to-end through OpenGFW.
+#   7. Combined preset (`--transport=auto --evasion=aggressive`) bypasses
+#      OpenGFW end-to-end.
 #
 # Usage:
 #   scripts/test-opengfw.sh [path-to-porta-server] [path-to-porta-client]
@@ -109,57 +115,39 @@ openssl req -newkey rsa:2048 -nodes -subj "/CN=$forbidden_host" \
   -keyout "$work/server.key" -out "$work/server.csr" >/dev/null 2>&1
 openssl x509 -req -in "$work/server.csr" -CA "$work/ca.pem" -CAkey "$work/ca.key" \
   -CAcreateserial -days 1 \
-  -extfile <(printf 'subjectAltName=DNS:%s\n' "$forbidden_host") \
+  -extfile <(printf 'subjectAltName=DNS:%s,IP:172.30.20.2\n' "$forbidden_host") \
   -out "$work/server.crt" >/dev/null 2>&1
 token=$(openssl rand -hex 24)
 admin_token="admin-opengfw-0123456789abcdef"
 
-# 3. Write OpenGFW config.toml and rules.yaml (TLS + QUIC SNI blocking).
+# 3. Write OpenGFW config.yaml and rules.yaml (TLS + QUIC SNI blocking).
 mkdir -p "$work/opengfw" "$work/bin"
-install -d -m 0700 "$work/server-state" "$work/client-state"
-cat >"$work/opengfw/config.toml" <<'EOF'
-[io]
-queueSize = 1024
-queueNum = 100
-table = "opengfw"
-connMarkAccept = 1001
-connMarkDrop = 1002
-rcvBuf = 4194304
-sndBuf = 4194304
-local = false
-rst = true
-
-[workers]
-count = 4
-queueSize = 64
-tcpMaxBufferedPagesTotal = 65536
-tcpMaxBufferedPagesPerConn = 16
-tcpTimeout = "10ms"
-udpMaxStreams = 4096
-
-rules = ["rules.yaml"]
+cat >"$work/opengfw/config.yaml" <<'EOF'
+io:
+  queueSize: 1024
+  rcvBuf: 4194304
+  sndBuf: 4194304
+  local: false
+  rst: true
+workers:
+  count: 4
+  queueSize: 64
+  tcpMaxBufferedPagesTotal: 65536
+  tcpMaxBufferedPagesPerConn: 16
+  udpMaxStreams: 4096
 EOF
 
 cat >"$work/opengfw/rules.yaml" <<EOF
 - name: block porta tls sni
   action: block
+  log: true
   expr: hasSuffix(lower(string(tls?.req?.sni)), "$forbidden_host")
 
 - name: block porta quic sni
   action: block
+  log: true
   expr: hasSuffix(lower(string(quic?.req?.sni)), "$forbidden_host")
 EOF
-
-# Stub resolvectl for the client container (no systemd-resolved inside Docker).
-cat >"$work/bin/resolvectl" <<'EOF'
-#!/usr/bin/env bash
-case "${1:-}" in
-  status|revert|default-route) exit 0 ;;
-  dns|domain) [[ $# == 2 ]] && printf 'Link 2 (%s):\n' "$2"; exit 0 ;;
-  *) exit 2 ;;
-esac
-EOF
-chmod 0755 "$work/bin/resolvectl"
 
 # Minimal HTTP responder served at 192.0.2.80:8080 inside the server container.
 cat >"$work/echo_server.py" <<'EOF'
@@ -190,7 +178,7 @@ docker run -d --name "$fw_container" \
   --sysctl net.ipv4.ip_forward=1 \
   -v "$work/opengfw:/etc/opengfw:ro" \
   "$opengfw_image" \
-  sh -c 'cd /etc/opengfw && exec /usr/local/bin/opengfw -c /etc/opengfw/config.toml' >/dev/null
+  sh -c 'cd /etc/opengfw && exec /usr/local/bin/opengfw -c /etc/opengfw/config.yaml /etc/opengfw/rules.yaml' >/dev/null
 docker network connect --ip 172.30.20.254 "$server_net" "$fw_container"
 
 # Start porta-server container on server_net, routing client_net via OpenGFW.
@@ -203,6 +191,7 @@ docker run -d --name "$srv_container" \
   "$runtime_image" \
   bash -euo pipefail -c "
     apt-get update -qq && apt-get install -y -qq iproute2 curl python3 >/dev/null
+    install -d -m 0700 /tmp/server-state
     ip route add 172.30.10.0/24 via 172.30.20.254
     ip addr add 192.0.2.80/32 dev lo
     python3 /work/echo_server.py >/work/echo.log 2>&1 &
@@ -212,8 +201,8 @@ docker run -d --name "$srv_container" \
       --tls-cert /work/server.crt \
       --tls-key /work/server.key \
       --tls-sni '$forbidden_host' \
-      --client-registry /work/server-state/clients.json \
-      --lease-state /work/server-state/leases.json \
+      --client-registry /tmp/server-state/clients.json \
+      --lease-state /tmp/server-state/leases.json \
       --interface porta0 \
       --egress-interface eth0 \
       --pool 10.66.0.0/24 \
@@ -238,43 +227,59 @@ docker run -d --name "$cli_container" \
   -v "$work:/work" \
   "$runtime_image" \
   bash -euo pipefail -c '
-    apt-get update -qq && apt-get install -y -qq iproute2 nftables curl >/dev/null
-    printf "nameserver 127.0.0.53\n" >/etc/resolv.conf
+    apt-get update -qq && apt-get install -y -qq iproute2 curl >/dev/null
     ip route add 172.30.20.0/24 via 172.30.10.254
     exec sleep infinity
   ' >/dev/null
 
-echo "waiting for server and client containers to initialize ..."
+echo "waiting for server, OpenGFW, and client containers to initialize ..."
 for _ in $(seq 1 90); do
-  if docker exec "$srv_container" curl -fsS --max-time 2 http://127.0.0.1:9090/readyz >/dev/null 2>&1 \
+  if [[ "$(docker inspect -f '{{.State.Running}}' "$fw_container")" == "true" ]] \
+    && docker exec "$srv_container" curl -fsS --max-time 2 http://127.0.0.1:9090/healthz >/dev/null 2>&1 \
+    && docker exec "$srv_container" ip addr show dev porta0 2>/dev/null | grep -q "10.66.0.1/24" \
     && docker exec "$cli_container" ip route show 172.30.20.0/24 | grep -q 172.30.10.254; then
     break
   fi
   sleep 1
 done
-docker exec "$srv_container" curl -fsS --max-time 3 http://127.0.0.1:9090/readyz >/dev/null
+[[ "$(docker inspect -f '{{.State.Running}}' "$fw_container")" == "true" ]] || {
+  echo "OpenGFW container is not running" >&2
+  exit 1
+}
+docker exec "$srv_container" curl -fsS --max-time 3 http://127.0.0.1:9090/healthz >/dev/null
 
 run_case() {
-  local name=$1 expect=$2 timeout_secs=$3
-  shift 3
+  local name=$1 expect=$2 timeout_secs=$3 expect_pattern=$4
+  shift 4
   local log_file="/work/case-${name}.log"
-  local id_dir="/work/client-state/${name}"
+  local id_dir="/tmp/client-state/device"
   echo "--- case: $name (expect=$expect) ---"
 
   docker exec "$cli_container" bash -euo pipefail -c "
     install -d -m 0700 '$id_dir'
-    PATH=/work/bin:\$PATH /usr/local/bin/porta-client \
-      --server 'https://$forbidden_host:$port' \
+    /usr/local/bin/porta-client \
+      --server 'https://172.30.20.2:$port' \
+      --tls-sni '$forbidden_host' \
       --ca /work/ca.pem \
       --identity '$id_dir/identity.json' \
-      --network-state '$id_dir/network-state.json' \
+      --manual-network \
       --interface porta-ogfw0 \
       $* >'$log_file' 2>&1 &
     pid=\$!
     trap 'kill -INT \$pid 2>/dev/null || true; wait \$pid 2>/dev/null || true' EXIT
     ok=0
+    configured=0
     for _ in \$(seq 1 $timeout_secs); do
-      if curl -fsS --max-time 2 http://192.0.2.80:8080/ 2>/dev/null | grep -qx 'porta-opengfw-ok'; then
+      if [[ \$configured -eq 0 ]]; then
+        addr=\$(sed -n 's/.*porta-client: connected address=\([0-9.]*\).*/\1/p' '$log_file' 2>/dev/null | tail -n1 || true)
+        if [[ -n \$addr ]] && ip link show dev porta-ogfw0 >/dev/null 2>&1; then
+          ip addr replace \"\$addr/24\" dev porta-ogfw0
+          ip link set dev porta-ogfw0 up
+          ip route replace 192.0.2.80/32 dev porta-ogfw0
+          configured=1
+        fi
+      fi
+      if [[ \$configured -eq 1 ]] && curl -fsS --max-time 2 http://192.0.2.80:8080/ 2>/dev/null | grep -qx 'porta-opengfw-ok'; then
         ok=1
         break
       fi
@@ -282,6 +287,11 @@ run_case() {
       sleep 1
     done
     if [[ '$expect' == pass && \$ok -eq 1 ]]; then
+      if [[ -n '$expect_pattern' ]] && ! grep -Eq '$expect_pattern' '$log_file'; then
+        echo 'case $name missing expected log pattern: $expect_pattern' >&2
+        tail -n 20 '$log_file' >&2 || true
+        exit 1
+      fi
       exit 0
     elif [[ '$expect' == block && \$ok -eq 0 ]]; then
       exit 0
@@ -295,12 +305,14 @@ run_case() {
 }
 
 # 5. Run the DPI regression matrix.
-run_case "h2-baseline-blocked"   block 8  "--transport h2 --evasion off"
-run_case "h2-header-fragment"    pass  15 "--transport h2 --tls-fragment header"
-run_case "h2-auto-adaptive"      pass  18 "--transport h2 --evasion auto"
-run_case "h2-sni-trailing-dot"   pass  15 "--transport h2 --tls-sni-mode trailing_dot"
-run_case "h3-baseline-blocked"   block 8  "--transport h3 --evasion off"
-run_case "h3-quic-decoy-crypto"  pass  15 "--transport h3 --quic-evasion decoy_crypto"
-run_case "auto-aggressive"       pass  15 "--transport auto --evasion aggressive"
+run_case "h2-baseline-blocked"  block 8  ""                 "--transport h2 --evasion off"
+run_case "h2-sni-fragment"      pass  15 "tls_frag=[1-9]"   "--transport h2 --tls-fragment sni"
+run_case "h2-header-fragment"   pass  15 "tls_frag=[1-9]"   "--transport h2 --tls-fragment header"
+run_case "h2-version-split"     pass  15 "tls_frag=[1-9]"   "--transport h2 --tls-fragment version_split"
+run_case "h2-auto-adaptive"     pass  18 "active_tls=[1-9]" "--transport h2 --evasion auto"
+run_case "h2-sni-trailing-dot"  pass  15 "transport=h2"     "--transport h2 --tls-sni-mode trailing_dot"
+run_case "h3-pq-natural-bypass" pass  15 "transport=h3"     "--transport h3 --evasion off"
+run_case "h3-quic-decoy-crypto" pass  15 "quic_decoy=[1-9]" "--transport h3 --quic-evasion decoy_crypto"
+run_case "auto-aggressive"      pass  15 "evasion\\("       "--transport auto --evasion aggressive"
 
 echo "all OpenGFW DPI regression cases passed"

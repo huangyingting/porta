@@ -65,12 +65,33 @@ class PortaStrings {
   String get backupServers => t('Backup Gateways (one per line)', '备用网关（每行一个）');
   String get relay => t('Entry Relay (IP:PORT, optional)', '中转入口（IP:PORT，可选）');
   String get browserProfile => t('TLS Fingerprint', 'TLS 浏览器指纹');
+  String get evasionMode => t('DPI Evasion', 'DPI 抗干扰策略');
+  String get evasionAuto => t('Auto (Adaptive)', '自动（自适应升级）');
+  String get evasionAggressive => t('Aggressive (Always Evade)', '强力（始终启用规避）');
+  String get evasionOff => t('Off', '关闭');
+  String get evasionCustom => t('Custom', '自定义');
+  String get tlsEchMode => t('TLS ECH (Encrypted SNI)', 'TLS ECH（加密 SNI）');
+  String get tlsEchAuto => t('Auto (Opportunistic)', '自动（协商启用）');
+  String get tlsEchRequire => t('Require (Fail Closed)', '强制（必须使用 ECH）');
+  String get tlsEchOff => t('Off', '关闭');
+  String get echConfigLabel => t('ECH Config (Base64, optional)', 'ECH 配置（Base64，可选）');
+  String get echConfigHint => t(
+        'Leave empty to auto-discover via DNS HTTPS record',
+        '留空则通过 DoH HTTPS 记录自动发现',
+      );
   String get allowLan => t('Allow Local Network (LAN)', '允许局域网设备访问 (LAN)');
   String get bypassChina => t('China Direct Split-Tunnel', '中国大陆直连分流');
   String get connectAtLogin => t('Connect Automatically on Startup', '开机/启动时自动连接');
 
   String get fleetAuto => t('Fleet Auto', '集群自动调度');
   String get chinaDirect => t('China Direct', '大陆直连');
+  String get dpiAggressiveBadge => t('DPI Aggressive', '强力抗干扰');
+  String get dpiCustomBadge => t('DPI Custom', '自定义抗干扰');
+  String get echBadge => t('ECH', 'ECH');
+  String get echRequiredBadge => t('ECH Required', '强制 ECH');
+  String dpiEvadedBadge(int count) => t('DPI ×$count', '抗干扰 ×$count');
+  String dpiEscalatedBadge(int count) => t('Escalated ×$count', '自适应升级 ×$count');
+  String echActiveBadge(int count) => t('ECH ×$count', 'ECH ×$count');
   String get fullTunnel => t('Full Tunnel', '全局隧道');
   String get splitTunnel => t('Split Tunnel', '分流隧道');
   String get directPeers => t('Direct P2P', '直连节点');

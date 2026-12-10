@@ -138,6 +138,7 @@ pub fn is_tls_evasion_escalated(addr: SocketAddr) -> bool {
 /// lasting [`EVASION_ESCALATION_TTL`].
 pub fn record_tls_evasion_escalation(addr: SocketAddr) {
     let now = Instant::now();
+    let mut newly_recorded = false;
     if let Ok(mut map) = TLS_EVASION_ESCALATIONS.lock() {
         map.retain(|_, expires_at| *expires_at > now);
         if map.len() >= MAX_PENALTY_ENTRIES && !map.contains_key(&addr) {
@@ -145,8 +146,22 @@ pub fn record_tls_evasion_escalation(addr: SocketAddr) {
                 map.remove(&oldest);
             }
         }
-        map.insert(addr, now + EVASION_ESCALATION_TTL);
+        newly_recorded = map.insert(addr, now + EVASION_ESCALATION_TTL).is_none();
     }
+    if newly_recorded {
+        crate::evasion::record_tls_auto_escalation_event();
+    }
+}
+
+/// Number of gateway endpoints currently escalated to fragmented TLS ClientHello
+/// under `TlsFragmentMode::Auto`.
+pub fn active_tls_evasion_escalation_count() -> usize {
+    let now = Instant::now();
+    let Ok(mut map) = TLS_EVASION_ESCALATIONS.lock() else {
+        return 0;
+    };
+    map.retain(|_, expires_at| *expires_at > now);
+    map.len()
 }
 
 /// Returns true if `addr` recently experienced a clean QUIC Initial handshake
@@ -171,6 +186,7 @@ pub fn is_quic_evasion_escalated(addr: SocketAddr) -> bool {
 /// lasting [`EVASION_ESCALATION_TTL`].
 pub fn record_quic_evasion_escalation(addr: SocketAddr) {
     let now = Instant::now();
+    let mut newly_recorded = false;
     if let Ok(mut map) = QUIC_EVASION_ESCALATIONS.lock() {
         map.retain(|_, expires_at| *expires_at > now);
         if map.len() >= MAX_PENALTY_ENTRIES && !map.contains_key(&addr) {
@@ -178,8 +194,22 @@ pub fn record_quic_evasion_escalation(addr: SocketAddr) {
                 map.remove(&oldest);
             }
         }
-        map.insert(addr, now + EVASION_ESCALATION_TTL);
+        newly_recorded = map.insert(addr, now + EVASION_ESCALATION_TTL).is_none();
     }
+    if newly_recorded {
+        crate::evasion::record_quic_auto_escalation_event();
+    }
+}
+
+/// Number of gateway endpoints currently escalated to QUIC decoy CRYPTO framing
+/// under `QuicEvasionMode::Auto`.
+pub fn active_quic_evasion_escalation_count() -> usize {
+    let now = Instant::now();
+    let Ok(mut map) = QUIC_EVASION_ESCALATIONS.lock() else {
+        return 0;
+    };
+    map.retain(|_, expires_at| *expires_at > now);
+    map.len()
 }
 
 #[cfg(test)]
@@ -929,6 +959,13 @@ pub struct ResolvedCandidate {
     pub sni: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub ws_path: String,
+    #[serde(
+        default,
+        skip_serializing_if = "porta_wire::evasion::EvasionConfig::is_default"
+    )]
+    pub evasion: porta_wire::evasion::EvasionConfig,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub ech_config: String,
     #[serde(default = "default_candidate_weight")]
     pub weight: u16,
 }
@@ -945,6 +982,8 @@ pub struct ResolveCandidatesInput {
     pub thumbprint: Option<String>,
     pub tls_sni: Option<String>,
     pub ws_path: Option<String>,
+    pub evasion: porta_wire::evasion::EvasionConfig,
+    pub ech_config: Option<String>,
     pub transport: Transport,
     pub browser: Browser,
     pub cache_dir: Option<std::path::PathBuf>,
@@ -989,6 +1028,8 @@ pub async fn resolve_profile_candidates(
     let mut thumbprints: Vec<Option<String>> = Vec::new();
     let mut gateway_snis: Vec<Option<String>> = Vec::new();
     let mut gateway_ws_paths: Vec<Option<String>> = Vec::new();
+    let mut gateway_evasions: Vec<porta_wire::evasion::EvasionConfig> = Vec::new();
+    let mut gateway_ech_configs: Vec<Option<String>> = Vec::new();
     let default_sni = input
         .tls_sni
         .as_deref()
@@ -999,11 +1040,22 @@ pub async fn resolve_profile_candidates(
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty());
+    let default_ech_config = input
+        .ech_config
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
     if let Some(ws_path) = default_ws_path {
         if !porta_wire::manifest::valid_ws_path(ws_path) {
             return Err(format!("invalid WebSocket tunnel path {ws_path:?}"));
         }
     }
+    if let Some(ech_b64) = default_ech_config {
+        if !porta_wire::evasion::valid_ech_config_base64(ech_b64) {
+            return Err("invalid TLS ECHConfigList base64".to_owned());
+        }
+    }
+    input.evasion.validate().map_err(|err| err.to_string())?;
     let mut relays: Vec<String> = input
         .relays
         .iter()
@@ -1029,7 +1081,7 @@ pub async fn resolve_profile_candidates(
         let cache = input.cache_dir.as_deref().map(|dir| {
             crate::manifest::ManifestCache::beside(&dir.join("manifest-anchor"), raw_key)
         });
-        match crate::manifest::resolve_manifest_with_protector(
+        match crate::manifest::resolve_manifest_with_protector_and_evasion(
             &input.manifest_sources,
             raw_key,
             secret_bytes.as_deref(),
@@ -1037,6 +1089,7 @@ pub async fn resolve_profile_candidates(
             &doh_urls,
             &bootstrap_tls,
             input.browser,
+            input.evasion,
             protector,
             cancellation,
         )
@@ -1050,6 +1103,8 @@ pub async fn resolve_profile_candidates(
                 thumbprints.clear();
                 gateway_snis.clear();
                 gateway_ws_paths.clear();
+                gateway_evasions.clear();
+                gateway_ech_configs.clear();
                 if manifest.gateways.len() > 1 {
                     relays.retain(|entry| entry.contains('='));
                 }
@@ -1078,6 +1133,13 @@ pub async fn resolve_profile_candidates(
                     } else {
                         Some(ws.to_owned())
                     });
+                    gateway_evasions.push(gw.evasion);
+                    let ech = gw.ech_config.trim();
+                    gateway_ech_configs.push(if ech.is_empty() {
+                        None
+                    } else {
+                        Some(ech.to_owned())
+                    });
                     for dial in &gw.dial {
                         relays.push(format!("{}={dial}", gw.url));
                     }
@@ -1102,6 +1164,8 @@ pub async fn resolve_profile_candidates(
                             thumbprints.push(None);
                             gateway_snis.push(None);
                             gateway_ws_paths.push(None);
+                            gateway_evasions.push(Default::default());
+                            gateway_ech_configs.push(None);
                         }
                     }
                 }
@@ -1201,13 +1265,15 @@ pub async fn resolve_profile_candidates(
         if input.skip_probes {
             order_unprobed_weighted(&gateways, &candidates, &weights)
         } else {
-            let mut latencies = probe_with_options_and_sni(
+            let mut latencies = probe_with_options_sni_and_evasion(
                 &gateways,
                 &candidates,
                 &default_tls,
                 &gateway_tls,
                 default_sni,
                 &gateway_snis,
+                input.evasion,
+                &gateway_evasions,
                 input.browser,
                 protector,
                 PROBE_TIMEOUT,
@@ -1230,13 +1296,15 @@ pub async fn resolve_profile_candidates(
                 if !rescued.is_empty() && rescued != candidates {
                     candidates = rescued;
                     latencies = if candidates.len() > 1 {
-                        probe_with_options_and_sni(
+                        probe_with_options_sni_and_evasion(
                             &gateways,
                             &candidates,
                             &default_tls,
                             &gateway_tls,
                             default_sni,
                             &gateway_snis,
+                            input.evasion,
+                            &gateway_evasions,
                             input.browser,
                             protector,
                             PROBE_TIMEOUT,
@@ -1282,6 +1350,16 @@ pub async fn resolve_profile_candidates(
                 .and_then(|ws| ws.clone())
                 .or_else(|| default_ws_path.map(str::to_owned))
                 .unwrap_or_default();
+            let effective_evasion = gateway_evasions
+                .get(cand.gateway)
+                .copied()
+                .map(|gw| gw.merge(input.evasion))
+                .unwrap_or(input.evasion);
+            let effective_ech_config = gateway_ech_configs
+                .get(cand.gateway)
+                .and_then(|ech| ech.clone())
+                .or_else(|| default_ech_config.map(str::to_owned))
+                .unwrap_or_default();
             let effective_weight = weights
                 .get(cand.gateway)
                 .copied()
@@ -1293,6 +1371,8 @@ pub async fn resolve_profile_candidates(
                 thumbprint: effective_thumbprint,
                 sni: effective_sni,
                 ws_path: effective_ws_path,
+                evasion: effective_evasion,
+                ech_config: effective_ech_config,
                 weight: effective_weight,
             }
         })
@@ -1834,6 +1914,7 @@ mod tests {
                     sni: String::new(),
                     ws_path: String::new(),
                     evasion: Default::default(),
+                    ech_config: String::new(),
                 },
                 porta_wire::manifest::ManifestGateway {
                     url: "https://active-sg.porta-edge.io:8443".to_owned(),
@@ -1845,6 +1926,7 @@ mod tests {
                     sni: "cdn.benign.example.com".to_owned(),
                     ws_path: "/api/v2/realtime".to_owned(),
                     evasion: Default::default(),
+                    ech_config: String::new(),
                 },
             ],
             bootstrap_urls: Vec::new(),

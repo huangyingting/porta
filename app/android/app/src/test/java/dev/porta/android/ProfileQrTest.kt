@@ -267,6 +267,22 @@ class ProfileQrTest {
         assertEquals(16, ProfileQr.parse(uri() + sixteenBackups)!!.backupServers.size)
         val seventeenBackups = sixteenBackups + "&backup=${encode("https://gw17.example.com")}"
         assertNull(ProfileQr.parse(uri() + seventeenBackups))
+
+        // Evasion preset and TLS ECH parameters.
+        val validEch = java.util.Base64.getEncoder().encodeToString(byteArrayOf(0x00, 0x04, 0xfe.toByte(), 0x0d, 0x00, 0x00))
+        val evaded = ProfileQr.parse(
+            uri() + "&evasion=aggressive&tls_ech=auto&ech_config=${encode(validEch)}",
+        )!!.newProfile()
+        assertEquals("aggressive", evaded.evasion)
+        assertEquals("auto", evaded.tlsEch)
+        assertEquals(validEch, evaded.echConfig)
+        val echAlias = ProfileQr.parse(uri() + "&ech=require")!!.newProfile()
+        assertEquals("require", echAlias.tlsEch)
+        assertNull(ProfileQr.parse(uri() + "&evasion=turbo"))
+        assertNull(ProfileQr.parse(uri() + "&tls_ech=strict"))
+        assertNull(ProfileQr.parse(uri() + "&tls_ech=auto&ech=off"))
+        assertNull(ProfileQr.parse(uri() + "&ech_config=not-valid-b64!!!"))
+        assertNull(ProfileQr.parse(uri() + "&ech_config=AAAA"))
     }
 
     @Test

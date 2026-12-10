@@ -82,6 +82,9 @@ pub struct Profile {
         skip_serializing_if = "porta_wire::evasion::EvasionConfig::is_off"
     )]
     pub evasion: porta_wire::evasion::EvasionConfig,
+    /// Optional base64-encoded RFC 9849 `ECHConfigList`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub ech_config: String,
     /// The browser whose handshakes connections copy; empty for the default.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub browser: String,
@@ -139,6 +142,7 @@ impl Profile {
             ws_path: String::new(),
             tls_sni: String::new(),
             evasion: porta_wire::evasion::EvasionConfig::default(),
+            ech_config: String::new(),
             browser: String::new(),
             created_at: String::new(),
             updated_at: String::new(),

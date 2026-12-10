@@ -10,6 +10,60 @@ public struct SessionInfo: Codable, Equatable {
         public var rateLimitKbps: UInt32?
     }
 
+    public struct EvasionTelemetry: Codable, Equatable {
+        public var tlsFragmentedHandshakes: UInt64
+        public var tlsAutoEscalations: UInt64
+        public var quicDecoyHandshakes: UInt64
+        public var quicAutoEscalations: UInt64
+        public var echHandshakes: UInt64
+        public var echFallbacks: UInt64
+        public var dohFragmentRetries: UInt64
+        public var activeTlsEscalations: UInt64
+        public var activeQuicEscalations: UInt64
+
+        public init(
+            tlsFragmentedHandshakes: UInt64 = 0,
+            tlsAutoEscalations: UInt64 = 0,
+            quicDecoyHandshakes: UInt64 = 0,
+            quicAutoEscalations: UInt64 = 0,
+            echHandshakes: UInt64 = 0,
+            echFallbacks: UInt64 = 0,
+            dohFragmentRetries: UInt64 = 0,
+            activeTlsEscalations: UInt64 = 0,
+            activeQuicEscalations: UInt64 = 0
+        ) {
+            self.tlsFragmentedHandshakes = tlsFragmentedHandshakes
+            self.tlsAutoEscalations = tlsAutoEscalations
+            self.quicDecoyHandshakes = quicDecoyHandshakes
+            self.quicAutoEscalations = quicAutoEscalations
+            self.echHandshakes = echHandshakes
+            self.echFallbacks = echFallbacks
+            self.dohFragmentRetries = dohFragmentRetries
+            self.activeTlsEscalations = activeTlsEscalations
+            self.activeQuicEscalations = activeQuicEscalations
+        }
+
+        private enum CodingKeys: String, CodingKey {
+            case tlsFragmentedHandshakes, tlsAutoEscalations
+            case quicDecoyHandshakes, quicAutoEscalations
+            case echHandshakes, echFallbacks, dohFragmentRetries
+            case activeTlsEscalations, activeQuicEscalations
+        }
+
+        public init(from decoder: Decoder) throws {
+            let container = try decoder.container(keyedBy: CodingKeys.self)
+            tlsFragmentedHandshakes = try container.decodeIfPresent(UInt64.self, forKey: .tlsFragmentedHandshakes) ?? 0
+            tlsAutoEscalations = try container.decodeIfPresent(UInt64.self, forKey: .tlsAutoEscalations) ?? 0
+            quicDecoyHandshakes = try container.decodeIfPresent(UInt64.self, forKey: .quicDecoyHandshakes) ?? 0
+            quicAutoEscalations = try container.decodeIfPresent(UInt64.self, forKey: .quicAutoEscalations) ?? 0
+            echHandshakes = try container.decodeIfPresent(UInt64.self, forKey: .echHandshakes) ?? 0
+            echFallbacks = try container.decodeIfPresent(UInt64.self, forKey: .echFallbacks) ?? 0
+            dohFragmentRetries = try container.decodeIfPresent(UInt64.self, forKey: .dohFragmentRetries) ?? 0
+            activeTlsEscalations = try container.decodeIfPresent(UInt64.self, forKey: .activeTlsEscalations) ?? 0
+            activeQuicEscalations = try container.decodeIfPresent(UInt64.self, forKey: .activeQuicEscalations) ?? 0
+        }
+    }
+
     /// IPv4 address as `a.b.c.d/32`.
     public var address: String
     public var gateway: String?
@@ -30,6 +84,7 @@ public struct SessionInfo: Codable, Equatable {
     /// Verified outer gateway IP dialed by the connected session.
     public var remoteAddress: String?
     public var account: Account
+    public var evasionTelemetry: EvasionTelemetry?
 
     public init(
         address: String,
@@ -45,7 +100,8 @@ public struct SessionInfo: Codable, Equatable {
         dnsDomains: [String],
         fullTunnel: Bool,
         remoteAddress: String? = nil,
-        account: Account
+        account: Account,
+        evasionTelemetry: EvasionTelemetry? = nil
     ) {
         self.address = address
         self.gateway = gateway
@@ -61,11 +117,12 @@ public struct SessionInfo: Codable, Equatable {
         self.fullTunnel = fullTunnel
         self.remoteAddress = remoteAddress
         self.account = account
+        self.evasionTelemetry = evasionTelemetry
     }
 
     private enum CodingKeys: String, CodingKey {
         case address, gateway, address6, dns, mtu, transport, routes, routes6
-        case excludeRoutes, excludeRoutes6, dnsDomains, fullTunnel, remoteAddress, account
+        case excludeRoutes, excludeRoutes6, dnsDomains, fullTunnel, remoteAddress, account, evasionTelemetry
     }
 
     public init(from decoder: Decoder) throws {
@@ -84,6 +141,7 @@ public struct SessionInfo: Codable, Equatable {
         fullTunnel = try container.decode(Bool.self, forKey: .fullTunnel)
         remoteAddress = try container.decodeIfPresent(String.self, forKey: .remoteAddress)
         account = try container.decode(Account.self, forKey: .account)
+        evasionTelemetry = try container.decodeIfPresent(EvasionTelemetry.self, forKey: .evasionTelemetry)
     }
 }
 
@@ -114,10 +172,11 @@ public struct ResolvedCandidate: Codable, Equatable {
     public var thumbprint: String
     public var sni: String
     public var wsPath: String
+    public var echConfig: String
     public var weight: UInt16
 
     private enum CodingKeys: String, CodingKey {
-        case server, remoteAddress, transport, thumbprint, sni, wsPath, weight
+        case server, remoteAddress, transport, thumbprint, sni, wsPath, echConfig, weight
     }
 
     public init(
@@ -127,6 +186,7 @@ public struct ResolvedCandidate: Codable, Equatable {
         thumbprint: String,
         sni: String = "",
         wsPath: String = "",
+        echConfig: String = "",
         weight: UInt16 = 100
     ) {
         self.server = server
@@ -135,6 +195,7 @@ public struct ResolvedCandidate: Codable, Equatable {
         self.thumbprint = thumbprint
         self.sni = sni
         self.wsPath = wsPath
+        self.echConfig = echConfig
         self.weight = weight
     }
 
@@ -146,6 +207,7 @@ public struct ResolvedCandidate: Codable, Equatable {
         thumbprint = try container.decode(String.self, forKey: .thumbprint)
         sni = try container.decodeIfPresent(String.self, forKey: .sni) ?? ""
         wsPath = try container.decodeIfPresent(String.self, forKey: .wsPath) ?? ""
+        echConfig = try container.decodeIfPresent(String.self, forKey: .echConfig) ?? ""
         weight = try container.decodeIfPresent(UInt16.self, forKey: .weight) ?? 100
     }
 
@@ -192,6 +254,9 @@ private struct ResolveCandidatesRequest: Encodable {
     var tlsSni: String
     var wsPath: String
     var transport: String
+    var evasion: String
+    var tlsEch: String
+    var echConfig: String
     var cacheDir: String
     var skipProbes: Bool
 }
@@ -218,6 +283,9 @@ public final class TunnelSession {
         tlsSni: String? = nil,
         wsPath: String? = nil,
         transport: String = "auto",
+        evasion: String? = nil,
+        tlsEch: String? = nil,
+        echConfig: String? = nil,
         cacheDir: String? = nil,
         skipProbes: Bool = false
     ) throws -> [ResolvedCandidate] {
@@ -233,6 +301,9 @@ public final class TunnelSession {
             tlsSni: tlsSni ?? "",
             wsPath: wsPath ?? "",
             transport: transport,
+            evasion: evasion ?? "",
+            tlsEch: tlsEch ?? "",
+            echConfig: echConfig ?? "",
             cacheDir: cacheDir ?? "",
             skipProbes: skipProbes
         )
@@ -268,11 +339,17 @@ public final class TunnelSession {
         dohUrls: [String] = [],
         bypassChina: Bool = false,
         transport: TunnelTransport = .automatic,
+        evasion: String? = nil,
+        tlsEch: String? = nil,
+        echConfig: String? = nil,
         timeout: TimeInterval = 15
     ) throws -> TunnelSession {
         let joinedExcludes: String? = excludeRoutes.isEmpty ? nil : excludeRoutes.joined(separator: ",")
         let joinedDoh: String? = dohUrls.isEmpty ? nil : dohUrls.joined(separator: ",")
-        let strings = [server, token, remoteAddress, caPath, thumbprint, tlsSni, wsPath, joinedExcludes, joinedDoh].map { value in
+        let strings = [
+            server, token, remoteAddress, caPath, thumbprint, tlsSni, wsPath,
+            joinedExcludes, joinedDoh, evasion, tlsEch, echConfig,
+        ].map { value in
             value.map { strdup($0) } ?? nil
         }
         defer { strings.forEach { free($0) } }
@@ -288,7 +365,10 @@ public final class TunnelSession {
             doh_urls: strings[8],
             bypass_china: bypassChina ? 1 : 0,
             transport: transport.rawValue,
-            timeout_ms: UInt32(max(1, timeout * 1000))
+            timeout_ms: UInt32(max(1, timeout * 1000)),
+            evasion: strings[9],
+            tls_ech: strings[10],
+            ech_config: strings[11]
         )
         var status: Int32 = 0
         let (handle, message) = withErrorBuffer { error, capacity in

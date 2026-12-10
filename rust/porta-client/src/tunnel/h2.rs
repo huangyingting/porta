@@ -472,6 +472,7 @@ async fn establish_lane(group: &Group, index: usize) -> Result<LaneConnection, C
         false,
         group.config.tls_sni.as_deref(),
         group.config.evasion,
+        group.config.ech_config.as_deref(),
         group.config.socket_protector.as_ref(),
         &group.cancellation,
     )
@@ -608,6 +609,7 @@ pub(super) async fn post_signed(
             prefer_http1,
             config.tls_sni.as_deref(),
             config.evasion,
+            config.ech_config.as_deref(),
             config.socket_protector.as_ref(),
             &config.cancellation,
         )
@@ -974,6 +976,7 @@ pub(super) async fn dial_and_handshake_tls(
     http1_only: bool,
     tls_sni: Option<&str>,
     evasion: porta_wire::evasion::EvasionConfig,
+    ech_config: Option<&[u8]>,
     protector: Option<&Arc<dyn super::SocketProtector>>,
     cancellation: &CancellationToken,
 ) -> Result<
@@ -983,6 +986,18 @@ pub(super) async fn dial_and_handshake_tls(
     ),
     ClientError,
 > {
+    let base_tls_arc = Arc::new(base_tls.clone());
+    let resolved_ech = super::resolve_ech_config_bytes(
+        evasion,
+        ech_config,
+        host,
+        doh_urls,
+        &base_tls_arc,
+        browser,
+        protector,
+        cancellation,
+    )
+    .await?;
     let (tcp, remote_address) = dial_tcp(
         host,
         port,
@@ -993,8 +1008,16 @@ pub(super) async fn dial_and_handshake_tls(
         cancellation,
     )
     .await?;
-    let (tls_cfg, wire_sni) =
-        super::prepare_tls_and_sni(base_tls, browser, false, http1_only, host, tls_sni, evasion)?;
+    let (tls_cfg, wire_sni) = super::prepare_tls_and_sni_with_ech(
+        base_tls,
+        browser,
+        false,
+        http1_only,
+        host,
+        tls_sni,
+        evasion,
+        resolved_ech.as_deref(),
+    )?;
     let server_name = ServerName::try_from(wire_sni)
         .map_err(|_| ClientError::permanent("gateway hostname is invalid for TLS"))?;
     let connector = TlsConnector::from(Arc::new(tls_cfg));
@@ -1011,7 +1034,7 @@ pub(super) async fn dial_and_handshake_tls(
     Ok((stream, remote_address))
 }
 
-async fn handshake_tls_with_evasion(
+pub(crate) async fn handshake_tls_with_evasion(
     tcp: TcpStream,
     remote_address: SocketAddr,
     connector: &TlsConnector,
@@ -1028,6 +1051,9 @@ async fn handshake_tls_with_evasion(
     let mode = crate::evasion::effective_tls_fragment_mode(configured_mode, already_escalated);
     let should_try_auto_escalation =
         configured_mode == crate::evasion::TlsFragmentMode::Auto && !already_escalated;
+    if mode != crate::evasion::TlsFragmentMode::Off {
+        crate::evasion::record_tls_fragmented_handshake();
+    }
     let wrapped = crate::evasion::TlsFragmentStream::new(tcp, mode);
 
     if !should_try_auto_escalation {
@@ -1058,6 +1084,7 @@ async fn handshake_tls_with_evasion(
 
     debug_assert!(should_escalate);
     crate::failover::record_tls_evasion_escalation(remote_address);
+    crate::evasion::record_tls_fragmented_handshake();
     let (retry_tcp, _) =
         crate::doh::connect_tcp_with_nat64_fallback(&[remote_address], protector, cancellation)
             .await?;
@@ -1936,6 +1963,7 @@ mod tests {
                     cancellation: CancellationToken::new(),
                     browser: crate::fingerprint::Browser::Chrome,
                     evasion: Default::default(),
+                    ech_config: None,
                 },
                 endpoint: Url::parse("https://porta.test/v1/tunnel").unwrap(),
                 session: "test".to_owned(),
@@ -2230,6 +2258,7 @@ mod tests {
             cancellation: CancellationToken::new(),
             browser: crate::fingerprint::Browser::Chrome,
             evasion: Default::default(),
+            ech_config: None,
         };
         let out1 = post_signed(&ws_cfg, "/v1/attest", br#"{"hello":1}"#.to_vec())
             .await

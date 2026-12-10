@@ -214,6 +214,9 @@ open class PortaPacketTunnelProvider: NEPacketTunnelProvider {
         let tlsSni: String?
         let wsPath: String?
         let transport: String
+        let evasion: String?
+        let tlsEch: String?
+        let echConfig: String?
         let cachePath: String?
         let warmStart: Bool
     }
@@ -297,6 +300,9 @@ open class PortaPacketTunnelProvider: NEPacketTunnelProvider {
                     tlsSni: spec.tlsSni,
                     wsPath: spec.wsPath,
                     transport: spec.transport,
+                    evasion: spec.evasion,
+                    tlsEch: spec.tlsEch,
+                    echConfig: spec.echConfig,
                     cacheDir: spec.cachePath,
                     skipProbes: true
                 ) else {
@@ -351,6 +357,9 @@ open class PortaPacketTunnelProvider: NEPacketTunnelProvider {
         let profileWsPath = (options["wsPath"] as? String).flatMap { Profile.isWsPath($0) ? $0 : nil }
         let profileTlsSni = (options["tlsSni"] as? String).flatMap(Profile.normalizeTlsSni)
         let profileThumbprint = (options["thumbprint"] as? String).flatMap(Profile.normalizeThumbprint)
+        let profileEvasion = (options["evasion"] as? String).flatMap(Profile.normalizeEvasion)
+        let profileTlsEch = (options["tlsEch"] as? String).flatMap(Profile.normalizeTlsEch)
+        let profileEchConfig = (options["echConfig"] as? String).flatMap(Profile.normalizeEchConfig)
         let singleRelay = (options["relayAddress"] as? String) ?? ""
         let bypassChina = (options["bypassChina"] as? Bool) ?? false
         let excludeRoutes = (options["excludeRoutes"] as? [String] ?? []).filter(Profile.isExcludedPrefix)
@@ -397,6 +406,9 @@ open class PortaPacketTunnelProvider: NEPacketTunnelProvider {
             tlsSni: profileTlsSni,
             wsPath: profileWsPath,
             transport: rawTransport,
+            evasion: profileEvasion,
+            tlsEch: profileTlsEch,
+            echConfig: profileEchConfig,
             cacheDir: cacheDir?.path
         )
         var lastError: Error = PortaError.retryable("no gateway answered")
@@ -407,6 +419,7 @@ open class PortaPacketTunnelProvider: NEPacketTunnelProvider {
             let candidateThumbprint = candidate.thumbprint.isEmpty ? profileThumbprint : candidate.thumbprint
             let candidateSni = candidate.sni.isEmpty ? profileTlsSni : candidate.sni
             let candidateWsPath = candidate.wsPath.isEmpty ? profileWsPath : candidate.wsPath
+            let candidateEchConfig = candidate.echConfig.isEmpty ? profileEchConfig : candidate.echConfig
             record("Connecting to \(candidate.server) (\(candidate.remoteAddress))")
             do {
                 let session = try TunnelSession.connect(
@@ -420,7 +433,10 @@ open class PortaPacketTunnelProvider: NEPacketTunnelProvider {
                     excludeRoutes: excludeRoutes,
                     dohUrls: dohUrls,
                     bypassChina: bypassChina,
-                    transport: candidateTransport
+                    transport: candidateTransport,
+                    evasion: profileEvasion,
+                    tlsEch: profileTlsEch,
+                    echConfig: candidateEchConfig
                 )
                 recordConnected(session)
                 let refreshSpec: ManifestRefreshSpec? = hasManifestRefresh
@@ -436,6 +452,9 @@ open class PortaPacketTunnelProvider: NEPacketTunnelProvider {
                         tlsSni: profileTlsSni,
                         wsPath: profileWsPath,
                         transport: rawTransport,
+                        evasion: profileEvasion,
+                        tlsEch: profileTlsEch,
+                        echConfig: profileEchConfig,
                         cachePath: cacheDir?.path,
                         warmStart: cacheWasEmpty
                     )

@@ -43,7 +43,7 @@ curl -sf http://127.0.0.1:9090/readyz
 
 - **活跃会话与容量：** `porta_active_tunnels`、`porta_max_tunnels`、`porta_websocket_tunnels_active`、`porta_tunnel_capacity_rejections_total`、`porta_public_connection_rejections_total`、`porta_auth_failures_total`。
 - **流量与成本：** `porta_traffic_bytes_total{direction}`、`porta_node_monthly_transfer_bytes`、`porta_node_monthly_limit_bytes`、`porta_node_egress_shaped_packets_total`。
-- **延迟与错误：** 上游 DNS 失败率（`porta_dns_answers_total`）、队列丢包（`porta_router_dropped_packets_total`）、证书到期时间（`porta_tls_certificate_expiry_timestamp_seconds`）与弃用 CA 链检测（`porta_tls_chain_deprecated_ca`）。
+- **延迟与错误：** 上游 DNS 失败率（`porta_dns_answers_total`）、队列丢包（`porta_router_dropped_packets_total`）、证书到期时间（`porta_tls_certificate_expiry_timestamp_seconds`）、弃用 CA 链检测（`porta_tls_chain_deprecated_ca`）与 TLS SNI 规避握手计数（`porta_tls_evasion_sni_total{kind}`）。
 - **联邦同步：** 边缘副本上次同步时间戳（`porta_federation_last_sync_timestamp_seconds`）与主节点陈旧副本计数（`porta_federation_replicas_stale`）。
 
 **高频告警排查：**

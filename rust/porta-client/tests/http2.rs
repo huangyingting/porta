@@ -125,6 +125,7 @@ impl TestServer {
             cancellation: CancellationToken::new(),
             browser: porta_client::fingerprint::Browser::Chrome,
             evasion: Default::default(),
+            ech_config: None,
         }
     }
 
@@ -483,6 +484,7 @@ async fn prefer_http2_rescues_via_websocket_on_cdn_h2_rejection_and_echoes_grace
         cancellation: CancellationToken::new(),
         browser: porta_client::fingerprint::Browser::Chrome,
         evasion: Default::default(),
+        ech_config: None,
     };
 
     let started = std::time::Instant::now();

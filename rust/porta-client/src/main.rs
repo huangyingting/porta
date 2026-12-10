@@ -208,6 +208,18 @@ mod linux {
         quic_evasion: Option<String>,
         #[arg(
             long,
+            value_name = "MODE",
+            help = "RFC 9849 TLS Encrypted Client Hello (ECH): off, auto (discover via DoH HTTPS RR), or require"
+        )]
+        tls_ech: Option<String>,
+        #[arg(
+            long,
+            value_name = "BASE64",
+            help = "Explicit base64-encoded RFC 9849 ECHConfigList (overrides DoH HTTPS RR discovery)"
+        )]
+        ech_config: Option<String>,
+        #[arg(
+            long,
             action = ArgAction::SetTrue,
             help = "Keep the device key in this computer's TPM, for accounts that require hardware-protected devices; an existing key is replaced and the device enrolls again"
         )]
@@ -322,6 +334,7 @@ mod linux {
             .map(|p| p.trim().to_owned())
             .filter(|p| !p.is_empty());
         let mut profile_evasion = porta_wire::evasion::EvasionConfig::default();
+        let mut profile_ech_config = String::new();
 
         if let Some(p) = profile {
             if token.is_empty() {
@@ -371,6 +384,7 @@ mod linux {
             bypass_china |= p.bypass_china;
             profile_excludes = p.exclude_routes;
             profile_evasion = p.evasion;
+            profile_ech_config = p.ech_config;
         }
         let evasion = super::resolve_cli_evasion(
             profile_evasion,
@@ -379,7 +393,10 @@ mod linux {
             arguments.tls_sni_mode.as_deref(),
             arguments.tls_padding,
             arguments.quic_evasion.as_deref(),
+            arguments.tls_ech.as_deref(),
         )?;
+        let ech_config =
+            super::resolve_cli_ech_config(&profile_ech_config, arguments.ech_config.as_deref())?;
 
         let mut raw_exclude_nets = arguments.exclude_routes;
         for cidr in &profile_excludes {
@@ -403,6 +420,7 @@ mod linux {
             tls_sni,
             ws_path,
             evasion,
+            ech_config,
             insecure: arguments.insecure,
             reconnect: arguments.reconnect,
             reconnect_max_delay: arguments.reconnect_max_delay,
@@ -421,6 +439,7 @@ mod linux {
             gateway_snis: Vec::new(),
             gateway_ws_paths: Vec::new(),
             gateway_evasions: Vec::new(),
+            gateway_ech_configs: Vec::new(),
             exclude_routes,
             hardware_key: arguments.hardware_key,
         })
@@ -434,7 +453,7 @@ mod linux {
             }
             let lease = event.lease.expect("connected event includes a lease");
             eprintln!(
-                "porta-client: connected address={}{} dns={} mtu={} transport={} uploaded={} downloaded={}{}",
+                "porta-client: connected address={}{} dns={} mtu={} transport={} uploaded={} downloaded={}{}{}",
                 lease.address,
                 super::ipv6_summary(&lease),
                 lease
@@ -444,6 +463,7 @@ mod linux {
                 transport_name(event.transport),
                 event.bytes_uploaded,
                 event.bytes_downloaded,
+                super::evasion_telemetry_summary(),
                 super::account_summary(&event.account)
             );
         } else {
@@ -745,6 +765,18 @@ mod windows {
         quic_evasion: Option<String>,
         #[arg(
             long,
+            value_name = "MODE",
+            help = "RFC 9849 TLS Encrypted Client Hello (ECH): off, auto (discover via DoH HTTPS RR), or require"
+        )]
+        tls_ech: Option<String>,
+        #[arg(
+            long,
+            value_name = "BASE64",
+            help = "Explicit base64-encoded RFC 9849 ECHConfigList (overrides DoH HTTPS RR discovery)"
+        )]
+        ech_config: Option<String>,
+        #[arg(
+            long,
             action = ArgAction::SetTrue,
             help = "Restore Porta networking and exit"
         )]
@@ -801,6 +833,7 @@ mod windows {
             }
         }
         let mut profile_evasion = porta_wire::evasion::EvasionConfig::default();
+        let mut profile_ech_config = String::new();
         if let Some(p) = profile {
             if token.is_empty() {
                 token = p.token;
@@ -847,6 +880,7 @@ mod windows {
             bypass_china |= p.bypass_china;
             profile_excludes = p.exclude_routes;
             profile_evasion = p.evasion;
+            profile_ech_config = p.ech_config;
         }
         let evasion = super::resolve_cli_evasion(
             profile_evasion,
@@ -855,8 +889,12 @@ mod windows {
             arguments.tls_sni_mode.as_deref(),
             arguments.tls_padding,
             arguments.quic_evasion.as_deref(),
+            arguments.tls_ech.as_deref(),
         )
         .map_err(client::RunError::Invalid)?;
+        let ech_config =
+            super::resolve_cli_ech_config(&profile_ech_config, arguments.ech_config.as_deref())
+                .map_err(client::RunError::Invalid)?;
         if raw_servers.is_empty() && manifest_sources.is_empty() {
             return Err(client::RunError::Invalid(
                 "--server or --manifest (or PORTA_PROFILE) is required".to_owned(),
@@ -903,6 +941,7 @@ mod windows {
                 tls_sni,
                 ws_path,
                 evasion,
+                ech_config,
                 transport,
                 browser: arguments.browser,
                 interface_name: arguments.interface,
@@ -926,6 +965,7 @@ mod windows {
                 gateway_snis: Vec::new(),
                 gateway_ws_paths: Vec::new(),
                 gateway_evasions: Vec::new(),
+                gateway_ech_configs: Vec::new(),
                 exclude_routes,
             },
             cancellation,
@@ -1190,6 +1230,7 @@ fn resolve_cli_evasion(
     tls_sni_mode: Option<&str>,
     tls_padding: Option<u16>,
     quic_evasion: Option<&str>,
+    tls_ech: Option<&str>,
 ) -> Result<porta_wire::evasion::EvasionConfig, String> {
     let mut evasion = match preset {
         Some(raw) => porta_wire::evasion::EvasionConfig::from_preset(raw)
@@ -1214,10 +1255,59 @@ fn resolve_cli_evasion(
             .parse()
             .map_err(|err| format!("--quic-evasion {raw:?}: {err}"))?;
     }
+    if let Some(raw) = tls_ech {
+        evasion.tls_ech = raw
+            .parse()
+            .map_err(|err| format!("--tls-ech {raw:?}: {err}"))?;
+    }
     evasion
         .validate()
         .map_err(|err| format!("invalid evasion settings: {err}"))?;
     Ok(evasion)
+}
+
+#[cfg(any(
+    all(target_os = "linux", not(target_os = "android")),
+    target_os = "windows"
+))]
+fn resolve_cli_ech_config(
+    profile_ech_config: &str,
+    cli_ech_config: Option<&str>,
+) -> Result<Option<Vec<u8>>, String> {
+    let raw = cli_ech_config
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .or_else(|| {
+            let trimmed = profile_ech_config.trim();
+            (!trimmed.is_empty()).then_some(trimmed)
+        });
+    match raw {
+        None => Ok(None),
+        Some(value) => porta_wire::evasion::decode_ech_config_base64(value)
+            .map(Some)
+            .map_err(|err| format!("--ech-config: {err}")),
+    }
+}
+
+#[cfg(all(target_os = "linux", not(target_os = "android")))]
+fn evasion_telemetry_summary() -> String {
+    let snapshot = porta_client::evasion::telemetry_snapshot();
+    if snapshot.tls_fragmented_handshakes == 0
+        && snapshot.quic_decoy_handshakes == 0
+        && snapshot.ech_handshakes == 0
+        && snapshot.tls_auto_escalations == 0
+        && snapshot.quic_auto_escalations == 0
+    {
+        return String::new();
+    }
+    format!(
+        " evasion(tls_frag={} quic_decoy={} ech={} active_tls={} active_quic={})",
+        snapshot.tls_fragmented_handshakes,
+        snapshot.quic_decoy_handshakes,
+        snapshot.ech_handshakes,
+        snapshot.active_tls_escalations,
+        snapshot.active_quic_escalations,
+    )
 }
 
 #[cfg(all(test, target_os = "linux"))]
@@ -1265,11 +1355,20 @@ mod token_tests {
 
     #[test]
     fn cli_evasion_presets_and_overrides_resolve_correctly() {
-        use porta_wire::evasion::{EvasionConfig, QuicEvasionMode, TlsFragmentMode, TlsSniMode};
+        use porta_wire::evasion::{
+            EvasionConfig, QuicEvasionMode, TlsEchMode, TlsFragmentMode, TlsSniMode,
+        };
 
-        let inherited =
-            super::resolve_cli_evasion(EvasionConfig::adaptive(), None, None, None, None, None)
-                .unwrap();
+        let inherited = super::resolve_cli_evasion(
+            EvasionConfig::adaptive(),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
         assert_eq!(inherited, EvasionConfig::adaptive());
 
         let overridden = super::resolve_cli_evasion(
@@ -1279,16 +1378,19 @@ mod token_tests {
             Some("omit"),
             Some(512),
             Some("decoy"),
+            Some("require"),
         )
         .unwrap();
         assert_eq!(overridden.tls_fragment, TlsFragmentMode::VersionSplit);
         assert_eq!(overridden.tls_sni_mode, TlsSniMode::Omit);
         assert_eq!(overridden.tls_padding, 512);
         assert_eq!(overridden.quic_evasion, QuicEvasionMode::DecoyCrypto);
+        assert_eq!(overridden.tls_ech, TlsEchMode::Require);
 
         assert!(super::resolve_cli_evasion(
             EvasionConfig::default(),
             Some("unknown"),
+            None,
             None,
             None,
             None,
@@ -1302,8 +1404,26 @@ mod token_tests {
             None,
             Some(9999),
             None,
+            None,
         )
         .is_err());
+        assert!(super::resolve_cli_evasion(
+            EvasionConfig::default(),
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some("bogus"),
+        )
+        .is_err());
+
+        let valid_b64 = "AAIAAQ=="; // length=2, 2 payload bytes
+        assert_eq!(
+            super::resolve_cli_ech_config("", Some(valid_b64)).unwrap(),
+            Some(vec![0, 2, 0, 1])
+        );
+        assert!(super::resolve_cli_ech_config("", Some("not-valid")).is_err());
     }
 }
 

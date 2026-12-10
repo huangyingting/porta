@@ -275,10 +275,22 @@ jobs:
           path: app/build/app/outputs/apk/debug/*.apk
           if-no-files-found: error
 
+  opengfw:
+    # Tier 4 DPI regression suite: exercises TLS ClientHello fragmentation,
+    # adaptive auto escalation, FQDN trailing-dot SNI, QUIC decoy CRYPTO frames,
+    # and the aggressive preset against an isolated OpenGFW Docker router.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/setup-rust
+      - name: Run OpenGFW DPI evasion regression suite
+        run: make test-opengfw
+
   required:
     name: ${{ github.event_name == 'pull_request' && 'Rust PR required' || 'Rust CI required' }}
     if: ${{ always() }}
-    needs: [rust, flutter, dependencies, fuzz, masque-interop, apple, windows, android]
+    needs: [rust, flutter, dependencies, fuzz, masque-interop, opengfw, apple, windows, android]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -293,6 +305,7 @@ jobs:
           WINDOWS_RESULT: ${{ needs.windows.result }}
           ANDROID_RESULT: ${{ needs.android.result }}
           INTEROP_RESULT: ${{ needs.masque-interop.result }}
+          OPENGFW_RESULT: ${{ needs.opengfw.result }}
           APPLE_RESULT: ${{ needs.apple.result }}
           DEPENDENCIES_RESULT: ${{ needs.dependencies.result }}
           FUZZ_RESULT: ${{ needs.fuzz.result }}
@@ -301,7 +314,7 @@ jobs:
             echo "main only accepts promotion PRs from this repository's rust branch" >&2
             exit 1
           fi
-          for result in "$RUST_RESULT" "$FLUTTER_RESULT" "$WINDOWS_RESULT" "$ANDROID_RESULT" "$INTEROP_RESULT" "$APPLE_RESULT" "$DEPENDENCIES_RESULT" "$FUZZ_RESULT"; do
+          for result in "$RUST_RESULT" "$FLUTTER_RESULT" "$WINDOWS_RESULT" "$ANDROID_RESULT" "$INTEROP_RESULT" "$OPENGFW_RESULT" "$APPLE_RESULT" "$DEPENDENCIES_RESULT" "$FUZZ_RESULT"; do
             if [[ "$result" != success ]]; then
               echo "A required Rust build/test job failed, was cancelled, or was skipped: $result" >&2
               exit 1

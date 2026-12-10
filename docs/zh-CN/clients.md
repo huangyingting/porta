@@ -35,7 +35,7 @@ Porta 发布版本提供 Linux 命令行客户端、Linux 桌面应用、Windows
 - **拥塞感知加权评分与平滑排空：** 按 `effective_rtt_ms = rtt_ms * 100 / weight` 择优建连；当节点 `weight=0`（维护排空或触及月流量上限）或返回 `503 server-overloaded` 时自动切换至健康节点。
 - **传输自愈：** `auto` / `prefer-h2` 模式下自动在 HTTP/3（QUIC BBR）、多通道 HTTP/2 与 HTTP/1.1 WebSocket（`/v1/ws` 或自定义 `--ws-path`）间切换；若 QUIC 建连后 45 秒内被运营商 QoS 丢弃，自动将该节点降级至 TCP HTTP/2 十分钟；全平台建连后在加密隧道内静默刷新清单。
 
-Linux 与 Windows CLI 均支持 `--profile-file`、`--server`、`--transport`（`auto`、`prefer-h2`、`h3`、`h2`、`ws`）、`--ws-path`、`--manifest`、`--manifest-key`、`--manifest-secret-file`、`--doh`、`--tls-sni`、`--thumbprint`、`--evasion`（`off`、`auto`、`aggressive`，默认 `off`，并支持细粒度 `--tls-fragment`、`--tls-sni-mode`、`--tls-padding` 与 `--quic-evasion`）、`--relay`、`--exclude-route` 与 `--bypass-china`；桌面与移动端亦通过 `porta://profile` 链接参数（`evasion=`、`tls_fragment=`、`tls_sni_mode=`、`tls_padding=`、`quic_evasion=`）及签名清单同步支持。
+Linux 与 Windows CLI 均支持 `--profile-file`、`--server`、`--transport`（`auto`、`prefer-h2`、`h3`、`h2`、`ws`）、`--ws-path`、`--manifest`、`--manifest-key`、`--manifest-secret-file`、`--doh`、`--tls-sni`、`--thumbprint`、`--evasion`（`off`、`auto`、`aggressive`，默认 `off`，并支持细粒度 `--tls-fragment`、`--tls-sni-mode`、`--tls-padding`、`--tls-ech`、`--ech-config` 与 `--quic-evasion`）、`--relay`、`--exclude-route` 与 `--bypass-china`；Linux/Windows 桌面端、Android 与 Apple 客户端均已完整支持相同字段的本地持久化、`porta://profile` 二维码/链接导入（`evasion=`、`tls_fragment=`、`tls_sni_mode=`、`tls_padding=`、`tls_ech=`、`ech_config=`、`quic_evasion=`）、签名清单下发以及实时规避遥测面板展示。
 
 ## 硬件保护密钥
 

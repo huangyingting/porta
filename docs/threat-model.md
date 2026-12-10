@@ -150,7 +150,8 @@ conceal the tunnel from network inspection.
   server compromise remain outside the guarantee. Device quotas count enrolled
   keys, not physical chassis.
 - TLS SNI overrides (`sni=`) and opt-in DPI evasion (`--evasion auto|aggressive`,
-  `--tls-fragment`, `--tls-sni-mode`, `--tls-padding`, `--quic-evasion`) carry
+  `--tls-fragment`, `--tls-sni-mode`, `--tls-padding`, `--tls-ech`,
+  `--ech-config`, `--quic-evasion`) carry
   explicit operational trade-offs:
   - Leaving evasion at its default (`off`) preserves exact browser JA4, TLS
     record framing, and QUIC Initial framing parity with Chrome/Edge/Firefox.
@@ -160,6 +161,11 @@ conceal the tunnel from network inspection.
     makes the handshake distinguishable from an unmodified stock browser to a
     stateful traffic classifier. Prefer `--evasion auto` so clean paths keep
     unmodified browser handshakes and only blocked endpoints escalate.
+  - Enabling RFC 9849 TLS ECH (`--tls-ech auto|require`) encrypts the inner SNI
+    behind the ECH public-name outer SNI when an `ECHConfigList` is provided or
+    discovered via DoH `HTTPS` RR (`QTYPE=65`). Use `auto` when gradual rollout
+    or fallback is acceptable, and `require` when you want strict fail-closed
+    protection against ECH stripping or missing DNS `HTTPS` records.
   - `sni=` overrides and `--tls-sni-mode omit` / `trailing_dot` still require
     strict certificate authentication against the system trust store (when the
     certificate covers the verified identity) or an explicit SHA-256 X.509 leaf

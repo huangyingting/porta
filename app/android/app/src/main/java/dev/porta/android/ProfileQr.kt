@@ -24,6 +24,9 @@ internal class ProfileQr private constructor(
     val thumbprint: String = "",
     val bypassChina: Boolean = false,
     val excludeRoutes: List<String> = emptyList(),
+    val evasion: String = "",
+    val tlsEch: String = "",
+    val echConfig: String = "",
 ) {
     fun newProfile(): VpnProfile = VpnProfile(
         id = UUID.randomUUID().toString(),
@@ -44,6 +47,9 @@ internal class ProfileQr private constructor(
         thumbprint = thumbprint,
         bypassChina = bypassChina,
         excludeRoutes = excludeRoutes,
+        evasion = evasion,
+        tlsEch = tlsEch,
+        echConfig = echConfig,
     )
 
     companion object {
@@ -52,6 +58,7 @@ internal class ProfileQr private constructor(
         private val SINGLE_KEYS = setOf(
             "v", "server", "token", "name", "manifest_secret", "transport",
             "ws_path", "sni", "thumbprint", "bypass_china",
+            "evasion", "tls_ech", "ech", "ech_config",
         )
         private val REPEATABLE_KEYS = setOf("backup", "manifest", "manifest_key", "doh", "relay", "exclude")
 
@@ -192,6 +199,24 @@ internal class ProfileQr private constructor(
                 "1", "true" -> true
                 else -> return null
             }
+            val evasion = if ("evasion" in parameters) {
+                val raw = parameters.getValue("evasion")
+                normalizeProfileEvasion(raw).takeIf { it.isNotEmpty() } ?: return null
+            } else {
+                ""
+            }
+            if ("tls_ech" in parameters && "ech" in parameters) return null
+            val rawTlsEch = parameters["tls_ech"] ?: parameters["ech"]
+            val tlsEch = if (rawTlsEch != null) {
+                normalizeProfileTlsEch(rawTlsEch).takeIf { it.isNotEmpty() } ?: return null
+            } else {
+                ""
+            }
+            val echConfig = if ("ech_config" in parameters) {
+                normalizeEchConfig(parameters.getValue("ech_config")) ?: return null
+            } else {
+                ""
+            }
             if (rawExcludes.size > 64 || rawExcludes.any { !isExcludedPrefix(it) }) return null
             val excludeRoutes = rawExcludes.distinct()
             if (token.length !in 1..512 || !isValidToken(token) || token != token.trim()) return null
@@ -222,6 +247,9 @@ internal class ProfileQr private constructor(
                 thumbprint = thumbprint,
                 bypassChina = bypassChina,
                 excludeRoutes = excludeRoutes,
+                evasion = evasion,
+                tlsEch = tlsEch,
+                echConfig = echConfig,
             )
         }
 

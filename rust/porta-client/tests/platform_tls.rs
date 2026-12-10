@@ -116,6 +116,7 @@ async fn public_gateway_uses_platform_trust_over_tcp_and_quic() {
                 cancellation: CancellationToken::new(),
                 browser: porta_client::fingerprint::Browser::Chrome,
                 evasion: Default::default(),
+                ech_config: None,
             }),
         )
         .await

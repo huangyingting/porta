@@ -449,11 +449,53 @@ struct AndroidResolveConfig {
     #[serde(default)]
     ws_path: String,
     #[serde(default)]
+    evasion: Option<serde_json::Value>,
+    #[serde(default)]
+    tls_ech: String,
+    #[serde(default)]
+    ech_config: String,
+    #[serde(default)]
     transport: String,
     #[serde(default)]
     cache_dir: String,
     #[serde(default)]
     skip_probes: bool,
+}
+
+fn parse_evasion_settings(
+    evasion_raw: Option<&str>,
+    tls_ech_raw: Option<&str>,
+) -> Result<porta_wire::evasion::EvasionConfig, BridgeError> {
+    let mut evasion = match evasion_raw.map(str::trim) {
+        None | Some("") => porta_wire::evasion::EvasionConfig::default(),
+        Some(raw) if raw.starts_with('{') => serde_json::from_str::<
+            porta_wire::evasion::EvasionConfig,
+        >(raw)
+        .map_err(|error| BridgeError::Message(format!("invalid evasion config JSON: {error}")))?,
+        Some(preset) => porta_wire::evasion::EvasionConfig::from_preset(preset)
+            .map_err(|error| BridgeError::Message(error.to_string()))?,
+    };
+    if let Some(raw_ech) = tls_ech_raw.map(str::trim).filter(|s| !s.is_empty()) {
+        evasion.tls_ech =
+            raw_ech
+                .parse()
+                .map_err(|error: porta_wire::evasion::EvasionParseError| {
+                    BridgeError::Message(error.to_string())
+                })?;
+    }
+    evasion
+        .validate()
+        .map_err(|error| BridgeError::Message(error.to_string()))?;
+    Ok(evasion)
+}
+
+fn parse_ech_config(raw: Option<&str>) -> Result<Option<Vec<u8>>, BridgeError> {
+    match raw.map(str::trim) {
+        Some(value) if !value.is_empty() => porta_wire::evasion::decode_ech_config_base64(value)
+            .map(Some)
+            .map_err(|error| BridgeError::Message(error.to_string())),
+        _ => Ok(None),
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -470,6 +512,9 @@ fn dial_with_transport(
     bypass_china: bool,
     exclude_routes_csv: Option<&str>,
     doh_urls_csv: Option<&str>,
+    evasion_raw: Option<&str>,
+    tls_ech_raw: Option<&str>,
+    ech_config_raw: Option<&str>,
     proof_provider: JObject<'_>,
     protector: JObject<'_>,
 ) -> Result<jlong, BridgeError> {
@@ -528,6 +573,8 @@ fn dial_with_transport(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(ToOwned::to_owned);
+    let evasion = parse_evasion_settings(evasion_raw, tls_ech_raw)?;
+    let ech_config = parse_ech_config(ech_config_raw)?;
     let config = ClientConfig {
         url: server,
         token,
@@ -542,7 +589,8 @@ fn dial_with_transport(
         socket_protector: Some(socket_protector),
         cancellation: dialer.cancellation.clone(),
         browser: porta_client::fingerprint::Browser::platform_default(),
-        evasion: Default::default(),
+        evasion,
+        ech_config,
     };
     let mut connection = runtime()?.block_on(porta_client::tunnel::connect(config))?;
     if !client_excludes.is_empty() {
@@ -582,6 +630,20 @@ pub extern "system" fn Java_portamobile_Portamobile_nativeResolveCandidates(
             vm: Arc::new(env.get_java_vm()?),
             protector: env.new_global_ref(protector)?,
         });
+        let evasion_raw = match parsed.evasion {
+            None | Some(serde_json::Value::Null) => None,
+            Some(serde_json::Value::String(s)) => Some(s),
+            Some(other @ serde_json::Value::Object(_)) => Some(other.to_string()),
+            Some(_) => {
+                return Err(BridgeError::Message(
+                    "evasion must be a preset string or JSON object".to_owned(),
+                ));
+            }
+        };
+        let evasion = parse_evasion_settings(
+            evasion_raw.as_deref(),
+            (!parsed.tls_ech.trim().is_empty()).then_some(parsed.tls_ech.as_str()),
+        )?;
         let input = porta_client::failover::ResolveCandidatesInput {
             server_urls: parsed.server_urls,
             relays: parsed.relays,
@@ -594,6 +656,8 @@ pub extern "system" fn Java_portamobile_Portamobile_nativeResolveCandidates(
             thumbprint: (!parsed.thumbprint.trim().is_empty()).then_some(parsed.thumbprint),
             tls_sni: (!parsed.tls_sni.trim().is_empty()).then_some(parsed.tls_sni),
             ws_path: (!parsed.ws_path.trim().is_empty()).then_some(parsed.ws_path),
+            evasion,
+            ech_config: (!parsed.ech_config.trim().is_empty()).then_some(parsed.ech_config),
             transport,
             browser: porta_client::fingerprint::Browser::platform_default(),
             cache_dir: (!parsed.cache_dir.trim().is_empty())
@@ -640,6 +704,9 @@ pub extern "system" fn Java_portamobile_Portamobile_nativeDial(
             false,
             None,
             None,
+            None,
+            None,
+            None,
             proof_provider,
             protector,
         )
@@ -673,6 +740,9 @@ pub extern "system" fn Java_portamobile_Portamobile_nativeDialWithTransport(
             None,
             None,
             false,
+            None,
+            None,
+            None,
             None,
             None,
             proof_provider,
@@ -711,6 +781,9 @@ pub extern "system" fn Java_portamobile_Portamobile_nativeDialWithOptions(
             None,
             None,
             false,
+            None,
+            None,
+            None,
             None,
             None,
             proof_provider,
@@ -760,6 +833,65 @@ pub extern "system" fn Java_portamobile_Portamobile_nativeDialWithFullOptions(
             bypass_china,
             Some(&raw_excludes),
             Some(&raw_doh),
+            None,
+            None,
+            None,
+            proof_provider,
+            protector,
+        )
+    })
+    .resolve::<jni::errors::ThrowRuntimeExAndDefault>()
+}
+
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub extern "system" fn Java_portamobile_Portamobile_nativeDialWithEvasionOptions(
+    mut env: EnvUnowned<'_>,
+    _class: JClass<'_>,
+    dialer_id: jlong,
+    server: JString<'_>,
+    token: JString<'_>,
+    remote_ip: JString<'_>,
+    transport: JString<'_>,
+    thumbprint: JString<'_>,
+    tls_sni: JString<'_>,
+    ws_path: JString<'_>,
+    bypass_china: jni::sys::jboolean,
+    exclude_routes_csv: JString<'_>,
+    doh_urls_csv: JString<'_>,
+    evasion: JString<'_>,
+    tls_ech: JString<'_>,
+    ech_config: JString<'_>,
+    proof_provider: JObject<'_>,
+    protector: JObject<'_>,
+) -> jlong {
+    env.with_env(|env| -> Result<jlong, BridgeError> {
+        let raw_transport = transport.try_to_string(env)?;
+        let transport = parse_transport(&raw_transport)?;
+        let raw_thumbprint = thumbprint.try_to_string(env)?;
+        let raw_sni = tls_sni.try_to_string(env)?;
+        let raw_ws_path = ws_path.try_to_string(env)?;
+        let raw_excludes = exclude_routes_csv.try_to_string(env)?;
+        let raw_doh = doh_urls_csv.try_to_string(env)?;
+        let raw_evasion = evasion.try_to_string(env)?;
+        let raw_tls_ech = tls_ech.try_to_string(env)?;
+        let raw_ech_config = ech_config.try_to_string(env)?;
+        dial_with_transport(
+            env,
+            dialer_id,
+            &server,
+            &token,
+            &remote_ip,
+            transport,
+            Some(&raw_thumbprint),
+            Some(&raw_sni),
+            Some(&raw_ws_path),
+            bypass_china,
+            Some(&raw_excludes),
+            Some(&raw_doh),
+            Some(&raw_evasion),
+            Some(&raw_tls_ech),
+            Some(&raw_ech_config),
             proof_provider,
             protector,
         )
@@ -830,6 +962,9 @@ fn attest_with_options(
     tls_sni: Option<&str>,
     thumbprint: Option<&str>,
     doh_urls_csv: Option<&str>,
+    evasion_raw: Option<&str>,
+    tls_ech_raw: Option<&str>,
+    ech_config_raw: Option<&str>,
     proof_provider: JObject<'_>,
     protector: JObject<'_>,
 ) -> Result<jstring, BridgeError> {
@@ -877,6 +1012,8 @@ fn attest_with_options(
         })
         .unwrap_or_default();
     let doh_urls = porta_client::doh::parse_doh_urls(&doh_specs).map_err(BridgeError::Message)?;
+    let evasion = parse_evasion_settings(evasion_raw, tls_ech_raw)?;
+    let ech_config = parse_ech_config(ech_config_raw)?;
     let config = ClientConfig {
         url: server,
         token,
@@ -891,7 +1028,8 @@ fn attest_with_options(
         socket_protector: Some(socket_protector),
         cancellation: dialer.cancellation.clone(),
         browser: porta_client::fingerprint::Browser::platform_default(),
-        evasion: Default::default(),
+        evasion,
+        ech_config,
     };
     let request = porta_wire::attestation::AttestationRequest::Android { certificates };
     let result = runtime()?.block_on(porta_client::tunnel::attest(&config, &request))?;
@@ -923,6 +1061,9 @@ pub extern "system" fn Java_portamobile_Portamobile_nativeAttest(
             &token,
             &remote_ip,
             &certificates,
+            None,
+            None,
+            None,
             None,
             None,
             None,
@@ -963,9 +1104,72 @@ pub extern "system" fn Java_portamobile_Portamobile_nativeAttestWithOptions(
             Some(&raw_sni),
             Some(&raw_thumbprint),
             Some(&raw_doh),
+            None,
+            None,
+            None,
             proof_provider,
             protector,
         )
+    })
+    .resolve::<jni::errors::ThrowRuntimeExAndDefault>()
+}
+
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub extern "system" fn Java_portamobile_Portamobile_nativeAttestWithEvasionOptions(
+    mut env: EnvUnowned<'_>,
+    _class: JClass<'_>,
+    dialer_id: jlong,
+    server: JString<'_>,
+    token: JString<'_>,
+    remote_ip: JString<'_>,
+    certificates: JString<'_>,
+    tls_sni: JString<'_>,
+    thumbprint: JString<'_>,
+    doh_urls_csv: JString<'_>,
+    evasion: JString<'_>,
+    tls_ech: JString<'_>,
+    ech_config: JString<'_>,
+    proof_provider: JObject<'_>,
+    protector: JObject<'_>,
+) -> jstring {
+    env.with_env(|env| -> Result<jstring, BridgeError> {
+        let raw_sni = tls_sni.try_to_string(env)?;
+        let raw_thumbprint = thumbprint.try_to_string(env)?;
+        let raw_doh = doh_urls_csv.try_to_string(env)?;
+        let raw_evasion = evasion.try_to_string(env)?;
+        let raw_tls_ech = tls_ech.try_to_string(env)?;
+        let raw_ech_config = ech_config.try_to_string(env)?;
+        attest_with_options(
+            env,
+            dialer_id,
+            &server,
+            &token,
+            &remote_ip,
+            &certificates,
+            Some(&raw_sni),
+            Some(&raw_thumbprint),
+            Some(&raw_doh),
+            Some(&raw_evasion),
+            Some(&raw_tls_ech),
+            Some(&raw_ech_config),
+            proof_provider,
+            protector,
+        )
+    })
+    .resolve::<jni::errors::ThrowRuntimeExAndDefault>()
+}
+
+/// Returns the client's current DPI evasion and ECH telemetry counters as JSON.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_portamobile_Portamobile_nativeEvasionTelemetry(
+    mut env: EnvUnowned<'_>,
+    _class: JClass<'_>,
+) -> jstring {
+    env.with_env(|env| -> Result<jstring, BridgeError> {
+        let encoded = serde_json::to_string(&porta_client::evasion::telemetry_snapshot())
+            .map_err(|error| BridgeError::Message(error.to_string()))?;
+        Ok(JString::from_str(env, encoded)?.into_raw())
     })
     .resolve::<jni::errors::ThrowRuntimeExAndDefault>()
 }
@@ -1289,4 +1493,31 @@ pub extern "system" fn Java_portamobile_Portamobile_nativeCloseSession(
         Ok(())
     })
     .resolve::<jni::errors::ThrowRuntimeExAndDefault>()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn android_evasion_and_ech_parsers_handle_presets_json_and_errors() {
+        let cfg = parse_evasion_settings(Some("aggressive"), Some("auto")).unwrap();
+        assert_eq!(cfg.preset_label(), "aggressive");
+        assert_eq!(cfg.tls_ech, porta_wire::evasion::TlsEchMode::Auto);
+
+        let as_json = serde_json::to_string(&cfg).unwrap();
+        let roundtrip = parse_evasion_settings(Some(&as_json), None).unwrap();
+        assert_eq!(roundtrip, cfg);
+
+        assert!(parse_evasion_settings(Some("unknown"), None).is_err());
+        assert!(parse_evasion_settings(None, Some("unknown")).is_err());
+
+        assert_eq!(parse_ech_config(None).unwrap(), None);
+        assert_eq!(parse_ech_config(Some("  ")).unwrap(), None);
+        assert_eq!(
+            parse_ech_config(Some("AAT+DQAA")).unwrap(),
+            Some(vec![0x00, 0x04, 0xfe, 0x0d, 0x00, 0x00])
+        );
+        assert!(parse_ech_config(Some("not-valid-base64!!!")).is_err());
+    }
 }

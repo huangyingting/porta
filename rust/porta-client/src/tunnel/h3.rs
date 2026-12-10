@@ -179,6 +179,7 @@ async fn connect_quic_once(
     remote_address: SocketAddr,
     deadline: Instant,
     decoy_crypto_frame: bool,
+    resolved_ech: Option<&[u8]>,
     cancellation: &CancellationToken,
 ) -> Result<(Endpoint, quinn::Connection), ClientError> {
     let bind_address = match remote_address {
@@ -199,7 +200,7 @@ async fn connect_quic_once(
         Arc::new(quinn::TokioRuntime),
     )
     .map_err(ClientError::unavailable)?;
-    let (tls, wire_sni) = super::prepare_tls_and_sni(
+    let (tls, wire_sni) = super::prepare_tls_and_sni_with_ech(
         &config.tls,
         config.browser,
         true,
@@ -207,7 +208,11 @@ async fn connect_quic_once(
         host,
         config.tls_sni.as_deref(),
         config.evasion,
+        resolved_ech,
     )?;
+    if decoy_crypto_frame {
+        crate::evasion::record_quic_decoy_handshake();
+    }
     let crypto = QuicClientConfig::try_from(tls)
         .map_err(|error| ClientError::permanent(format!("configure QUIC TLS: {error}")))?;
     let mut quinn_config = QuinnClientConfig::new(Arc::new(crypto));
@@ -255,6 +260,17 @@ async fn connect_address(
 ) -> Result<Connection, ClientError> {
     let cancellation = config.cancellation.child_token();
     let mut setup_guard = CancellationGuard::new(cancellation.clone());
+    let resolved_ech = super::resolve_ech_config_bytes(
+        config.evasion,
+        config.ech_config.as_deref(),
+        host,
+        &config.doh_urls,
+        &config.tls,
+        config.browser,
+        config.socket_protector.as_ref(),
+        &cancellation,
+    )
+    .await?;
     let already_escalated = crate::failover::is_quic_evasion_escalated(remote_address);
     let decoy =
         crate::evasion::effective_quic_decoy(config.evasion.quic_evasion, already_escalated);
@@ -273,6 +289,7 @@ async fn connect_address(
                 remote_address,
                 clean_deadline,
                 false,
+                resolved_ech.as_deref(),
                 &cancellation,
             )
             .await
@@ -280,16 +297,42 @@ async fn connect_address(
                 Ok(pair) => pair,
                 Err(err) if err.is_transport_unavailable() => {
                     crate::failover::record_quic_evasion_escalation(remote_address);
-                    connect_quic_once(config, host, remote_address, deadline, true, &cancellation)
-                        .await?
+                    connect_quic_once(
+                        config,
+                        host,
+                        remote_address,
+                        deadline,
+                        true,
+                        resolved_ech.as_deref(),
+                        &cancellation,
+                    )
+                    .await?
                 }
                 Err(err) => return Err(err),
             }
         } else {
-            connect_quic_once(config, host, remote_address, deadline, decoy, &cancellation).await?
+            connect_quic_once(
+                config,
+                host,
+                remote_address,
+                deadline,
+                decoy,
+                resolved_ech.as_deref(),
+                &cancellation,
+            )
+            .await?
         }
     } else {
-        connect_quic_once(config, host, remote_address, deadline, decoy, &cancellation).await?
+        connect_quic_once(
+            config,
+            host,
+            remote_address,
+            deadline,
+            decoy,
+            resolved_ech.as_deref(),
+            &cancellation,
+        )
+        .await?
     };
     let tasks = TaskTracker::new();
     let (inbound_tx, mut inbound_rx) = mpsc::channel(256);

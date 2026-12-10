@@ -223,6 +223,12 @@ Options:
   --profile-thumbprint HEX  64-hex SHA-256 certificate thumbprint embedded in
                             portal porta://profile setup URIs for zero-domain
                             or private-CA gateways; = clears
+  --profile-evasion PRESET  DPI evasion preset (off, auto, or aggressive)
+                            embedded in portal porta://profile setup URIs; = clears
+  --profile-tls-ech MODE    TLS ECH mode (off, auto, or require) embedded in
+                            portal porta://profile setup URIs; = clears
+  --profile-ech-config B64  Base64 RFC 9849 ECHConfigList embedded in portal
+                            porta://profile setup URIs; = clears
   --release VERSION         GitHub release to deploy (default: latest)
   --build-local             Build the server from the current checkout instead
   --help                    Show this help
@@ -339,6 +345,9 @@ profile_exclude_routes=
 profile_ws_path=
 profile_tls_sni=
 profile_thumbprint=
+profile_evasion=
+profile_tls_ech=
+profile_ech_config=
 dns_upstreams=
 dns_china_upstreams=
 dns_forwards=
@@ -364,6 +373,7 @@ saved_option_names=(
   manifest_signing_key manifest_path manifest_export_path manifest_extra_signing_key manifest_gateways manifest_bootstrap_urls manifest_doh_urls
   profile_backup_servers profile_transport profile_doh profile_manifest_only profile_inline_manifest profile_relays
   profile_bypass_china profile_exclude_routes profile_ws_path profile_tls_sni profile_thumbprint
+  profile_evasion profile_tls_ech profile_ech_config
   ipv6_pool ipv6_routed
 )
 declare -A saved_options=()
@@ -634,6 +644,12 @@ while [[ $# -gt 0 ]]; do
     --profile-tls-sni=*) profile_tls_sni=${1#*=}; shift ;;
     --profile-thumbprint) require_value "$@"; profile_thumbprint=$2; shift 2 ;;
     --profile-thumbprint=*) profile_thumbprint=${1#*=}; shift ;;
+    --profile-evasion) require_value "$@"; profile_evasion=$2; shift 2 ;;
+    --profile-evasion=*) profile_evasion=${1#*=}; shift ;;
+    --profile-tls-ech) require_value "$@"; profile_tls_ech=$2; shift 2 ;;
+    --profile-tls-ech=*) profile_tls_ech=${1#*=}; shift ;;
+    --profile-ech-config) require_value "$@"; profile_ech_config=$2; shift 2 ;;
+    --profile-ech-config=*) profile_ech_config=${1#*=}; shift ;;
     --oidc-issuer) require_value "$@"; oidc_issuer=$2; shift 2 ;;
     --min-client-version) require_value "$@"; min_client_version=$2; shift 2 ;;
     --min-client-version=*) min_client_version=${1#*=}; shift ;;
@@ -1443,6 +1459,44 @@ if [[ -n $profile_thumbprint ]]; then
     die "--profile-thumbprint must be a 64-character hexadecimal SHA-256 digest"
   distribution_arguments+=" --profile-thumbprint $profile_thumbprint"
 fi
+if [[ -n $profile_evasion ]]; then
+  profile_evasion=${profile_evasion,,}
+  case "$profile_evasion" in
+    off|auto|aggressive) distribution_arguments+=" --profile-evasion $profile_evasion" ;;
+    *) die "--profile-evasion must be off, auto, or aggressive" ;;
+  esac
+fi
+if [[ -n $profile_tls_ech ]]; then
+  profile_tls_ech=${profile_tls_ech,,}
+  case "$profile_tls_ech" in
+    off|auto|require) distribution_arguments+=" --profile-tls-ech $profile_tls_ech" ;;
+    *) die "--profile-tls-ech must be off, auto, or require" ;;
+  esac
+fi
+if [[ -n $profile_ech_config ]]; then
+  python3 - "$profile_ech_config" <<'PY' || die "--profile-ech-config must be a valid base64-encoded RFC 9849 ECHConfigList"
+import base64
+import sys
+
+raw = sys.argv[1].strip()
+if not raw or len(raw) > 4096 * 4 // 3 + 8:
+    sys.exit(1)
+decoded = None
+for alt in (None, b"-_"):
+    padded = raw + "=" * ((4 - len(raw) % 4) % 4)
+    try:
+        decoded = base64.b64decode(padded, altchars=alt, validate=True)
+        break
+    except Exception:
+        pass
+if decoded is None or len(decoded) < 4 or len(decoded) > 4096:
+    sys.exit(1)
+declared = int.from_bytes(decoded[:2], "big")
+if declared < 2 or declared + 2 != len(decoded):
+    sys.exit(1)
+PY
+  distribution_arguments+=" --profile-ech-config $profile_ech_config"
+fi
 if [[ -n $profile_exclude_routes ]]; then
   profile_exclude_routes=$(python3 - "$profile_exclude_routes" <<'PY'
 import ipaddress
@@ -1808,6 +1862,15 @@ if [[ -n $profile_tls_sni ]] && ! grep -q -- '--profile-tls-sni' <<<"$server_hel
 fi
 if [[ -n $profile_thumbprint ]] && ! grep -q -- '--profile-thumbprint' <<<"$server_help"; then
   die "selected server release does not support --profile-thumbprint"
+fi
+if [[ -n $profile_evasion ]] && ! grep -q -- '--profile-evasion' <<<"$server_help"; then
+  die "selected server release does not support --profile-evasion"
+fi
+if [[ -n $profile_tls_ech ]] && ! grep -q -- '--profile-tls-ech' <<<"$server_help"; then
+  die "selected server release does not support --profile-tls-ech"
+fi
+if [[ -n $profile_ech_config ]] && ! grep -q -- '--profile-ech-config' <<<"$server_help"; then
+  die "selected server release does not support --profile-ech-config"
 fi
 
 lease_state=/var/lib/porta/leases.json

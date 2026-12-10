@@ -60,7 +60,9 @@ const QTYPE_A: u16 = 1;
 const QTYPE_CNAME: u16 = 5;
 const QTYPE_TXT: u16 = 16;
 const QTYPE_AAAA: u16 = 28;
+const QTYPE_HTTPS: u16 = 65;
 const QCLASS_IN: u16 = 1;
+const SVC_PARAM_KEY_ECH: u16 = 5;
 
 #[derive(Clone)]
 struct CachedDnsIps {
@@ -69,7 +71,14 @@ struct CachedDnsIps {
     stale_until: Instant,
 }
 
+#[derive(Clone)]
+struct CachedDnsEch {
+    ech_config_list: Option<Vec<u8>>,
+    expires_at: Instant,
+}
+
 type DnsCacheMap = HashMap<(String, String), CachedDnsIps>;
+type DnsEchCacheMap = HashMap<(String, String), CachedDnsEch>;
 type DohCooldownMap = HashMap<String, Instant>;
 type DohH2PoolKey = (String, usize, u8);
 type DohH2PoolMap = HashMap<DohH2PoolKey, PooledDohH2>;
@@ -88,6 +97,11 @@ struct PooledDohH2 {
 
 fn dns_ip_cache() -> &'static Mutex<DnsCacheMap> {
     static CACHE: OnceLock<Mutex<DnsCacheMap>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn dns_ech_cache() -> &'static Mutex<DnsEchCacheMap> {
+    static CACHE: OnceLock<Mutex<DnsEchCacheMap>> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
@@ -226,6 +240,64 @@ pub fn clear_doh_runtime_state() {
     if let Ok(mut guard) = doh_h2_pool().lock() {
         guard.clear();
     }
+    if let Ok(mut guard) = dns_ech_cache().lock() {
+        guard.clear();
+    }
+}
+
+fn lookup_cached_ech(doh_urls: &[Url], host: &str) -> Option<Option<Vec<u8>>> {
+    let key = (cache_resolver_key(doh_urls), host.to_ascii_lowercase());
+    let now = Instant::now();
+    let mut guard = dns_ech_cache().lock().ok()?;
+    match guard.get(&key) {
+        Some(entry) if entry.expires_at > now => Some(entry.ech_config_list.clone()),
+        Some(_) => {
+            guard.remove(&key);
+            None
+        }
+        None => None,
+    }
+}
+
+fn store_cached_ech(
+    doh_urls: &[Url],
+    host: &str,
+    ech_config_list: Option<Vec<u8>>,
+    min_ttl_secs: Option<u32>,
+) {
+    let ttl = if ech_config_list.is_some() {
+        min_ttl_secs
+            .map(|secs| Duration::from_secs(u64::from(secs)).clamp(MIN_CACHE_TTL, MAX_CACHE_TTL))
+            .unwrap_or(DEFAULT_CACHE_TTL)
+    } else {
+        // Negative ECH cache stays brief so newly published HTTPS records are
+        // picked up quickly without hammering resolvers on every reconnect.
+        MIN_CACHE_TTL
+    };
+    let now = Instant::now();
+    let Some(expires_at) = now.checked_add(ttl) else {
+        return;
+    };
+    let Ok(mut guard) = dns_ech_cache().lock() else {
+        return;
+    };
+    guard.retain(|_, entry| entry.expires_at > now);
+    if guard.len() >= MAX_CACHE_ENTRIES {
+        if let Some(oldest_key) = guard
+            .iter()
+            .min_by_key(|(_, entry)| entry.expires_at)
+            .map(|(k, _)| k.clone())
+        {
+            guard.remove(&oldest_key);
+        }
+    }
+    guard.insert(
+        (cache_resolver_key(doh_urls), host.to_ascii_lowercase()),
+        CachedDnsEch {
+            ech_config_list,
+            expires_at,
+        },
+    );
 }
 
 fn cache_resolver_key(doh_urls: &[Url]) -> String {
@@ -1457,6 +1529,116 @@ pub async fn resolve_txt_with_protector(
     .await
 }
 
+/// Resolves an RFC 9460 `HTTPS` (`QTYPE=65`) record for `domain` via DoH and
+/// returns the first valid `ECHConfigList` (`SvcParamKey = 5`) payload, if any.
+///
+/// Results (including negative lookups) are TTL-cached in memory. When
+/// `doh_urls` is empty, built-in numeric-IP DoH resolvers are used so ECH
+/// discovery works without UDP/53.
+pub async fn resolve_ech_config(
+    doh_urls: &[Url],
+    domain: &str,
+    tls: &Arc<rustls::ClientConfig>,
+    browser: Browser,
+    cancellation: &CancellationToken,
+) -> Result<Option<Vec<u8>>, ClientError> {
+    resolve_ech_config_with_protector(doh_urls, domain, tls, browser, None, cancellation).await
+}
+
+pub async fn resolve_ech_config_with_protector(
+    doh_urls: &[Url],
+    domain: &str,
+    tls: &Arc<rustls::ClientConfig>,
+    browser: Browser,
+    protector: Option<&Arc<dyn SocketProtector>>,
+    cancellation: &CancellationToken,
+) -> Result<Option<Vec<u8>>, ClientError> {
+    let domain = domain.trim().trim_end_matches('.');
+    if domain.is_empty() || domain.parse::<IpAddr>().is_ok() {
+        return Ok(None);
+    }
+    let fallback;
+    let active_urls: &[Url] = if doh_urls.is_empty() {
+        fallback = builtin_doh_urls();
+        &fallback
+    } else {
+        doh_urls
+    };
+    if active_urls.is_empty() {
+        return Ok(None);
+    }
+    if let Some(cached) = lookup_cached_ech(active_urls, domain) {
+        return Ok(cached);
+    }
+
+    let query = Arc::new(encode_dns_query(domain, QTYPE_HTTPS)?);
+    let ordered = order_resolvers_by_cooldown(active_urls)
+        .into_iter()
+        .cloned()
+        .collect::<Vec<_>>();
+    let domain_owned = domain.to_owned();
+
+    let result = race_doh_resolvers(
+        ordered,
+        cancellation,
+        |resolver, attempt_cancel| {
+            let query = Arc::clone(&query);
+            let tls = Arc::clone(tls);
+            let protector = protector.cloned();
+            let domain_ref = domain_owned.clone();
+            async move {
+                if attempt_cancel.is_cancelled() {
+                    return (resolver, DohAttemptOutcome::Cancelled);
+                }
+                match query_doh(
+                    &resolver,
+                    &query,
+                    &tls,
+                    browser,
+                    protector.as_ref(),
+                    &attempt_cancel,
+                )
+                .await
+                {
+                    Ok(bytes) => match decode_dns_https_ech_with_ttl(&bytes) {
+                        Ok((configs, ttl)) if !configs.is_empty() => (
+                            resolver,
+                            DohAttemptOutcome::Winner((Some(configs[0].clone()), ttl)),
+                        ),
+                        Ok((_, ttl)) => {
+                            let msg = format!(
+                                "DoH resolver {resolver} returned no HTTPS ECH config for {domain_ref} (ttl={ttl:?})"
+                            );
+                            (resolver, DohAttemptOutcome::EmptyClean(ClientError::unavailable(msg)))
+                        }
+                        Err(error) => (resolver, DohAttemptOutcome::Failed(error)),
+                    },
+                    Err(ClientError::Closed) => (resolver, DohAttemptOutcome::Cancelled),
+                    Err(error) => (resolver, DohAttemptOutcome::Failed(error)),
+                }
+            }
+        },
+        || {
+            ClientError::unavailable(format!(
+                "DoH resolvers returned no HTTPS ECH config for {domain}"
+            ))
+        },
+    )
+    .await;
+
+    match result {
+        Ok((ech, ttl)) => {
+            store_cached_ech(active_urls, domain, ech.clone(), ttl);
+            Ok(ech)
+        }
+        Err(ClientError::Closed) => Err(ClientError::Closed),
+        Err(_) => {
+            store_cached_ech(active_urls, domain, None, None);
+            Ok(None)
+        }
+    }
+}
+
 async fn resolve_doh_endpoint_addrs(
     host: &str,
     port: u16,
@@ -1538,12 +1720,13 @@ async fn connect_doh_tls_stream(
     cancellation: &CancellationToken,
 ) -> Result<
     (
-        tokio_rustls::client::TlsStream<tokio::net::TcpStream>,
+        tokio_rustls::client::TlsStream<crate::evasion::TlsFragmentStream<tokio::net::TcpStream>>,
         SocketAddr,
     ),
     ClientError,
 > {
     let connector = TlsConnector::from(Arc::new(browser.tls(tls, false)));
+    let allow_fragment_retry = matches!(server_name, ServerName::DnsName(_));
     let mut remaining: Vec<SocketAddr> = addresses.to_vec();
     let mut last_err: Option<ClientError> = None;
     for _ in 0..4 {
@@ -1555,10 +1738,56 @@ async fn connect_doh_tls_stream(
                 Ok(pair) => pair,
                 Err(err) => return Err(err),
             };
-        match connector.connect(server_name.clone(), tcp).await {
-            Ok(stream) => return Ok((stream, dialed)),
-            Err(err) => {
+        let wrapped =
+            crate::evasion::TlsFragmentStream::new(tcp, crate::evasion::TlsFragmentMode::Off);
+        let first_attempt = if allow_fragment_retry {
+            timeout(
+                crate::evasion::ADAPTIVE_CLEAN_HANDSHAKE_TIMEOUT,
+                connector.connect(server_name.clone(), wrapped),
+            )
+            .await
+        } else {
+            Ok(connector.connect(server_name.clone(), wrapped).await)
+        };
+        match first_attempt {
+            Ok(Ok(stream)) => return Ok((stream, dialed)),
+            Ok(Err(err)) => {
+                let dpi_like =
+                    allow_fragment_retry && crate::evasion::is_dpi_indicative_tls_error(&err);
+                if dpi_like {
+                    crate::evasion::record_doh_fragment_retry();
+                    if let Ok((retry_tcp, retry_dialed)) =
+                        connect_tcp_with_nat64_fallback(&[dialed], protector, cancellation).await
+                    {
+                        let frag = crate::evasion::TlsFragmentStream::new(
+                            retry_tcp,
+                            crate::evasion::TlsFragmentMode::Header,
+                        );
+                        if let Ok(stream) = connector.connect(server_name.clone(), frag).await {
+                            return Ok((stream, retry_dialed));
+                        }
+                    }
+                }
                 last_err = Some(ClientError::unavailable(err));
+                remaining.retain(|candidate| !matches_dialed_or_nat64(*candidate, dialed));
+            }
+            Err(_) => {
+                // Handshake blackholed on a hostname DoH resolver: retry the
+                // same address with TLS ClientHello fragmentation before
+                // moving on.
+                crate::evasion::record_doh_fragment_retry();
+                if let Ok((retry_tcp, retry_dialed)) =
+                    connect_tcp_with_nat64_fallback(&[dialed], protector, cancellation).await
+                {
+                    let frag = crate::evasion::TlsFragmentStream::new(
+                        retry_tcp,
+                        crate::evasion::TlsFragmentMode::Header,
+                    );
+                    if let Ok(stream) = connector.connect(server_name.clone(), frag).await {
+                        return Ok((stream, retry_dialed));
+                    }
+                }
+                last_err = Some(ClientError::unavailable("DoH TLS handshake timed out"));
                 remaining.retain(|candidate| !matches_dialed_or_nat64(*candidate, dialed));
             }
         }
@@ -2002,6 +2231,71 @@ pub(crate) fn decode_dns_txt(message: &[u8]) -> Result<Vec<String>, ClientError>
         }
     }
     Ok(out)
+}
+
+/// Decodes RFC 9460 `HTTPS` (`QTYPE=65`) ServiceMode answers (`SvcPriority > 0`)
+/// and extracts every structurally valid `ECHConfigList` (`SvcParamKey = 5`)
+/// along with the minimum observed RR TTL.
+pub(crate) fn decode_dns_https_ech_with_ttl(
+    message: &[u8],
+) -> Result<(Vec<Vec<u8>>, Option<u32>), ClientError> {
+    let records = parse_dns_answers(message)?;
+    let mut configs = Vec::new();
+    let mut min_ttl: Option<u32> = None;
+    for (rtype, rclass, ttl, rdata) in records {
+        if rclass != QCLASS_IN || rtype != QTYPE_HTTPS || rdata.len() < 3 {
+            continue;
+        }
+        let priority = u16::from_be_bytes([rdata[0], rdata[1]]);
+        // Priority 0 is AliasMode (no SvcParams carrying ECH config).
+        if priority == 0 {
+            continue;
+        }
+        // RFC 9460 §2.2: TargetName inside HTTPS RDATA is an uncompressed DNS
+        // wire-format domain name.
+        let mut cursor = 2;
+        let mut valid_name = false;
+        while cursor < rdata.len() {
+            let label_len = rdata[cursor];
+            if label_len == 0 {
+                cursor += 1;
+                valid_name = true;
+                break;
+            }
+            if (label_len & 0b1100_0000) != 0 {
+                break;
+            }
+            let step = 1 + usize::from(label_len);
+            if cursor + step > rdata.len() {
+                break;
+            }
+            cursor += step;
+        }
+        if !valid_name {
+            continue;
+        }
+        // Parse ordered SvcParams: (key: u16, value_len: u16, value: [u8; value_len]).
+        let mut prev_key: Option<u16> = None;
+        while cursor + 4 <= rdata.len() {
+            let key = u16::from_be_bytes([rdata[cursor], rdata[cursor + 1]]);
+            let val_len = usize::from(u16::from_be_bytes([rdata[cursor + 2], rdata[cursor + 3]]));
+            cursor += 4;
+            if cursor + val_len > rdata.len() {
+                break;
+            }
+            if prev_key.is_some_and(|prev| key <= prev) {
+                break;
+            }
+            prev_key = Some(key);
+            let value = &rdata[cursor..cursor + val_len];
+            if key == SVC_PARAM_KEY_ECH && porta_wire::evasion::valid_ech_config_list_bytes(value) {
+                min_ttl = Some(min_ttl.map_or(ttl, |cur| cur.min(ttl)));
+                configs.push(value.to_vec());
+            }
+            cursor += val_len;
+        }
+    }
+    Ok((configs, min_ttl))
 }
 
 type DnsAnswer<'a> = (u16, u16, u32, &'a [u8]);
@@ -2834,5 +3128,50 @@ mod tests {
         assert!(!was_resolved_by_system_dns(host, forged_facebook_ip));
         assert!(lookup_stale_cached_ips(&dead_doh, host).is_none());
         clear_dns_ip_cache();
+    }
+
+    #[test]
+    fn decodes_https_rr_ech_svc_param_and_skips_alias_mode() {
+        let query = encode_dns_query("edge.example.com", QTYPE_HTTPS).unwrap();
+        let mut msg = query.clone();
+        // Response, no error, 2 answers (one AliasMode priority=0, one ServiceMode priority=1).
+        msg[2] = 0x81;
+        msg[3] = 0x80;
+        msg[6] = 0x00;
+        msg[7] = 0x02;
+
+        // Answer 1: AliasMode (priority=0, target="alias.example.") -> must be skipped.
+        let alias_rdata: Vec<u8> = vec![0x00, 0x00, 0x05, b'a', b'l', b'i', b'a', b's', 0x00];
+        msg.extend_from_slice(&[0xc0, 0x0c]); // name pointer
+        msg.extend_from_slice(&QTYPE_HTTPS.to_be_bytes());
+        msg.extend_from_slice(&QCLASS_IN.to_be_bytes());
+        msg.extend_from_slice(&120u32.to_be_bytes());
+        msg.extend_from_slice(&(alias_rdata.len() as u16).to_be_bytes());
+        msg.extend_from_slice(&alias_rdata);
+
+        // Answer 2: ServiceMode (priority=1, target=".", alpn="h2", ech=valid_ech_list).
+        let ech_payload: Vec<u8> = vec![0x00, 0x08, 0xfe, 0x0d, 0x00, 0x04, 1, 2, 3, 4];
+        let mut svc_rdata = Vec::new();
+        svc_rdata.extend_from_slice(&1u16.to_be_bytes()); // priority = 1
+        svc_rdata.push(0x00); // target = "."
+                              // SvcParamKey 1 (alpn): "\x02h2"
+        svc_rdata.extend_from_slice(&1u16.to_be_bytes());
+        svc_rdata.extend_from_slice(&3u16.to_be_bytes());
+        svc_rdata.extend_from_slice(&[2, b'h', b'2']);
+        // SvcParamKey 5 (ech): valid ECHConfigList
+        svc_rdata.extend_from_slice(&SVC_PARAM_KEY_ECH.to_be_bytes());
+        svc_rdata.extend_from_slice(&(ech_payload.len() as u16).to_be_bytes());
+        svc_rdata.extend_from_slice(&ech_payload);
+
+        msg.extend_from_slice(&[0xc0, 0x0c]);
+        msg.extend_from_slice(&QTYPE_HTTPS.to_be_bytes());
+        msg.extend_from_slice(&QCLASS_IN.to_be_bytes());
+        msg.extend_from_slice(&300u32.to_be_bytes());
+        msg.extend_from_slice(&(svc_rdata.len() as u16).to_be_bytes());
+        msg.extend_from_slice(&svc_rdata);
+
+        let (configs, ttl) = decode_dns_https_ech_with_ttl(&msg).unwrap();
+        assert_eq!(configs, vec![ech_payload]);
+        assert_eq!(ttl, Some(300));
     }
 }

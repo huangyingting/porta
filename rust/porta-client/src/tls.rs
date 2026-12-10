@@ -4,9 +4,10 @@ use std::path::Path;
 use std::sync::Arc;
 
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::client::{EchConfig, EchMode};
 use rustls::crypto::CryptoProvider;
 use rustls::pki_types::pem::PemObject as _;
-use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+use rustls::pki_types::{CertificateDer, EchConfigListBytes, ServerName, UnixTime};
 use rustls::{ClientConfig, DigitallySignedStruct, Error as RustlsError, SignatureScheme};
 use rustls_platform_verifier::Verifier;
 use sha2::{Digest, Sha256};
@@ -33,6 +34,8 @@ pub enum TlsConfigError {
     Configure(#[from] RustlsError),
     #[error("configure certificate roots: {0}")]
     ConfigureRoots(#[from] rustls::client::VerifierBuilderError),
+    #[error("configure TLS ECH: {0}")]
+    Ech(#[source] RustlsError),
 }
 
 pub fn platform_config() -> Result<Arc<ClientConfig>, TlsConfigError> {
@@ -158,6 +161,41 @@ pub fn override_verify_hostname(
     let inner = Arc::clone(danger.verifier());
     danger.set_certificate_verifier(Arc::new(ExpectedHostVerifier { inner, expected }));
     Ok(())
+}
+
+/// Builds a TLS 1.3 `ClientConfig` derived from `base` with RFC 9849 Encrypted
+/// Client Hello (ECH) enabled for the given wire `ECHConfigList` bytes.
+///
+/// Preserves the caller's crypto provider, certificate verifier (including CA,
+/// pinning, or custom hostname verification), ALPN protocols, certificate
+/// decompressors, and resumption store while clearing any custom ClientHello
+/// extension rewriter so the outer/inner HPKE transcripts remain valid.
+pub fn apply_ech_config(
+    base: &ClientConfig,
+    ech_config_list: &[u8],
+) -> Result<ClientConfig, TlsConfigError> {
+    let ech = EchConfig::new(
+        EchConfigListBytes::from(ech_config_list.to_vec()),
+        rustls::crypto::aws_lc_rs::hpke::ALL_SUPPORTED_SUITES,
+    )
+    .map_err(TlsConfigError::Ech)?;
+    let mut cloned = base.clone();
+    let verifier = Arc::clone(cloned.dangerous().verifier());
+    let mut out = ClientConfig::builder_with_provider(Arc::clone(base.crypto_provider()))
+        .with_ech(EchMode::Enable(ech))
+        .map_err(TlsConfigError::Ech)?
+        .dangerous()
+        .with_custom_certificate_verifier(verifier)
+        .with_no_client_auth();
+    out.alpn_protocols = base.alpn_protocols.clone();
+    out.cert_decompressors = base.cert_decompressors.clone();
+    out.enable_sni = true;
+    out.enable_early_data = base.enable_early_data;
+    out.enable_secret_extraction = base.enable_secret_extraction;
+    out.max_fragment_size = base.max_fragment_size;
+    out.resumption = base.resumption.clone();
+    out.client_hello_customizer = None;
+    Ok(out)
 }
 
 #[derive(Debug)]
@@ -381,5 +419,46 @@ mod tests {
             err.to_string().contains("thumbprint mismatch"),
             "unexpected TLS error: {err}"
         );
+    }
+
+    #[test]
+    fn apply_ech_config_accepts_valid_ech_config_list_and_rejects_malformed() {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let base = config(None, None, true).unwrap();
+
+        // Reject truncated / malformed ECHConfigList.
+        assert!(apply_ech_config(&base, &[0x00, 0x04, 0xfe, 0x0d]).is_err());
+
+        // Construct a minimal RFC 9849 ECHConfigList with a valid X25519
+        // KEM (0x0020) + HKDF-SHA256 (0x0001) + AES-128-GCM (0x0001) suite.
+        let mut contents = Vec::new();
+        contents.push(0x01); // config_id
+        contents.extend_from_slice(&0x0020u16.to_be_bytes()); // DHKEM(X25519, HKDF-SHA256)
+        let pub_key = [0x42u8; 32];
+        contents.extend_from_slice(&(pub_key.len() as u16).to_be_bytes());
+        contents.extend_from_slice(&pub_key);
+        // cipher_suites: length 4 -> (kdf=0x0001, aead=0x0001)
+        contents.extend_from_slice(&4u16.to_be_bytes());
+        contents.extend_from_slice(&0x0001u16.to_be_bytes());
+        contents.extend_from_slice(&0x0001u16.to_be_bytes());
+        contents.push(64); // maximum_name_length
+        let public_name = b"public.example.com";
+        contents.push(public_name.len() as u8);
+        contents.extend_from_slice(public_name);
+        contents.extend_from_slice(&0u16.to_be_bytes()); // extensions length = 0
+
+        let mut cfg_entry = Vec::new();
+        cfg_entry.extend_from_slice(&0xfe0du16.to_be_bytes()); // ECH version
+        cfg_entry.extend_from_slice(&(contents.len() as u16).to_be_bytes());
+        cfg_entry.extend_from_slice(&contents);
+
+        let mut ech_list = Vec::new();
+        ech_list.extend_from_slice(&(cfg_entry.len() as u16).to_be_bytes());
+        ech_list.extend_from_slice(&cfg_entry);
+
+        let derived = apply_ech_config(&base, &ech_list)
+            .expect("valid RFC 9849 ECHConfigList should configure rustls ECH");
+        assert!(derived.enable_sni);
+        assert!(derived.client_hello_customizer.is_none());
     }
 }

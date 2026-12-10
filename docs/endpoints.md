@@ -125,7 +125,8 @@ The operations listener defaults to `127.0.0.1:9090`:
     and answers conditional `If-None-Match` requests with `304 Not Modified`);
   - authentication: `porta_auth_failures_total`, `porta_abuse_rejections_total`;
   - `porta_tls_certificate_expiry_timestamp_seconds` for the certificate being
-    served;
+    served, and `porta_tls_evasion_sni_total{kind}` (`trailing_dot`, `omitted`)
+    tracking normalized trailing-dot and omitted-SNI handshakes;
   - `porta_dns_answers_total{outcome}` (`local`, `cached`, `forwarded`,
     `blocked`, `failed`, `refused`, `malformed`) with the built-in resolver;
   - `porta_upstream_*` on cascade relays;

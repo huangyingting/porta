@@ -15,6 +15,7 @@ import io.flutter.plugin.common.MethodCall
 import io.flutter.plugin.common.MethodChannel
 import org.json.JSONArray
 import org.json.JSONObject
+import portamobile.Portamobile
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -237,11 +238,40 @@ class MainActivity : FlutterActivity() {
         val autoConnect = call.argument<Boolean>("connectAtLogin") ?: false
         val bypassChinaArg = call.argument<Boolean>("bypassChina")
         val rawRelay = call.argument<String>("relay")?.trim().orEmpty()
+        val evasionArg = call.argument<String>("evasion")
+        val tlsEchArg = call.argument<String>("tlsEch")
+        val echConfigArg = call.argument<String>("echConfig")
+        val normalizedEchConfig = if (echConfigArg != null) {
+            val trimmed = echConfigArg.trim()
+            if (trimmed.isEmpty()) {
+                ""
+            } else {
+                normalizeEchConfig(trimmed)
+                    ?: throw IllegalArgumentException("Enter a valid base64-encoded ECHConfigList.")
+            }
+        } else {
+            null
+        }
 
         val existing = if (id.isNotEmpty()) store.profiles().firstOrNull { it.id == id } else null
         val parsedUri = ProfileQr.parse(rawServer)
         if (parsedUri != null) {
             val imported = parsedUri.newProfile()
+            val mergedEvasion = if (evasionArg != null) {
+                normalizeProfileEvasion(evasionArg).ifEmpty { imported.evasion }
+            } else {
+                imported.evasion
+            }
+            val mergedTlsEch = if (tlsEchArg != null) {
+                normalizeProfileTlsEch(tlsEchArg).ifEmpty { imported.tlsEch }
+            } else {
+                imported.tlsEch
+            }
+            val mergedEchConfig = if (!normalizedEchConfig.isNullOrEmpty()) {
+                normalizedEchConfig
+            } else {
+                imported.echConfig
+            }
             val merged = imported.copy(
                 id = existing?.id ?: imported.id,
                 name = rawName.ifEmpty { imported.name },
@@ -255,6 +285,9 @@ class MainActivity : FlutterActivity() {
                 },
                 transport = if (normalizedTransport == "auto") imported.transport else normalizedTransport,
                 relay = rawRelay.ifEmpty { imported.relay },
+                evasion = mergedEvasion,
+                tlsEch = mergedTlsEch,
+                echConfig = mergedEchConfig,
             )
             require(merged.hasEndpointOrManifest()) { "Enter a valid https:// gateway URL or porta://profile link." }
             require(isValidToken(merged.token)) { "Enter a valid access token." }
@@ -285,6 +318,9 @@ class MainActivity : FlutterActivity() {
             thumbprint = existing?.thumbprint.orEmpty(),
             bypassChina = bypassChinaArg ?: (existing?.bypassChina ?: false),
             excludeRoutes = existing?.excludeRoutes.orEmpty(),
+            evasion = if (evasionArg != null) normalizeProfileEvasion(evasionArg) else existing?.evasion.orEmpty(),
+            tlsEch = if (tlsEchArg != null) normalizeProfileTlsEch(tlsEchArg) else existing?.tlsEch.orEmpty(),
+            echConfig = normalizedEchConfig ?: existing?.echConfig.orEmpty(),
         )
         require(profile.hasEndpointOrManifest()) { "Enter a valid https:// gateway URL or porta://profile link." }
         require(isValidToken(profile.token)) { "Enter a valid access token." }
@@ -352,6 +388,9 @@ class MainActivity : FlutterActivity() {
                     .put("allowLan", p.allowLan)
                     .put("connectAtLogin", p.autoConnect)
                     .put("relay", p.relay)
+                    .put("evasion", p.evasion)
+                    .put("tlsEch", p.tlsEch)
+                    .put("echConfig", p.echConfig)
                     .put("browser", "auto")
                     .put("selected", p.id == selectedId)
                     .put("active", isActive)
@@ -377,6 +416,8 @@ class MainActivity : FlutterActivity() {
         } catch (_: Exception) {
             "0.1.53"
         }
+
+        val evasionTelemetry = runCatching { JSONObject(Portamobile.evasionTelemetry()) }.getOrNull()
 
         return JSONObject()
             .put("platform", "android")
@@ -411,6 +452,7 @@ class MainActivity : FlutterActivity() {
             .put("directPeers", JSONArray())
             .put("signInUntil", "")
             .put("signInSuggested", false)
+            .put("evasionTelemetry", evasionTelemetry ?: JSONObject.NULL)
             .put("activity", activityArray)
     }
 

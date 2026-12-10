@@ -289,6 +289,7 @@ mod sni_resolver {
                 rscsni
                     .resolve(ClientHello {
                         server_name: &None,
+                        server_name_trailing_dot: false,
                         signature_schemes: &[],
                         alpn: None,
                         server_cert_types: None,
@@ -311,6 +312,7 @@ mod sni_resolver {
                 rscsni
                     .resolve(ClientHello {
                         server_name: &Some(name),
+                        server_name_trailing_dot: false,
                         signature_schemes: &[],
                         alpn: None,
                         server_cert_types: None,

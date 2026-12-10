@@ -38,6 +38,9 @@ class PortaProfile {
     this.connectAtLogin = false,
     this.relay = '',
     this.browser = 'auto',
+    this.evasion = 'auto',
+    this.tlsEch = 'auto',
+    this.echConfig = '',
     this.selected = false,
     this.active = false,
     this.status = '',
@@ -54,6 +57,9 @@ class PortaProfile {
   final bool connectAtLogin;
   final String relay;
   final String browser;
+  final String evasion;
+  final String tlsEch;
+  final String echConfig;
   final bool selected;
   final bool active;
   final String status;
@@ -71,6 +77,9 @@ class PortaProfile {
       connectAtLogin: _asBool(json['connectAtLogin']),
       relay: _asString(json['relay']),
       browser: _asString(json['browser'], fallback: 'auto'),
+      evasion: normalizeEvasion(_asString(json['evasion'], fallback: 'auto')),
+      tlsEch: normalizeTlsEch(_asString(json['tlsEch'], fallback: 'auto')),
+      echConfig: _asString(json['echConfig']),
       selected: _asBool(json['selected']),
       active: _asBool(json['active']),
       status: _asString(json['status']),
@@ -89,6 +98,9 @@ class PortaProfile {
         'connectAtLogin': connectAtLogin,
         'relay': relay,
         'browser': browser,
+        'evasion': evasion,
+        'tlsEch': tlsEch,
+        'echConfig': echConfig,
         'selected': selected,
         'active': active,
         'status': status,
@@ -120,6 +132,9 @@ class ProfileDraft {
     this.bypassChina,
     this.relay = '',
     this.browser = 'auto',
+    this.evasion = 'auto',
+    this.tlsEch = 'auto',
+    this.echConfig = '',
   });
 
   final String id;
@@ -133,6 +148,9 @@ class ProfileDraft {
   final bool? bypassChina;
   final String relay;
   final String browser;
+  final String evasion;
+  final String tlsEch;
+  final String echConfig;
 
   Map<String, dynamic> toJson() {
     final map = <String, dynamic>{
@@ -146,12 +164,62 @@ class ProfileDraft {
       'connectAtLogin': connectAtLogin,
       'relay': relay,
       'browser': browser,
+      'evasion': evasion,
+      'tlsEch': tlsEch,
+      'echConfig': echConfig,
     };
     if (bypassChina != null) {
       map['bypassChina'] = bypassChina;
     }
     return map;
   }
+}
+
+class PortaEvasionTelemetry {
+  const PortaEvasionTelemetry({
+    this.tlsFragmentedHandshakes = 0,
+    this.tlsAutoEscalations = 0,
+    this.quicDecoyHandshakes = 0,
+    this.quicAutoEscalations = 0,
+    this.echHandshakes = 0,
+    this.echFallbacks = 0,
+    this.dohFragmentRetries = 0,
+    this.activeTlsEscalations = 0,
+    this.activeQuicEscalations = 0,
+  });
+
+  final int tlsFragmentedHandshakes;
+  final int tlsAutoEscalations;
+  final int quicDecoyHandshakes;
+  final int quicAutoEscalations;
+  final int echHandshakes;
+  final int echFallbacks;
+  final int dohFragmentRetries;
+  final int activeTlsEscalations;
+  final int activeQuicEscalations;
+
+  factory PortaEvasionTelemetry.fromJson(Map<String, dynamic> json) {
+    return PortaEvasionTelemetry(
+      tlsFragmentedHandshakes: _asInt(json['tlsFragmentedHandshakes']),
+      tlsAutoEscalations: _asInt(json['tlsAutoEscalations']),
+      quicDecoyHandshakes: _asInt(json['quicDecoyHandshakes']),
+      quicAutoEscalations: _asInt(json['quicAutoEscalations']),
+      echHandshakes: _asInt(json['echHandshakes']),
+      echFallbacks: _asInt(json['echFallbacks']),
+      dohFragmentRetries: _asInt(json['dohFragmentRetries']),
+      activeTlsEscalations: _asInt(json['activeTlsEscalations']),
+      activeQuicEscalations: _asInt(json['activeQuicEscalations']),
+    );
+  }
+
+  int get totalEvadedHandshakes => tlsFragmentedHandshakes + quicDecoyHandshakes;
+  int get totalAutoEscalations => tlsAutoEscalations + quicAutoEscalations;
+  bool get hasActivity =>
+      totalEvadedHandshakes > 0 ||
+      totalAutoEscalations > 0 ||
+      echHandshakes > 0 ||
+      echFallbacks > 0 ||
+      dohFragmentRetries > 0;
 }
 
 class PortaTrafficSample {
@@ -214,6 +282,7 @@ class PortaSnapshot {
     this.directPeers = const <String>[],
     this.signInUntil = '',
     this.signInSuggested = false,
+    this.evasionTelemetry,
     this.activity = const <String>[],
   });
 
@@ -249,6 +318,7 @@ class PortaSnapshot {
   final List<String> directPeers;
   final String signInUntil;
   final bool signInSuggested;
+  final PortaEvasionTelemetry? evasionTelemetry;
   final List<String> activity;
 
   factory PortaSnapshot.fromJson(Map<String, dynamic> json) {
@@ -261,6 +331,10 @@ class PortaSnapshot {
         }
       }
     }
+    final rawTelemetry = json['evasionTelemetry'];
+    final evasionTelemetry = rawTelemetry is Map
+        ? PortaEvasionTelemetry.fromJson(Map<String, dynamic>.from(rawTelemetry))
+        : null;
     return PortaSnapshot(
       platform: _asString(json['platform'], fallback: 'unknown'),
       version: _asString(json['version'], fallback: '0.1.53'),
@@ -296,6 +370,7 @@ class PortaSnapshot {
       directPeers: _asStringList(json['directPeers']),
       signInUntil: _asString(json['signInUntil']),
       signInSuggested: _asBool(json['signInSuggested']),
+      evasionTelemetry: evasionTelemetry,
       activity: _asStringList(json['activity']),
     );
   }
@@ -334,6 +409,7 @@ class PortaSnapshot {
       directPeers: directPeers,
       signInUntil: signInUntil,
       signInSuggested: signInSuggested,
+      evasionTelemetry: evasionTelemetry,
       activity: activity,
     );
   }
@@ -405,6 +481,38 @@ String normalizeBrowser(String raw) {
   }
 }
 
+/// Normalizes a DPI evasion mode to `off`, `auto`, `aggressive`, or `custom`.
+String normalizeEvasion(String raw) {
+  switch (raw.trim().toLowerCase()) {
+    case 'off':
+    case 'none':
+    case 'disabled':
+      return 'off';
+    case 'aggressive':
+    case 'high':
+      return 'aggressive';
+    case 'custom':
+      return 'custom';
+    default:
+      return 'auto';
+  }
+}
+
+/// Normalizes a TLS ECH mode to `off`, `auto`, or `require`.
+String normalizeTlsEch(String raw) {
+  switch (raw.trim().toLowerCase()) {
+    case 'off':
+    case 'disabled':
+      return 'off';
+    case 'require':
+    case 'required':
+    case 'strict':
+      return 'require';
+    default:
+      return 'auto';
+  }
+}
+
 /// Lightweight parser for `porta://profile?...` URIs used to preview or prefill
 /// the Flutter quick-setup form before handing the URI to the native backend.
 class ParsedProfileUri {
@@ -417,6 +525,9 @@ class ParsedProfileUri {
     this.transport = 'auto',
     this.relay = '',
     this.bypassChina = false,
+    this.evasion = '',
+    this.tlsEch = '',
+    this.echConfig = '',
   });
 
   final String name;
@@ -427,6 +538,9 @@ class ParsedProfileUri {
   final String transport;
   final String relay;
   final bool bypassChina;
+  final String evasion;
+  final String tlsEch;
+  final String echConfig;
 
   static ParsedProfileUri? tryParse(String raw) {
     final trimmed = raw.trim();
@@ -469,6 +583,9 @@ class ParsedProfileUri {
     final relay = firstOf(<String>['relay']);
     final bypassRaw = firstOf(<String>['bypass_china', 'bypassChina']).toLowerCase();
     final bypassChina = bypassRaw == '1' || bypassRaw == 'true' || bypassRaw == 'yes';
+    final evasionRaw = firstOf(<String>['evasion']);
+    final tlsEchRaw = firstOf(<String>['tls_ech', 'tlsEch']);
+    final echConfig = firstOf(<String>['ech_config', 'echConfig']);
     var name = firstOf(<String>['name']);
     if (name.isEmpty && server.isNotEmpty) {
       final serverUri = Uri.tryParse(server);
@@ -486,6 +603,9 @@ class ParsedProfileUri {
       transport: normalizeTransport(transport),
       relay: relay,
       bypassChina: bypassChina,
+      evasion: evasionRaw.isEmpty ? '' : normalizeEvasion(evasionRaw),
+      tlsEch: tlsEchRaw.isEmpty ? '' : normalizeTlsEch(tlsEchRaw),
+      echConfig: echConfig,
     );
   }
 }

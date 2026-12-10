@@ -36,6 +36,7 @@ data class ResolvedEndpoint(
     val thumbprint: String = "",
     val sni: String = "",
     val wsPath: String = "",
+    val echConfig: String = "",
     val weight: Int = 100,
 )
 
@@ -61,6 +62,7 @@ class Dialer internal constructor(handle: Long) : AutoCloseable {
                 thumbprint = obj.optString("thumbprint"),
                 sni = obj.optString("sni"),
                 wsPath = obj.optString("wsPath"),
+                echConfig = obj.optString("echConfig"),
                 weight = obj.optInt("weight", 100),
             )
         }
@@ -79,6 +81,9 @@ class Dialer internal constructor(handle: Long) : AutoCloseable {
         bypassChina: Boolean = false,
         excludeRoutes: List<String> = emptyList(),
         dohUrls: List<String> = emptyList(),
+        evasion: String = "",
+        tlsEch: String = "",
+        echConfig: String = "",
     ): Session {
         val activeHandle = handle.get()
         if (activeHandle == 0L) throw IOException("tunnel dialer is closed")
@@ -96,6 +101,9 @@ class Dialer internal constructor(handle: Long) : AutoCloseable {
                     bypassChina,
                     excludeRoutes,
                     dohUrls,
+                    evasion,
+                    tlsEch,
+                    echConfig,
                     proofProvider,
                     protector,
                 )
@@ -118,6 +126,9 @@ class Dialer internal constructor(handle: Long) : AutoCloseable {
         tlsSni: String = "",
         thumbprint: String = "",
         dohUrls: List<String> = emptyList(),
+        evasion: String = "",
+        tlsEch: String = "",
+        echConfig: String = "",
     ): String {
         val activeHandle = handle.get()
         if (activeHandle == 0L) throw IOException("tunnel dialer is closed")
@@ -132,6 +143,9 @@ class Dialer internal constructor(handle: Long) : AutoCloseable {
                 tlsSni,
                 thumbprint,
                 dohUrls,
+                evasion,
+                tlsEch,
+                echConfig,
                 proofProvider,
                 protector,
             )
@@ -218,6 +232,8 @@ object Portamobile {
 
     fun notifyNetworkChange() = callNative { nativeNotifyNetworkChange() }
 
+    fun evasionTelemetry(): String = callNative { nativeEvasionTelemetry() }
+
     fun deviceID(publicKey: ByteArray): String =
         callNative { nativeDeviceIDFromPublicKey(publicKey) }
 
@@ -272,9 +288,30 @@ object Portamobile {
         bypassChina: Boolean,
         excludeRoutes: List<String>,
         dohUrls: List<String>,
+        evasion: String,
+        tlsEch: String,
+        echConfig: String,
         proofProvider: ProofProvider,
         protector: Protector,
     ): Long = when {
+        evasion.isNotEmpty() || tlsEch.isNotEmpty() || echConfig.isNotEmpty() -> nativeDialWithEvasionOptions(
+            dialer,
+            server,
+            token,
+            remoteIP,
+            transport.ifEmpty { "auto" },
+            thumbprint,
+            tlsSni,
+            wsPath,
+            bypassChina,
+            excludeRoutes.joinToString(","),
+            dohUrls.joinToString(","),
+            evasion,
+            tlsEch,
+            echConfig,
+            proofProvider,
+            protector,
+        )
         tlsSni.isNotEmpty() || wsPath.isNotEmpty() || bypassChina || excludeRoutes.isNotEmpty() || dohUrls.isNotEmpty() -> nativeDialWithFullOptions(
             dialer,
             server,
@@ -328,10 +365,28 @@ object Portamobile {
         tlsSni: String,
         thumbprint: String,
         dohUrls: List<String>,
+        evasion: String,
+        tlsEch: String,
+        echConfig: String,
         proofProvider: ProofProvider,
         protector: Protector,
-    ): String = if (tlsSni.isNotEmpty() || thumbprint.isNotEmpty() || dohUrls.isNotEmpty()) {
-        nativeAttestWithOptions(
+    ): String = when {
+        evasion.isNotEmpty() || tlsEch.isNotEmpty() || echConfig.isNotEmpty() -> nativeAttestWithEvasionOptions(
+            dialer,
+            server,
+            token,
+            remoteIP,
+            certificates,
+            tlsSni,
+            thumbprint,
+            dohUrls.joinToString(","),
+            evasion,
+            tlsEch,
+            echConfig,
+            proofProvider,
+            protector,
+        )
+        tlsSni.isNotEmpty() || thumbprint.isNotEmpty() || dohUrls.isNotEmpty() -> nativeAttestWithOptions(
             dialer,
             server,
             token,
@@ -343,8 +398,7 @@ object Portamobile {
             proofProvider,
             protector,
         )
-    } else {
-        nativeAttest(dialer, server, token, remoteIP, certificates, proofProvider, protector)
+        else -> nativeAttest(dialer, server, token, remoteIP, certificates, proofProvider, protector)
     }
 
     /** Milliseconds the gateway at [server] takes to accept [remoteIP], or null; see nativeProbe. */
@@ -408,6 +462,22 @@ object Portamobile {
         proofProvider: ProofProvider,
         protector: Protector,
     ): String
+    @JvmStatic private external fun nativeAttestWithEvasionOptions(
+        dialer: Long,
+        server: String,
+        token: String,
+        remoteIP: String,
+        certificates: String,
+        tlsSni: String,
+        thumbprint: String,
+        dohUrlsCsv: String,
+        evasion: String,
+        tlsEch: String,
+        echConfig: String,
+        proofProvider: ProofProvider,
+        protector: Protector,
+    ): String
+    @JvmStatic private external fun nativeEvasionTelemetry(): String
     @JvmStatic private external fun nativeProbe(
         server: String,
         remoteIP: String,
@@ -458,6 +528,24 @@ object Portamobile {
         bypassChina: Boolean,
         excludeRoutesCsv: String,
         dohUrlsCsv: String,
+        proofProvider: ProofProvider,
+        protector: Protector,
+    ): Long
+    @JvmStatic private external fun nativeDialWithEvasionOptions(
+        dialer: Long,
+        server: String,
+        token: String,
+        remoteIP: String,
+        transport: String,
+        thumbprint: String,
+        tlsSni: String,
+        wsPath: String,
+        bypassChina: Boolean,
+        excludeRoutesCsv: String,
+        dohUrlsCsv: String,
+        evasion: String,
+        tlsEch: String,
+        echConfig: String,
         proofProvider: ProofProvider,
         protector: Protector,
     ): Long

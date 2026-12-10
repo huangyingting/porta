@@ -37,9 +37,12 @@ class _ProfileEditorSheetState extends State<ProfileEditorSheet> {
   late final TextEditingController _tokenCtrl;
   late final TextEditingController _backupsCtrl;
   late final TextEditingController _relayCtrl;
+  late final TextEditingController _echConfigCtrl;
 
   String _transport = 'auto';
   String _browser = 'auto';
+  String _evasion = 'auto';
+  String _tlsEch = 'auto';
   bool _allowLan = false;
   bool _bypassChina = false;
   bool _connectAtLogin = false;
@@ -63,13 +66,19 @@ class _ProfileEditorSheetState extends State<ProfileEditorSheet> {
       text: existing?.backupServers.join('\n') ?? '',
     );
     _relayCtrl = TextEditingController(text: existing?.relay ?? '');
+    _echConfigCtrl = TextEditingController(text: existing?.echConfig ?? '');
     _transport = normalizeTransport(existing?.transport ?? 'auto');
     _browser = normalizeBrowser(existing?.browser ?? 'auto');
+    _evasion = normalizeEvasion(existing?.evasion ?? 'auto');
+    _tlsEch = normalizeTlsEch(existing?.tlsEch ?? 'auto');
     _allowLan = existing?.allowLan ?? false;
     _bypassChina = existing?.bypassChina ?? false;
     _connectAtLogin = existing?.connectAtLogin ?? false;
     _showAdvanced = (existing?.backupServers.isNotEmpty ?? false) ||
         (existing?.relay.isNotEmpty ?? false) ||
+        (existing?.echConfig.isNotEmpty ?? false) ||
+        _evasion != 'auto' ||
+        _tlsEch != 'auto' ||
         _bypassChina ||
         _allowLan;
   }
@@ -82,6 +91,7 @@ class _ProfileEditorSheetState extends State<ProfileEditorSheet> {
     _tokenCtrl.dispose();
     _backupsCtrl.dispose();
     _relayCtrl.dispose();
+    _echConfigCtrl.dispose();
     super.dispose();
   }
 
@@ -108,6 +118,15 @@ class _ProfileEditorSheetState extends State<ProfileEditorSheet> {
       if (parsed.relay.isNotEmpty) _relayCtrl.text = parsed.relay;
       _transport = normalizeTransport(parsed.transport);
       _bypassChina = parsed.bypassChina;
+      if (parsed.evasion.isNotEmpty) {
+        _evasion = normalizeEvasion(parsed.evasion);
+      }
+      if (parsed.tlsEch.isNotEmpty) {
+        _tlsEch = normalizeTlsEch(parsed.tlsEch);
+      }
+      if (parsed.echConfig.isNotEmpty) {
+        _echConfigCtrl.text = parsed.echConfig;
+      }
       _saveError = null;
       _quickFeedback = widget.strings.t(
         'Profile link parsed — tap Save Profile to finish.',
@@ -156,6 +175,9 @@ class _ProfileEditorSheetState extends State<ProfileEditorSheet> {
       bypassChina: _bypassChina,
       relay: _relayCtrl.text.trim(),
       browser: _browser,
+      evasion: _evasion,
+      tlsEch: _tlsEch,
+      echConfig: _echConfigCtrl.text.trim(),
     );
 
     final ok = await widget.onSave(draft);
@@ -393,6 +415,44 @@ class _ProfileEditorSheetState extends State<ProfileEditorSheet> {
                   onChanged: (v) {
                     if (v != null) setState(() => _browser = v);
                   },
+                ),
+                const SizedBox(height: 12),
+                DropdownButtonFormField<String>(
+                  key: ValueKey<String>('evasion-$_evasion'),
+                  initialValue: _evasion,
+                  decoration: InputDecoration(labelText: s.evasionMode),
+                  items: <DropdownMenuItem<String>>[
+                    DropdownMenuItem(value: 'auto', child: Text(s.evasionAuto)),
+                    DropdownMenuItem(value: 'aggressive', child: Text(s.evasionAggressive)),
+                    DropdownMenuItem(value: 'off', child: Text(s.evasionOff)),
+                    if (_evasion == 'custom')
+                      DropdownMenuItem(value: 'custom', child: Text(s.evasionCustom)),
+                  ],
+                  onChanged: (v) {
+                    if (v != null) setState(() => _evasion = v);
+                  },
+                ),
+                const SizedBox(height: 12),
+                DropdownButtonFormField<String>(
+                  key: ValueKey<String>('tls-ech-$_tlsEch'),
+                  initialValue: _tlsEch,
+                  decoration: InputDecoration(labelText: s.tlsEchMode),
+                  items: <DropdownMenuItem<String>>[
+                    DropdownMenuItem(value: 'auto', child: Text(s.tlsEchAuto)),
+                    DropdownMenuItem(value: 'require', child: Text(s.tlsEchRequire)),
+                    DropdownMenuItem(value: 'off', child: Text(s.tlsEchOff)),
+                  ],
+                  onChanged: (v) {
+                    if (v != null) setState(() => _tlsEch = v);
+                  },
+                ),
+                const SizedBox(height: 12),
+                TextFormField(
+                  controller: _echConfigCtrl,
+                  decoration: InputDecoration(
+                    labelText: s.echConfigLabel,
+                    hintText: s.echConfigHint,
+                  ),
                 ),
                 const SizedBox(height: 8),
                 SwitchListTile.adaptive(

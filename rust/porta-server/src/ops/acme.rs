@@ -118,13 +118,11 @@ impl AutomaticCertificateManager {
             }
             None => resolver.clone(),
         };
-        let server_resolver: Arc<dyn ResolvesServerCert> = crate::ops::tls::SniFilterResolver::new(
+        let server_resolver: Arc<dyn ResolvesServerCert> =
             Arc::new(crate::ops::tls::ExpiryRecordingResolver {
-                inner: served,
+                inner: crate::ops::tls::SniFilterResolver::new(served, vec![domain.clone()]),
                 expiry: expiry.clone(),
-            }),
-            vec![domain.clone()],
-        );
+            });
 
         let mut tcp_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
         if http_listener.is_none() {

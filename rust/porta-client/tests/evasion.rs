@@ -7,7 +7,9 @@ use std::time::Duration;
 use bytes::{Buf, Bytes, BytesMut};
 use porta_client::tunnel::{self, ClientConfig, ProofProvider, Transport, TUNNEL_PATH};
 use porta_wire::device_auth::Proof;
-use porta_wire::evasion::{EvasionConfig, QuicEvasionMode, TlsFragmentMode, TlsSniMode};
+use porta_wire::evasion::{
+    EvasionConfig, QuicEvasionMode, TlsEchMode, TlsFragmentMode, TlsSniMode,
+};
 use porta_wire::{frame, masque};
 use quinn::crypto::rustls::QuicServerConfig;
 use rcgen::{generate_simple_self_signed, CertifiedKey};
@@ -112,6 +114,7 @@ impl H2TestServer {
             cancellation: CancellationToken::new(),
             browser: porta_client::fingerprint::Browser::Chrome,
             evasion,
+            ech_config: None,
         }
     }
 
@@ -471,6 +474,7 @@ async fn h3_tunnel_completes_handshake_with_quic_decoy_crypto() {
             quic_evasion: QuicEvasionMode::DecoyCrypto,
             ..Default::default()
         },
+        ech_config: None,
     };
 
     let client = tokio::spawn(tunnel::connect(config));
@@ -522,4 +526,324 @@ async fn h3_tunnel_completes_handshake_with_quic_decoy_crypto() {
         .expect("H3 tunnel with QuicEvasionMode::DecoyCrypto should connect");
     connection.close().await;
     endpoint.close(0_u32.into(), b"");
+}
+
+#[tokio::test]
+async fn ws_auto_mode_detects_dpi_reset_and_bypasses_via_fragmentation() {
+    let CertifiedKey { cert, signing_key } =
+        generate_simple_self_signed(vec!["localhost".to_owned()]).unwrap();
+    let certificate = cert.der().clone();
+    let mut server_tls = rustls::ServerConfig::builder()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![certificate.clone()],
+            PrivatePkcs8KeyDer::from(signing_key.serialize_der()).into(),
+        )
+        .unwrap();
+    server_tls.alpn_protocols = vec![b"http/1.1".to_vec()];
+    let acceptor = TlsAcceptor::from(Arc::new(server_tls));
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let ws_addr = listener.local_addr().unwrap();
+    let ws_cancel = CancellationToken::new();
+
+    let accept_cancel = ws_cancel.clone();
+    let ws_task = tokio::spawn(async move {
+        let mut tasks = JoinSet::new();
+        loop {
+            tokio::select! {
+                _ = accept_cancel.cancelled() => break,
+                accepted = listener.accept() => {
+                    let Ok((stream, _)) = accepted else { break; };
+                    let acceptor = acceptor.clone();
+                    tasks.spawn(async move {
+                        let Ok(mut tls) = acceptor.accept(stream).await else { return; };
+                        let mut buf = [0u8; 4096];
+                        let Ok(n) = tls.read(&mut buf).await else { return; };
+                        let head = String::from_utf8_lossy(&buf[..n]);
+                        let Some(ws_key) = head.lines().find_map(|line| {
+                            let (k, v) = line.split_once(':')?;
+                            k.eq_ignore_ascii_case("sec-websocket-key").then(|| v.trim().to_owned())
+                        }) else {
+                            return;
+                        };
+                        let accept = porta_client::tunnel::ws::ws_accept_key(&ws_key);
+                        let resp = format!(
+                            "HTTP/1.1 101 Switching Protocols\r\n\
+                             Upgrade: websocket\r\n\
+                             Connection: Upgrade\r\n\
+                             Sec-WebSocket-Accept: {accept}\r\n\
+                             {}: {}\r\n\
+                             x-porta-address: 10.66.0.9/24\r\n\
+                             x-porta-gateway: 10.66.0.1\r\n\
+                             x-porta-mtu: 1360\r\n\
+                             x-porta-dns: 1.1.1.1\r\n\r\n",
+                            frame::HEADER_VERSION,
+                            frame::VERSION
+                        );
+                        if tls.write_all(resp.as_bytes()).await.is_err() {
+                            return;
+                        }
+                        let _ = tls.flush().await;
+                        // Keep connection open until client closes.
+                        let mut drain = [0u8; 1024];
+                        while matches!(tls.read(&mut drain).await, Ok(m) if m > 0) {}
+                    });
+                }
+            }
+        }
+        tasks.shutdown().await;
+    });
+
+    let (proxy_addr, blocked, passed, proxy_cancel, proxy_task) =
+        start_mock_dpi_proxy(ws_addr, b"localhost").await;
+
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(certificate).unwrap();
+    let tls = Arc::new(
+        rustls::ClientConfig::builder()
+            .with_root_certificates(roots)
+            .with_no_client_auth(),
+    );
+
+    let cfg = ClientConfig {
+        url: format!("https://localhost:{}", proxy_addr.port()),
+        token: "test-account-token".to_owned(),
+        transport: Transport::WebSocket,
+        tls,
+        tls_sni: None,
+        ws_path: None,
+        doh_urls: Vec::new(),
+        timeout: Duration::from_secs(5),
+        dial_address: Some(proxy_addr),
+        proof: Arc::new(move |_method: &str, _path: &str| {
+            Ok(Proof {
+                device_id: "d-AAAAAAAAAAAAAAAAAAAAAA".to_owned(),
+                name: "rust-evasion-ws-test".to_owned(),
+                public_key: "AA".to_owned(),
+                timestamp: "1800000000".to_owned(),
+                nonce: "AAAAAAAAAAAAAAAAAAAAAA".to_owned(),
+                signature: "AA".to_owned(),
+            })
+        }),
+        socket_protector: None,
+        cancellation: CancellationToken::new(),
+        browser: porta_client::fingerprint::Browser::Chrome,
+        evasion: EvasionConfig::adaptive(),
+        ech_config: None,
+    };
+
+    let conn = tunnel::connect(cfg)
+        .await
+        .expect("WS auto mode should detect DPI reset and succeed via TLS fragmentation");
+    assert!(
+        blocked.load(Ordering::Relaxed) >= 1,
+        "WS auto mode should probe clean first"
+    );
+    assert!(
+        passed.load(Ordering::Relaxed) >= 1,
+        "WS auto mode escalated retry should pass mock DPI"
+    );
+    conn.close().await;
+
+    proxy_cancel.cancel();
+    ws_cancel.cancel();
+    let _ = timeout(Duration::from_secs(1), proxy_task).await;
+    let _ = timeout(Duration::from_secs(1), ws_task).await;
+}
+
+#[tokio::test]
+async fn manifest_https_fetch_bypasses_dpi_proxy_with_evasion() {
+    use p256::ecdsa::SigningKey;
+    use porta_client::manifest::encode_manifest_document;
+    use porta_wire::manifest::{
+        encode_verifying_key, Manifest, ManifestGateway, ManifestTransport, MANIFEST_VERSION,
+    };
+
+    let signing = SigningKey::from_bytes((&[7u8; 32]).into()).unwrap();
+    let pub_key = encode_verifying_key(signing.verifying_key()).unwrap();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    let manifest = Manifest {
+        version: MANIFEST_VERSION,
+        sequence: 42,
+        issued_at: now - 60,
+        expires_at: now + 3600,
+        gateways: vec![ManifestGateway {
+            url: "https://gw.example.com".to_owned(),
+            region: "jp-tyo".to_owned(),
+            weight: 100,
+            dial: Vec::new(),
+            transport: ManifestTransport::Auto,
+            thumbprint: String::new(),
+            sni: String::new(),
+            ws_path: String::new(),
+            evasion: EvasionConfig::adaptive(),
+            ech_config: String::new(),
+        }],
+        bootstrap_urls: Vec::new(),
+        doh_urls: Vec::new(),
+    };
+    let doc = encode_manifest_document(&manifest, &signing, None).unwrap();
+
+    let CertifiedKey { cert, signing_key } =
+        generate_simple_self_signed(vec!["localhost".to_owned()]).unwrap();
+    let certificate = cert.der().clone();
+    let mut server_tls = rustls::ServerConfig::builder()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![certificate.clone()],
+            PrivatePkcs8KeyDer::from(signing_key.serialize_der()).into(),
+        )
+        .unwrap();
+    server_tls.alpn_protocols = vec![b"http/1.1".to_vec()];
+    let acceptor = TlsAcceptor::from(Arc::new(server_tls));
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let srv_addr = listener.local_addr().unwrap();
+    let srv_cancel = CancellationToken::new();
+
+    let accept_cancel = srv_cancel.clone();
+    let body = doc.clone();
+    let srv_task = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = accept_cancel.cancelled() => break,
+                accepted = listener.accept() => {
+                    let Ok((stream, _)) = accepted else { break; };
+                    let acceptor = acceptor.clone();
+                    let body = body.clone();
+                    tokio::spawn(async move {
+                        let Ok(mut tls) = acceptor.accept(stream).await else { return; };
+                        let mut buf = [0u8; 2048];
+                        let _ = tls.read(&mut buf).await;
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = tls.write_all(resp.as_bytes()).await;
+                        let _ = tls.flush().await;
+                        let _ = tls.shutdown().await;
+                    });
+                }
+            }
+        }
+    });
+
+    let (proxy_addr, blocked, passed, proxy_cancel, proxy_task) =
+        start_mock_dpi_proxy(srv_addr, b"localhost").await;
+
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(certificate).unwrap();
+    let tls = Arc::new(
+        rustls::ClientConfig::builder()
+            .with_root_certificates(roots)
+            .with_no_client_auth(),
+    );
+
+    let sources = vec![format!(
+        "https://localhost:{}/manifest.json",
+        proxy_addr.port()
+    )];
+    let cancel = CancellationToken::new();
+
+    // Without evasion, mock DPI blocks the HTTPS manifest fetch.
+    let err = porta_client::manifest::resolve_manifest_with_protector_and_evasion(
+        &sources,
+        &pub_key,
+        None,
+        None,
+        &[],
+        &tls,
+        porta_client::fingerprint::Browser::Chrome,
+        EvasionConfig::default(),
+        None,
+        &cancel,
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        err.to_string().contains("manifest"),
+        "expected manifest fetch error when blocked by DPI, got: {err}"
+    );
+    assert!(blocked.load(Ordering::Relaxed) >= 1);
+
+    // With adaptive evasion, manifest fetch probes clean, escalates to fragmented TLS, and succeeds!
+    let resolved = porta_client::manifest::resolve_manifest_with_protector_and_evasion(
+        &sources,
+        &pub_key,
+        None,
+        None,
+        &[],
+        &tls,
+        porta_client::fingerprint::Browser::Chrome,
+        EvasionConfig::adaptive(),
+        None,
+        &cancel,
+    )
+    .await
+    .expect("manifest HTTPS fetch with adaptive evasion should bypass mock DPI");
+    assert_eq!(resolved.sequence, 42);
+    assert!(passed.load(Ordering::Relaxed) >= 1);
+
+    proxy_cancel.cancel();
+    srv_cancel.cancel();
+    let _ = timeout(Duration::from_secs(1), proxy_task).await;
+    let _ = timeout(Duration::from_secs(1), srv_task).await;
+}
+
+#[tokio::test]
+async fn tls_ech_auto_falls_back_while_require_fails_without_ech_config() {
+    let server = H2TestServer::start().await;
+
+    // 1. TlsEchMode::Auto with no explicit ECH config and no DoH HTTPS RR falls back gracefully.
+    let before = porta_client::evasion::telemetry_snapshot();
+    let auto_cfg = server.client_config(
+        server.address,
+        EvasionConfig {
+            tls_ech: TlsEchMode::Auto,
+            ..Default::default()
+        },
+    );
+    let client = tunnel::connect(auto_cfg)
+        .await
+        .expect("TlsEchMode::Auto should fall back when no ECH config is available");
+    client.close().await;
+    let after = porta_client::evasion::telemetry_snapshot();
+    assert!(
+        after.ech_fallbacks > before.ech_fallbacks,
+        "expected ech_fallbacks counter to increment"
+    );
+
+    // 2. TlsEchMode::Require with no ECH config fails hard instead of falling back to plaintext SNI.
+    let require_cfg = server.client_config(
+        server.address,
+        EvasionConfig {
+            tls_ech: TlsEchMode::Require,
+            ..Default::default()
+        },
+    );
+    let err = tunnel::connect(require_cfg)
+        .await
+        .err()
+        .expect("TlsEchMode::Require must fail when no ECH config is available");
+    assert!(
+        err.to_string().contains("ECH"),
+        "expected ECH error, got: {err}"
+    );
+
+    // 3. Malformed explicit ECH config bytes are rejected cleanly.
+    let mut bad_ech_cfg = server.client_config(server.address, EvasionConfig::default());
+    bad_ech_cfg.ech_config = Some(vec![0x00, 0x01, 0xff]);
+    let bad_err = tunnel::connect(bad_ech_cfg)
+        .await
+        .err()
+        .expect("malformed ECHConfigList bytes must be rejected");
+    assert!(
+        bad_err.to_string().contains("ECHConfigList"),
+        "expected malformed ECHConfigList error, got: {bad_err}"
+    );
+
+    server.close().await;
 }

@@ -49,6 +49,8 @@ pub struct ProfileUri {
     pub thumbprint: String,
     /// Optional wire-level DPI evasion settings (all off/normal by default).
     pub evasion: EvasionConfig,
+    /// Optional base64/base64url-encoded RFC 9849 `ECHConfigList`.
+    pub ech_config: String,
 }
 
 #[derive(Clone, Debug, Error, Eq, PartialEq)]
@@ -176,6 +178,10 @@ impl ProfileUri {
         self.evasion
             .validate()
             .map_err(|_| ProfileUriError::InvalidEvasion)?;
+        if !self.ech_config.is_empty() && !crate::evasion::valid_ech_config_base64(&self.ech_config)
+        {
+            return Err(ProfileUriError::InvalidEvasion);
+        }
         Ok(())
     }
 
@@ -250,6 +256,12 @@ impl ProfileUri {
                 "quic_evasion={}",
                 self.evasion.quic_evasion.as_str()
             ));
+        }
+        if !self.evasion.tls_ech.is_default() {
+            params.push(format!("tls_ech={}", self.evasion.tls_ech.as_str()));
+        }
+        if !self.ech_config.is_empty() {
+            params.push(format!("ech_config={}", urlencode(self.ech_config.trim())));
         }
         params.push("v=1".to_owned());
         let uri = format!("{PROFILE_URI_PREFIX}{}", params.join("&"));
@@ -377,6 +389,19 @@ impl ProfileUri {
                 "quic_evasion" => {
                     profile.evasion.quic_evasion =
                         value.parse().map_err(|_| ProfileUriError::InvalidEvasion)?;
+                }
+                "tls_ech" | "ech" => {
+                    profile.evasion.tls_ech =
+                        value.parse().map_err(|_| ProfileUriError::InvalidEvasion)?;
+                }
+                "ech_config" => {
+                    let trimmed_ech = value.trim();
+                    if !trimmed_ech.is_empty() {
+                        if !crate::evasion::valid_ech_config_base64(trimmed_ech) {
+                            return Err(ProfileUriError::InvalidEvasion);
+                        }
+                        profile.ech_config = trimmed_ech.to_owned();
+                    }
                 }
                 _ => {}
             }
@@ -517,7 +542,11 @@ mod tests {
             ws_path: "/api/v2/realtime".into(),
             sni: "cdn.cloudflare.com".into(),
             thumbprint: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".into(),
-            evasion: crate::evasion::EvasionConfig::from_preset("auto").unwrap(),
+            evasion: crate::evasion::EvasionConfig {
+                tls_ech: crate::evasion::TlsEchMode::Auto,
+                ..crate::evasion::EvasionConfig::from_preset("auto").unwrap()
+            },
+            ech_config: "AAj-DQAEAQIDBA".into(),
         };
         let uri = decentralized.to_uri().unwrap();
         assert_eq!(ProfileUri::parse(&uri).unwrap(), decentralized);

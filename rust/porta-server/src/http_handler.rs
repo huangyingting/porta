@@ -908,6 +908,7 @@ mod tests {
             cancellation: CancellationToken::new(),
             browser: porta_client::fingerprint::Browser::Chrome,
             evasion: Default::default(),
+            ech_config: None,
         })
         .await
         .unwrap();
@@ -1025,6 +1026,7 @@ mod tests {
                 cancellation: CancellationToken::new(),
                 browser: porta_client::fingerprint::Browser::Chrome,
                 evasion: Default::default(),
+                ech_config: None,
             })
             .await
             .is_err()
@@ -1051,6 +1053,7 @@ mod tests {
             cancellation: CancellationToken::new(),
             browser: porta_client::fingerprint::Browser::Chrome,
             evasion: Default::default(),
+            ech_config: None,
         })
         .await
         .unwrap();
@@ -1320,6 +1323,7 @@ mod tests {
                 cancellation: CancellationToken::new(),
                 browser: porta_client::fingerprint::Browser::Chrome,
                 evasion: Default::default(),
+                ech_config: None,
             }
         };
 
@@ -1798,6 +1802,7 @@ mod tests {
             cancellation: CancellationToken::new(),
             browser: porta_client::fingerprint::Browser::Chrome,
             evasion: Default::default(),
+            ech_config: None,
         })
         .await
         .unwrap();

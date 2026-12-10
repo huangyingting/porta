@@ -99,6 +99,7 @@ pub(super) async fn connect(config: ClientConfig) -> Result<Connection, ClientEr
             true,
             config.tls_sni.as_deref(),
             config.evasion,
+            config.ech_config.as_deref(),
             config.socket_protector.as_ref(),
             &cancellation,
         )

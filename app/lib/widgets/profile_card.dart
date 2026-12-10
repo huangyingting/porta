@@ -128,6 +128,19 @@ class ProfileCard extends StatelessWidget {
                             color: palette.warning,
                             palette: palette,
                           ),
+                        if (profile.evasion == 'aggressive' || profile.evasion == 'custom')
+                          _Tag(
+                            label: 'DPI+',
+                            color: palette.accent,
+                            palette: palette,
+                          ),
+                        if (profile.tlsEch == 'require' ||
+                            (profile.echConfig.isNotEmpty && profile.tlsEch != 'off'))
+                          _Tag(
+                            label: strings.echBadge,
+                            color: palette.info,
+                            palette: palette,
+                          ),
                         if (profile.allowLan)
                           _Tag(label: 'LAN', color: palette.textMuted, palette: palette),
                         if (profile.connectAtLogin)

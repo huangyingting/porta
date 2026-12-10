@@ -294,6 +294,70 @@ class StatusHeroCard extends StatelessWidget {
         ),
       );
     }
+    if (profile != null && profile.evasion == 'aggressive') {
+      pills.add(
+        _MetaPill(
+          label: strings.dpiAggressiveBadge,
+          color: palette.accent,
+          palette: palette,
+        ),
+      );
+    } else if (profile != null && profile.evasion == 'custom') {
+      pills.add(
+        _MetaPill(
+          label: strings.dpiCustomBadge,
+          color: palette.accent,
+          palette: palette,
+        ),
+      );
+    }
+    if (profile != null && profile.tlsEch == 'require') {
+      pills.add(
+        _MetaPill(
+          label: strings.echRequiredBadge,
+          color: palette.info,
+          palette: palette,
+        ),
+      );
+    } else if (profile != null && profile.echConfig.isNotEmpty && profile.tlsEch != 'off') {
+      pills.add(
+        _MetaPill(
+          label: strings.echBadge,
+          color: palette.info,
+          palette: palette,
+        ),
+      );
+    }
+    final telemetry = snapshot.evasionTelemetry;
+    if (telemetry != null && telemetry.hasActivity) {
+      if (telemetry.echHandshakes > 0) {
+        pills.add(
+          _MetaPill(
+            label: strings.echActiveBadge(telemetry.echHandshakes),
+            color: palette.info,
+            palette: palette,
+          ),
+        );
+      }
+      if (telemetry.totalEvadedHandshakes > 0) {
+        pills.add(
+          _MetaPill(
+            label: strings.dpiEvadedBadge(telemetry.totalEvadedHandshakes),
+            color: palette.accent,
+            palette: palette,
+          ),
+        );
+      }
+      if (telemetry.totalAutoEscalations > 0) {
+        pills.add(
+          _MetaPill(
+            label: strings.dpiEscalatedBadge(telemetry.totalAutoEscalations),
+            color: palette.warning,
+            palette: palette,
+          ),
+        );
+      }
+    }
     if (snapshot.splitRoutes.isNotEmpty) {
       pills.add(
         _MetaPill(

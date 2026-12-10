@@ -17,14 +17,90 @@ use std::collections::VecDeque;
 use std::io;
 use std::ops::Range;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 pub use porta_wire::evasion::{
-    EvasionConfig, EvasionParseError, QuicEvasionMode, TlsFragmentMode, TlsSniMode, MAX_TLS_PADDING,
+    EvasionConfig, EvasionParseError, QuicEvasionMode, TlsEchMode, TlsFragmentMode, TlsSniMode,
+    MAX_TLS_PADDING,
 };
+
+/// Process-wide counters tracking client-side wire-level DPI evasion activity
+/// for `porta status` / mobile diagnostics.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EvasionTelemetry {
+    pub tls_fragmented_handshakes: u64,
+    pub tls_auto_escalations: u64,
+    pub quic_decoy_handshakes: u64,
+    pub quic_auto_escalations: u64,
+    pub ech_handshakes: u64,
+    pub ech_fallbacks: u64,
+    pub doh_fragment_retries: u64,
+    pub active_tls_escalations: usize,
+    pub active_quic_escalations: usize,
+}
+
+static TLS_FRAGMENTED_HANDSHAKES: AtomicU64 = AtomicU64::new(0);
+static TLS_AUTO_ESCALATIONS: AtomicU64 = AtomicU64::new(0);
+static QUIC_DECOY_HANDSHAKES: AtomicU64 = AtomicU64::new(0);
+static QUIC_AUTO_ESCALATIONS: AtomicU64 = AtomicU64::new(0);
+static ECH_HANDSHAKES: AtomicU64 = AtomicU64::new(0);
+static ECH_FALLBACKS: AtomicU64 = AtomicU64::new(0);
+static DOH_FRAGMENT_RETRIES: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn record_tls_fragmented_handshake() {
+    TLS_FRAGMENTED_HANDSHAKES.fetch_add(1, Ordering::Relaxed);
+}
+
+pub(crate) fn record_tls_auto_escalation_event() {
+    TLS_AUTO_ESCALATIONS.fetch_add(1, Ordering::Relaxed);
+}
+
+pub(crate) fn record_quic_decoy_handshake() {
+    QUIC_DECOY_HANDSHAKES.fetch_add(1, Ordering::Relaxed);
+}
+
+pub(crate) fn record_quic_auto_escalation_event() {
+    QUIC_AUTO_ESCALATIONS.fetch_add(1, Ordering::Relaxed);
+}
+
+pub(crate) fn record_ech_handshake() {
+    ECH_HANDSHAKES.fetch_add(1, Ordering::Relaxed);
+}
+
+pub(crate) fn record_ech_fallback() {
+    ECH_FALLBACKS.fetch_add(1, Ordering::Relaxed);
+}
+
+pub(crate) fn record_doh_fragment_retry() {
+    DOH_FRAGMENT_RETRIES.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Returns a point-in-time snapshot of client DPI evasion counters and active
+/// adaptive per-endpoint escalations.
+pub fn telemetry_snapshot() -> EvasionTelemetry {
+    EvasionTelemetry {
+        tls_fragmented_handshakes: TLS_FRAGMENTED_HANDSHAKES.load(Ordering::Relaxed),
+        tls_auto_escalations: TLS_AUTO_ESCALATIONS.load(Ordering::Relaxed),
+        quic_decoy_handshakes: QUIC_DECOY_HANDSHAKES.load(Ordering::Relaxed),
+        quic_auto_escalations: QUIC_AUTO_ESCALATIONS.load(Ordering::Relaxed),
+        ech_handshakes: ECH_HANDSHAKES.load(Ordering::Relaxed),
+        ech_fallbacks: ECH_FALLBACKS.load(Ordering::Relaxed),
+        doh_fragment_retries: DOH_FRAGMENT_RETRIES.load(Ordering::Relaxed),
+        active_tls_escalations: crate::failover::active_tls_evasion_escalation_count(),
+        active_quic_escalations: crate::failover::active_quic_evasion_escalation_count(),
+    }
+}
+
+/// Default inter-fragment TCP pacing delay inserted between consecutive
+/// fragmented TLS `ClientHello` records so `TCP_NODELAY` + flush reliably emits
+/// distinct TCP segments on the wire rather than allowing the kernel to coalesce
+/// adjacent `write()` calls in a busy send buffer.
+pub const DEFAULT_INTER_FRAGMENT_DELAY: Duration = Duration::from_millis(2);
 
 /// Timeout bound applied to the initial clean TLS handshake probe under
 /// [`TlsFragmentMode::Auto`] so silent DPI blackhole drops trigger an immediate
@@ -391,11 +467,13 @@ pub fn is_dpi_indicative_tls_error(err: &(dyn std::error::Error + 'static)) -> b
 
 /// `AsyncRead + AsyncWrite` wrapper that fragments only the initial outgoing
 /// TLS Handshake `ClientHello` record into multiple valid TLS records (sent in
-/// separate `poll_write` syscalls) and then switches to zero-overhead
-/// pass-through for the lifetime of the connection.
+/// separate `poll_write` syscalls with flush + bounded inter-segment pacing)
+/// and then switches to zero-overhead pass-through for the lifetime of the
+/// connection.
 pub struct TlsFragmentStream<S> {
     inner: S,
     state: FragmentState,
+    inter_fragment_delay: Duration,
 }
 
 enum FragmentState {
@@ -410,6 +488,12 @@ enum FragmentState {
         /// transitioning out of `Inspecting`; returned once all fragments have
         /// been written to the inner stream.
         pending_return: usize,
+        /// Whether we need to flush `self.inner` before emitting the next
+        /// queued fragment.
+        flushing_boundary: bool,
+        /// Optional inter-fragment pacing timer separating consecutive TLS
+        /// records into distinct TCP segments on the wire.
+        delay: Option<Pin<Box<tokio::time::Sleep>>>,
     },
     Passthrough,
 }
@@ -424,7 +508,18 @@ impl<S> TlsFragmentStream<S> {
                 buf: Vec::new(),
             }
         };
-        Self { inner, state }
+        Self {
+            inner,
+            state,
+            inter_fragment_delay: DEFAULT_INTER_FRAGMENT_DELAY,
+        }
+    }
+
+    /// Overrides the inter-fragment pacing delay inserted between consecutive
+    /// TLS `ClientHello` records (set to `Duration::ZERO` to disable sleep).
+    pub fn with_inter_fragment_delay(mut self, delay: Duration) -> Self {
+        self.inter_fragment_delay = delay;
+        self
     }
 
     pub fn into_inner(self) -> S {
@@ -444,15 +539,41 @@ impl<S: AsyncRead + Unpin> AsyncRead for TlsFragmentStream<S> {
 
 impl<S: AsyncWrite + Unpin> TlsFragmentStream<S> {
     /// Writes queued fragments to `self.inner`, one fragment per `poll_write`
-    /// call so `TCP_NODELAY` transmits each TLS record in its own TCP segment.
+    /// call followed by a flush and bounded inter-fragment delay so
+    /// `TCP_NODELAY` transmits each TLS record in its own TCP segment.
     fn poll_drain_queue(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<usize>> {
+        use std::future::Future as _;
+
+        let inter_delay = self.inter_fragment_delay;
         loop {
             let (front_done, pending_ret) = match &mut self.state {
                 FragmentState::Flushing {
                     queue,
                     offset,
                     pending_return,
+                    flushing_boundary,
+                    delay,
                 } => {
+                    if *flushing_boundary {
+                        match Pin::new(&mut self.inner).poll_flush(cx) {
+                            Poll::Pending => return Poll::Pending,
+                            Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
+                            Poll::Ready(Ok(())) => {
+                                *flushing_boundary = false;
+                                if !inter_delay.is_zero() {
+                                    *delay = Some(Box::pin(tokio::time::sleep(inter_delay)));
+                                }
+                            }
+                        }
+                    }
+                    if let Some(sleep) = delay.as_mut() {
+                        match sleep.as_mut().poll(cx) {
+                            Poll::Pending => return Poll::Pending,
+                            Poll::Ready(()) => {
+                                *delay = None;
+                            }
+                        }
+                    }
                     let Some(front) = queue.front() else {
                         let ret = *pending_return;
                         self.state = FragmentState::Passthrough;
@@ -472,6 +593,9 @@ impl<S: AsyncWrite + Unpin> TlsFragmentStream<S> {
                             if *offset >= front.len() {
                                 queue.pop_front();
                                 *offset = 0;
+                                if !queue.is_empty() {
+                                    *flushing_boundary = true;
+                                }
                                 (true, *pending_return)
                             } else {
                                 (false, *pending_return)
@@ -540,6 +664,8 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for TlsFragmentStream<S> {
                             queue,
                             offset: 0,
                             pending_return: taken,
+                            flushing_boundary: false,
+                            delay: None,
                         };
                         continue;
                     }
@@ -560,6 +686,8 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for TlsFragmentStream<S> {
                             queue,
                             offset: 0,
                             pending_return: taken,
+                            flushing_boundary: false,
+                            delay: None,
                         };
                         continue;
                     }
@@ -575,6 +703,8 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for TlsFragmentStream<S> {
                         queue: VecDeque::from(fragments),
                         offset: 0,
                         pending_return: taken,
+                        flushing_boundary: false,
+                        delay: None,
                     };
                     continue;
                 }
@@ -592,6 +722,8 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for TlsFragmentStream<S> {
                     queue,
                     offset: 0,
                     pending_return: 0,
+                    flushing_boundary: false,
+                    delay: None,
                 };
             }
         }
@@ -729,6 +861,7 @@ mod tests {
 
     struct RecordingWriter {
         writes: Vec<Vec<u8>>,
+        flushes: usize,
     }
 
     impl AsyncWrite for RecordingWriter {
@@ -741,7 +874,8 @@ mod tests {
             Poll::Ready(Ok(buf.len()))
         }
 
-        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        fn poll_flush(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            self.flushes += 1;
             Poll::Ready(Ok(()))
         }
 
@@ -753,8 +887,12 @@ mod tests {
     #[tokio::test]
     async fn fragment_stream_emits_separate_writes_then_passthrough() {
         let raw = sample_client_hello_record("edge.example.org");
-        let writer = RecordingWriter { writes: Vec::new() };
-        let mut stream = TlsFragmentStream::new(writer, TlsFragmentMode::Header);
+        let writer = RecordingWriter {
+            writes: Vec::new(),
+            flushes: 0,
+        };
+        let mut stream = TlsFragmentStream::new(writer, TlsFragmentMode::Header)
+            .with_inter_fragment_delay(Duration::ZERO);
 
         // Write ClientHello + trailing application data in one chunk to verify
         // only the first record is fragmented and subsequent data passes through.
@@ -766,8 +904,35 @@ mod tests {
         let inner = stream.into_inner();
         assert_eq!(inner.writes.len(), 4);
         assert_eq!(inner.writes[0].len(), 7); // 5-byte TLS header + 2-byte HS prefix
+                                              // 3 fragments => 2 boundary flushes + 1 explicit flush.
+        assert_eq!(inner.flushes, 3);
         assert_eq!(reassemble_tls_records(&inner.writes[..3]), &raw[5..]);
         assert_eq!(inner.writes[3], b"after-hello");
+    }
+
+    #[tokio::test]
+    async fn fragment_stream_paces_segments_with_inter_fragment_delay() {
+        let raw = sample_client_hello_record("paced.example.org");
+        let writer = RecordingWriter {
+            writes: Vec::new(),
+            flushes: 0,
+        };
+        let pacing = Duration::from_millis(5);
+        let mut stream = TlsFragmentStream::new(writer, TlsFragmentMode::Header)
+            .with_inter_fragment_delay(pacing);
+
+        let started = tokio::time::Instant::now();
+        stream.write_all(&raw).await.unwrap();
+        let elapsed = started.elapsed();
+
+        let inner = stream.into_inner();
+        assert_eq!(inner.writes.len(), 3);
+        assert_eq!(inner.flushes, 2);
+        assert!(
+            elapsed >= pacing * 2,
+            "expected >= 10ms virtual pacing delay, got {elapsed:?}"
+        );
+        assert_eq!(reassemble_tls_records(&inner.writes), &raw[5..]);
     }
 
     #[test]
