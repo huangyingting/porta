@@ -894,6 +894,157 @@ async fn hex_punycode_sni_evasion_bypasses_mock_dpi_sni_filter() {
     server.close().await;
 }
 
+/// Reassembling mock DPI proxy: collects TLS Handshake records until the full
+/// ClientHello handshake message is present, reassembles the plaintext payload,
+/// and drops any connection whose reassembled ClientHello contains `blocked_sni`.
+/// This defeats both clean TLS (rung 0) and record-layer `Header` fragmentation
+/// (rung 1), verifying that `TlsFragmentMode::Auto` climbs to rung 2
+/// (`Header` + `HexPunycode` SNI).
+async fn start_reassembling_dpi_proxy(
+    upstream: SocketAddr,
+    blocked_sni: &'static [u8],
+) -> (
+    SocketAddr,
+    Arc<AtomicUsize>,
+    Arc<AtomicUsize>,
+    CancellationToken,
+    tokio::task::JoinHandle<()>,
+) {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let blocked = Arc::new(AtomicUsize::new(0));
+    let passed = Arc::new(AtomicUsize::new(0));
+    let cancel = CancellationToken::new();
+
+    let b = blocked.clone();
+    let p = passed.clone();
+    let c = cancel.clone();
+    let task = tokio::spawn(async move {
+        let mut tasks = JoinSet::new();
+        loop {
+            tokio::select! {
+                _ = c.cancelled() => break,
+                accepted = listener.accept() => {
+                    let Ok((mut client, _)) = accepted else {
+                        break;
+                    };
+                    let b = b.clone();
+                    let p = p.clone();
+                    tasks.spawn(async move {
+                        let mut raw = Vec::new();
+                        let mut reassembled = Vec::new();
+                        let mut cursor = 0usize;
+                        let mut buf = [0u8; 4096];
+                        let complete = loop {
+                            // Parse complete TLS handshake records from `raw[cursor..]`.
+                            while raw.len().saturating_sub(cursor) >= 5 {
+                                if raw[cursor] != 0x16 {
+                                    break;
+                                }
+                                let rec_len =
+                                    u16::from_be_bytes([raw[cursor + 3], raw[cursor + 4]]) as usize;
+                                if raw.len() < cursor + 5 + rec_len {
+                                    break;
+                                }
+                                reassembled
+                                    .extend_from_slice(&raw[cursor + 5..cursor + 5 + rec_len]);
+                                cursor += 5 + rec_len;
+                            }
+                            if reassembled.len() >= 4 && reassembled[0] == 0x01 {
+                                let hs_len = ((reassembled[1] as usize) << 16)
+                                    | ((reassembled[2] as usize) << 8)
+                                    | (reassembled[3] as usize);
+                                if reassembled.len() >= 4 + hs_len {
+                                    break true;
+                                }
+                            }
+                            let Ok(Ok(n)) =
+                                timeout(Duration::from_secs(2), client.read(&mut buf)).await
+                            else {
+                                break false;
+                            };
+                            if n == 0 {
+                                break false;
+                            }
+                            raw.extend_from_slice(&buf[..n]);
+                        };
+                        if !complete {
+                            drop(client);
+                            return;
+                        }
+                        if reassembled
+                            .windows(blocked_sni.len())
+                            .any(|w| w == blocked_sni)
+                        {
+                            b.fetch_add(1, Ordering::Relaxed);
+                            drop(client);
+                            return;
+                        }
+                        p.fetch_add(1, Ordering::Relaxed);
+                        let Ok(mut server) = TcpStream::connect(upstream).await else {
+                            return;
+                        };
+                        if server.write_all(&raw).await.is_err() {
+                            return;
+                        }
+                        let _ = tokio::io::copy_bidirectional(&mut client, &mut server).await;
+                    });
+                }
+            }
+        }
+        tasks.shutdown().await;
+    });
+
+    (address, blocked, passed, cancel, task)
+}
+
+#[tokio::test]
+async fn tls_fragment_auto_escalates_past_reassembling_dpi_to_hex_punycode() {
+    let server = H2TestServer::start().await;
+    let (proxy_addr, blocked, passed, proxy_cancel, proxy_task) =
+        start_reassembling_dpi_proxy(server.address, b"localhost").await;
+
+    let before = porta_client::evasion::telemetry_snapshot();
+    assert_eq!(
+        porta_client::failover::tls_evasion_escalation_level(proxy_addr),
+        0
+    );
+
+    let auto_cfg = server.client_config(
+        proxy_addr,
+        EvasionConfig {
+            tls_fragment: TlsFragmentMode::Auto,
+            ..Default::default()
+        },
+    );
+    let conn = tunnel::connect(auto_cfg)
+        .await
+        .expect("TlsFragmentMode::Auto should escalate from clean -> Header -> Header+HexPunycode");
+
+    // Rung 0 (clean) and Rung 1 (Header fragmentation) were both blocked by
+    // the reassembling DPI before Rung 2 (Header + HexPunycode) succeeded.
+    assert!(
+        blocked.load(Ordering::Relaxed) >= 2,
+        "expected >= 2 DPI blocks (rung 0 + rung 1), got {}",
+        blocked.load(Ordering::Relaxed)
+    );
+    assert!(passed.load(Ordering::Relaxed) >= 1);
+    assert_eq!(
+        porta_client::failover::tls_evasion_escalation_level(proxy_addr),
+        2
+    );
+    let after = porta_client::evasion::telemetry_snapshot();
+    assert!(
+        after.tls_hex_punycode_handshakes > before.tls_hex_punycode_handshakes,
+        "expected tls_hex_punycode_handshakes to increment"
+    );
+    conn.close().await;
+
+    proxy_cancel.cancel();
+    let _ = timeout(Duration::from_secs(1), proxy_task).await;
+    server.close().await;
+}
+
 #[tokio::test]
 async fn h3_tunnel_completes_handshake_with_quic_ack_prefix_and_decoy_and_ack() {
     use quinn::crypto::rustls::QuicServerConfig;

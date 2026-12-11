@@ -308,6 +308,8 @@ mod linux {
                     thumbprint: arguments.thumbprint,
                     hardware_key: arguments.hardware_key,
                     browser: arguments.browser,
+                    tcp_evasion: arguments.tcp_evasion,
+                    tcp_evasion_queue: arguments.tcp_evasion_queue,
                 },
                 &cancellation,
             )
@@ -1326,6 +1328,7 @@ fn evasion_telemetry_summary() -> String {
     let snapshot = porta_client::evasion::telemetry_snapshot();
     let tcp = porta_client::tcp_evasion::telemetry_snapshot();
     if snapshot.tls_fragmented_handshakes == 0
+        && snapshot.tls_hex_punycode_handshakes == 0
         && snapshot.quic_decoy_handshakes == 0
         && snapshot.quic_ack_prefix_handshakes == 0
         && snapshot.ech_handshakes == 0
@@ -1338,8 +1341,9 @@ fn evasion_telemetry_summary() -> String {
         return String::new();
     }
     let mut out = format!(
-        " evasion(tls_frag={} quic_decoy={} quic_ack={} ech={} active_tls={} active_quic={}",
+        " evasion(tls_frag={} tls_hex={} quic_decoy={} quic_ack={} ech={} active_tls={} active_quic={}",
         snapshot.tls_fragmented_handshakes,
+        snapshot.tls_hex_punycode_handshakes,
         snapshot.quic_decoy_handshakes,
         snapshot.quic_ack_prefix_handshakes,
         snapshot.ech_handshakes,

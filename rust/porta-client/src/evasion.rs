@@ -34,6 +34,8 @@ pub use porta_wire::evasion::{
 #[serde(rename_all = "camelCase")]
 pub struct EvasionTelemetry {
     pub tls_fragmented_handshakes: u64,
+    #[serde(default)]
+    pub tls_hex_punycode_handshakes: u64,
     pub tls_auto_escalations: u64,
     pub quic_decoy_handshakes: u64,
     pub quic_ack_prefix_handshakes: u64,
@@ -46,6 +48,7 @@ pub struct EvasionTelemetry {
 }
 
 static TLS_FRAGMENTED_HANDSHAKES: AtomicU64 = AtomicU64::new(0);
+static TLS_HEX_PUNYCODE_HANDSHAKES: AtomicU64 = AtomicU64::new(0);
 static TLS_AUTO_ESCALATIONS: AtomicU64 = AtomicU64::new(0);
 static QUIC_DECOY_HANDSHAKES: AtomicU64 = AtomicU64::new(0);
 static QUIC_ACK_PREFIX_HANDSHAKES: AtomicU64 = AtomicU64::new(0);
@@ -56,6 +59,10 @@ static DOH_FRAGMENT_RETRIES: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) fn record_tls_fragmented_handshake() {
     TLS_FRAGMENTED_HANDSHAKES.fetch_add(1, Ordering::Relaxed);
+}
+
+pub(crate) fn record_tls_hex_punycode_handshake() {
+    TLS_HEX_PUNYCODE_HANDSHAKES.fetch_add(1, Ordering::Relaxed);
 }
 
 pub(crate) fn record_tls_auto_escalation_event() {
@@ -91,6 +98,7 @@ pub(crate) fn record_doh_fragment_retry() {
 pub fn telemetry_snapshot() -> EvasionTelemetry {
     EvasionTelemetry {
         tls_fragmented_handshakes: TLS_FRAGMENTED_HANDSHAKES.load(Ordering::Relaxed),
+        tls_hex_punycode_handshakes: TLS_HEX_PUNYCODE_HANDSHAKES.load(Ordering::Relaxed),
         tls_auto_escalations: TLS_AUTO_ESCALATIONS.load(Ordering::Relaxed),
         quic_decoy_handshakes: QUIC_DECOY_HANDSHAKES.load(Ordering::Relaxed),
         quic_ack_prefix_handshakes: QUIC_ACK_PREFIX_HANDSHAKES.load(Ordering::Relaxed),
@@ -117,6 +125,49 @@ pub const ADAPTIVE_CLEAN_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(3);
 /// Timeout bound applied to the initial clean QUIC handshake probe under
 /// [`QuicEvasionMode::Auto`] before escalating to bounded decoy CRYPTO framing.
 pub const ADAPTIVE_CLEAN_QUIC_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Concrete TLS handshake evasion settings resolved for one connection attempt,
+/// honoring per-endpoint adaptive escalation level (`0` = clean, `1` = `Header`
+/// fragmentation, `2` = `Header` fragmentation + `HexPunycode` SNI rewrite when
+/// `tls_sni_mode == Normal` and ECH is inactive) under [`TlsFragmentMode::Auto`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct EffectiveTlsEvasion {
+    pub tls_fragment: TlsFragmentMode,
+    pub tls_sni_mode: TlsSniMode,
+}
+
+/// Resolves the concrete TLS fragmentation and SNI mode for one handshake
+/// attempt.
+pub fn effective_tls_evasion(
+    configured: EvasionConfig,
+    escalation_level: u8,
+    ech_active: bool,
+) -> EffectiveTlsEvasion {
+    match configured.tls_fragment {
+        TlsFragmentMode::Auto => match escalation_level {
+            0 => EffectiveTlsEvasion {
+                tls_fragment: TlsFragmentMode::Off,
+                tls_sni_mode: configured.tls_sni_mode,
+            },
+            1 => EffectiveTlsEvasion {
+                tls_fragment: TlsFragmentMode::Header,
+                tls_sni_mode: configured.tls_sni_mode,
+            },
+            _ => EffectiveTlsEvasion {
+                tls_fragment: TlsFragmentMode::Header,
+                tls_sni_mode: if !ech_active && configured.tls_sni_mode == TlsSniMode::Normal {
+                    TlsSniMode::HexPunycode
+                } else {
+                    configured.tls_sni_mode
+                },
+            },
+        },
+        other => EffectiveTlsEvasion {
+            tls_fragment: other,
+            tls_sni_mode: configured.tls_sni_mode,
+        },
+    }
+}
 
 /// Resolves the concrete TLS record fragmentation mode for one connection
 /// attempt, honoring per-endpoint adaptive escalation state when configured in
@@ -1125,6 +1176,71 @@ mod tests {
             QuicEvasionFlags {
                 decoy_crypto: true,
                 ack_prefix: true,
+            }
+        );
+    }
+
+    #[test]
+    fn effective_tls_evasion_covers_all_auto_levels_and_ech_guard() {
+        let auto_cfg = EvasionConfig {
+            tls_fragment: TlsFragmentMode::Auto,
+            tls_sni_mode: TlsSniMode::Normal,
+            ..Default::default()
+        };
+        assert_eq!(
+            effective_tls_evasion(auto_cfg, 0, false),
+            EffectiveTlsEvasion {
+                tls_fragment: TlsFragmentMode::Off,
+                tls_sni_mode: TlsSniMode::Normal,
+            }
+        );
+        assert_eq!(
+            effective_tls_evasion(auto_cfg, 1, false),
+            EffectiveTlsEvasion {
+                tls_fragment: TlsFragmentMode::Header,
+                tls_sni_mode: TlsSniMode::Normal,
+            }
+        );
+        assert_eq!(
+            effective_tls_evasion(auto_cfg, 2, false),
+            EffectiveTlsEvasion {
+                tls_fragment: TlsFragmentMode::Header,
+                tls_sni_mode: TlsSniMode::HexPunycode,
+            }
+        );
+        // Active ECH already encrypts the real SNI inside ClientHelloInner, so
+        // level-2 Auto must not rewrite the outer SNI to HexPunycode.
+        assert_eq!(
+            effective_tls_evasion(auto_cfg, 2, true),
+            EffectiveTlsEvasion {
+                tls_fragment: TlsFragmentMode::Header,
+                tls_sni_mode: TlsSniMode::Normal,
+            }
+        );
+        // Explicit non-Normal SNI mode is never overwritten by level-2 Auto.
+        let omit_cfg = EvasionConfig {
+            tls_fragment: TlsFragmentMode::Auto,
+            tls_sni_mode: TlsSniMode::Omit,
+            ..Default::default()
+        };
+        assert_eq!(
+            effective_tls_evasion(omit_cfg, 2, false),
+            EffectiveTlsEvasion {
+                tls_fragment: TlsFragmentMode::Header,
+                tls_sni_mode: TlsSniMode::Omit,
+            }
+        );
+        // Explicit non-Auto fragmentation preserves configured settings.
+        let fixed_cfg = EvasionConfig {
+            tls_fragment: TlsFragmentMode::Header,
+            tls_sni_mode: TlsSniMode::Normal,
+            ..Default::default()
+        };
+        assert_eq!(
+            effective_tls_evasion(fixed_cfg, 2, false),
+            EffectiveTlsEvasion {
+                tls_fragment: TlsFragmentMode::Header,
+                tls_sni_mode: TlsSniMode::Normal,
             }
         );
     }

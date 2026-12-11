@@ -79,7 +79,16 @@ static ENDPOINT_COOLDOWNS: LazyLock<Mutex<HashMap<String, EndpointPenalty>>> =
 static QUIC_DEMOTIONS: LazyLock<Mutex<HashMap<String, Instant>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
-static TLS_EVASION_ESCALATIONS: LazyLock<Mutex<HashMap<SocketAddr, Instant>>> =
+#[derive(Clone, Copy, Debug)]
+struct TlsEscalationState {
+    /// Escalation stage under `TlsFragmentMode::Auto`:
+    /// `1` = TLS record-layer `Header` fragmentation,
+    /// `2` = `Header` fragmentation + `HexPunycode` SNI rewrite.
+    level: u8,
+    expires_at: Instant,
+}
+
+static TLS_EVASION_ESCALATIONS: LazyLock<Mutex<HashMap<SocketAddr, TlsEscalationState>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
 #[derive(Clone, Copy, Debug)]
@@ -125,51 +134,80 @@ pub fn clear_runtime_endpoint_state() {
     }
 }
 
-/// Returns true if `addr` recently experienced a DPI-indicative TLS handshake
-/// failure and is currently escalated to fragmented ClientHello mode under
-/// `TlsFragmentMode::Auto`.
-pub fn is_tls_evasion_escalated(addr: SocketAddr) -> bool {
+/// Returns the active adaptive TLS evasion escalation level for `addr` under
+/// `TlsFragmentMode::Auto`:
+/// - `0`: clean browser TLS ClientHello
+/// - `1`: TLS record-layer `Header` fragmentation
+/// - `2`: TLS record-layer `Header` fragmentation + `HexPunycode` SNI rewrite
+pub fn tls_evasion_escalation_level(addr: SocketAddr) -> u8 {
     let now = Instant::now();
     let Ok(mut map) = TLS_EVASION_ESCALATIONS.lock() else {
-        return false;
+        return 0;
     };
     match map.get(&addr).copied() {
-        Some(expires_at) if expires_at > now => true,
+        Some(state) if state.expires_at > now => state.level,
         Some(_) => {
             map.remove(&addr);
-            false
+            0
         }
-        None => false,
+        None => 0,
     }
 }
 
-/// Records a transient adaptive TLS fragmentation escalation for `addr`
-/// lasting [`EVASION_ESCALATION_TTL`].
-pub fn record_tls_evasion_escalation(addr: SocketAddr) {
+/// Returns true if `addr` recently experienced a DPI-indicative TLS handshake
+/// failure and is currently escalated under `TlsFragmentMode::Auto`.
+pub fn is_tls_evasion_escalated(addr: SocketAddr) -> bool {
+    tls_evasion_escalation_level(addr) > 0
+}
+
+/// Records a transient adaptive TLS evasion escalation at `level` (`1` or `2`)
+/// for `addr` lasting [`EVASION_ESCALATION_TTL`]. Never downgrades an existing
+/// higher active escalation level.
+pub fn record_tls_evasion_escalation_level(addr: SocketAddr, level: u8) {
+    let level = level.clamp(1, 2);
     let now = Instant::now();
-    let mut newly_recorded = false;
+    let mut escalated = false;
     if let Ok(mut map) = TLS_EVASION_ESCALATIONS.lock() {
-        map.retain(|_, expires_at| *expires_at > now);
+        map.retain(|_, state| state.expires_at > now);
         if map.len() >= MAX_PENALTY_ENTRIES && !map.contains_key(&addr) {
-            if let Some(oldest) = map.iter().min_by_key(|(_, exp)| *exp).map(|(key, _)| *key) {
+            if let Some(oldest) = map
+                .iter()
+                .min_by_key(|(_, state)| state.expires_at)
+                .map(|(key, _)| *key)
+            {
                 map.remove(&oldest);
             }
         }
-        newly_recorded = map.insert(addr, now + EVASION_ESCALATION_TTL).is_none();
+        let prev_level = map.get(&addr).map_or(0, |state| state.level);
+        let next_level = prev_level.max(level);
+        map.insert(
+            addr,
+            TlsEscalationState {
+                level: next_level,
+                expires_at: now + EVASION_ESCALATION_TTL,
+            },
+        );
+        escalated = next_level > prev_level;
     }
-    if newly_recorded {
+    if escalated {
         crate::evasion::record_tls_auto_escalation_event();
     }
 }
 
-/// Number of gateway endpoints currently escalated to fragmented TLS ClientHello
-/// under `TlsFragmentMode::Auto`.
+/// Records a transient adaptive TLS fragmentation escalation (level 1) for
+/// `addr` lasting [`EVASION_ESCALATION_TTL`].
+pub fn record_tls_evasion_escalation(addr: SocketAddr) {
+    record_tls_evasion_escalation_level(addr, 1);
+}
+
+/// Number of gateway endpoints currently escalated to TLS evasion under
+/// `TlsFragmentMode::Auto`.
 pub fn active_tls_evasion_escalation_count() -> usize {
     let now = Instant::now();
     let Ok(mut map) = TLS_EVASION_ESCALATIONS.lock() else {
         return 0;
     };
-    map.retain(|_, expires_at| *expires_at > now);
+    map.retain(|_, state| state.expires_at > now);
     map.len()
 }
 
@@ -1861,6 +1899,25 @@ mod tests {
         clear_quic_blackhole(origin, Some(addr));
         assert!(!is_quic_demoted(origin, Some(addr)));
         assert!(!is_quic_demoted(origin, None));
+    }
+
+    #[test]
+    fn tls_evasion_escalation_climbs_without_downgrading() {
+        let _guard = crate::test_global_state_lock().blocking_lock();
+        let addr: SocketAddr = "198.51.100.88:443".parse().unwrap();
+        assert_eq!(tls_evasion_escalation_level(addr), 0);
+        assert!(!is_tls_evasion_escalated(addr));
+
+        record_tls_evasion_escalation(addr);
+        assert_eq!(tls_evasion_escalation_level(addr), 1);
+        assert!(is_tls_evasion_escalated(addr));
+
+        record_tls_evasion_escalation_level(addr, 2);
+        assert_eq!(tls_evasion_escalation_level(addr), 2);
+
+        // Recording a lower level while level 2 is active must not downgrade.
+        record_tls_evasion_escalation_level(addr, 1);
+        assert_eq!(tls_evasion_escalation_level(addr), 2);
     }
 
     #[test]

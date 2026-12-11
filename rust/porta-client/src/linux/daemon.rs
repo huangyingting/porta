@@ -51,6 +51,10 @@ pub struct DaemonConfig {
     pub thumbprint: Option<String>,
     /// The browser whose handshakes profiles without their own setting copy.
     pub browser: Browser,
+    /// Enable Linux NFQUEUE kernel-level TCP DPI evasion by default for profiles.
+    pub tcp_evasion: bool,
+    /// Default NFQUEUE queue number when Linux TCP DPI evasion is enabled.
+    pub tcp_evasion_queue: u16,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -100,6 +104,12 @@ struct StoredProfile {
     /// The browser whose handshakes connections copy; empty for the default.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     browser: String,
+    /// Enable Linux NFQUEUE kernel-level TCP DPI evasion for this profile.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    tcp_evasion: bool,
+    /// Optional per-profile NFQUEUE queue number (defaults to daemon setting).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    tcp_evasion_queue: Option<u16>,
 }
 
 #[derive(Debug, Default, Deserialize, Serialize)]
@@ -145,6 +155,12 @@ struct ProfileInput {
     /// Optional base64-encoded RFC 9849 `ECHConfigList`; absent keeps the saved setting.
     #[serde(default)]
     ech_config: Option<String>,
+    /// Enable Linux NFQUEUE kernel-level TCP DPI evasion; absent keeps the saved setting.
+    #[serde(default)]
+    tcp_evasion: Option<bool>,
+    /// Optional per-profile NFQUEUE queue number; absent keeps the saved setting.
+    #[serde(default)]
+    tcp_evasion_queue: Option<u16>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -199,6 +215,10 @@ struct SnapshotProfile {
     tls_ech: String,
     /// Optional base64-encoded RFC 9849 `ECHConfigList`.
     ech_config: String,
+    /// Effective Linux NFQUEUE TCP DPI evasion state for this profile.
+    tcp_evasion: bool,
+    /// Effective Linux NFQUEUE queue number when TCP DPI evasion is enabled.
+    tcp_evasion_queue: u16,
     selected: bool,
     active: bool,
     status: String,
@@ -439,6 +459,10 @@ impl Daemon {
                 evasion: profile.evasion.preset_label().to_owned(),
                 tls_ech: profile.evasion.tls_ech.as_str().to_owned(),
                 ech_config: profile.ech_config.clone(),
+                tcp_evasion: profile.tcp_evasion || self.config.tcp_evasion,
+                tcp_evasion_queue: profile
+                    .tcp_evasion_queue
+                    .unwrap_or(self.config.tcp_evasion_queue),
                 selected: profile.id == store.selected,
                 active: profile.id == status.active_id && status.running,
                 status: if profile.id == status.active_id {
@@ -752,6 +776,12 @@ impl Daemon {
         let browser = browser
             .or_else(|| index.map(|index| store.profiles[index].browser.clone()))
             .unwrap_or_default();
+        let tcp_evasion = input
+            .tcp_evasion
+            .unwrap_or_else(|| index.is_some_and(|index| store.profiles[index].tcp_evasion));
+        let tcp_evasion_queue = input
+            .tcp_evasion_queue
+            .or_else(|| index.and_then(|index| store.profiles[index].tcp_evasion_queue));
         let token = if token.is_empty() {
             previous_token.ok_or_else(|| "token is required for a new profile".to_owned())?
         } else {
@@ -787,6 +817,8 @@ impl Daemon {
             evasion,
             ech_config,
             browser,
+            tcp_evasion,
+            tcp_evasion_queue,
         };
         let previous_profiles = store.profiles.clone();
         if profile.connect_at_login {
@@ -977,8 +1009,10 @@ impl Daemon {
                 gateway_ech_configs: Vec::new(),
                 exclude_routes,
                 hardware_key: self.config.hardware_key,
-                tcp_evasion: false,
-                tcp_evasion_queue: crate::tcp_evasion::DEFAULT_QUEUE_NUM,
+                tcp_evasion: profile.tcp_evasion || self.config.tcp_evasion,
+                tcp_evasion_queue: profile
+                    .tcp_evasion_queue
+                    .unwrap_or(self.config.tcp_evasion_queue),
             },
             &cancellation,
             observer,
@@ -1617,6 +1651,8 @@ mod tests {
                 ca_path: None,
                 thumbprint: None,
                 browser: Browser::Firefox,
+                tcp_evasion: false,
+                tcp_evasion_queue: crate::tcp_evasion::DEFAULT_QUEUE_NUM,
             };
             let cancellation = cancellation.clone();
             async move { run(config, &cancellation).await }
@@ -1708,6 +1744,41 @@ mod tests {
                 .unwrap();
             assert_eq!(snapshot["profiles"][0]["browser"], shown);
         }
+        // Linux NFQUEUE TCP evasion settings round-trip and survive edits that omit them.
+        assert_eq!(snapshot["profiles"][0]["tcpEvasion"], false);
+        assert_eq!(
+            snapshot["profiles"][0]["tcpEvasionQueue"],
+            crate::tcp_evasion::DEFAULT_QUEUE_NUM
+        );
+        let snapshot = request(
+            &socket,
+            &json!({"command": "save_profile", "input": {"id": id, "name": "Work",
+                "serverUrl": "https://vpn.example.com", "relay": "203.0.113.7:9443",
+                "tcpEvasion": true, "tcpEvasionQueue": 4200}}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(snapshot["profiles"][0]["tcpEvasion"], true);
+        assert_eq!(snapshot["profiles"][0]["tcpEvasionQueue"], 4200);
+        let snapshot = request(
+            &socket,
+            &json!({"command": "save_profile", "input": {"id": id, "name": "Work",
+                "serverUrl": "https://vpn.example.com", "relay": "203.0.113.7:9443"}}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(snapshot["profiles"][0]["tcpEvasion"], true);
+        assert_eq!(snapshot["profiles"][0]["tcpEvasionQueue"], 4200);
+        let snapshot = request(
+            &socket,
+            &json!({"command": "save_profile", "input": {"id": id, "name": "Work",
+                "serverUrl": "https://vpn.example.com", "relay": "203.0.113.7:9443",
+                "tcpEvasion": false}}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(snapshot["profiles"][0]["tcpEvasion"], false);
+        assert_eq!(snapshot["profiles"][0]["tcpEvasionQueue"], 4200);
         let error = request(
             &socket,
             &json!({"command": "save_profile", "input": {"id": id, "name": "Work",
@@ -1806,5 +1877,66 @@ mod tests {
         cancellation.cancel();
         daemon.await.unwrap().unwrap();
         assert!(!socket.exists());
+    }
+
+    #[tokio::test]
+    async fn daemon_tcp_evasion_defaults_apply_to_legacy_profiles() {
+        let directory = tempfile::tempdir().unwrap();
+        let socket = directory.path().join("control.sock");
+        let profiles = directory.path().join("state/profiles.json");
+        fs::create_dir_all(profiles.parent().unwrap()).unwrap();
+        // Legacy profiles.json without tcp_evasion or tcp_evasion_queue fields.
+        fs::write(
+            &profiles,
+            serde_json::to_vec(&json!({
+                "version": 1,
+                "selected": "p1",
+                "profiles": [{
+                    "id": "p1",
+                    "name": "Legacy",
+                    "server_url": "https://vpn.example.com",
+                    "transport": "auto",
+                    "token": "tok-legacy-0123456789"
+                }]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        fs::set_permissions(&profiles, fs::Permissions::from_mode(0o600)).unwrap();
+
+        let cancellation = CancellationToken::new();
+        let daemon = tokio::spawn({
+            let config = DaemonConfig {
+                hardware_key: false,
+                control_socket: socket.clone(),
+                profiles: profiles.clone(),
+                network_state: directory.path().join("network.json"),
+                identity_path: None,
+                interface_name: "porta0".to_owned(),
+                group: None,
+                ca_path: None,
+                thumbprint: None,
+                browser: Browser::Firefox,
+                tcp_evasion: true,
+                tcp_evasion_queue: 4100,
+            };
+            let cancellation = cancellation.clone();
+            async move { run(config, &cancellation).await }
+        });
+        for _ in 0..100 {
+            if socket.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let snapshot = request(&socket, &json!({"command": "snapshot"}))
+            .await
+            .unwrap();
+        assert_eq!(snapshot["profiles"].as_array().unwrap().len(), 1);
+        assert_eq!(snapshot["profiles"][0]["tcpEvasion"], true);
+        assert_eq!(snapshot["profiles"][0]["tcpEvasionQueue"], 4100);
+
+        cancellation.cancel();
+        daemon.await.unwrap().unwrap();
     }
 }
