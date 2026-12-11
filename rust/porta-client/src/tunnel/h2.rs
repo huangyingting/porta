@@ -1007,6 +1007,13 @@ pub(super) async fn dial_and_handshake_tls(
         cancellation,
     )
     .await?;
+    let initial_level = crate::failover::tls_evasion_escalation_level(remote_address);
+    let ech_active = resolved_ech.is_some();
+    let effective = crate::evasion::effective_tls_evasion(evasion, initial_level, ech_active);
+    let initial_evasion = porta_wire::evasion::EvasionConfig {
+        tls_sni_mode: effective.tls_sni_mode,
+        ..evasion
+    };
     let (tls_cfg, wire_sni) = super::prepare_tls_and_sni_with_ech(
         base_tls,
         browser,
@@ -1014,18 +1021,45 @@ pub(super) async fn dial_and_handshake_tls(
         http1_only,
         host,
         tls_sni,
-        evasion,
+        initial_evasion,
         resolved_ech.as_deref(),
     )?;
+    let can_escalate_hex_punycode = evasion.tls_fragment == crate::evasion::TlsFragmentMode::Auto
+        && initial_level < 2
+        && !ech_active
+        && evasion.tls_sni_mode == porta_wire::evasion::TlsSniMode::Normal
+        && porta_wire::evasion::encode_hex_punycode_sni(&wire_sni).is_some();
+    let hex_punycode_used = effective.tls_sni_mode == porta_wire::evasion::TlsSniMode::HexPunycode
+        && porta_wire::evasion::encode_hex_punycode_sni(&wire_sni).is_some();
     let server_name = ServerName::try_from(wire_sni)
         .map_err(|_| ClientError::permanent("gateway hostname is invalid for TLS"))?;
     let connector = TlsConnector::from(Arc::new(tls_cfg));
-    let stream = handshake_tls_with_evasion(
+    let build_hex = can_escalate_hex_punycode.then_some(move || {
+        let hex_evasion = porta_wire::evasion::EvasionConfig {
+            tls_sni_mode: porta_wire::evasion::TlsSniMode::HexPunycode,
+            ..evasion
+        };
+        let (hex_cfg, _) = super::prepare_tls_and_sni_with_ech(
+            base_tls,
+            browser,
+            false,
+            http1_only,
+            host,
+            tls_sni,
+            hex_evasion,
+            None,
+        )?;
+        Ok(TlsConnector::from(Arc::new(hex_cfg)))
+    });
+    let stream = handshake_tls_with_evasion_ladder(
         tcp,
         remote_address,
         &connector,
         server_name,
         evasion.tls_fragment,
+        initial_level,
+        hex_punycode_used,
+        build_hex,
         protector,
         cancellation,
     )
@@ -1045,17 +1079,55 @@ pub(crate) async fn handshake_tls_with_evasion(
     tokio_rustls::client::TlsStream<crate::evasion::TlsFragmentStream<TcpStream>>,
     ClientError,
 > {
+    let initial_level = crate::failover::tls_evasion_escalation_level(remote_address);
+    handshake_tls_with_evasion_ladder(
+        tcp,
+        remote_address,
+        connector,
+        server_name,
+        configured_mode,
+        initial_level,
+        false,
+        None::<fn() -> Result<TlsConnector, ClientError>>,
+        protector,
+        cancellation,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handshake_tls_with_evasion_ladder<F>(
+    tcp: TcpStream,
+    remote_address: SocketAddr,
+    connector: &TlsConnector,
+    server_name: ServerName<'static>,
+    configured_mode: crate::evasion::TlsFragmentMode,
+    initial_level: u8,
+    hex_punycode_used: bool,
+    mut build_hex_punycode: Option<F>,
+    protector: Option<&Arc<dyn super::SocketProtector>>,
+    cancellation: &CancellationToken,
+) -> Result<
+    tokio_rustls::client::TlsStream<crate::evasion::TlsFragmentStream<TcpStream>>,
+    ClientError,
+>
+where
+    F: FnOnce() -> Result<TlsConnector, ClientError>,
+{
     tcp.set_nodelay(true).map_err(ClientError::unavailable)?;
-    let already_escalated = crate::failover::is_tls_evasion_escalated(remote_address);
-    let mode = crate::evasion::effective_tls_fragment_mode(configured_mode, already_escalated);
-    let should_try_auto_escalation =
-        configured_mode == crate::evasion::TlsFragmentMode::Auto && !already_escalated;
+    let mode = crate::evasion::effective_tls_fragment_mode(configured_mode, initial_level > 0);
     if mode != crate::evasion::TlsFragmentMode::Off {
         crate::evasion::record_tls_fragmented_handshake();
     }
+    if hex_punycode_used {
+        crate::evasion::record_tls_hex_punycode_handshake();
+    }
     let wrapped = crate::evasion::TlsFragmentStream::new(tcp, mode);
 
-    if !should_try_auto_escalation {
+    let can_escalate_from_initial = configured_mode == crate::evasion::TlsFragmentMode::Auto
+        && (initial_level == 0 || (initial_level == 1 && build_hex_punycode.is_some()));
+
+    if !can_escalate_from_initial {
         return tokio::select! {
             _ = cancellation.cancelled() => Err(ClientError::Closed),
             res = connector.connect(server_name, wrapped) => res.map_err(classify_tls_error),
@@ -1070,31 +1142,68 @@ pub(crate) async fn handshake_tls_with_evasion(
         ) => res,
     };
 
-    let should_escalate = match first_attempt {
+    match first_attempt {
         Ok(Ok(stream)) => return Ok(stream),
-        Ok(Err(io_err)) => {
-            if !crate::evasion::is_dpi_indicative_io_error(&io_err) {
+        Ok(Err(io_err)) if !crate::evasion::is_dpi_indicative_io_error(&io_err) => {
+            return Err(classify_tls_error(io_err));
+        }
+        Ok(Err(_)) | Err(_) => {}
+    }
+
+    // If we started at rung 0 (clean), climb to rung 1 (Header fragmentation).
+    if initial_level == 0 {
+        crate::failover::record_tls_evasion_escalation_level(remote_address, 1);
+        crate::evasion::record_tls_fragmented_handshake();
+        let (retry_tcp, _) =
+            crate::doh::connect_tcp_with_nat64_fallback(&[remote_address], protector, cancellation)
+                .await?;
+        retry_tcp
+            .set_nodelay(true)
+            .map_err(ClientError::unavailable)?;
+        let retry_wrapped = crate::evasion::TlsFragmentStream::new(
+            retry_tcp,
+            crate::evasion::TlsFragmentMode::Header,
+        );
+        if build_hex_punycode.is_none() {
+            return tokio::select! {
+                _ = cancellation.cancelled() => Err(ClientError::Closed),
+                res = connector.connect(server_name, retry_wrapped) => res.map_err(classify_tls_error),
+            };
+        }
+        let rung1_attempt = tokio::select! {
+            _ = cancellation.cancelled() => return Err(ClientError::Closed),
+            res = timeout(
+                crate::evasion::ADAPTIVE_CLEAN_HANDSHAKE_TIMEOUT,
+                connector.connect(server_name.clone(), retry_wrapped),
+            ) => res,
+        };
+        match rung1_attempt {
+            Ok(Ok(stream)) => return Ok(stream),
+            Ok(Err(io_err)) if !crate::evasion::is_dpi_indicative_io_error(&io_err) => {
                 return Err(classify_tls_error(io_err));
             }
-            true
+            Ok(Err(_)) | Err(_) => {}
         }
-        Err(_elapsed) => true,
-    };
+    }
 
-    debug_assert!(should_escalate);
-    crate::failover::record_tls_evasion_escalation(remote_address);
+    // Rung 2: Header fragmentation + HexPunycode SNI rewrite (for DPIs that
+    // reassemble fragmented TLS ClientHello records and filter plaintext SNI).
+    let build_hex = build_hex_punycode.take().expect("rung 2 requires builder");
+    let hex_connector = build_hex()?;
+    crate::failover::record_tls_evasion_escalation_level(remote_address, 2);
     crate::evasion::record_tls_fragmented_handshake();
-    let (retry_tcp, _) =
+    crate::evasion::record_tls_hex_punycode_handshake();
+    let (rung2_tcp, _) =
         crate::doh::connect_tcp_with_nat64_fallback(&[remote_address], protector, cancellation)
             .await?;
-    retry_tcp
+    rung2_tcp
         .set_nodelay(true)
         .map_err(ClientError::unavailable)?;
-    let retry_wrapped =
-        crate::evasion::TlsFragmentStream::new(retry_tcp, crate::evasion::TlsFragmentMode::Header);
+    let rung2_wrapped =
+        crate::evasion::TlsFragmentStream::new(rung2_tcp, crate::evasion::TlsFragmentMode::Header);
     tokio::select! {
         _ = cancellation.cancelled() => Err(ClientError::Closed),
-        res = connector.connect(server_name, retry_wrapped) => res.map_err(classify_tls_error),
+        res = hex_connector.connect(server_name, rung2_wrapped) => res.map_err(classify_tls_error),
     }
 }
 
@@ -1132,6 +1241,7 @@ pub(super) async fn probe(
         cancellation,
     )
     .await?;
+    let ech_active = resolved_ech.is_some();
     let (tls_cfg, sni_host) = super::prepare_tls_and_sni_with_ech(
         tls,
         browser,
@@ -1142,9 +1252,33 @@ pub(super) async fn probe(
         evasion,
         resolved_ech.as_deref(),
     )?;
+    let hex_eligible = evasion.tls_fragment == crate::evasion::TlsFragmentMode::Auto
+        && !ech_active
+        && evasion.tls_sni_mode == porta_wire::evasion::TlsSniMode::Normal
+        && porta_wire::evasion::encode_hex_punycode_sni(&sni_host).is_some();
+    let explicit_hex = evasion.tls_sni_mode == porta_wire::evasion::TlsSniMode::HexPunycode
+        && !ech_active
+        && porta_wire::evasion::encode_hex_punycode_sni(&sni_host).is_some();
     let server_name = ServerName::try_from(sni_host)
         .map_err(|_| ClientError::permanent("gateway hostname is invalid for TLS"))?;
     let connector = TlsConnector::from(Arc::new(tls_cfg));
+    let make_hex_connector = || -> Result<TlsConnector, ClientError> {
+        let hex_evasion = porta_wire::evasion::EvasionConfig {
+            tls_sni_mode: porta_wire::evasion::TlsSniMode::HexPunycode,
+            ..evasion
+        };
+        let (hex_cfg, _) = super::prepare_tls_and_sni_with_ech(
+            tls,
+            browser,
+            false,
+            false,
+            host,
+            tls_sni,
+            hex_evasion,
+            None,
+        )?;
+        Ok(TlsConnector::from(Arc::new(hex_cfg)))
+    };
 
     if !dial_addresses.is_empty() {
         let mut remaining = crate::doh::interleave_address_families(dial_addresses);
@@ -1157,12 +1291,23 @@ pub(super) async fn probe(
             else {
                 break;
             };
-            match handshake_tls_with_evasion(
+            let level = crate::failover::tls_evasion_escalation_level(dialed);
+            let use_hex_now = hex_eligible && level >= 2;
+            let active_connector = if use_hex_now {
+                make_hex_connector()?
+            } else {
+                connector.clone()
+            };
+            let build_hex = (hex_eligible && level < 2).then_some(make_hex_connector);
+            match handshake_tls_with_evasion_ladder(
                 tcp,
                 dialed,
-                &connector,
+                &active_connector,
                 server_name.clone(),
                 evasion.tls_fragment,
+                level,
+                use_hex_now || explicit_hex,
+                build_hex,
                 None,
                 cancellation,
             )
@@ -1202,12 +1347,23 @@ pub(super) async fn probe(
     } else {
         dial_tcp(host, port, None, &[], browser, None, cancellation).await?
     };
-    handshake_tls_with_evasion(
+    let level = crate::failover::tls_evasion_escalation_level(dialed);
+    let use_hex_now = hex_eligible && level >= 2;
+    let active_connector = if use_hex_now {
+        make_hex_connector()?
+    } else {
+        connector
+    };
+    let build_hex = (hex_eligible && level < 2).then_some(make_hex_connector);
+    handshake_tls_with_evasion_ladder(
         tcp,
         dialed,
-        &connector,
+        &active_connector,
         server_name,
         evasion.tls_fragment,
+        level,
+        use_hex_now || explicit_hex,
+        build_hex,
         None,
         cancellation,
     )
@@ -1252,6 +1408,12 @@ pub(super) async fn measure(
     .await
     .ok()?
     .ok()?;
+    let level = crate::failover::tls_evasion_escalation_level(address);
+    let effective = crate::evasion::effective_tls_evasion(evasion, level, resolved_ech.is_some());
+    let measure_evasion = porta_wire::evasion::EvasionConfig {
+        tls_sni_mode: effective.tls_sni_mode,
+        ..evasion
+    };
     let (tls_cfg, wire_sni) = super::prepare_tls_and_sni_with_ech(
         tls,
         browser,
@@ -1259,7 +1421,7 @@ pub(super) async fn measure(
         false,
         &host,
         tls_sni,
-        evasion,
+        measure_evasion,
         resolved_ech.as_deref(),
     )
     .ok()?;
@@ -1279,11 +1441,7 @@ pub(super) async fn measure(
     };
     let latency = started.elapsed();
     let _ = tcp.set_nodelay(true);
-    let mode = crate::evasion::effective_tls_fragment_mode(
-        evasion.tls_fragment,
-        crate::failover::is_tls_evasion_escalated(address),
-    );
-    let wrapped = crate::evasion::TlsFragmentStream::new(tcp, mode);
+    let wrapped = crate::evasion::TlsFragmentStream::new(tcp, effective.tls_fragment);
     // The handshake only shapes the connection; its outcome does not change
     // the measurement.
     let handshake = TlsConnector::from(Arc::new(tls_cfg)).connect(server_name, wrapped);

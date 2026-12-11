@@ -1497,6 +1497,21 @@ impl Connection {
         ack: frame::Ack,
     ) -> Result<(), TransportError> {
         if ack.largest >= self.spaces[space].next_packet_number {
+            // Porta patch: optionally ignore a single benign leading ACK(0)
+            // frame in the client's first Initial packet (CircumVolve QUIC
+            // ACK-prefix evasion) before the server has sent any Initial packet.
+            let mut ranges = ack.iter();
+            if self.side.is_server()
+                && space == SpaceId::Initial
+                && self.config.tolerate_initial_ack_prefix
+                && self.spaces[space].next_packet_number == 0
+                && ack.largest == 0
+                && ack.ecn.is_none()
+                && ranges.next() == Some(0..=0)
+                && ranges.next().is_none()
+            {
+                return Ok(());
+            }
             return Err(TransportError::PROTOCOL_VIOLATION("unsent packet acked"));
         }
         let new_largest = {
@@ -3301,6 +3316,21 @@ impl Connection {
         let shaped = space_id == SpaceId::Initial
             && self.side.is_client()
             && !space.pending.crypto.is_empty();
+        // Porta patch: optionally prepend a benign 5-byte ACK(0) frame before
+        // CRYPTO frames on the client's very first Initial packet (CircumVolve
+        // QUIC ACK-prefix evasion). Restricting to `pn == first_initial_packet_number`
+        // ensures PTO retransmissions never falsely acknowledge server packet 0.
+        if shaped
+            && self.config.handshake_shape.ack_prefix_frame
+            && pn == self.config.handshake_shape.first_initial_packet_number
+            && space.pending.crypto.len() == 1
+            && space.pending.crypto[0].offset == 0
+            && max_size.saturating_sub(buf.len()) > 5 + frame::Crypto::SIZE_BOUND + 16
+        {
+            // FrameType::ACK (0x02), largest=0, delay=0, range_count=0, first_range=0
+            buf.extend_from_slice(&[0x02, 0x00, 0x00, 0x00, 0x00]);
+            self.stats.frame_tx.acks += 1;
+        }
         let decoy_crypto = self.config.handshake_shape.decoy_crypto_frame;
         let chaos = shaped
             && if self.config.handshake_shape.chaos_protection {

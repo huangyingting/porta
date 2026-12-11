@@ -243,6 +243,30 @@ for relay_interface in "${relay_interfaces[@]}"; do
   fi
 done
 
+nft_guard_uses_explicit_sets() {
+  local version_output major minor patch
+  version_output=$(nft -v 2>/dev/null) || return 0
+  if [[ $version_output =~ v([0-9]+)\.([0-9]+)(\.([0-9]+))? ]]; then
+    major=${BASH_REMATCH[1]}
+    minor=${BASH_REMATCH[2]}
+    patch=${BASH_REMATCH[4]:-0}
+    # Older nftables (notably Ubuntu 22.04's v1.0.2) omits both the "dynamic"
+    # set flag and the "stmt" limit clause from `nft -j` output for explicit
+    # `update @set` rules, while serializing the complete limit and size for
+    # inline `meter` rules.
+    if (( major > 1 )) || (( major == 1 && minor > 0 )) || (( major == 1 && minor == 0 && patch >= 9 )); then
+      return 0
+    fi
+    return 1
+  fi
+  return 0
+}
+
+use_explicit_guard_sets=false
+if nft_guard_uses_explicit_sets; then
+  use_explicit_guard_sets=true
+fi
+
 {
   if grep -Fxq 'table ip porta' <<<"$nft_tables"; then
     echo "delete table ip porta"
@@ -380,7 +404,8 @@ EOF
     fi
     echo "}"
   fi
-  cat <<EOF
+  if $use_explicit_guard_sets; then
+    cat <<EOF
 table inet porta_guard {
   # Per-source rate tracking uses explicit dynamic sets, the form current
   # nftables lists for the deprecated meter syntax as well.
@@ -397,6 +422,21 @@ table inet porta_guard {
   }
 }
 EOF
+  else
+    cat <<EOF
+table inet porta_guard {
+  # Older nftables releases omit set update statements and dynamic flags from
+  # JSON listings, so fall back to inline meters which serialize completely.
+  chain input {
+    type filter hook input priority -10; policy accept;
+    iifname "$external_interface" meta nfproto ipv4 tcp dport $public_port ct state new tcp flags & (fin | syn | rst | ack) == syn meter tcp4 size 65535 { ip saddr timeout 10s limit rate over 200/second burst 400 packets } counter drop
+    iifname "$external_interface" meta nfproto ipv6 tcp dport $public_port ct state new tcp flags & (fin | syn | rst | ack) == syn meter tcp6 size 65535 { ip6 saddr timeout 10s limit rate over 200/second burst 400 packets } counter drop
+    iifname "$external_interface" meta nfproto ipv4 udp dport $public_port ct state new meter udp4 size 65535 { ip saddr timeout 10s limit rate over 500/second burst 1000 packets } counter drop
+    iifname "$external_interface" meta nfproto ipv6 udp dport $public_port ct state new meter udp6 size 65535 { ip6 saddr timeout 10s limit rate over 500/second burst 1000 packets } counter drop
+  }
+}
+EOF
+  fi
 } | nft -f -
 
 tracked_external_interfaces=()

@@ -6,6 +6,7 @@ Wants=network-online.target
 [Service]
 Type=simple
 # Members of the porta-client group control it through the desktop app.
+# Add --tcp-evasion to enable Linux NFQUEUE kernel-level TCP DPI evasion by default.
 ExecStart=/usr/local/bin/porta-client --daemon --control-group porta-client --profiles /var/lib/porta-client/profiles.json --network-state /var/lib/porta-client/network-state.json --identity /var/lib/porta-client/identity.json
 RuntimeDirectory=porta-client
 RuntimeDirectoryMode=0755

@@ -33,6 +33,10 @@ pub struct CertificateExpiry {
     sni_omitted_accepted: AtomicU64,
     /// Incoming ClientHellos omitting SNI that were rejected by SNI filtering.
     sni_omitted_rejected: AtomicU64,
+    /// Incoming ClientHellos carrying a CircumVolve Hex-Punycode SNI that were accepted.
+    sni_hex_punycode_accepted: AtomicU64,
+    /// Incoming ClientHellos carrying a CircumVolve Hex-Punycode SNI that were rejected.
+    sni_hex_punycode_rejected: AtomicU64,
 }
 
 impl CertificateExpiry {
@@ -60,6 +64,14 @@ impl CertificateExpiry {
         self.sni_omitted_rejected.load(Ordering::Relaxed)
     }
 
+    pub fn sni_hex_punycode_accepted(&self) -> u64 {
+        self.sni_hex_punycode_accepted.load(Ordering::Relaxed)
+    }
+
+    pub fn sni_hex_punycode_rejected(&self) -> u64 {
+        self.sni_hex_punycode_rejected.load(Ordering::Relaxed)
+    }
+
     /// Records DPI-evasion-relevant SNI traits observed on a TLS ClientHello
     /// (excluding ACME TLS-ALPN-01 challenges).
     pub fn record_client_hello_sni(
@@ -74,6 +86,15 @@ impl CertificateExpiry {
                     self.sni_omitted_accepted.fetch_add(1, Ordering::Relaxed);
                 } else {
                     self.sni_omitted_rejected.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            Some(name) if porta_wire::evasion::decode_hex_punycode_sni(name).is_some() => {
+                if accepted {
+                    self.sni_hex_punycode_accepted
+                        .fetch_add(1, Ordering::Relaxed);
+                } else {
+                    self.sni_hex_punycode_rejected
+                        .fetch_add(1, Ordering::Relaxed);
                 }
             }
             Some(name) if trailing_dot || name.ends_with('.') => {
@@ -133,7 +154,7 @@ impl CertificateExpiry {
                 output,
                 "porta_tls_evasion_sni_total",
                 "counter",
-                "Incoming TLS ClientHello handshakes exhibiting DPI-evasion SNI traits (trailing dot or omitted SNI) by outcome.",
+                "Incoming TLS ClientHello handshakes exhibiting DPI-evasion SNI traits (trailing dot, hex punycode, or omitted SNI) by outcome.",
                 [
                     (
                         "kind=\"trailing_dot\",outcome=\"accepted\"".to_string(),
@@ -142,6 +163,14 @@ impl CertificateExpiry {
                     (
                         "kind=\"trailing_dot\",outcome=\"rejected\"".to_string(),
                         expiry.sni_trailing_dot_rejected(),
+                    ),
+                    (
+                        "kind=\"hex_punycode\",outcome=\"accepted\"".to_string(),
+                        expiry.sni_hex_punycode_accepted(),
+                    ),
+                    (
+                        "kind=\"hex_punycode\",outcome=\"rejected\"".to_string(),
+                        expiry.sni_hex_punycode_rejected(),
                     ),
                     (
                         "kind=\"omitted\",outcome=\"accepted\"".to_string(),
@@ -255,11 +284,7 @@ impl ResolvesServerCert for ExpiryRecordingResolver {
     }
 }
 
-/// Checks whether a TLS ClientHello SNI hostname matches an exact domain or
-/// an RFC 6125 single-label wildcard (`*.example.com`).
-pub fn sni_matches_pattern(server_name: &str, pattern: &str) -> bool {
-    let name = server_name.trim().trim_end_matches('.');
-    let pat = pattern.trim().trim_end_matches('.');
+fn sni_matches_pattern_exact(name: &str, pat: &str) -> bool {
     if name.is_empty() || pat.is_empty() || name.parse::<std::net::IpAddr>().is_ok() {
         return false;
     }
@@ -282,6 +307,22 @@ pub fn sni_matches_pattern(server_name: &str, pattern: &str) -> bool {
     } else {
         name.eq_ignore_ascii_case(pat)
     }
+}
+
+/// Checks whether a TLS ClientHello SNI hostname matches an exact domain or
+/// an RFC 6125 single-label wildcard (`*.example.com`). Also decodes
+/// CircumVolve Hex-Punycode SNI (`xn--<hex>`) labels so gateways accept
+/// hex-punycode cloaked handshakes without weakening SNI filtering.
+pub fn sni_matches_pattern(server_name: &str, pattern: &str) -> bool {
+    let name = server_name.trim().trim_end_matches('.');
+    let pat = pattern.trim().trim_end_matches('.');
+    if sni_matches_pattern_exact(name, pat) {
+        return true;
+    }
+    if let Some(decoded) = porta_wire::evasion::decode_hex_punycode_sni(name) {
+        return sni_matches_pattern_exact(&decoded, pat);
+    }
+    false
 }
 
 /// Rejects bare-IP or wrong-SNI TLS/QUIC ClientHellos before sending any
@@ -389,6 +430,7 @@ pub fn high_bdp_quic_transport_config() -> quinn::TransportConfig {
     transport.datagram_receive_buffer_size(Some(4 << 20));
     transport.datagram_send_buffer_size(4 << 20);
     transport.keep_alive_interval(Some(Duration::from_secs(20)));
+    transport.tolerate_initial_ack_prefix(true);
     if let Ok(idle) = quinn::IdleTimeout::try_from(Duration::from_secs(60)) {
         transport.max_idle_timeout(Some(idle));
     }
@@ -949,7 +991,7 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let accept_task = tokio::spawn(async move {
-            for _ in 0..3 {
+            for _ in 0..5 {
                 let (tcp, _) = listener.accept().await.unwrap();
                 let acceptor = acceptor.clone();
                 let _ = acceptor.accept(tcp).await;
@@ -989,6 +1031,30 @@ mod tests {
         let wrong_dot = rustls::pki_types::ServerName::try_from("other.invalid").unwrap();
         assert!(dot_connector.connect(wrong_dot, tcp).await.is_err());
 
+        // 4. Wire-level Hex-Punycode SNI (`xn--67772e...`): accepted by strict allowlist.
+        #[derive(Debug)]
+        struct HexPunycodeCustomizer;
+        impl rustls::client::ClientHelloCustomizer for HexPunycodeCustomizer {
+            fn customize(&self, hello: &mut rustls::client::ClientHelloParts) {
+                porta_client::evasion::apply_client_hello_evasion(
+                    &mut hello.extensions,
+                    porta_wire::evasion::TlsSniMode::HexPunycode,
+                    0,
+                );
+            }
+        }
+        let mut hex_cfg = (*client_tls).clone();
+        hex_cfg.client_hello_customizer = Some(Arc::new(HexPunycodeCustomizer));
+        let hex_connector = tokio_rustls::TlsConnector::from(Arc::new(hex_cfg));
+        let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let hex_name = rustls::pki_types::ServerName::try_from("gw.example.com").unwrap();
+        assert!(hex_connector.connect(hex_name, tcp).await.is_ok());
+
+        // 5. Wrong wire-level Hex-Punycode SNI (`other.invalid`): rejected by strict allowlist.
+        let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let wrong_hex = rustls::pki_types::ServerName::try_from("other.invalid").unwrap();
+        assert!(hex_connector.connect(wrong_hex, tcp).await.is_err());
+
         accept_task.await.unwrap();
 
         let rendered = strict_metrics.render_prometheus();
@@ -1008,6 +1074,18 @@ mod tests {
                 "porta_tls_evasion_sni_total{kind=\"trailing_dot\",outcome=\"rejected\"} 1"
             ),
             "expected trailing_dot/rejected=1 in:\n{rendered}"
+        );
+        assert!(
+            rendered.contains(
+                "porta_tls_evasion_sni_total{kind=\"hex_punycode\",outcome=\"accepted\"} 1"
+            ),
+            "expected hex_punycode/accepted=1 in:\n{rendered}"
+        );
+        assert!(
+            rendered.contains(
+                "porta_tls_evasion_sni_total{kind=\"hex_punycode\",outcome=\"rejected\"} 1"
+            ),
+            "expected hex_punycode/rejected=1 in:\n{rendered}"
         );
 
         // Resolver 2: allow_any_sni accepts omitted SNI and counts omitted/accepted.
@@ -1036,5 +1114,19 @@ mod tests {
                 .contains("porta_tls_evasion_sni_total{kind=\"omitted\",outcome=\"accepted\"} 1"),
             "expected omitted/accepted=1 in:\n{open_rendered}"
         );
+    }
+
+    #[test]
+    fn sni_matches_pattern_accepts_hex_punycode_exact_and_wildcard() {
+        let encoded =
+            porta_wire::evasion::encode_hex_punycode_sni("gw.example.com").expect("encode");
+        assert!(sni_matches_pattern(&encoded, "gw.example.com"));
+        assert!(sni_matches_pattern(&encoded, "*.example.com"));
+        assert!(sni_matches_pattern(
+            &encoded.to_uppercase(),
+            "gw.example.com"
+        ));
+        assert!(!sni_matches_pattern(&encoded, "other.example.com"));
+        assert!(!sni_matches_pattern(&encoded, "example.com"));
     }
 }

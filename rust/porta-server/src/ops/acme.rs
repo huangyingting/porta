@@ -259,7 +259,7 @@ impl ResolvesServerCert for CachedCertificateResolver {
     fn resolve(&self, client_hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
         let fallback_allowed = client_hello
             .server_name()
-            .is_some_and(|name| normalize_domain(name) == self.domain);
+            .is_some_and(|name| crate::ops::tls::sni_matches_pattern(name, &self.domain));
         self.primary
             .resolve(client_hello)
             .or_else(|| fallback_allowed.then(|| self.fallback.clone()))

@@ -34,8 +34,11 @@ pub use porta_wire::evasion::{
 #[serde(rename_all = "camelCase")]
 pub struct EvasionTelemetry {
     pub tls_fragmented_handshakes: u64,
+    #[serde(default)]
+    pub tls_hex_punycode_handshakes: u64,
     pub tls_auto_escalations: u64,
     pub quic_decoy_handshakes: u64,
+    pub quic_ack_prefix_handshakes: u64,
     pub quic_auto_escalations: u64,
     pub ech_handshakes: u64,
     pub ech_fallbacks: u64,
@@ -45,8 +48,10 @@ pub struct EvasionTelemetry {
 }
 
 static TLS_FRAGMENTED_HANDSHAKES: AtomicU64 = AtomicU64::new(0);
+static TLS_HEX_PUNYCODE_HANDSHAKES: AtomicU64 = AtomicU64::new(0);
 static TLS_AUTO_ESCALATIONS: AtomicU64 = AtomicU64::new(0);
 static QUIC_DECOY_HANDSHAKES: AtomicU64 = AtomicU64::new(0);
+static QUIC_ACK_PREFIX_HANDSHAKES: AtomicU64 = AtomicU64::new(0);
 static QUIC_AUTO_ESCALATIONS: AtomicU64 = AtomicU64::new(0);
 static ECH_HANDSHAKES: AtomicU64 = AtomicU64::new(0);
 static ECH_FALLBACKS: AtomicU64 = AtomicU64::new(0);
@@ -56,12 +61,20 @@ pub(crate) fn record_tls_fragmented_handshake() {
     TLS_FRAGMENTED_HANDSHAKES.fetch_add(1, Ordering::Relaxed);
 }
 
+pub(crate) fn record_tls_hex_punycode_handshake() {
+    TLS_HEX_PUNYCODE_HANDSHAKES.fetch_add(1, Ordering::Relaxed);
+}
+
 pub(crate) fn record_tls_auto_escalation_event() {
     TLS_AUTO_ESCALATIONS.fetch_add(1, Ordering::Relaxed);
 }
 
 pub(crate) fn record_quic_decoy_handshake() {
     QUIC_DECOY_HANDSHAKES.fetch_add(1, Ordering::Relaxed);
+}
+
+pub(crate) fn record_quic_ack_prefix_handshake() {
+    QUIC_ACK_PREFIX_HANDSHAKES.fetch_add(1, Ordering::Relaxed);
 }
 
 pub(crate) fn record_quic_auto_escalation_event() {
@@ -85,8 +98,10 @@ pub(crate) fn record_doh_fragment_retry() {
 pub fn telemetry_snapshot() -> EvasionTelemetry {
     EvasionTelemetry {
         tls_fragmented_handshakes: TLS_FRAGMENTED_HANDSHAKES.load(Ordering::Relaxed),
+        tls_hex_punycode_handshakes: TLS_HEX_PUNYCODE_HANDSHAKES.load(Ordering::Relaxed),
         tls_auto_escalations: TLS_AUTO_ESCALATIONS.load(Ordering::Relaxed),
         quic_decoy_handshakes: QUIC_DECOY_HANDSHAKES.load(Ordering::Relaxed),
+        quic_ack_prefix_handshakes: QUIC_ACK_PREFIX_HANDSHAKES.load(Ordering::Relaxed),
         quic_auto_escalations: QUIC_AUTO_ESCALATIONS.load(Ordering::Relaxed),
         ech_handshakes: ECH_HANDSHAKES.load(Ordering::Relaxed),
         ech_fallbacks: ECH_FALLBACKS.load(Ordering::Relaxed),
@@ -111,6 +126,49 @@ pub const ADAPTIVE_CLEAN_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(3);
 /// [`QuicEvasionMode::Auto`] before escalating to bounded decoy CRYPTO framing.
 pub const ADAPTIVE_CLEAN_QUIC_TIMEOUT: Duration = Duration::from_secs(3);
 
+/// Concrete TLS handshake evasion settings resolved for one connection attempt,
+/// honoring per-endpoint adaptive escalation level (`0` = clean, `1` = `Header`
+/// fragmentation, `2` = `Header` fragmentation + `HexPunycode` SNI rewrite when
+/// `tls_sni_mode == Normal` and ECH is inactive) under [`TlsFragmentMode::Auto`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct EffectiveTlsEvasion {
+    pub tls_fragment: TlsFragmentMode,
+    pub tls_sni_mode: TlsSniMode,
+}
+
+/// Resolves the concrete TLS fragmentation and SNI mode for one handshake
+/// attempt.
+pub fn effective_tls_evasion(
+    configured: EvasionConfig,
+    escalation_level: u8,
+    ech_active: bool,
+) -> EffectiveTlsEvasion {
+    match configured.tls_fragment {
+        TlsFragmentMode::Auto => match escalation_level {
+            0 => EffectiveTlsEvasion {
+                tls_fragment: TlsFragmentMode::Off,
+                tls_sni_mode: configured.tls_sni_mode,
+            },
+            1 => EffectiveTlsEvasion {
+                tls_fragment: TlsFragmentMode::Header,
+                tls_sni_mode: configured.tls_sni_mode,
+            },
+            _ => EffectiveTlsEvasion {
+                tls_fragment: TlsFragmentMode::Header,
+                tls_sni_mode: if !ech_active && configured.tls_sni_mode == TlsSniMode::Normal {
+                    TlsSniMode::HexPunycode
+                } else {
+                    configured.tls_sni_mode
+                },
+            },
+        },
+        other => EffectiveTlsEvasion {
+            tls_fragment: other,
+            tls_sni_mode: configured.tls_sni_mode,
+        },
+    }
+}
+
 /// Resolves the concrete TLS record fragmentation mode for one connection
 /// attempt, honoring per-endpoint adaptive escalation state when configured in
 /// [`TlsFragmentMode::Auto`].
@@ -130,15 +188,56 @@ pub fn effective_tls_fragment_mode(
     }
 }
 
+/// Concrete QUIC Initial evasion flags resolved for a single handshake attempt.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct QuicEvasionFlags {
+    /// Prepend a bounded non-retransmitted decoy CRYPTO frame at a high offset.
+    pub decoy_crypto: bool,
+    /// Prepend a minimal 5-byte `ACK(0)` frame before the first Initial CRYPTO
+    /// frame (CircumVolve QUIC Initial ACK-prefix evasion).
+    pub ack_prefix: bool,
+}
+
+/// Resolves the concrete QUIC Initial evasion flags for one handshake attempt,
+/// honoring per-endpoint adaptive escalation level (`0` = clean, `1` = decoy
+/// CRYPTO, `2` = decoy CRYPTO + leading ACK(0)) under [`QuicEvasionMode::Auto`].
+pub fn effective_quic_evasion_flags(
+    configured: QuicEvasionMode,
+    escalation_level: u8,
+) -> QuicEvasionFlags {
+    match configured {
+        QuicEvasionMode::Off => QuicEvasionFlags::default(),
+        QuicEvasionMode::DecoyCrypto => QuicEvasionFlags {
+            decoy_crypto: true,
+            ack_prefix: false,
+        },
+        QuicEvasionMode::AckPrefix => QuicEvasionFlags {
+            decoy_crypto: false,
+            ack_prefix: true,
+        },
+        QuicEvasionMode::DecoyAndAck => QuicEvasionFlags {
+            decoy_crypto: true,
+            ack_prefix: true,
+        },
+        QuicEvasionMode::Auto => match escalation_level {
+            0 => QuicEvasionFlags::default(),
+            1 => QuicEvasionFlags {
+                decoy_crypto: true,
+                ack_prefix: false,
+            },
+            _ => QuicEvasionFlags {
+                decoy_crypto: true,
+                ack_prefix: true,
+            },
+        },
+    }
+}
+
 /// Resolves whether a QUIC handshake attempt should prepend a bounded
 /// non-retransmitted decoy CRYPTO frame, honoring per-endpoint adaptive
 /// escalation state when configured in [`QuicEvasionMode::Auto`].
 pub fn effective_quic_decoy(configured: QuicEvasionMode, escalated: bool) -> bool {
-    match configured {
-        QuicEvasionMode::Off => false,
-        QuicEvasionMode::DecoyCrypto => true,
-        QuicEvasionMode::Auto => escalated,
-    }
+    effective_quic_evasion_flags(configured, u8::from(escalated)).decoy_crypto
 }
 
 const TLS_RECORD_HANDSHAKE: u8 = 0x16;
@@ -336,6 +435,14 @@ pub fn apply_client_hello_evasion(
                 append_sni_trailing_dot(payload);
             }
         }
+        TlsSniMode::HexPunycode => {
+            if let Some((_, payload)) = extensions
+                .iter_mut()
+                .find(|(ext_type, _)| *ext_type == TLS_EXT_SERVER_NAME)
+            {
+                rewrite_sni_hex_punycode(payload);
+            }
+        }
     }
 
     let pad_len = padding.min(MAX_TLS_PADDING) as usize;
@@ -389,6 +496,57 @@ fn append_sni_trailing_dot(payload: &mut Vec<u8>) {
                 return;
             };
             payload.insert(name_end, b'.');
+            payload[0..2].copy_from_slice(&new_list_len.to_be_bytes());
+            payload[pos + 1..pos + 3].copy_from_slice(&new_name_len.to_be_bytes());
+            return;
+        }
+        pos = name_end;
+    }
+}
+
+/// Rewrites the first `host_name` inside a raw `server_name` (`0x0000`)
+/// extension payload using CircumVolve Hex-Punycode (`xn--<hex>`) encoding,
+/// updating both the 2-byte `ServerNameList` length and the 2-byte `host_name`
+/// length. No-op if the hostname cannot be encoded within RFC 1035 limits.
+fn rewrite_sni_hex_punycode(payload: &mut Vec<u8>) {
+    if payload.len() < 5 {
+        return;
+    }
+    let list_len = u16::from_be_bytes([payload[0], payload[1]]) as usize;
+    if 2 + list_len > payload.len() {
+        return;
+    }
+    let mut pos = 2;
+    let list_end = 2 + list_len;
+    while pos + 3 <= list_end {
+        let name_type = payload[pos];
+        let name_len = u16::from_be_bytes([payload[pos + 1], payload[pos + 2]]) as usize;
+        let name_start = pos + 3;
+        let Some(name_end) = name_start.checked_add(name_len) else {
+            return;
+        };
+        if name_end > list_end {
+            return;
+        }
+        if name_type == TLS_SERVER_NAME_HOST_NAME && name_len > 0 {
+            let Ok(original) = std::str::from_utf8(&payload[name_start..name_end]) else {
+                return;
+            };
+            let Some(encoded) = porta_wire::evasion::encode_hex_punycode_sni(original) else {
+                return;
+            };
+            let encoded_bytes = encoded.as_bytes();
+            let Some(new_list_len) = list_len
+                .checked_sub(name_len)
+                .and_then(|base| base.checked_add(encoded_bytes.len()))
+                .and_then(|v| u16::try_from(v).ok())
+            else {
+                return;
+            };
+            let Ok(new_name_len) = u16::try_from(encoded_bytes.len()) else {
+                return;
+            };
+            payload.splice(name_start..name_end, encoded_bytes.iter().copied());
             payload[0..2].copy_from_slice(&new_list_len.to_be_bytes());
             payload[pos + 1..pos + 3].copy_from_slice(&new_name_len.to_be_bytes());
             return;
@@ -948,5 +1106,142 @@ mod tests {
 
         let cert = rustls::Error::InvalidCertificate(rustls::CertificateError::UnknownIssuer);
         assert!(!is_dpi_indicative_tls_error(&cert));
+    }
+
+    #[test]
+    fn hex_punycode_sni_rewrites_server_name_extension_and_decodes_cleanly() {
+        let hostname = "gw.example.com";
+        let mut sni_ext = Vec::new();
+        let list_len = (3 + hostname.len()) as u16;
+        sni_ext.extend_from_slice(&list_len.to_be_bytes());
+        sni_ext.push(0x00);
+        sni_ext.extend_from_slice(&(hostname.len() as u16).to_be_bytes());
+        sni_ext.extend_from_slice(hostname.as_bytes());
+
+        let mut exts = vec![(TLS_EXT_SERVER_NAME, sni_ext)];
+        apply_client_hello_evasion(&mut exts, TlsSniMode::HexPunycode, 0);
+
+        assert_eq!(exts.len(), 1);
+        let payload = &exts[0].1;
+        let name_len = u16::from_be_bytes([payload[3], payload[4]]) as usize;
+        let wire_sni = std::str::from_utf8(&payload[5..5 + name_len]).unwrap();
+        assert!(wire_sni.starts_with("xn--"));
+        assert!(!wire_sni.contains("example"));
+        assert_eq!(
+            porta_wire::evasion::decode_hex_punycode_sni(wire_sni).as_deref(),
+            Some(hostname)
+        );
+    }
+
+    #[test]
+    fn effective_quic_evasion_flags_covers_all_modes_and_auto_levels() {
+        assert_eq!(
+            effective_quic_evasion_flags(QuicEvasionMode::Off, 2),
+            QuicEvasionFlags::default()
+        );
+        assert_eq!(
+            effective_quic_evasion_flags(QuicEvasionMode::Auto, 0),
+            QuicEvasionFlags::default()
+        );
+        assert_eq!(
+            effective_quic_evasion_flags(QuicEvasionMode::Auto, 1),
+            QuicEvasionFlags {
+                decoy_crypto: true,
+                ack_prefix: false,
+            }
+        );
+        assert_eq!(
+            effective_quic_evasion_flags(QuicEvasionMode::Auto, 2),
+            QuicEvasionFlags {
+                decoy_crypto: true,
+                ack_prefix: true,
+            }
+        );
+        assert_eq!(
+            effective_quic_evasion_flags(QuicEvasionMode::DecoyCrypto, 0),
+            QuicEvasionFlags {
+                decoy_crypto: true,
+                ack_prefix: false,
+            }
+        );
+        assert_eq!(
+            effective_quic_evasion_flags(QuicEvasionMode::AckPrefix, 0),
+            QuicEvasionFlags {
+                decoy_crypto: false,
+                ack_prefix: true,
+            }
+        );
+        assert_eq!(
+            effective_quic_evasion_flags(QuicEvasionMode::DecoyAndAck, 0),
+            QuicEvasionFlags {
+                decoy_crypto: true,
+                ack_prefix: true,
+            }
+        );
+    }
+
+    #[test]
+    fn effective_tls_evasion_covers_all_auto_levels_and_ech_guard() {
+        let auto_cfg = EvasionConfig {
+            tls_fragment: TlsFragmentMode::Auto,
+            tls_sni_mode: TlsSniMode::Normal,
+            ..Default::default()
+        };
+        assert_eq!(
+            effective_tls_evasion(auto_cfg, 0, false),
+            EffectiveTlsEvasion {
+                tls_fragment: TlsFragmentMode::Off,
+                tls_sni_mode: TlsSniMode::Normal,
+            }
+        );
+        assert_eq!(
+            effective_tls_evasion(auto_cfg, 1, false),
+            EffectiveTlsEvasion {
+                tls_fragment: TlsFragmentMode::Header,
+                tls_sni_mode: TlsSniMode::Normal,
+            }
+        );
+        assert_eq!(
+            effective_tls_evasion(auto_cfg, 2, false),
+            EffectiveTlsEvasion {
+                tls_fragment: TlsFragmentMode::Header,
+                tls_sni_mode: TlsSniMode::HexPunycode,
+            }
+        );
+        // Active ECH already encrypts the real SNI inside ClientHelloInner, so
+        // level-2 Auto must not rewrite the outer SNI to HexPunycode.
+        assert_eq!(
+            effective_tls_evasion(auto_cfg, 2, true),
+            EffectiveTlsEvasion {
+                tls_fragment: TlsFragmentMode::Header,
+                tls_sni_mode: TlsSniMode::Normal,
+            }
+        );
+        // Explicit non-Normal SNI mode is never overwritten by level-2 Auto.
+        let omit_cfg = EvasionConfig {
+            tls_fragment: TlsFragmentMode::Auto,
+            tls_sni_mode: TlsSniMode::Omit,
+            ..Default::default()
+        };
+        assert_eq!(
+            effective_tls_evasion(omit_cfg, 2, false),
+            EffectiveTlsEvasion {
+                tls_fragment: TlsFragmentMode::Header,
+                tls_sni_mode: TlsSniMode::Omit,
+            }
+        );
+        // Explicit non-Auto fragmentation preserves configured settings.
+        let fixed_cfg = EvasionConfig {
+            tls_fragment: TlsFragmentMode::Header,
+            tls_sni_mode: TlsSniMode::Normal,
+            ..Default::default()
+        };
+        assert_eq!(
+            effective_tls_evasion(fixed_cfg, 2, false),
+            EffectiveTlsEvasion {
+                tls_fragment: TlsFragmentMode::Header,
+                tls_sni_mode: TlsSniMode::Normal,
+            }
+        );
     }
 }

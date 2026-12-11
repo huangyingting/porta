@@ -59,6 +59,8 @@ pub struct TransportConfig {
 
     pub(crate) handshake_shape: HandshakeShape,
 
+    pub(crate) tolerate_initial_ack_prefix: bool,
+
     pub(crate) remote_stream_receive_window: Option<VarInt>,
 }
 
@@ -381,6 +383,19 @@ impl TransportConfig {
         self.handshake_shape = value;
         self
     }
+
+    /// Server-side opt-in tolerance for a benign leading `ACK(0)` frame inside
+    /// a client's very first Initial packet before the server has sent any
+    /// Initial packet (Porta patch, CircumVolve QUIC ACK-prefix evasion).
+    ///
+    /// Defaults to `false` (strict RFC 9000 rejection of unsent-packet ACKs).
+    /// When enabled, only a single-range `ACK(largest=0, additional=[])` in
+    /// `SpaceId::Initial` while server `next_packet_number == 0` is silently
+    /// ignored without mutating RTT, congestion, or acked-packet state.
+    pub fn tolerate_initial_ack_prefix(&mut self, value: bool) -> &mut Self {
+        self.tolerate_initial_ack_prefix = value;
+        self
+    }
 }
 
 /// How a client's handshake looks on the wire (Porta patch)
@@ -404,6 +419,7 @@ pub struct HandshakeShape {
     pub(crate) pad_initial_datagrams_after_packets: bool,
     pub(crate) advertised_max_idle_timeout: Option<VarInt>,
     pub(crate) decoy_crypto_frame: bool,
+    pub(crate) ack_prefix_frame: bool,
 }
 
 impl HandshakeShape {
@@ -552,6 +568,16 @@ impl HandshakeShape {
         self
     }
 
+    /// Prepends one benign 5-byte `ACK(largest=0, delay=0, first_ack_range=0)` frame before
+    /// `CRYPTO` frames on the client's first Initial flight to confuse DPI QUIC Initial parsers
+    /// that assume the first frame is `CRYPTO` (CircumVolve QUIC ACK-prefix strategy).
+    ///
+    /// Requires the peer server to enable [`TransportConfig::tolerate_initial_ack_prefix`].
+    pub fn ack_prefix_frame(&mut self, value: bool) -> &mut Self {
+        self.ack_prefix_frame = value;
+        self
+    }
+
     /// The packet number length to force for Initial packet `number`, if any
     pub(crate) fn initial_packet_number_length(&self, number: u64) -> Option<usize> {
         let index = number.checked_sub(self.first_initial_packet_number)?;
@@ -606,6 +632,8 @@ impl Default for TransportConfig {
 
             handshake_shape: HandshakeShape::default(),
 
+            tolerate_initial_ack_prefix: false,
+
             remote_stream_receive_window: None,
         }
     }
@@ -641,6 +669,7 @@ impl fmt::Debug for TransportConfig {
             enable_segmentation_offload,
             qlog_sink,
             handshake_shape,
+            tolerate_initial_ack_prefix,
             remote_stream_receive_window,
         } = self;
         let mut s = fmt.debug_struct("TransportConfig");
@@ -672,6 +701,7 @@ impl fmt::Debug for TransportConfig {
             // congestion_controller_factory not debug
             .field("enable_segmentation_offload", enable_segmentation_offload)
             .field("handshake_shape", handshake_shape)
+            .field("tolerate_initial_ack_prefix", tolerate_initial_ack_prefix)
             .field("remote_stream_receive_window", remote_stream_receive_window);
         if cfg!(feature = "qlog") {
             s.field("qlog_stream", &qlog_sink.is_enabled());
