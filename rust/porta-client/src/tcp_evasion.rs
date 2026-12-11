@@ -636,226 +636,244 @@ pub fn build_nft_rules(config: &TcpEvasionConfig) -> String {
 // Pure-Rust Netlink NFQUEUE protocol codec (testable without root)
 // ---------------------------------------------------------------------------
 
-const NLMSG_HDRLEN: usize = 16;
-const NFGENMSG_LEN: usize = 4;
-const NLA_HDRLEN: usize = 4;
+#[cfg(any(target_os = "linux", test))]
+mod netlink {
+    pub(super) const NLMSG_HDRLEN: usize = 16;
+    pub(super) const NFGENMSG_LEN: usize = 4;
+    pub(super) const NLA_HDRLEN: usize = 4;
 
-const NLMSG_ERROR: u16 = 2;
-const NLM_F_REQUEST: u16 = 0x0001;
-const NLM_F_ACK: u16 = 0x0004;
+    pub(super) const NLMSG_ERROR: u16 = 2;
+    pub(super) const NLM_F_REQUEST: u16 = 0x0001;
+    pub(super) const NLM_F_ACK: u16 = 0x0004;
 
-const NFNL_SUBSYS_QUEUE: u16 = 3;
-const NFQNL_MSG_PACKET: u16 = 0;
-const NFQNL_MSG_VERDICT: u16 = 1;
-const NFQNL_MSG_CONFIG: u16 = 2;
+    pub(super) const NFNL_SUBSYS_QUEUE: u16 = 3;
+    pub(super) const NFQNL_MSG_PACKET: u16 = 0;
+    pub(super) const NFQNL_MSG_VERDICT: u16 = 1;
+    pub(super) const NFQNL_MSG_CONFIG: u16 = 2;
 
-const NFNETLINK_V0: u8 = 0;
+    pub(super) const NFNETLINK_V0: u8 = 0;
 
-const NFQA_PACKET_HDR: u16 = 1;
-const NFQA_VERDICT_HDR: u16 = 2;
-const NFQA_MARK: u16 = 3;
-const NFQA_PAYLOAD: u16 = 9;
+    pub(super) const NFQA_PACKET_HDR: u16 = 1;
+    pub(super) const NFQA_VERDICT_HDR: u16 = 2;
+    pub(super) const NFQA_MARK: u16 = 3;
+    pub(super) const NFQA_PAYLOAD: u16 = 9;
 
-const NFQA_CFG_CMD: u16 = 1;
-const NFQA_CFG_PARAMS: u16 = 2;
-const NFQA_CFG_FLAGS: u16 = 4;
-const NFQA_CFG_MASK: u16 = 5;
+    pub(super) const NFQA_CFG_CMD: u16 = 1;
+    pub(super) const NFQA_CFG_PARAMS: u16 = 2;
+    pub(super) const NFQA_CFG_FLAGS: u16 = 4;
+    pub(super) const NFQA_CFG_MASK: u16 = 5;
 
-const NFQNL_CFG_CMD_BIND: u8 = 1;
-const NFQNL_CFG_CMD_UNBIND: u8 = 2;
-const NFQNL_COPY_PACKET: u8 = 2;
-const NFQA_CFG_F_FAIL_OPEN: u32 = 1 << 0;
+    pub(super) const NFQNL_CFG_CMD_BIND: u8 = 1;
+    pub(super) const NFQNL_CFG_CMD_UNBIND: u8 = 2;
+    pub(super) const NFQNL_COPY_PACKET: u8 = 2;
+    pub(super) const NFQA_CFG_F_FAIL_OPEN: u32 = 1 << 0;
 
-const NF_DROP: u32 = 0;
-const NF_ACCEPT: u32 = 1;
+    pub(super) const NF_DROP: u32 = 0;
+    pub(super) const NF_ACCEPT: u32 = 1;
 
-#[inline]
-fn nlmsg_type(subsys: u16, msg: u16) -> u16 {
-    (subsys << 8) | msg
-}
-
-#[inline]
-fn align4(n: usize) -> usize {
-    (n + 3) & !3
-}
-
-fn push_nla(buf: &mut Vec<u8>, nla_type: u16, payload: &[u8]) {
-    let nla_len = (NLA_HDRLEN + payload.len()) as u16;
-    buf.extend_from_slice(&nla_len.to_ne_bytes());
-    buf.extend_from_slice(&nla_type.to_ne_bytes());
-    buf.extend_from_slice(payload);
-    let pad = align4(payload.len()) - payload.len();
-    buf.resize(buf.len() + pad, 0);
-}
-
-fn build_nfq_message(msg_type: u16, flags: u16, seq: u32, queue_num: u16, attrs: &[u8]) -> Vec<u8> {
-    let total_len = (NLMSG_HDRLEN + NFGENMSG_LEN + attrs.len()) as u32;
-    let mut buf = Vec::with_capacity(total_len as usize);
-    // nlmsghdr (native endian)
-    buf.extend_from_slice(&total_len.to_ne_bytes());
-    buf.extend_from_slice(&msg_type.to_ne_bytes());
-    buf.extend_from_slice(&flags.to_ne_bytes());
-    buf.extend_from_slice(&seq.to_ne_bytes());
-    buf.extend_from_slice(&0u32.to_ne_bytes()); // pid = 0 (kernel)
-                                                // nfgenmsg (res_id is big-endian u16)
-    buf.push(0); // AF_UNSPEC
-    buf.push(NFNETLINK_V0);
-    buf.extend_from_slice(&queue_num.to_be_bytes());
-    buf.extend_from_slice(attrs);
-    buf
-}
-
-/// Builds a Netlink `NFQNL_MSG_CONFIG` message to bind or unbind `queue_num`.
-pub(crate) fn build_nfq_config_cmd(queue_num: u16, seq: u32, bind: bool) -> Vec<u8> {
-    let mut attrs = Vec::with_capacity(12);
-    // struct nfqnl_msg_config_cmd { u8 command; u8 _pad; __be16 pf; }
-    let cmd = if bind {
-        NFQNL_CFG_CMD_BIND
-    } else {
-        NFQNL_CFG_CMD_UNBIND
-    };
-    push_nla(&mut attrs, NFQA_CFG_CMD, &[cmd, 0, 0, 0]);
-    build_nfq_message(
-        nlmsg_type(NFNL_SUBSYS_QUEUE, NFQNL_MSG_CONFIG),
-        NLM_F_REQUEST | NLM_F_ACK,
-        seq,
-        queue_num,
-        &attrs,
-    )
-}
-
-/// Builds a Netlink `NFQNL_MSG_CONFIG` message setting full-packet copy mode
-/// and `NFQA_CFG_F_FAIL_OPEN` so kernel queue overflow fails open safely.
-pub(crate) fn build_nfq_config_params(queue_num: u16, seq: u32, copy_range: u32) -> Vec<u8> {
-    let mut attrs = Vec::with_capacity(32);
-    // struct nfqnl_msg_config_params { __be32 copy_range; u8 copy_mode; }
-    let mut params = [0u8; 5];
-    params[0..4].copy_from_slice(&copy_range.to_be_bytes());
-    params[4] = NFQNL_COPY_PACKET;
-    push_nla(&mut attrs, NFQA_CFG_PARAMS, &params);
-    push_nla(
-        &mut attrs,
-        NFQA_CFG_FLAGS,
-        &NFQA_CFG_F_FAIL_OPEN.to_be_bytes(),
-    );
-    push_nla(
-        &mut attrs,
-        NFQA_CFG_MASK,
-        &NFQA_CFG_F_FAIL_OPEN.to_be_bytes(),
-    );
-    build_nfq_message(
-        nlmsg_type(NFNL_SUBSYS_QUEUE, NFQNL_MSG_CONFIG),
-        NLM_F_REQUEST | NLM_F_ACK,
-        seq,
-        queue_num,
-        &attrs,
-    )
-}
-
-/// Builds a Netlink `NFQNL_MSG_VERDICT` message for `packet_id`.
-pub(crate) fn build_nfq_verdict(queue_num: u16, seq: u32, packet_id: u32, accept: bool) -> Vec<u8> {
-    let mut attrs = Vec::with_capacity(16);
-    // struct nfqnl_msg_verdict_hdr { __be32 verdict; __be32 id; }
-    let mut hdr = [0u8; 8];
-    let verdict = if accept { NF_ACCEPT } else { NF_DROP };
-    hdr[0..4].copy_from_slice(&verdict.to_be_bytes());
-    hdr[4..8].copy_from_slice(&packet_id.to_be_bytes());
-    push_nla(&mut attrs, NFQA_VERDICT_HDR, &hdr);
-    build_nfq_message(
-        nlmsg_type(NFNL_SUBSYS_QUEUE, NFQNL_MSG_VERDICT),
-        NLM_F_REQUEST,
-        seq,
-        queue_num,
-        &attrs,
-    )
-}
-
-/// Parsed fields from an incoming `NFQNL_MSG_PACKET` Netlink message.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct NfqPacket<'a> {
-    pub packet_id: u32,
-    pub hw_protocol: u16,
-    pub hook: u8,
-    pub mark: u32,
-    pub payload: &'a [u8],
-}
-
-/// Parses a single `NFQNL_MSG_PACKET` body (starting immediately after `nlmsghdr`).
-pub(crate) fn parse_nfq_packet_body(body: &[u8]) -> Option<NfqPacket<'_>> {
-    if body.len() < NFGENMSG_LEN {
-        return None;
-    }
-    let mut pos = NFGENMSG_LEN;
-    let mut packet_id: Option<u32> = None;
-    let mut hw_protocol: u16 = 0;
-    let mut hook: u8 = 0;
-    let mut mark: u32 = 0;
-    let mut payload: Option<&[u8]> = None;
-
-    while pos + NLA_HDRLEN <= body.len() {
-        let nla_len = u16::from_ne_bytes([body[pos], body[pos + 1]]) as usize;
-        let nla_type = u16::from_ne_bytes([body[pos + 2], body[pos + 3]]) & 0x3fff;
-        if nla_len < NLA_HDRLEN || pos + nla_len > body.len() {
-            break;
-        }
-        let val = &body[pos + NLA_HDRLEN..pos + nla_len];
-        match nla_type {
-            NFQA_PACKET_HDR if val.len() >= 7 => {
-                // struct nfqnl_msg_packet_hdr { __be32 packet_id; __be16 hw_protocol; u8 hook; }
-                packet_id = Some(u32::from_be_bytes([val[0], val[1], val[2], val[3]]));
-                hw_protocol = u16::from_be_bytes([val[4], val[5]]);
-                hook = val[6];
-            }
-            NFQA_MARK if val.len() >= 4 => {
-                mark = u32::from_be_bytes([val[0], val[1], val[2], val[3]]);
-            }
-            NFQA_PAYLOAD => {
-                payload = Some(val);
-            }
-            _ => {}
-        }
-        let step = align4(nla_len);
-        if step == 0 {
-            break;
-        }
-        pos = pos.saturating_add(step);
+    #[inline]
+    pub(super) fn nlmsg_type(subsys: u16, msg: u16) -> u16 {
+        (subsys << 8) | msg
     }
 
-    Some(NfqPacket {
-        packet_id: packet_id?,
-        hw_protocol,
-        hook,
-        mark,
-        payload: payload?,
-    })
-}
-
-/// Parses an `NLMSG_ERROR` body and returns the signed kernel errno (0 = ACK).
-pub(crate) fn parse_nlmsg_error(body: &[u8]) -> Option<i32> {
-    if body.len() < 4 {
-        return None;
+    #[inline]
+    pub(super) fn align4(n: usize) -> usize {
+        (n + 3) & !3
     }
-    Some(i32::from_ne_bytes([body[0], body[1], body[2], body[3]]))
-}
 
-/// Iterates over complete Netlink messages in `buf`, yielding `(nlmsg_type, body)`.
-pub(crate) fn iter_nlmsgs(buf: &[u8]) -> impl Iterator<Item = (u16, &[u8])> {
-    let mut pos = 0usize;
-    std::iter::from_fn(move || {
-        if pos + NLMSG_HDRLEN > buf.len() {
+    pub(super) fn push_nla(buf: &mut Vec<u8>, nla_type: u16, payload: &[u8]) {
+        let nla_len = (NLA_HDRLEN + payload.len()) as u16;
+        buf.extend_from_slice(&nla_len.to_ne_bytes());
+        buf.extend_from_slice(&nla_type.to_ne_bytes());
+        buf.extend_from_slice(payload);
+        let pad = align4(payload.len()) - payload.len();
+        buf.resize(buf.len() + pad, 0);
+    }
+
+    pub(super) fn build_nfq_message(
+        msg_type: u16,
+        flags: u16,
+        seq: u32,
+        queue_num: u16,
+        attrs: &[u8],
+    ) -> Vec<u8> {
+        let total_len = (NLMSG_HDRLEN + NFGENMSG_LEN + attrs.len()) as u32;
+        let mut buf = Vec::with_capacity(total_len as usize);
+        // nlmsghdr (native endian)
+        buf.extend_from_slice(&total_len.to_ne_bytes());
+        buf.extend_from_slice(&msg_type.to_ne_bytes());
+        buf.extend_from_slice(&flags.to_ne_bytes());
+        buf.extend_from_slice(&seq.to_ne_bytes());
+        buf.extend_from_slice(&0u32.to_ne_bytes()); // pid = 0 (kernel)
+                                                    // nfgenmsg (res_id is big-endian u16)
+        buf.push(0); // AF_UNSPEC
+        buf.push(NFNETLINK_V0);
+        buf.extend_from_slice(&queue_num.to_be_bytes());
+        buf.extend_from_slice(attrs);
+        buf
+    }
+
+    /// Builds a Netlink `NFQNL_MSG_CONFIG` message to bind or unbind `queue_num`.
+    pub(crate) fn build_nfq_config_cmd(queue_num: u16, seq: u32, bind: bool) -> Vec<u8> {
+        let mut attrs = Vec::with_capacity(12);
+        // struct nfqnl_msg_config_cmd { u8 command; u8 _pad; __be16 pf; }
+        let cmd = if bind {
+            NFQNL_CFG_CMD_BIND
+        } else {
+            NFQNL_CFG_CMD_UNBIND
+        };
+        push_nla(&mut attrs, NFQA_CFG_CMD, &[cmd, 0, 0, 0]);
+        build_nfq_message(
+            nlmsg_type(NFNL_SUBSYS_QUEUE, NFQNL_MSG_CONFIG),
+            NLM_F_REQUEST | NLM_F_ACK,
+            seq,
+            queue_num,
+            &attrs,
+        )
+    }
+
+    /// Builds a Netlink `NFQNL_MSG_CONFIG` message setting full-packet copy mode
+    /// and `NFQA_CFG_F_FAIL_OPEN` so kernel queue overflow fails open safely.
+    pub(crate) fn build_nfq_config_params(queue_num: u16, seq: u32, copy_range: u32) -> Vec<u8> {
+        let mut attrs = Vec::with_capacity(32);
+        // struct nfqnl_msg_config_params { __be32 copy_range; u8 copy_mode; }
+        let mut params = [0u8; 5];
+        params[0..4].copy_from_slice(&copy_range.to_be_bytes());
+        params[4] = NFQNL_COPY_PACKET;
+        push_nla(&mut attrs, NFQA_CFG_PARAMS, &params);
+        push_nla(
+            &mut attrs,
+            NFQA_CFG_FLAGS,
+            &NFQA_CFG_F_FAIL_OPEN.to_be_bytes(),
+        );
+        push_nla(
+            &mut attrs,
+            NFQA_CFG_MASK,
+            &NFQA_CFG_F_FAIL_OPEN.to_be_bytes(),
+        );
+        build_nfq_message(
+            nlmsg_type(NFNL_SUBSYS_QUEUE, NFQNL_MSG_CONFIG),
+            NLM_F_REQUEST | NLM_F_ACK,
+            seq,
+            queue_num,
+            &attrs,
+        )
+    }
+
+    /// Builds a Netlink `NFQNL_MSG_VERDICT` message for `packet_id`.
+    pub(crate) fn build_nfq_verdict(
+        queue_num: u16,
+        seq: u32,
+        packet_id: u32,
+        accept: bool,
+    ) -> Vec<u8> {
+        let mut attrs = Vec::with_capacity(16);
+        // struct nfqnl_msg_verdict_hdr { __be32 verdict; __be32 id; }
+        let mut hdr = [0u8; 8];
+        let verdict = if accept { NF_ACCEPT } else { NF_DROP };
+        hdr[0..4].copy_from_slice(&verdict.to_be_bytes());
+        hdr[4..8].copy_from_slice(&packet_id.to_be_bytes());
+        push_nla(&mut attrs, NFQA_VERDICT_HDR, &hdr);
+        build_nfq_message(
+            nlmsg_type(NFNL_SUBSYS_QUEUE, NFQNL_MSG_VERDICT),
+            NLM_F_REQUEST,
+            seq,
+            queue_num,
+            &attrs,
+        )
+    }
+
+    /// Parsed fields from an incoming `NFQNL_MSG_PACKET` Netlink message.
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub(crate) struct NfqPacket<'a> {
+        pub packet_id: u32,
+        pub hw_protocol: u16,
+        pub hook: u8,
+        pub mark: u32,
+        pub payload: &'a [u8],
+    }
+
+    /// Parses a single `NFQNL_MSG_PACKET` body (starting immediately after `nlmsghdr`).
+    pub(crate) fn parse_nfq_packet_body(body: &[u8]) -> Option<NfqPacket<'_>> {
+        if body.len() < NFGENMSG_LEN {
             return None;
         }
-        let len = u32::from_ne_bytes([buf[pos], buf[pos + 1], buf[pos + 2], buf[pos + 3]]) as usize;
-        let msg_type = u16::from_ne_bytes([buf[pos + 4], buf[pos + 5]]);
-        if len < NLMSG_HDRLEN || pos + len > buf.len() {
-            pos = buf.len();
+        let mut pos = NFGENMSG_LEN;
+        let mut packet_id: Option<u32> = None;
+        let mut hw_protocol: u16 = 0;
+        let mut hook: u8 = 0;
+        let mut mark: u32 = 0;
+        let mut payload: Option<&[u8]> = None;
+
+        while pos + NLA_HDRLEN <= body.len() {
+            let nla_len = u16::from_ne_bytes([body[pos], body[pos + 1]]) as usize;
+            let nla_type = u16::from_ne_bytes([body[pos + 2], body[pos + 3]]) & 0x3fff;
+            if nla_len < NLA_HDRLEN || pos + nla_len > body.len() {
+                break;
+            }
+            let val = &body[pos + NLA_HDRLEN..pos + nla_len];
+            match nla_type {
+                NFQA_PACKET_HDR if val.len() >= 7 => {
+                    // struct nfqnl_msg_packet_hdr { __be32 packet_id; __be16 hw_protocol; u8 hook; }
+                    packet_id = Some(u32::from_be_bytes([val[0], val[1], val[2], val[3]]));
+                    hw_protocol = u16::from_be_bytes([val[4], val[5]]);
+                    hook = val[6];
+                }
+                NFQA_MARK if val.len() >= 4 => {
+                    mark = u32::from_be_bytes([val[0], val[1], val[2], val[3]]);
+                }
+                NFQA_PAYLOAD => {
+                    payload = Some(val);
+                }
+                _ => {}
+            }
+            let step = align4(nla_len);
+            if step == 0 {
+                break;
+            }
+            pos = pos.saturating_add(step);
+        }
+
+        Some(NfqPacket {
+            packet_id: packet_id?,
+            hw_protocol,
+            hook,
+            mark,
+            payload: payload?,
+        })
+    }
+
+    /// Parses an `NLMSG_ERROR` body and returns the signed kernel errno (0 = ACK).
+    pub(crate) fn parse_nlmsg_error(body: &[u8]) -> Option<i32> {
+        if body.len() < 4 {
             return None;
         }
-        let body = &buf[pos + NLMSG_HDRLEN..pos + len];
-        pos = pos.saturating_add(align4(len));
-        Some((msg_type, body))
-    })
+        Some(i32::from_ne_bytes([body[0], body[1], body[2], body[3]]))
+    }
+
+    /// Iterates over complete Netlink messages in `buf`, yielding `(nlmsg_type, body)`.
+    pub(crate) fn iter_nlmsgs(buf: &[u8]) -> impl Iterator<Item = (u16, &[u8])> {
+        let mut pos = 0usize;
+        std::iter::from_fn(move || {
+            if pos + NLMSG_HDRLEN > buf.len() {
+                return None;
+            }
+            let len =
+                u32::from_ne_bytes([buf[pos], buf[pos + 1], buf[pos + 2], buf[pos + 3]]) as usize;
+            let msg_type = u16::from_ne_bytes([buf[pos + 4], buf[pos + 5]]);
+            if len < NLMSG_HDRLEN || pos + len > buf.len() {
+                pos = buf.len();
+                return None;
+            }
+            let body = &buf[pos + NLMSG_HDRLEN..pos + len];
+            pos = pos.saturating_add(align4(len));
+            Some((msg_type, body))
+        })
+    }
 }
+
+#[cfg(any(target_os = "linux", test))]
+use netlink::*;
 
 // ---------------------------------------------------------------------------
 // Global telemetry counters (wired into `evasion_telemetry_summary`)
@@ -2016,6 +2034,28 @@ mod tests {
             parsed_verdict[0].0,
             nlmsg_type(NFNL_SUBSYS_QUEUE, NFQNL_MSG_VERDICT)
         );
+
+        // Verify config bind/unbind, copy-params, and NLMSG_ERROR decoding.
+        let bind_msg = build_nfq_config_cmd(DEFAULT_QUEUE_NUM, 1, true);
+        let unbind_msg = build_nfq_config_cmd(DEFAULT_QUEUE_NUM, 2, false);
+        let params_msg = build_nfq_config_params(DEFAULT_QUEUE_NUM, 3, 0xffff);
+        for cfg_msg in [&bind_msg, &unbind_msg, &params_msg] {
+            let frames: Vec<_> = iter_nlmsgs(cfg_msg).collect();
+            assert_eq!(frames.len(), 1);
+            assert_eq!(frames[0].0, nlmsg_type(NFNL_SUBSYS_QUEUE, NFQNL_MSG_CONFIG));
+        }
+
+        let mut err_frame = Vec::with_capacity(NLMSG_HDRLEN + 4);
+        err_frame.extend_from_slice(&((NLMSG_HDRLEN + 4) as u32).to_ne_bytes());
+        err_frame.extend_from_slice(&NLMSG_ERROR.to_ne_bytes());
+        err_frame.extend_from_slice(&0u16.to_ne_bytes());
+        err_frame.extend_from_slice(&1u32.to_ne_bytes());
+        err_frame.extend_from_slice(&0u32.to_ne_bytes());
+        err_frame.extend_from_slice(&(-1i32).to_ne_bytes());
+        let parsed_err: Vec<_> = iter_nlmsgs(&err_frame).collect();
+        assert_eq!(parsed_err.len(), 1);
+        assert_eq!(parsed_err[0].0, NLMSG_ERROR);
+        assert_eq!(parse_nlmsg_error(parsed_err[0].1), Some(-1));
     }
 
     #[test]
