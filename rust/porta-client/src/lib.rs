@@ -1,6 +1,7 @@
 pub mod captive;
 pub mod device;
 pub mod doh;
+pub mod evasion;
 pub mod failover;
 pub mod fingerprint;
 pub mod identity;

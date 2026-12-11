@@ -1519,6 +1519,9 @@ class AutomationTests(unittest.TestCase):
             "--upstream-doh", "auto,https://1.1.1.1/dns-query",
             "--profile-tls-sni", "CDN.Example.COM.",
             "--profile-thumbprint", colon_fp,
+            "--profile-evasion", "aggressive",
+            "--profile-tls-ech", "require",
+            "--profile-ech-config", "AAQ+DQAA",
         )
         del self.env["PORTA_UPSTREAM_TOKEN"]
         unit_path = self.root / "system/etc/systemd/system/porta.service"
@@ -1529,17 +1532,23 @@ class AutomationTests(unittest.TestCase):
         self.assertIn("--upstream-doh auto --upstream-doh https://1.1.1.1/dns-query", unit)
         self.assertIn("--profile-tls-sni cdn.example.com", unit)
         self.assertIn("--profile-thumbprint " + ("ab" * 32), unit)
+        self.assertIn("--profile-evasion aggressive", unit)
+        self.assertIn("--profile-tls-ech require", unit)
+        self.assertIn("--profile-ech-config AAQ+DQAA", unit)
 
         # Persisted in deploy.conf including wildcard *.edge.example and survives upgrade.
         self.run_deploy(deploy, "--build-local")
         self.assertEqual(unit_path.read_text(), unit)
 
-        # Validation rejects unsafe /0 proxy CIDRs, uncovered --tls-sni, conflicting --allow-any-sni, invalid profile SNI/thumbprint, and --tls-sni/--allow-any-sni on ACME.
+        # Validation rejects unsafe /0 proxy CIDRs, uncovered --tls-sni, conflicting --allow-any-sni, invalid profile SNI/thumbprint/evasion/ECH, and --tls-sni/--allow-any-sni on ACME.
         self.run_deploy(deploy, "--build-local", "--trusted-proxies", "0.0.0.0/0", success=False)
         self.run_deploy(deploy, "--build-local", "--tls-sni", "other.example", success=False)
         self.run_deploy(deploy, "--build-local", "--allow-any-sni", success=False)
         self.run_deploy(deploy, "--build-local", "--profile-tls-sni", "203.0.113.10", success=False)
         self.run_deploy(deploy, "--build-local", "--profile-thumbprint", "not-a-sha256", success=False)
+        self.run_deploy(deploy, "--build-local", "--profile-evasion", "stealth", success=False)
+        self.run_deploy(deploy, "--build-local", "--profile-tls-ech", "strict", success=False)
+        self.run_deploy(deploy, "--build-local", "--profile-ech-config", "not base64!", success=False)
         self.run_deploy(deploy, "--build-local", "--acme", "--tls-sni", "vpn.example", success=False)
         self.run_deploy(deploy, "--build-local", "--acme", "--allow-any-sni", success=False)
 
@@ -1552,6 +1561,7 @@ class AutomationTests(unittest.TestCase):
         self.run_deploy(
             deploy, "--build-local", "--acme", "--trusted-proxies=", "--no-upstream",
             "--profile-tls-sni=", "--profile-thumbprint=",
+            "--profile-evasion=", "--profile-tls-ech=", "--profile-ech-config=",
         )
         cleared = unit_path.read_text()
         self.assertNotIn("--tls-sni", cleared)
@@ -1561,6 +1571,9 @@ class AutomationTests(unittest.TestCase):
         self.assertNotIn("--upstream-doh", cleared)
         self.assertNotIn("--profile-tls-sni", cleared)
         self.assertNotIn("--profile-thumbprint", cleared)
+        self.assertNotIn("--profile-evasion", cleared)
+        self.assertNotIn("--profile-tls-ech", cleared)
+        self.assertNotIn("--profile-ech-config", cleared)
 
     def test_deploy_rejects_invalid_saved_configuration_before_stopping_service(self):
         deploy = self.prepare_deploy(timer=False)
@@ -1863,18 +1876,19 @@ class AutomationTests(unittest.TestCase):
         self.assertNotIn("secrets.", workflow)
         self.assertIn("name: ${{ github.event_name == 'pull_request' && 'Rust PR required' || 'Rust CI required' }}\n"
                       "    if: ${{ always() }}", workflow)
-        self.assertIn("needs: [rust, flutter, dependencies, fuzz, masque-interop, apple, windows, android]", workflow)
+        self.assertIn("needs: [rust, flutter, dependencies, fuzz, masque-interop, opengfw, apple, windows, android]", workflow)
         script = self.workflow_script("ci.yml", "Require Rust promotion and every build")
         good = {
             "EVENT_NAME": "pull_request", "HEAD_BRANCH": "rust",
             "HEAD_REPOSITORY": "huangyingting/porta", "REPOSITORY": "huangyingting/porta",
             "RUST_RESULT": "success", "FLUTTER_RESULT": "success",
             "WINDOWS_RESULT": "success", "ANDROID_RESULT": "success",
-            "INTEROP_RESULT": "success", "APPLE_RESULT": "success",
-            "DEPENDENCIES_RESULT": "success", "FUZZ_RESULT": "success",
+            "INTEROP_RESULT": "success", "OPENGFW_RESULT": "success",
+            "APPLE_RESULT": "success", "DEPENDENCIES_RESULT": "success",
+            "FUZZ_RESULT": "success",
         }
         cases = [(good, True), (good | {"EVENT_NAME": "push", "HEAD_BRANCH": ""}, True)]
-        for job in ("RUST_RESULT", "FLUTTER_RESULT", "WINDOWS_RESULT", "ANDROID_RESULT", "INTEROP_RESULT", "APPLE_RESULT", "DEPENDENCIES_RESULT", "FUZZ_RESULT"):
+        for job in ("RUST_RESULT", "FLUTTER_RESULT", "WINDOWS_RESULT", "ANDROID_RESULT", "INTEROP_RESULT", "OPENGFW_RESULT", "APPLE_RESULT", "DEPENDENCIES_RESULT", "FUZZ_RESULT"):
             for outcome in ("failure", "cancelled", "skipped"):
                 cases.append((good | {job: outcome}, False))
         cases.extend([

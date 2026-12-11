@@ -403,6 +403,7 @@ pub struct HandshakeShape {
     pub(crate) sni_slicing: bool,
     pub(crate) pad_initial_datagrams_after_packets: bool,
     pub(crate) advertised_max_idle_timeout: Option<VarInt>,
+    pub(crate) decoy_crypto_frame: bool,
 }
 
 impl HandshakeShape {
@@ -537,6 +538,17 @@ impl HandshakeShape {
     /// after [`TransportConfig::max_idle_timeout`]
     pub fn advertised_max_idle_timeout(&mut self, value: Option<VarInt>) -> &mut Self {
         self.advertised_max_idle_timeout = value;
+        self
+    }
+
+    /// Prepends one bounded non-retransmitted decoy CRYPTO frame at a high stream offset on the
+    /// client's first Initial flight to confuse naive DPI QUIC CRYPTO reassemblers.
+    ///
+    /// The offset lies safely past the end of the real ClientHello and well within RFC 9000's
+    /// default 16 KiB `crypto_buffer_size`, and the frame is emitted before the real CRYPTO
+    /// frames without being queued for retransmission.
+    pub fn decoy_crypto_frame(&mut self, value: bool) -> &mut Self {
+        self.decoy_crypto_frame = value;
         self
     }
 

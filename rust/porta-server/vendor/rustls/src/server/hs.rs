@@ -154,7 +154,8 @@ impl ExtensionProcessing {
 
         let for_resume = resumedata.is_some();
         // SNI
-        if let (false, Some(ServerNamePayload::SingleDnsName(_))) = (for_resume, &hello.server_name)
+        if let (false, Some(ServerNamePayload::SingleDnsName(_, _))) =
+            (for_resume, &hello.server_name)
         {
             self.extensions.server_name_ack = Some(());
         }
@@ -427,6 +428,7 @@ impl ExpectClientHello {
         let certkey = {
             let client_hello = ClientHello {
                 server_name: &cx.data.sni,
+                server_name_trailing_dot: cx.data.sni_trailing_dot,
                 signature_schemes: &sig_schemes,
                 alpn: client_hello.protocols.as_ref(),
                 client_cert_types: client_hello
@@ -744,16 +746,18 @@ pub(super) fn process_client_hello<'m>(
     // but then act like the client sent no `server_name` extension.
     //
     // [RFC6066]: https://datatracker.ietf.org/doc/html/rfc6066#section-3
-    let sni = match &client_hello.server_name {
-        Some(ServerNamePayload::SingleDnsName(dns_name)) => Some(dns_name.to_lowercase_owned()),
-        Some(ServerNamePayload::IpAddress) => None,
+    let (sni, sni_trailing_dot) = match &client_hello.server_name {
+        Some(ServerNamePayload::SingleDnsName(dns_name, trailing_dot)) => {
+            (Some(dns_name.to_lowercase_owned()), *trailing_dot)
+        }
+        Some(ServerNamePayload::IpAddress) => (None, false),
         Some(ServerNamePayload::Invalid) => {
             return Err(cx.common.send_fatal_alert(
                 AlertDescription::IllegalParameter,
                 PeerMisbehaved::ServerNameMustContainOneHostName,
             ));
         }
-        None => None,
+        None => (None, false),
     };
 
     // save only the first SNI
@@ -762,6 +766,7 @@ pub(super) fn process_client_hello<'m>(
         // The SNI hostname is immutable once set.
         assert!(cx.data.sni.is_none());
         cx.data.sni = Some(sni.clone());
+        cx.data.sni_trailing_dot = sni_trailing_dot;
     } else if cx.data.sni != sni {
         return Err(PeerMisbehaved::ServerNameDifferedOnRetry.into());
     }

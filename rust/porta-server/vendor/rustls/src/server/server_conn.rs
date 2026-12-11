@@ -138,6 +138,7 @@ pub trait ResolvesServerCert: Debug + Send + Sync {
 #[derive(Debug)]
 pub struct ClientHello<'a> {
     pub(super) server_name: &'a Option<DnsName<'a>>,
+    pub(super) server_name_trailing_dot: bool,
     pub(super) signature_schemes: &'a [SignatureScheme],
     pub(super) alpn: Option<&'a Vec<ProtocolName>>,
     pub(super) server_cert_types: Option<&'a [CertificateType]>,
@@ -158,6 +159,12 @@ impl<'a> ClientHello<'a> {
         self.server_name
             .as_ref()
             .map(<DnsName<'_> as AsRef<str>>::as_ref)
+    }
+
+    /// Returns `true` when the raw TLS ClientHello SNI hostname ended with a
+    /// trailing dot (`.`) on the wire before `DnsName` normalized it.
+    pub fn server_name_had_trailing_dot(&self) -> bool {
+        self.server_name_trailing_dot
     }
 
     /// Get the compatible signature schemes.
@@ -1032,6 +1039,7 @@ impl Accepted {
         let payload = Self::client_hello_payload(&self.message);
         let ch = ClientHello {
             server_name: &self.connection.core.data.sni,
+            server_name_trailing_dot: self.connection.core.data.sni_trailing_dot,
             signature_schemes: &self.sig_schemes,
             alpn: payload.protocols.as_ref(),
             server_cert_types: payload
@@ -1253,6 +1261,7 @@ impl ConnectionCore<ServerConnectionData> {
 #[derive(Default, Debug)]
 pub struct ServerConnectionData {
     pub(super) sni: Option<DnsName<'static>>,
+    pub(super) sni_trailing_dot: bool,
     pub(super) received_resumption_data: Option<Vec<u8>>,
     pub(super) resumption_data: Vec<u8>,
     pub(super) early_data: EarlyDataState,

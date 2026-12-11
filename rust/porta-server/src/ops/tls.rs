@@ -9,13 +9,14 @@ use rustls::version::TLS13;
 use sha2::{Digest, Sha256};
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 use tokio_util::sync::CancellationToken;
 use zeroize::Zeroizing;
 
-/// When the certificate the gateway serves expires, for monitoring.
+/// When the certificate the gateway serves expires, plus TLS ClientHello SNI
+/// evasion counters, for monitoring.
 #[derive(Debug, Default)]
 pub struct CertificateExpiry {
     /// Unix seconds; zero until a certificate is known.
@@ -24,6 +25,14 @@ pub struct CertificateExpiry {
     deprecated_ca: AtomicBool,
     /// The certificate last recorded, to parse each one only once.
     recorded: AtomicUsize,
+    /// Incoming ClientHellos carrying a trailing-dot SNI that were accepted.
+    sni_trailing_dot_accepted: AtomicU64,
+    /// Incoming ClientHellos carrying a trailing-dot SNI that were rejected.
+    sni_trailing_dot_rejected: AtomicU64,
+    /// Incoming ClientHellos omitting SNI (e.g. IP-literal or ECH/omitted) that were accepted.
+    sni_omitted_accepted: AtomicU64,
+    /// Incoming ClientHellos omitting SNI that were rejected by SNI filtering.
+    sni_omitted_rejected: AtomicU64,
 }
 
 impl CertificateExpiry {
@@ -33,6 +42,51 @@ impl CertificateExpiry {
 
     pub fn has_deprecated_ca(&self) -> bool {
         self.deprecated_ca.load(Ordering::Relaxed)
+    }
+
+    pub fn sni_trailing_dot_accepted(&self) -> u64 {
+        self.sni_trailing_dot_accepted.load(Ordering::Relaxed)
+    }
+
+    pub fn sni_trailing_dot_rejected(&self) -> u64 {
+        self.sni_trailing_dot_rejected.load(Ordering::Relaxed)
+    }
+
+    pub fn sni_omitted_accepted(&self) -> u64 {
+        self.sni_omitted_accepted.load(Ordering::Relaxed)
+    }
+
+    pub fn sni_omitted_rejected(&self) -> u64 {
+        self.sni_omitted_rejected.load(Ordering::Relaxed)
+    }
+
+    /// Records DPI-evasion-relevant SNI traits observed on a TLS ClientHello
+    /// (excluding ACME TLS-ALPN-01 challenges).
+    pub fn record_client_hello_sni(
+        &self,
+        server_name: Option<&str>,
+        trailing_dot: bool,
+        accepted: bool,
+    ) {
+        match server_name {
+            None | Some("") => {
+                if accepted {
+                    self.sni_omitted_accepted.fetch_add(1, Ordering::Relaxed);
+                } else {
+                    self.sni_omitted_rejected.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            Some(name) if trailing_dot || name.ends_with('.') => {
+                if accepted {
+                    self.sni_trailing_dot_accepted
+                        .fetch_add(1, Ordering::Relaxed);
+                } else {
+                    self.sni_trailing_dot_rejected
+                        .fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            Some(_) => {}
+        }
     }
 
     /// Records the leaf certificate of `key` if it is not the last one seen.
@@ -55,7 +109,7 @@ impl CertificateExpiry {
         }
     }
 
-    /// Reports expiry through `metrics` on every scrape.
+    /// Reports expiry and TLS SNI evasion metrics through `metrics` on every scrape.
     pub fn export(self: &Arc<Self>, metrics: &crate::ops::metrics::Metrics) {
         let expiry = self.clone();
         metrics.register(Box::new(move |output| {
@@ -75,6 +129,30 @@ impl CertificateExpiry {
                     u64::from(expiry.has_deprecated_ca()),
                 );
             }
+            crate::ops::metrics::family(
+                output,
+                "porta_tls_evasion_sni_total",
+                "counter",
+                "Incoming TLS ClientHello handshakes exhibiting DPI-evasion SNI traits (trailing dot or omitted SNI) by outcome.",
+                [
+                    (
+                        "kind=\"trailing_dot\",outcome=\"accepted\"".to_string(),
+                        expiry.sni_trailing_dot_accepted(),
+                    ),
+                    (
+                        "kind=\"trailing_dot\",outcome=\"rejected\"".to_string(),
+                        expiry.sni_trailing_dot_rejected(),
+                    ),
+                    (
+                        "kind=\"omitted\",outcome=\"accepted\"".to_string(),
+                        expiry.sni_omitted_accepted(),
+                    ),
+                    (
+                        "kind=\"omitted\",outcome=\"rejected\"".to_string(),
+                        expiry.sni_omitted_rejected(),
+                    ),
+                ],
+            );
         }));
     }
 }
@@ -160,11 +238,20 @@ impl ResolvesServerCert for ExpiryRecordingResolver {
         let challenge = client_hello
             .alpn()
             .is_some_and(|mut protocols| protocols.any(|protocol| protocol == b"acme-tls/1"));
-        let key = self.inner.resolve(client_hello)?;
+        let server_name = client_hello.server_name().map(str::to_owned);
+        let trailing_dot = client_hello.server_name_had_trailing_dot();
+        let key = self.inner.resolve(client_hello);
         if !challenge {
-            self.expiry.record(&key);
+            self.expiry.record_client_hello_sni(
+                server_name.as_deref(),
+                trailing_dot,
+                key.is_some(),
+            );
+            if let Some(ref resolved) = key {
+                self.expiry.record(resolved);
+            }
         }
-        Some(key)
+        key
     }
 }
 
@@ -464,16 +551,25 @@ impl StaticCertificateResolver {
 
 impl ResolvesServerCert for StaticCertificateResolver {
     fn resolve(&self, client_hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
+        let server_name = client_hello.server_name();
+        let trailing_dot = client_hello.server_name_had_trailing_dot();
         let allowed = self.allowed_sni.load();
         if !allowed.is_empty() {
-            let sni = client_hello.server_name()?;
+            let Some(sni) = server_name else {
+                self.expiry.record_client_hello_sni(None, false, false);
+                return None;
+            };
             if !allowed
                 .iter()
                 .any(|pattern| sni_matches_pattern(sni, pattern))
             {
+                self.expiry
+                    .record_client_hello_sni(Some(sni), trailing_dot, false);
                 return None;
             }
         }
+        self.expiry
+            .record_client_hello_sni(server_name, trailing_dot, true);
         Some(self.current.load_full())
     }
 }
@@ -826,5 +922,119 @@ mod tests {
         assert!(dep_metrics
             .render_prometheus()
             .contains("porta_tls_chain_deprecated_ca 1"));
+    }
+
+    #[tokio::test]
+    async fn records_tls_sni_evasion_prometheus_metrics() {
+        let directory = tempfile::tempdir().unwrap();
+        let cert_path = directory.path().join("evasion.crt");
+        let key_path = directory.path().join("evasion.key");
+        let (certificate, private_key) = generate("gw.example.com");
+        std::fs::write(&cert_path, &certificate).unwrap();
+        std::fs::write(&key_path, &private_key).unwrap();
+
+        // Resolver 1: SNI allowlist enforced (omitted SNI rejected, trailing-dot SNI accepted).
+        let strict = StaticCertificateResolver::open_with_sni(
+            &cert_path,
+            &key_path,
+            vec!["gw.example.com".into()],
+        )
+        .unwrap();
+        let strict_metrics = crate::ops::metrics::Metrics::default();
+        strict.expiry().export(&strict_metrics);
+
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(
+            strict.server_config(vec![b"http/1.1".to_vec()]),
+        ));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accept_task = tokio::spawn(async move {
+            for _ in 0..3 {
+                let (tcp, _) = listener.accept().await.unwrap();
+                let acceptor = acceptor.clone();
+                let _ = acceptor.accept(tcp).await;
+            }
+        });
+
+        let client_tls = porta_client::tls::config(None, None, true).unwrap();
+        let connector = tokio_rustls::TlsConnector::from(client_tls.clone());
+
+        // 1. Omitted SNI (IP literal): rejected by strict allowlist.
+        let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let ip_name = rustls::pki_types::ServerName::IpAddress(addr.ip().into());
+        assert!(connector.connect(ip_name, tcp).await.is_err());
+
+        // 2. Wire-level trailing-dot SNI (`gw.example.com.`): emitted via
+        //    a rustls ClientHello customizer calling the client evasion helper.
+        #[derive(Debug)]
+        struct TrailingDotCustomizer;
+        impl rustls::client::ClientHelloCustomizer for TrailingDotCustomizer {
+            fn customize(&self, hello: &mut rustls::client::ClientHelloParts) {
+                porta_client::evasion::apply_client_hello_evasion(
+                    &mut hello.extensions,
+                    porta_wire::evasion::TlsSniMode::TrailingDot,
+                    0,
+                );
+            }
+        }
+        let mut dot_cfg = (*client_tls).clone();
+        dot_cfg.client_hello_customizer = Some(Arc::new(TrailingDotCustomizer));
+        let dot_connector = tokio_rustls::TlsConnector::from(Arc::new(dot_cfg));
+        let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let dot_name = rustls::pki_types::ServerName::try_from("gw.example.com").unwrap();
+        assert!(dot_connector.connect(dot_name, tcp).await.is_ok());
+
+        // 3. Wrong wire-level trailing-dot SNI (`other.invalid.`): rejected by strict allowlist.
+        let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let wrong_dot = rustls::pki_types::ServerName::try_from("other.invalid").unwrap();
+        assert!(dot_connector.connect(wrong_dot, tcp).await.is_err());
+
+        accept_task.await.unwrap();
+
+        let rendered = strict_metrics.render_prometheus();
+        assert!(
+            rendered
+                .contains("porta_tls_evasion_sni_total{kind=\"omitted\",outcome=\"rejected\"} 1"),
+            "expected omitted/rejected=1 in:\n{rendered}"
+        );
+        assert!(
+            rendered.contains(
+                "porta_tls_evasion_sni_total{kind=\"trailing_dot\",outcome=\"accepted\"} 1"
+            ),
+            "expected trailing_dot/accepted=1 in:\n{rendered}"
+        );
+        assert!(
+            rendered.contains(
+                "porta_tls_evasion_sni_total{kind=\"trailing_dot\",outcome=\"rejected\"} 1"
+            ),
+            "expected trailing_dot/rejected=1 in:\n{rendered}"
+        );
+
+        // Resolver 2: allow_any_sni accepts omitted SNI and counts omitted/accepted.
+        let open =
+            StaticCertificateResolver::open_for_gateway(&cert_path, &key_path, Vec::new(), true)
+                .unwrap();
+        let open_metrics = crate::ops::metrics::Metrics::default();
+        open.expiry().export(&open_metrics);
+        let open_acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(
+            open.server_config(vec![b"http/1.1".to_vec()]),
+        ));
+        let open_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let open_addr = open_listener.local_addr().unwrap();
+        let open_task = tokio::spawn(async move {
+            let (tcp, _) = open_listener.accept().await.unwrap();
+            let _ = open_acceptor.accept(tcp).await;
+        });
+        let tcp = tokio::net::TcpStream::connect(open_addr).await.unwrap();
+        let ip_name = rustls::pki_types::ServerName::IpAddress(open_addr.ip().into());
+        assert!(connector.connect(ip_name, tcp).await.is_ok());
+        open_task.await.unwrap();
+
+        let open_rendered = open_metrics.render_prometheus();
+        assert!(
+            open_rendered
+                .contains("porta_tls_evasion_sni_total{kind=\"omitted\",outcome=\"accepted\"} 1"),
+            "expected omitted/accepted=1 in:\n{open_rendered}"
+        );
     }
 }

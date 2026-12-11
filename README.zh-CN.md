@@ -47,7 +47,7 @@ flowchart LR
 ## 核心特性
 
 - **高韧性多传输隧道：** 自动按 HTTP/3 MASQUE → 多通道 HTTP/2 → WebSocket 救援切换；内置 Chrome、Edge、Firefox 真实抓包级 TLS/QUIC/H2/H3 握手指纹；自动 MTU 探测、内层 TCP MSS 钳制与认证 HTTPS 正向代理。
-- **单配置全球负载均衡与抗审查：** 支持 ECDSA P-256 签名及 AES-256-GCM 加密网关清单（`https://` R2/CDN、`dns:` DoH TXT 分片、`inline:` 冷启动种子与隧道内 Gossip 刷新）、抗污染多 ASN DoH + Happy Eyeballs v2 + NAT64 合成、主动探测伪装反代（`--camouflage-upstream`）、TLS SNI 伪装 + 证书指纹锁定，以及中国大陆直连分流（`--bypass-china`）。
+- **单配置全球负载均衡与抗审查：** 支持 ECDSA P-256 签名及 AES-256-GCM 加密网关清单（`https://` R2/CDN、`dns:` DoH TXT 分片、`inline:` 冷启动种子与隧道内 Gossip 刷新）、抗污染多 ASN DoH + Happy Eyeballs v2 + NAT64 合成、主动探测伪装反代（`--camouflage-upstream`）、TLS SNI 伪装 + 证书指纹锁定、可选 RFC 兼容 DPI 规避（`--evasion off|auto|aggressive`，含微步距 TCP/TLS `ClientHello` 记录分片、SNI 变体、RFC 7685 填充、RFC 9849 TLS ECH 与 DoH `HTTPS` 记录发现、QUIC 诱饵 `CRYPTO` 帧及实时规避遥测），以及中国大陆直连分流（`--bypass-china`）。
 - **五大平台统一客户端：** `app/` 提供跨平台共享 Flutter UI，底层直连原生隧道引擎（Windows `porta_windows.dll` Wintun/WFP、Linux `porta-client --daemon` Unix Socket、Android `VpnService`/JNI、iOS & macOS `PortaKit`/`NEPacketTunnelProvider`）；默认 Fail-closed 防泄漏保护、公共 Wi-Fi 认证暂停，原生支持英文与简体中文。
 - **集群治理与低成本运维：** 每设备独立 ECDSA P-256 密钥、TPM 2.0 与 Android Key Attestation 硬件证明、OIDC 单点登录、多角色 RBAC + 2FA + 审计日志、无密钥多区域联邦副本、多跳级联中继、节点连接数/月流量/出口带宽护栏、零停机 `SIGHUP` 热升级、自动备份与 Prometheus 告警。
 

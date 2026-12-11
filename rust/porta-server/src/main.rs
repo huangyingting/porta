@@ -692,6 +692,20 @@ async fn run() -> Result<Stop> {
         }),
         tls_sni: config.profile_tls_sni.clone(),
         thumbprint: config.profile_thumbprint.clone(),
+        evasion: {
+            let mut evasion = config
+                .profile_evasion
+                .as_deref()
+                .and_then(|preset| porta_wire::evasion::EvasionConfig::from_preset(preset).ok())
+                .unwrap_or_default();
+            if let Some(raw_ech) = config.profile_tls_ech.as_deref() {
+                if let Ok(mode) = raw_ech.parse::<porta_wire::evasion::TlsEchMode>() {
+                    evasion.tls_ech = mode;
+                }
+            }
+            evasion
+        },
+        ech_config: config.profile_ech_config.clone(),
     });
     if let Some(key_path) = &config.manifest_signing_key {
         let raw_key = std::fs::read_to_string(key_path)

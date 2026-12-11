@@ -22,6 +22,7 @@
 | 统一 Flutter 客户端测试 | `make test-flutter`（含 `flutter analyze` + `flutter test`） | Dart 静态分析、模型/解析器、控制器、三大桥接与 UI 组件回归测试 |
 | Linux 桌面打包构建 | `make build build-linux-desktop` | 构建 `porta-client` 守护进程 + Flutter Linux GTK 3 发行包 |
 | 自动化与文档完整性测试 | `python3 -m unittest discover -s scripts -p 'test_*.py'` | 文档链接与中英文锚点校验、脚本契约、发布校验命令回归测试 |
+| OpenGFW DPI 规避回归测试 | `make test-opengfw`（需 Docker；CI 必需 `opengfw` 任务） | 三容器 OpenGFW NFQUEUE 拓扑端到端验证基线阻断与 TLS/QUIC 各规避层级穿透 |
 | 版本号全仓库一致性检查 | `./scripts/check-version.sh origin/main` | 校验所有 19 处版本声明一致且相对 `origin/main` 单调递增 |
 
 > 在开发机上如果 Flutter 未加入默认 `PATH`，可在执行 `make test-flutter` 前设置 `export PATH="$HOME/flutter/bin:$PATH"`。

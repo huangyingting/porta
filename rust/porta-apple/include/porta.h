@@ -68,6 +68,12 @@ typedef struct PortaConfig {
   uint32_t transport;
   /* Connection deadline; 0 means 15 seconds. */
   uint32_t timeout_ms;
+  /* Optional DPI evasion preset ("off", "auto", "aggressive") or JSON EvasionConfig. */
+  const char *evasion;
+  /* Optional RFC 9849 TLS ECH mode ("off", "auto", "require"). */
+  const char *tls_ech;
+  /* Optional base64-encoded RFC 9849 ECHConfigList. */
+  const char *ech_config;
 } PortaConfig;
 
 /* The library version, a static string. */

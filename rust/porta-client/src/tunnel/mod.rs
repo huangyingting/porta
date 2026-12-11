@@ -1,5 +1,5 @@
 mod error;
-mod h2;
+pub(crate) mod h2;
 mod h2_queue;
 mod h3;
 mod peer;
@@ -149,6 +149,14 @@ pub struct ClientConfig {
     pub ws_path: Option<String>,
     /// Optional RFC 8484 DNS-over-HTTPS resolver URLs used when `dial_address` is `None`.
     pub doh_urls: Vec<url::Url>,
+    /// Optional wire-level TLS/QUIC DPI evasion settings (defaults to all-off,
+    /// preserving Porta's exact browser fingerprint).
+    pub evasion: porta_wire::evasion::EvasionConfig,
+    /// Optional raw RFC 9849 `ECHConfigList` bytes (from `--ech-config`,
+    /// profile `ech_config=`, or `ManifestGateway.ech_config`). When set,
+    /// takes precedence over DoH `HTTPS` RR discovery whenever `tls_ech` is
+    /// not `Off` (or even if supplied explicitly on a gateway).
+    pub ech_config: Option<Vec<u8>>,
     pub timeout: Duration,
     pub dial_address: Option<SocketAddr>,
     pub proof: Arc<dyn ProofProvider>,
@@ -957,11 +965,14 @@ pub async fn measure_with_sni(
     timeout: Duration,
     cancellation: &CancellationToken,
 ) -> Option<Duration> {
-    h2::measure(
+    measure_with_sni_and_evasion(
         url,
         address,
         tls,
         tls_sni,
+        porta_wire::evasion::EvasionConfig::default(),
+        None,
+        &[],
         browser,
         protector,
         timeout,
@@ -970,20 +981,159 @@ pub async fn measure_with_sni(
     .await
 }
 
-pub(crate) fn prepare_tls_and_sni(
+/// Like [`measure_with_sni`], applying wire-level TLS evasion (`evasion`) and
+/// optional ECH (`ech_config` / `doh_urls`) so pre-connect probes match tunnel
+/// ClientHello shaping, fragmentation, and ECH policy.
+#[allow(clippy::too_many_arguments)]
+pub async fn measure_with_sni_and_evasion(
+    url: &url::Url,
+    address: SocketAddr,
+    tls: &Arc<RustlsClientConfig>,
+    tls_sni: Option<&str>,
+    evasion: porta_wire::evasion::EvasionConfig,
+    ech_config: Option<&[u8]>,
+    doh_urls: &[url::Url],
+    browser: crate::fingerprint::Browser,
+    protector: Option<&Arc<dyn SocketProtector>>,
+    timeout: Duration,
+    cancellation: &CancellationToken,
+) -> Option<Duration> {
+    h2::measure(
+        url,
+        address,
+        tls,
+        tls_sni,
+        evasion,
+        ech_config,
+        doh_urls,
+        browser,
+        protector,
+        timeout,
+        cancellation,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn resolve_ech_config_bytes(
+    evasion: porta_wire::evasion::EvasionConfig,
+    explicit_ech: Option<&[u8]>,
+    host: &str,
+    doh_urls: &[url::Url],
+    doh_tls: Option<&Arc<rustls::ClientConfig>>,
+    browser: crate::fingerprint::Browser,
+    protector: Option<&Arc<dyn SocketProtector>>,
+    cancellation: &CancellationToken,
+) -> Result<Option<Vec<u8>>, ClientError> {
+    if evasion.tls_ech == porta_wire::evasion::TlsEchMode::Off {
+        return Ok(None);
+    }
+    let clean_host = host.trim().trim_end_matches('.').trim_matches(['[', ']']);
+    if let Some(bytes) = explicit_ech.filter(|b| !b.is_empty()) {
+        if !porta_wire::evasion::valid_ech_config_list_bytes(bytes) {
+            return Err(ClientError::permanent(
+                "configured TLS ECHConfigList bytes are malformed",
+            ));
+        }
+        return Ok(Some(bytes.to_vec()));
+    }
+    match evasion.tls_ech {
+        porta_wire::evasion::TlsEchMode::Off => Ok(None),
+        porta_wire::evasion::TlsEchMode::Auto | porta_wire::evasion::TlsEchMode::Require => {
+            if clean_host.is_empty() || clean_host.parse::<std::net::IpAddr>().is_ok() {
+                if evasion.tls_ech == porta_wire::evasion::TlsEchMode::Require {
+                    return Err(ClientError::permanent(
+                        "TLS ECH requires a DNS hostname or explicit --ech-config",
+                    ));
+                }
+                crate::evasion::record_ech_fallback();
+                return Ok(None);
+            }
+            let default_tls;
+            let effective_doh_tls = match doh_tls {
+                Some(cfg) => cfg,
+                None => {
+                    default_tls = crate::doh::default_doh_tls()?;
+                    &default_tls
+                }
+            };
+            match crate::doh::resolve_ech_config_with_protector(
+                doh_urls,
+                clean_host,
+                effective_doh_tls,
+                browser,
+                protector,
+                cancellation,
+            )
+            .await
+            {
+                Ok(Some(bytes)) => Ok(Some(bytes)),
+                Ok(None) => {
+                    if evasion.tls_ech == porta_wire::evasion::TlsEchMode::Require {
+                        Err(ClientError::permanent(format!(
+                            "TLS ECH is required for {clean_host}, but no HTTPS RR ECHConfigList was found and no --ech-config was supplied"
+                        )))
+                    } else {
+                        crate::evasion::record_ech_fallback();
+                        Ok(None)
+                    }
+                }
+                Err(ClientError::Closed) => Err(ClientError::Closed),
+                Err(err) => {
+                    if evasion.tls_ech == porta_wire::evasion::TlsEchMode::Require {
+                        Err(ClientError::unavailable(format!(
+                            "TLS ECH discovery failed for {clean_host}: {err}"
+                        )))
+                    } else {
+                        crate::evasion::record_ech_fallback();
+                        Ok(None)
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn prepare_tls_and_sni_with_ech(
     base_tls: &RustlsClientConfig,
     browser: crate::fingerprint::Browser,
     quic: bool,
     http1_only: bool,
     url_host: &str,
     tls_sni: Option<&str>,
+    evasion: porta_wire::evasion::EvasionConfig,
+    ech_config: Option<&[u8]>,
 ) -> Result<(RustlsClientConfig, String), ClientError> {
-    let mut tls = if http1_only {
-        browser.tls_http1(base_tls)
-    } else {
-        browser.tls(base_tls, quic)
-    };
+    evasion
+        .validate()
+        .map_err(|err| ClientError::permanent(err.to_string()))?;
     let clean_host = url_host.trim().trim_matches(['[', ']']);
+    if let Some(ech_bytes) = ech_config.filter(|b| !b.is_empty()) {
+        // ECH encrypts the real origin hostname inside ClientHelloInner while
+        // advertising the ECHConfig public_name on the outer ClientHello, so
+        // SNI cloaking / omit / trailing-dot mutations are suppressed on the
+        // ECH handshake to preserve HPKE transcript integrity.
+        let ech_evasion = porta_wire::evasion::EvasionConfig {
+            tls_sni_mode: porta_wire::evasion::TlsSniMode::Normal,
+            tls_padding: 0,
+            ..evasion
+        };
+        let base_browser = if http1_only {
+            browser.tls_http1_with_evasion(base_tls, ech_evasion)
+        } else {
+            browser.tls_with_evasion(base_tls, quic, ech_evasion)
+        };
+        let ech_tls = crate::tls::apply_ech_config(&base_browser, ech_bytes)
+            .map_err(|err| ClientError::permanent(err.to_string()))?;
+        crate::evasion::record_ech_handshake();
+        return Ok((ech_tls, clean_host.to_owned()));
+    }
+    let mut tls = if http1_only {
+        browser.tls_http1_with_evasion(base_tls, evasion)
+    } else {
+        browser.tls_with_evasion(base_tls, quic, evasion)
+    };
     if let Some(raw_sni) = tls_sni.map(str::trim).filter(|s| !s.is_empty()) {
         let normalized_sni = raw_sni.to_ascii_lowercase();
         if !porta_wire::manifest::valid_tls_sni_host(&normalized_sni) {
@@ -1050,6 +1200,36 @@ pub async fn probe_with_dial_and_options(
     timeout: Duration,
     cancellation: &CancellationToken,
 ) -> Result<(), ClientError> {
+    probe_with_dial_options_and_evasion(
+        url,
+        tls,
+        tls_sni,
+        dial_addresses,
+        doh_urls,
+        porta_wire::evasion::EvasionConfig::default(),
+        None,
+        browser,
+        timeout,
+        cancellation,
+    )
+    .await
+}
+
+/// Like [`probe_with_dial_and_options`], applying wire-level TLS evasion
+/// settings (`evasion`) and optional ECH configuration (`ech_config`).
+#[allow(clippy::too_many_arguments)]
+pub async fn probe_with_dial_options_and_evasion(
+    url: &str,
+    tls: &Arc<RustlsClientConfig>,
+    tls_sni: Option<&str>,
+    dial_addresses: &[SocketAddr],
+    doh_urls: Option<&[url::Url]>,
+    evasion: porta_wire::evasion::EvasionConfig,
+    ech_config: Option<&[u8]>,
+    browser: crate::fingerprint::Browser,
+    timeout: Duration,
+    cancellation: &CancellationToken,
+) -> Result<(), ClientError> {
     let url = url::Url::parse(url).map_err(ClientError::permanent)?;
     if url.scheme() != "https" {
         return Err(ClientError::permanent("gateway URL must use https"));
@@ -1062,6 +1242,8 @@ pub async fn probe_with_dial_and_options(
             tls_sni,
             dial_addresses,
             doh_urls,
+            evasion,
+            ech_config,
             browser,
             cancellation,
         ),
@@ -1078,6 +1260,10 @@ pub async fn connect(config: ClientConfig) -> Result<Connection, ClientError> {
     if config.url.is_empty() || config.token.is_empty() {
         return Err(ClientError::permanent("gateway URL and token are required"));
     }
+    config
+        .evasion
+        .validate()
+        .map_err(|err| ClientError::permanent(err.to_string()))?;
     if let Some(address) = config.dial_address {
         if address.port() == 0 || address.ip().is_unspecified() || address.ip().is_multicast() {
             return Err(ClientError::permanent(
@@ -1608,5 +1794,47 @@ mod tests {
             pending.await.unwrap(),
             Err(ClientError::Permanent(message)) if message == "invalid tunnel response"
         ));
+    }
+
+    #[tokio::test]
+    async fn resolve_ech_config_bytes_respects_off_mode_and_cancellation() {
+        let cancel = CancellationToken::new();
+        let off = porta_wire::evasion::EvasionConfig {
+            tls_ech: porta_wire::evasion::TlsEchMode::Off,
+            ..Default::default()
+        };
+        let explicit = porta_wire::evasion::decode_ech_config_base64("AAT+DQAA").unwrap();
+        let off_result = resolve_ech_config_bytes(
+            off,
+            Some(&explicit),
+            "gw.example.com",
+            &[],
+            None,
+            crate::fingerprint::Browser::Chrome,
+            None,
+            &cancel,
+        )
+        .await
+        .unwrap();
+        assert_eq!(off_result, None);
+
+        let auto = porta_wire::evasion::EvasionConfig {
+            tls_ech: porta_wire::evasion::TlsEchMode::Auto,
+            ..Default::default()
+        };
+        let cancelled = CancellationToken::new();
+        cancelled.cancel();
+        let closed_result = resolve_ech_config_bytes(
+            auto,
+            None,
+            "gw.porta.dev",
+            &[],
+            None,
+            crate::fingerprint::Browser::Chrome,
+            None,
+            &cancelled,
+        )
+        .await;
+        assert!(matches!(closed_result, Err(ClientError::Closed)));
     }
 }

@@ -90,6 +90,13 @@ struct StoredProfile {
     tls_sni: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     thumbprint: String,
+    #[serde(
+        default,
+        skip_serializing_if = "porta_wire::evasion::EvasionConfig::is_off"
+    )]
+    evasion: porta_wire::evasion::EvasionConfig,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    ech_config: String,
     /// The browser whose handshakes connections copy; empty for the default.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     browser: String,
@@ -129,6 +136,15 @@ struct ProfileInput {
     /// `auto` or a browser; absent keeps the saved setting.
     #[serde(default)]
     browser: Option<String>,
+    /// DPI evasion preset (`off`, `auto`, `aggressive`, or `custom`); absent keeps the saved setting.
+    #[serde(default)]
+    evasion: Option<String>,
+    /// RFC 9849 TLS ECH mode (`off`, `auto`, `require`); absent keeps the saved setting.
+    #[serde(default)]
+    tls_ech: Option<String>,
+    /// Optional base64-encoded RFC 9849 `ECHConfigList`; absent keeps the saved setting.
+    #[serde(default)]
+    ech_config: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -139,7 +155,7 @@ enum Request {
         id: String,
     },
     SaveProfile {
-        input: ProfileInput,
+        input: Box<ProfileInput>,
     },
     DeleteProfile {
         id: String,
@@ -177,6 +193,12 @@ struct SnapshotProfile {
     relay: String,
     /// `auto` or the browser the profile's connections copy.
     browser: String,
+    /// DPI evasion preset (`off`, `auto`, `aggressive`, or `custom`).
+    evasion: String,
+    /// RFC 9849 TLS ECH mode (`off`, `auto`, or `require`).
+    tls_ech: String,
+    /// Optional base64-encoded RFC 9849 `ECHConfigList`.
+    ech_config: String,
     selected: bool,
     active: bool,
     status: String,
@@ -220,6 +242,8 @@ pub struct Snapshot {
     sign_in_until: String,
     /// The network appears to hold the gateway until the user signs in.
     sign_in_suggested: bool,
+    /// Live DPI evasion escalation and ECH telemetry counters.
+    evasion_telemetry: crate::evasion::EvasionTelemetry,
     activity: Vec<String>,
 }
 
@@ -363,7 +387,7 @@ impl Daemon {
         match request {
             Request::Snapshot => {}
             Request::SelectProfile { id } => self.select_profile(&id)?,
-            Request::SaveProfile { input } => self.save_profile(input)?,
+            Request::SaveProfile { input } => self.save_profile(*input)?,
             Request::DeleteProfile { id } => self.delete_profile(&id)?,
             Request::Connect { id } => self.connect(&id)?,
             Request::Disconnect => self.disconnect(),
@@ -412,6 +436,9 @@ impl Daemon {
                 } else {
                     profile.browser.clone()
                 },
+                evasion: profile.evasion.preset_label().to_owned(),
+                tls_ech: profile.evasion.tls_ech.as_str().to_owned(),
+                ech_config: profile.ech_config.clone(),
                 selected: profile.id == store.selected,
                 active: profile.id == status.active_id && status.running,
                 status: if profile.id == status.active_id {
@@ -471,6 +498,7 @@ impl Daemon {
                 .map(|sign_in| rfc3339(sign_in.until))
                 .unwrap_or_default(),
             sign_in_suggested: status.sign_in_suggested,
+            evasion_telemetry: crate::evasion::telemetry_snapshot(),
             activity: status.activity.clone(),
         }
     }
@@ -516,6 +544,7 @@ impl Daemon {
             found
         };
         let raw_server_url = input.server_url.trim().to_owned();
+        let imported_from_uri = raw_server_url.starts_with("porta://");
         let (
             server_url,
             backup_servers,
@@ -530,6 +559,8 @@ impl Daemon {
             ws_path,
             tls_sni,
             thumbprint,
+            mut evasion,
+            mut ech_config,
             uri_transport,
             uri_token,
         ) = if raw_server_url.starts_with("porta://") {
@@ -562,6 +593,8 @@ impl Daemon {
                 parsed.ws_path,
                 parsed.sni,
                 parsed.thumbprint,
+                parsed.evasion,
+                parsed.ech_config,
                 Some(parsed.transport.as_str().to_owned()),
                 Some(parsed.token),
             )
@@ -628,10 +661,56 @@ impl Daemon {
                 existing_profile
                     .as_ref()
                     .map_or_else(String::new, |p| p.thumbprint.clone()),
+                existing_profile
+                    .as_ref()
+                    .map_or_else(Default::default, |p| p.evasion),
+                existing_profile
+                    .as_ref()
+                    .map_or_else(String::new, |p| p.ech_config.clone()),
                 None,
                 None,
             )
         };
+        if let Some(raw_evasion) = input.evasion.as_deref().map(str::trim) {
+            let preserve_uri_evasion = imported_from_uri
+                && raw_evasion.eq_ignore_ascii_case("auto")
+                && (evasion.tls_fragment != porta_wire::evasion::TlsFragmentMode::Off
+                    || evasion.tls_sni_mode != porta_wire::evasion::TlsSniMode::Normal
+                    || evasion.tls_padding != 0
+                    || evasion.quic_evasion != porta_wire::evasion::QuicEvasionMode::Off);
+            if !raw_evasion.is_empty()
+                && !raw_evasion.eq_ignore_ascii_case("custom")
+                && !preserve_uri_evasion
+            {
+                let mut parsed = porta_wire::evasion::EvasionConfig::from_preset(raw_evasion)
+                    .map_err(|error| error.to_string())?;
+                parsed.tls_ech = evasion.tls_ech;
+                evasion = parsed;
+            }
+        }
+        if let Some(raw_ech) = input.tls_ech.as_deref().map(str::trim) {
+            let preserve_uri_ech = imported_from_uri
+                && (raw_ech.is_empty()
+                    || (raw_ech.eq_ignore_ascii_case("auto")
+                        && evasion.tls_ech != porta_wire::evasion::TlsEchMode::Off));
+            if !preserve_uri_ech && !raw_ech.is_empty() {
+                evasion.tls_ech = raw_ech
+                    .parse()
+                    .map_err(|error: porta_wire::evasion::EvasionParseError| error.to_string())?;
+            }
+        }
+        if let Some(raw_ech_config) = input.ech_config.as_deref().map(str::trim) {
+            if raw_ech_config.is_empty() {
+                if !imported_from_uri {
+                    ech_config.clear();
+                }
+            } else {
+                porta_wire::evasion::decode_ech_config_base64(raw_ech_config)
+                    .map_err(|error| error.to_string())?;
+                ech_config = raw_ech_config.to_owned();
+            }
+        }
+        evasion.validate().map_err(|error| error.to_string())?;
         let effective_transport_str = if matches!(input.transport.trim(), "" | "auto") {
             uri_transport.as_deref().unwrap_or("auto")
         } else {
@@ -705,6 +784,8 @@ impl Daemon {
             ws_path,
             tls_sni,
             thumbprint,
+            evasion,
+            ech_config,
             browser,
         };
         let previous_profiles = store.profiles.clone();
@@ -867,6 +948,12 @@ impl Daemon {
                 }),
                 tls_sni: (!profile.tls_sni.is_empty()).then(|| profile.tls_sni.clone()),
                 ws_path: (!profile.ws_path.is_empty()).then(|| profile.ws_path.clone()),
+                evasion: profile.evasion,
+                ech_config: (!profile.ech_config.is_empty())
+                    .then(|| {
+                        porta_wire::evasion::decode_ech_config_base64(&profile.ech_config).ok()
+                    })
+                    .flatten(),
                 insecure: false,
                 reconnect: true,
                 reconnect_max_delay: Duration::from_secs(30),
@@ -886,6 +973,8 @@ impl Daemon {
                 gateway_transports: Vec::new(),
                 gateway_snis: Vec::new(),
                 gateway_ws_paths: Vec::new(),
+                gateway_evasions: Vec::new(),
+                gateway_ech_configs: Vec::new(),
                 exclude_routes,
                 hardware_key: self.config.hardware_key,
             },

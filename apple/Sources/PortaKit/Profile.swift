@@ -17,6 +17,9 @@ public struct Profile: Equatable {
     public var wsPath: String?
     public var tlsSni: String?
     public var thumbprint: String?
+    public var evasion: String?
+    public var tlsEch: String?
+    public var echConfig: String?
     public var bypassChina: Bool
     public var excludeRoutes: [String]
 
@@ -35,6 +38,9 @@ public struct Profile: Equatable {
         wsPath: String? = nil,
         tlsSni: String? = nil,
         thumbprint: String? = nil,
+        evasion: String? = nil,
+        tlsEch: String? = nil,
+        echConfig: String? = nil,
         bypassChina: Bool = false,
         excludeRoutes: [String] = []
     ) {
@@ -52,6 +58,9 @@ public struct Profile: Equatable {
         self.wsPath = wsPath
         self.tlsSni = tlsSni
         self.thumbprint = thumbprint
+        self.evasion = evasion
+        self.tlsEch = tlsEch
+        self.echConfig = echConfig
         self.bypassChina = bypassChina
         self.excludeRoutes = excludeRoutes
     }
@@ -69,7 +78,8 @@ public struct Profile: Equatable {
         guard setupLink.hasPrefix(prefix) else { throw invalid("not a Porta profile") }
         let singleFields: Set<String> = [
             "v", "server", "token", "name", "manifest_secret", "transport",
-            "ws_path", "sni", "thumbprint", "bypass_china",
+            "ws_path", "sni", "thumbprint", "evasion", "tls_ech", "ech",
+            "ech_config", "bypass_china",
         ]
         let repeatableFields: Set<String> = ["backup", "manifest", "manifest_key", "doh", "relay", "exclude"]
         var fields: [String: String] = [:]
@@ -208,6 +218,40 @@ public struct Profile: Equatable {
         } else {
             normalizedThumbprint = nil
         }
+        let normalizedEvasion: String?
+        if let rawEvasion = fields["evasion"] {
+            guard let cleanEvasion = Profile.normalizeEvasion(rawEvasion) else {
+                throw invalid("unsupported evasion \(rawEvasion)")
+            }
+            normalizedEvasion = cleanEvasion
+        } else {
+            normalizedEvasion = nil
+        }
+        if fields["tls_ech"] != nil && fields["ech"] != nil {
+            throw invalid("duplicate field tls_ech")
+        }
+        let normalizedEchConfig: String?
+        if let rawEchConfig = fields["ech_config"] {
+            guard let cleanEchConfig = Profile.normalizeEchConfig(rawEchConfig) else {
+                throw invalid("invalid ech_config")
+            }
+            normalizedEchConfig = cleanEchConfig
+        } else {
+            normalizedEchConfig = nil
+        }
+        let normalizedTlsEch: String?
+        if let rawTlsEch = fields["tls_ech"] ?? fields["ech"] {
+            guard let cleanTlsEch = Profile.normalizeTlsEch(rawTlsEch) else {
+                throw invalid("unsupported tls_ech \(rawTlsEch)")
+            }
+            normalizedTlsEch = cleanTlsEch
+        } else if normalizedEvasion == "off" {
+            normalizedTlsEch = "off"
+        } else if normalizedEchConfig != nil {
+            normalizedTlsEch = "auto"
+        } else {
+            normalizedTlsEch = nil
+        }
         let bypassChina: Bool
         if let rawBypass = fields["bypass_china"] {
             switch rawBypass {
@@ -249,9 +293,47 @@ public struct Profile: Equatable {
             wsPath: fields["ws_path"],
             tlsSni: normalizedSni,
             thumbprint: normalizedThumbprint,
+            evasion: normalizedEvasion,
+            tlsEch: normalizedTlsEch,
+            echConfig: normalizedEchConfig,
             bypassChina: bypassChina,
             excludeRoutes: normalizedExcludes
         )
+    }
+
+    public static func normalizeEvasion(_ value: String) -> String? {
+        guard value == value.trimmingCharacters(in: .whitespacesAndNewlines) else { return nil }
+        switch value.lowercased() {
+        case "off", "auto", "aggressive": return value.lowercased()
+        default: return nil
+        }
+    }
+
+    public static func normalizeTlsEch(_ value: String) -> String? {
+        guard value == value.trimmingCharacters(in: .whitespacesAndNewlines) else { return nil }
+        switch value.lowercased() {
+        case "off", "auto", "require": return value.lowercased()
+        default: return nil
+        }
+    }
+
+    public static func normalizeEchConfig(_ value: String) -> String? {
+        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed.utf8.count <= 6144 else { return nil }
+        var standard = trimmed
+            .replacingOccurrences(of: "-", with: "+")
+            .replacingOccurrences(of: "_", with: "/")
+        let remainder = standard.count % 4
+        if remainder == 1 { return nil }
+        if remainder > 0 {
+            standard += String(repeating: "=", count: 4 - remainder)
+        }
+        guard let decoded = Data(base64Encoded: standard),
+              (6 ... 4096).contains(decoded.count)
+        else { return nil }
+        let declaredLength = (Int(decoded[0]) << 8) | Int(decoded[1])
+        guard declaredLength >= 4, declaredLength + 2 == decoded.count else { return nil }
+        return trimmed
     }
 
     public static func normalizeTlsSni(_ value: String) -> String? {

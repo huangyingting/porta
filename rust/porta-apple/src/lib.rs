@@ -84,6 +84,12 @@ pub struct PortaConfig {
     pub transport: u32,
     /// Connection deadline; zero means 15 seconds.
     pub timeout_ms: u32,
+    /// Optional DPI evasion preset (`off`, `auto`, `aggressive`) or JSON `EvasionConfig`.
+    pub evasion: *const c_char,
+    /// Optional RFC 9849 TLS ECH mode (`off`, `auto`, `require`).
+    pub tls_ech: *const c_char,
+    /// Optional base64-encoded RFC 9849 `ECHConfigList`.
+    pub ech_config: *const c_char,
 }
 
 /// A device key and name that prove the device to the gateway.
@@ -403,6 +409,18 @@ unsafe fn connect(
     let raw_exclude_csv =
         optional_string(config.exclude_routes, "excluded routes").map_err(permanent)?;
     let raw_doh_csv = optional_string(config.doh_urls, "DoH URLs").map_err(permanent)?;
+    let raw_evasion = optional_string(config.evasion, "evasion").map_err(permanent)?;
+    let raw_tls_ech = optional_string(config.tls_ech, "TLS ECH mode").map_err(permanent)?;
+    let raw_ech_config = optional_string(config.ech_config, "ECH config").map_err(permanent)?;
+    let evasion = parse_evasion_settings(raw_evasion.as_deref(), raw_tls_ech.as_deref())
+        .map_err(permanent)?;
+    let ech_config = match raw_ech_config.as_deref().map(str::trim) {
+        Some(raw) if !raw.is_empty() => Some(
+            porta_wire::evasion::decode_ech_config_base64(raw)
+                .map_err(|error| permanent(error.to_string()))?,
+        ),
+        _ => None,
+    };
     let doh_specs: Vec<String> = raw_doh_csv
         .as_deref()
         .map(|csv| {
@@ -480,6 +498,8 @@ unsafe fn connect(
         socket_protector: None,
         cancellation: cancellation.clone(),
         browser: porta_client::fingerprint::Browser::platform_default(),
+        evasion,
+        ech_config,
     };
     let runtime = runtime().map_err(permanent)?;
     let mut connection = runtime
@@ -557,6 +577,7 @@ pub unsafe extern "C" fn porta_session_info(
             "quotaUsedBytes": account.quota_used_bytes,
             "rateLimitKbps": account.rate_limit_kbps,
         },
+        "evasionTelemetry": porta_client::evasion::telemetry_snapshot(),
     })
     .to_string();
     if !buffer.is_null() && capacity > info.len() {
@@ -685,9 +706,35 @@ struct ResolveConfigJson {
     thumbprint: String,
     tls_sni: String,
     ws_path: String,
+    evasion: porta_wire::evasion::EvasionConfig,
+    ech_config: String,
     transport: String,
     cache_dir: String,
     skip_probes: bool,
+}
+
+fn parse_evasion_settings(
+    evasion_raw: Option<&str>,
+    tls_ech_raw: Option<&str>,
+) -> Result<porta_wire::evasion::EvasionConfig, String> {
+    let mut evasion = match evasion_raw.map(str::trim) {
+        None | Some("") => porta_wire::evasion::EvasionConfig::default(),
+        Some(raw) if raw.starts_with('{') => {
+            let parsed = serde_json::from_str::<porta_wire::evasion::EvasionConfig>(raw)
+                .map_err(|error| format!("invalid evasion config JSON: {error}"))?;
+            parsed.validate().map_err(|error| error.to_string())?;
+            return Ok(parsed);
+        }
+        Some(preset) => porta_wire::evasion::EvasionConfig::from_preset(preset)
+            .map_err(|error| error.to_string())?,
+    };
+    if let Some(raw_ech) = tls_ech_raw.map(str::trim).filter(|s| !s.is_empty()) {
+        evasion.tls_ech = raw_ech
+            .parse()
+            .map_err(|error: porta_wire::evasion::EvasionParseError| error.to_string())?;
+    }
+    evasion.validate().map_err(|error| error.to_string())?;
+    Ok(evasion)
 }
 
 impl ResolveConfigJson {
@@ -715,6 +762,17 @@ impl ResolveConfigJson {
         };
         let bool_field =
             |key: &str| -> bool { obj.get(key).and_then(|v| v.as_bool()).unwrap_or(false) };
+        let evasion_raw = match obj.get("evasion") {
+            None | Some(serde_json::Value::Null) => None,
+            Some(serde_json::Value::String(s)) => Some(s.clone()),
+            Some(other @ serde_json::Value::Object(_)) => Some(other.to_string()),
+            Some(_) => return Err("evasion must be a preset string or JSON object".to_owned()),
+        };
+        let tls_ech_raw = string_field("tlsEch");
+        let evasion = parse_evasion_settings(
+            evasion_raw.as_deref(),
+            (!tls_ech_raw.is_empty()).then_some(tls_ech_raw.as_str()),
+        )?;
         Ok(Self {
             server_urls: list_field("serverUrls"),
             relays: list_field("relays"),
@@ -726,6 +784,8 @@ impl ResolveConfigJson {
             thumbprint: string_field("thumbprint"),
             tls_sni: string_field("tlsSni"),
             ws_path: string_field("wsPath"),
+            evasion,
+            ech_config: string_field("echConfig"),
             transport: string_field("transport"),
             cache_dir: string_field("cacheDir"),
             skip_probes: bool_field("skipProbes"),
@@ -778,6 +838,8 @@ pub unsafe extern "C" fn porta_resolve_candidates(
             thumbprint: (!parsed.thumbprint.trim().is_empty()).then_some(parsed.thumbprint),
             tls_sni: (!parsed.tls_sni.trim().is_empty()).then_some(parsed.tls_sni),
             ws_path: (!parsed.ws_path.trim().is_empty()).then_some(parsed.ws_path),
+            evasion: parsed.evasion,
+            ech_config: (!parsed.ech_config.trim().is_empty()).then_some(parsed.ech_config),
             transport,
             browser: porta_client::fingerprint::Browser::platform_default(),
             cache_dir: (!parsed.cache_dir.trim().is_empty())
@@ -1011,5 +1073,58 @@ mod tests {
         assert_eq!(parsed[0].server, "https://gw.example.com");
         assert_eq!(parsed[0].remote_address, "203.0.113.10:8443");
         assert_eq!(parsed[0].transport, "ws");
+
+        let evasion_cfg = std::ffi::CString::new(
+            serde_json::json!({
+                "serverUrls": ["https://gw.example.com"],
+                "relays": ["https://gw.example.com=203.0.113.10:8443"],
+                "transport": "auto",
+                "evasion": "aggressive",
+                "tlsEch": "auto",
+                "echConfig": "AAT+DQAA"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let resolved_evasion = unsafe {
+            porta_resolve_candidates(
+                evasion_cfg.as_ptr(),
+                &mut resolve_status,
+                error.as_mut_ptr(),
+                error.len(),
+            )
+        };
+        assert!(!resolved_evasion.is_null());
+        assert_eq!(resolve_status, PORTA_OK);
+        let evasion_json = unsafe { CStr::from_ptr(resolved_evasion) }
+            .to_str()
+            .unwrap()
+            .to_owned();
+        unsafe { porta_string_free(resolved_evasion) };
+        let parsed_evasion: Vec<porta_client::failover::ResolvedCandidate> =
+            serde_json::from_str(&evasion_json).unwrap();
+        assert_eq!(parsed_evasion.len(), 1);
+        assert_eq!(parsed_evasion[0].evasion.preset_label(), "aggressive");
+        assert_eq!(
+            parsed_evasion[0].evasion.tls_ech,
+            porta_wire::evasion::TlsEchMode::Auto
+        );
+        assert_eq!(parsed_evasion[0].ech_config, "AAT+DQAA");
+    }
+
+    #[test]
+    fn parse_evasion_settings_handles_presets_json_and_ech() {
+        let auto = parse_evasion_settings(Some("auto"), Some("require")).unwrap();
+        assert_eq!(auto.preset_label(), "auto");
+        assert_eq!(auto.tls_ech, porta_wire::evasion::TlsEchMode::Require);
+
+        let serialized = serde_json::to_string(&auto).unwrap();
+        let roundtrip = parse_evasion_settings(Some(&serialized), None).unwrap();
+        assert_eq!(roundtrip, auto);
+        let preserved = parse_evasion_settings(Some(&serialized), Some("off")).unwrap();
+        assert_eq!(preserved.tls_ech, porta_wire::evasion::TlsEchMode::Require);
+
+        assert!(parse_evasion_settings(Some("bogus"), None).is_err());
+        assert!(parse_evasion_settings(Some("auto"), Some("bogus")).is_err());
     }
 }

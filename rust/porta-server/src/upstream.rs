@@ -1154,6 +1154,8 @@ impl Upstream {
             socket_protector: None,
             cancellation: cancellation.child_token(),
             browser: porta_client::fingerprint::Browser::platform_default(),
+            evasion: porta_wire::evasion::EvasionConfig::default(),
+            ech_config: None,
         }
     }
 
@@ -1584,6 +1586,8 @@ mod tests {
                     ws_path: "/cdn/live".to_owned(),
                     thumbprint: String::new(),
                     weight: 0,
+                    evasion: Default::default(),
+                    ech_config: String::new(),
                 },
                 ManifestGateway {
                     url: "https://jp-a.exit-net.org".to_owned(),
@@ -1594,6 +1598,8 @@ mod tests {
                     ws_path: String::new(),
                     thumbprint: String::new(),
                     weight: 100,
+                    evasion: Default::default(),
+                    ech_config: String::new(),
                 },
                 ManifestGateway {
                     url: "https://jp-b.exit-net.org".to_owned(),
@@ -1604,6 +1610,8 @@ mod tests {
                     ws_path: String::new(),
                     thumbprint: String::new(),
                     weight: 40,
+                    evasion: Default::default(),
+                    ech_config: String::new(),
                 },
             ],
             bootstrap_urls: Vec::new(),
@@ -1683,6 +1691,8 @@ mod tests {
                     ws_path: String::new(),
                     thumbprint: String::new(),
                     weight: 100,
+                    evasion: Default::default(),
+                    ech_config: String::new(),
                 })
                 .collect(),
             ..manifest

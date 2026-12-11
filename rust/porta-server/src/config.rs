@@ -189,6 +189,19 @@ pub struct Config {
     /// single setup URI / QR code.
     #[arg(long = "profile-thumbprint", value_name = "HEX64")]
     pub profile_thumbprint: Option<String>,
+    /// Optional DPI evasion preset (`off`, `auto`, or `aggressive`, or
+    /// `PORTA_PROFILE_EVASION`) embedded in portal `porta://profile` setup URIs.
+    /// Defaults to `off` (byte-identical clean browser mimicry).
+    #[arg(long = "profile-evasion", value_name = "PRESET")]
+    pub profile_evasion: Option<String>,
+    /// Optional TLS ECH mode (`off`, `auto`, or `require`, or
+    /// `PORTA_PROFILE_TLS_ECH`) embedded in portal `porta://profile` setup URIs.
+    #[arg(long = "profile-tls-ech", value_name = "MODE")]
+    pub profile_tls_ech: Option<String>,
+    /// Optional base64-encoded RFC 9849 ECHConfigList (or `PORTA_PROFILE_ECH_CONFIG`)
+    /// embedded in portal `porta://profile` setup URIs.
+    #[arg(long = "profile-ech-config", value_name = "BASE64")]
+    pub profile_ech_config: Option<String>,
     #[arg(long, default_value = "127.0.0.1:9090")]
     pub admin_listen: Option<String>,
     #[arg(long, default_value = "clients.json")]
@@ -670,6 +683,9 @@ impl fmt::Debug for Config {
             .field("profile_ws_path", &self.profile_ws_path)
             .field("profile_tls_sni", &self.profile_tls_sni)
             .field("profile_thumbprint", &self.profile_thumbprint)
+            .field("profile_evasion", &self.profile_evasion)
+            .field("profile_tls_ech", &self.profile_tls_ech)
+            .field("profile_ech_config", &self.profile_ech_config)
             .field("admin_listen", &self.admin_listen)
             .field("client_registry", &self.client_registry)
             .field("usage_state", &self.usage_state)
@@ -919,6 +935,39 @@ impl Config {
             if let Ok(value) = std::env::var("PORTA_PROFILE_THUMBPRINT") {
                 if !value.trim().is_empty() {
                     self.profile_thumbprint = Some(value);
+                }
+            }
+        }
+        if self
+            .profile_evasion
+            .as_deref()
+            .is_none_or(|v| v.trim().is_empty())
+        {
+            if let Ok(value) = std::env::var("PORTA_PROFILE_EVASION") {
+                if !value.trim().is_empty() {
+                    self.profile_evasion = Some(value);
+                }
+            }
+        }
+        if self
+            .profile_tls_ech
+            .as_deref()
+            .is_none_or(|v| v.trim().is_empty())
+        {
+            if let Ok(value) = std::env::var("PORTA_PROFILE_TLS_ECH") {
+                if !value.trim().is_empty() {
+                    self.profile_tls_ech = Some(value);
+                }
+            }
+        }
+        if self
+            .profile_ech_config
+            .as_deref()
+            .is_none_or(|v| v.trim().is_empty())
+        {
+            if let Ok(value) = std::env::var("PORTA_PROFILE_ECH_CONFIG") {
+                if !value.trim().is_empty() {
+                    self.profile_ech_config = Some(value);
                 }
             }
         }
@@ -1537,6 +1586,34 @@ impl Config {
                         )
                     })?;
                 self.profile_thumbprint = Some(normalized);
+            }
+        }
+        if let Some(raw_evasion) = self.profile_evasion.take() {
+            let trimmed = raw_evasion.trim();
+            if !trimmed.is_empty() {
+                porta_wire::evasion::EvasionConfig::from_preset(trimmed)
+                    .map_err(|err| anyhow::anyhow!("--profile-evasion {raw_evasion:?}: {err}"))?;
+                self.profile_evasion = Some(trimmed.to_ascii_lowercase());
+            }
+        }
+        if let Some(raw_tls_ech) = self.profile_tls_ech.take() {
+            let trimmed = raw_tls_ech.trim();
+            if !trimmed.is_empty() {
+                let parsed: porta_wire::evasion::TlsEchMode = trimmed
+                    .parse()
+                    .map_err(|err| anyhow::anyhow!("--profile-tls-ech {raw_tls_ech:?}: {err}"))?;
+                self.profile_tls_ech = Some(parsed.as_str().to_owned());
+            }
+        }
+        if let Some(raw_ech_config) = self.profile_ech_config.take() {
+            let trimmed = raw_ech_config.trim();
+            if !trimmed.is_empty() {
+                if !porta_wire::evasion::valid_ech_config_base64(trimmed) {
+                    anyhow::bail!(
+                        "--profile-ech-config {raw_ech_config:?} must be a valid base64-encoded RFC 9849 ECHConfigList"
+                    );
+                }
+                self.profile_ech_config = Some(trimmed.to_owned());
             }
         }
         Ok(())
@@ -2300,6 +2377,8 @@ pub fn parse_manifest_gateway_spec(
     let mut thumbprint = String::new();
     let mut sni = String::new();
     let mut ws_path = String::new();
+    let mut evasion = porta_wire::evasion::EvasionConfig::default();
+    let mut ech_config = String::new();
     for item in parts {
         let item = item.trim();
         if item.is_empty() {
@@ -2367,6 +2446,45 @@ pub fn parse_manifest_gateway_spec(
                 }
                 ws_path = val.to_owned();
             }
+            "evasion" => {
+                evasion = porta_wire::evasion::EvasionConfig::from_preset(val)
+                    .map_err(|err| err.to_string())?;
+            }
+            "tls_fragment" | "tls-fragment" => {
+                evasion.tls_fragment = val
+                    .parse()
+                    .map_err(|err: porta_wire::evasion::EvasionParseError| err.to_string())?;
+            }
+            "tls_sni_mode" | "tls-sni-mode" => {
+                evasion.tls_sni_mode = val
+                    .parse()
+                    .map_err(|err: porta_wire::evasion::EvasionParseError| err.to_string())?;
+            }
+            "tls_padding" | "tls-padding" => {
+                let pad: u16 = val
+                    .parse()
+                    .map_err(|_| format!("invalid tls_padding {val:?}"))?;
+                evasion.tls_padding = pad;
+                evasion.validate().map_err(|err| err.to_string())?;
+            }
+            "quic_evasion" | "quic-evasion" => {
+                evasion.quic_evasion = val
+                    .parse()
+                    .map_err(|err: porta_wire::evasion::EvasionParseError| err.to_string())?;
+            }
+            "tls_ech" | "tls-ech" | "ech" => {
+                evasion.tls_ech = val
+                    .parse()
+                    .map_err(|err: porta_wire::evasion::EvasionParseError| err.to_string())?;
+            }
+            "ech_config" | "ech-config" => {
+                if !porta_wire::evasion::valid_ech_config_base64(val) {
+                    return Err(format!(
+                        "ech_config {val:?} must be a valid base64-encoded RFC 9849 ECHConfigList"
+                    ));
+                }
+                ech_config = val.to_owned();
+            }
             other => return Err(format!("unknown gateway attribute {other:?}")),
         }
     }
@@ -2379,6 +2497,8 @@ pub fn parse_manifest_gateway_spec(
         thumbprint,
         sni,
         ws_path,
+        evasion,
+        ech_config,
     })
 }
 
@@ -3283,5 +3403,59 @@ mod tests {
             "--ws-path=/feeds/v1/catalog.json",
         ]);
         assert!(colliding_manifest.is_err());
+    }
+
+    #[test]
+    fn manifest_gateway_and_profile_evasion_attributes_validate() {
+        use porta_wire::evasion::{QuicEvasionMode, TlsFragmentMode, TlsSniMode};
+
+        let cfg = Config::try_parse_and_validate_from([
+            "porta-server",
+            "--behind-proxy",
+            "--listen=127.0.0.1:8443",
+            "--admin-listen=",
+            "--profile-evasion=auto",
+            "--profile-tls-ech=auto",
+            "--profile-ech-config=AAQ+DQAA",
+        ])
+        .unwrap();
+        assert_eq!(cfg.profile_evasion.as_deref(), Some("auto"));
+        assert_eq!(cfg.profile_tls_ech.as_deref(), Some("auto"));
+        assert_eq!(cfg.profile_ech_config.as_deref(), Some("AAQ+DQAA"));
+
+        let gw = parse_manifest_gateway_spec(
+            "https://jp1.example.com;region=jp;evasion=aggressive;tls_fragment=header;tls_sni_mode=trailing-dot;tls_padding=320;quic_evasion=decoy",
+        )
+        .unwrap();
+        assert_eq!(gw.evasion.tls_fragment, TlsFragmentMode::Header);
+        assert_eq!(gw.evasion.tls_sni_mode, TlsSniMode::TrailingDot);
+        assert_eq!(gw.evasion.tls_padding, 320);
+        assert_eq!(gw.evasion.quic_evasion, QuicEvasionMode::DecoyCrypto);
+
+        assert!(Config::try_parse_and_validate_from([
+            "porta-server",
+            "--behind-proxy",
+            "--listen=127.0.0.1:8443",
+            "--admin-listen=",
+            "--profile-evasion=bogus",
+        ])
+        .is_err());
+        assert!(Config::try_parse_and_validate_from([
+            "porta-server",
+            "--behind-proxy",
+            "--listen=127.0.0.1:8443",
+            "--admin-listen=",
+            "--profile-tls-ech=bogus",
+        ])
+        .is_err());
+        assert!(Config::try_parse_and_validate_from([
+            "porta-server",
+            "--behind-proxy",
+            "--listen=127.0.0.1:8443",
+            "--admin-listen=",
+            "--profile-ech-config=not-base64!!!",
+        ])
+        .is_err());
+        assert!(parse_manifest_gateway_spec("https://jp1.example.com;tls_padding=9999").is_err());
     }
 }

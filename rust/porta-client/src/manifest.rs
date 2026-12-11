@@ -792,6 +792,38 @@ pub async fn resolve_manifest_with_protector(
     protector: Option<&Arc<dyn SocketProtector>>,
     cancellation: &CancellationToken,
 ) -> Result<Manifest, ManifestClientError> {
+    resolve_manifest_with_protector_and_evasion(
+        sources,
+        trusted_public_key_b64,
+        secret,
+        cache,
+        doh_urls,
+        tls,
+        browser,
+        porta_wire::evasion::EvasionConfig::default(),
+        protector,
+        cancellation,
+    )
+    .await
+}
+
+/// Like [`resolve_manifest_with_protector`], applying wire-level TLS evasion
+/// (`tls_fragment`, `tls_padding`, `tls_sni_mode`, `tls_ech`) to HTTPS
+/// manifest fetches so pre-tunnel bootstrap traffic inherits the client's DPI
+/// evasion posture.
+#[allow(clippy::too_many_arguments)]
+pub async fn resolve_manifest_with_protector_and_evasion(
+    sources: &[String],
+    trusted_public_key_b64: &str,
+    secret: Option<&[u8]>,
+    cache: Option<&ManifestCache>,
+    doh_urls: &[Url],
+    tls: &Arc<rustls::ClientConfig>,
+    browser: Browser,
+    evasion: porta_wire::evasion::EvasionConfig,
+    protector: Option<&Arc<dyn SocketProtector>>,
+    cancellation: &CancellationToken,
+) -> Result<Manifest, ManifestClientError> {
     let _ = porta_wire::manifest::parse_verifying_keys(trusted_public_key_b64)?;
     let now_unix = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -982,6 +1014,7 @@ pub async fn resolve_manifest_with_protector(
                 &doh,
                 &tls_cfg,
                 browser,
+                evasion,
                 prot.as_ref(),
                 &task_cancel,
             )
@@ -1174,6 +1207,7 @@ async fn fetch_https_manifest(
     doh_urls: &[Url],
     tls: &Arc<rustls::ClientConfig>,
     browser: Browser,
+    evasion: porta_wire::evasion::EvasionConfig,
     protector: Option<&Arc<dyn SocketProtector>>,
     cancellation: &CancellationToken,
 ) -> Result<HttpsManifestOutcome, ManifestClientError> {
@@ -1195,13 +1229,27 @@ async fn fetch_https_manifest(
             .map_err(|err| ManifestClientError::Fetch(err.to_string()))?,
         None => Arc::clone(tls),
     };
-    let (prepared_tls, wire_sni) = crate::tunnel::prepare_tls_and_sni(
+    let resolved_ech = crate::tunnel::resolve_ech_config_bytes(
+        evasion,
+        None,
+        &host,
+        doh_urls,
+        None,
+        browser,
+        protector,
+        cancellation,
+    )
+    .await
+    .map_err(|err| ManifestClientError::Fetch(err.to_string()))?;
+    let (prepared_tls, wire_sni) = crate::tunnel::prepare_tls_and_sni_with_ech(
         &effective_base_tls,
         browser,
         false,
         false,
         &host,
         origin_hint.and_then(|h| h.sni.as_deref()),
+        evasion,
+        resolved_ech.as_deref(),
     )
     .map_err(|err| ManifestClientError::Fetch(err.to_string()))?;
     let server_name = ServerName::try_from(wire_sni)
@@ -1285,7 +1333,17 @@ async fn fetch_https_manifest(
                 doh::connect_tcp_with_nat64_fallback(&remaining, protector, cancellation)
                     .await
                     .map_err(|err| ManifestClientError::Fetch(err.to_string()))?;
-            match connector.connect(server_name.clone(), tcp).await {
+            match crate::tunnel::h2::handshake_tls_with_evasion(
+                tcp,
+                connected_addr,
+                &connector,
+                server_name.clone(),
+                evasion.tls_fragment,
+                protector,
+                cancellation,
+            )
+            .await
+            {
                 Ok(stream) => break (stream, connected_addr),
                 Err(tls_err) => {
                     tls_attempt += 1;
@@ -1531,6 +1589,8 @@ mod tests {
                     thumbprint: String::new(),
                     sni: String::new(),
                     ws_path: String::new(),
+                    evasion: Default::default(),
+                    ech_config: String::new(),
                 },
                 ManifestGateway {
                     url: "https://sg1.vpn.example.com".to_owned(),
@@ -1541,6 +1601,8 @@ mod tests {
                     thumbprint: String::new(),
                     sni: String::new(),
                     ws_path: "/api/v2/realtime".to_owned(),
+                    evasion: Default::default(),
+                    ech_config: String::new(),
                 },
             ],
             bootstrap_urls: Vec::new(),
@@ -2334,6 +2396,8 @@ mod tests {
             thumbprint: thumbprint_hex,
             sni: decoy_sni.to_owned(),
             ws_path: String::new(),
+            evasion: Default::default(),
+            ech_config: String::new(),
         };
         let seed_manifest = Manifest {
             version: 1,

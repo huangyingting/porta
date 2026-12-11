@@ -113,6 +113,8 @@ pub struct PortalProfileOptions {
     pub ws_path: Option<String>,
     pub tls_sni: Option<String>,
     pub thumbprint: Option<String>,
+    pub evasion: porta_wire::evasion::EvasionConfig,
+    pub ech_config: Option<String>,
 }
 
 /// Live capacity, monthly transfer budget, and cascade-relay health snapshot
@@ -486,6 +488,8 @@ impl ManifestPublisher {
                 thumbprint: String::new(),
                 sni: String::new(),
                 ws_path: self.default_ws_path.clone(),
+                evasion: porta_wire::evasion::EvasionConfig::default(),
+                ech_config: String::new(),
             }]
         } else {
             return Err("no manifest gateways configured".into());
@@ -1975,6 +1979,8 @@ impl Portal {
             ws_path: self.profile_options.ws_path.clone().unwrap_or_default(),
             sni: self.profile_options.tls_sni.clone().unwrap_or_default(),
             thumbprint: self.profile_options.thumbprint.clone().unwrap_or_default(),
+            evasion: self.profile_options.evasion,
+            ech_config: self.profile_options.ech_config.clone().unwrap_or_default(),
         };
         match build_uri(manifest_urls.clone()).to_uri() {
             Ok(uri) => Ok(uri),
@@ -3996,6 +4002,8 @@ mod tests {
             ws_path: None,
             tls_sni: None,
             thumbprint: None,
+            evasion: porta_wire::evasion::EvasionConfig::default(),
+            ech_config: None,
         });
 
         // 1. GET /v1/manifest serves encrypted + signed manifest verifiable with public_b64 & secret,
@@ -4160,6 +4168,8 @@ mod tests {
             thumbprint: Some(
                 "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".into(),
             ),
+            evasion: porta_wire::evasion::EvasionConfig::default(),
+            ech_config: None,
         });
 
         let sign_in = RequestContext::new("POST", "/access")
@@ -4502,6 +4512,8 @@ mod tests {
                 thumbprint: String::new(),
                 sni: "cdn.cloudflare.com".to_owned(),
                 ws_path: "/v1/ws".to_owned(),
+                evasion: porta_wire::evasion::EvasionConfig::default(),
+                ech_config: String::new(),
             })
             .collect::<Vec<_>>();
         let publisher = Arc::new(

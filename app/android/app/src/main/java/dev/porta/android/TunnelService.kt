@@ -144,6 +144,9 @@ class TunnelService : VpnService() {
             ?.filter(::isExcludedPrefix)
             ?.take(64)
             .orEmpty()
+        currentEvasion = normalizeProfileEvasion(intent.getStringExtra(EXTRA_EVASION))
+        currentTlsEch = normalizeProfileTlsEch(intent.getStringExtra(EXTRA_TLS_ECH))
+        currentEchConfig = normalizeEchConfig(intent.getStringExtra(EXTRA_ECH_CONFIG)?.trim().orEmpty()).orEmpty()
         currentSessionId = runGeneration
         if (Build.VERSION.SDK_INT >= 34) {
             startForeground(NOTIFICATION_ID, notification("Connecting"), ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
@@ -341,8 +344,24 @@ class TunnelService : VpnService() {
         tlsSni: String = "",
         thumbprint: String = "",
         dohUrls: List<String> = emptyList(),
+        evasion: String = "",
+        tlsEch: String = "",
+        echConfig: String = "",
     ): String? = try {
-        dialer.attest(server, token, remoteAddress, identity.attestation, proofProvider, protector, tlsSni, thumbprint, dohUrls)
+        dialer.attest(
+            server,
+            token,
+            remoteAddress,
+            identity.attestation,
+            proofProvider,
+            protector,
+            tlsSni,
+            thumbprint,
+            dohUrls,
+            evasion,
+            tlsEch,
+            echConfig,
+        )
         getSharedPreferences(ATTESTATION_PREFERENCES, MODE_PRIVATE).edit()
             .putBoolean("${gatewayHost(server)}|${identity.id}", true)
             .apply()
@@ -415,7 +434,10 @@ class TunnelService : VpnService() {
                 currentDohUrls.isNotEmpty() ||
                 currentRelays.isNotEmpty() ||
                 currentTlsSni.isNotEmpty() ||
-                currentThumbprint.isNotEmpty()
+                currentThumbprint.isNotEmpty() ||
+                currentTlsEch == "auto" ||
+                currentTlsEch == "require" ||
+                currentEchConfig.isNotEmpty()
             var didDohRescue = useNativeResolver || relay.isNotEmpty()
             val buildRescueConfig = {
                 val rescueCacheDir = filesDir.resolve("manifests").apply { mkdirs() }
@@ -430,6 +452,9 @@ class TunnelService : VpnService() {
                     .put("tlsSni", currentTlsSni)
                     .put("wsPath", currentWsPath)
                     .put("transport", currentTransport)
+                    .put("evasion", currentEvasion)
+                    .put("tlsEch", currentTlsEch)
+                    .put("echConfig", currentEchConfig)
                     .put("cacheDir", rescueCacheDir.absolutePath)
                     .toString()
             }
@@ -453,6 +478,9 @@ class TunnelService : VpnService() {
                     .put("tlsSni", currentTlsSni)
                     .put("wsPath", currentWsPath)
                     .put("transport", currentTransport)
+                    .put("evasion", currentEvasion)
+                    .put("tlsEch", currentTlsEch)
+                    .put("echConfig", currentEchConfig)
                     .put("cacheDir", cacheDir.absolutePath)
                     .toString()
                 if (currentManifestUrls.isNotEmpty() && currentManifestKey.isNotBlank()) {
@@ -551,6 +579,7 @@ class TunnelService : VpnService() {
                                 thumbprint = currentThumbprint,
                                 sni = currentTlsSni,
                                 wsPath = currentWsPath,
+                                echConfig = currentEchConfig,
                             )
                         }
                     }
@@ -569,6 +598,8 @@ class TunnelService : VpnService() {
                 val candidateThumbprint = candidate.thumbprint.ifEmpty { currentThumbprint }
                 val candidateSni = candidate.sni.ifEmpty { currentTlsSni }
                 val candidateWsPath = candidate.wsPath.ifEmpty { currentWsPath }
+                val candidateEchConfig = candidate.echConfig.ifEmpty { currentEchConfig }
+                val candidateEvasion = candidate.evasion.ifEmpty { currentEvasion }
                 try {
                     if (!isRunActive(runGeneration)) throw InterruptedException("Tunnel stopped")
                     if (!attemptActive.get()) {
@@ -588,6 +619,9 @@ class TunnelService : VpnService() {
                             currentBypassChina,
                             currentExcludeRoutes,
                             currentDohUrls,
+                            candidateEvasion,
+                            currentTlsEch,
+                            candidateEchConfig,
                         )
                     } catch (error: Exception) {
                         if (accountDenialIn(error.message.orEmpty()) != AccountDenial.HARDWARE_REQUIRED) throw error
@@ -604,6 +638,9 @@ class TunnelService : VpnService() {
                             candidateSni,
                             candidateThumbprint,
                             currentDohUrls,
+                            candidateEvasion,
+                            currentTlsEch,
+                            candidateEchConfig,
                         )?.let { failure -> throw PermanentTunnelException(failure) }
                         dialer.dial(
                             server,
@@ -618,6 +655,9 @@ class TunnelService : VpnService() {
                             currentBypassChina,
                             currentExcludeRoutes,
                             currentDohUrls,
+                            candidateEvasion,
+                            currentTlsEch,
+                            candidateEchConfig,
                         )
                     }
                     connected = true
@@ -634,6 +674,9 @@ class TunnelService : VpnService() {
                             candidateSni,
                             candidateThumbprint,
                             currentDohUrls,
+                            candidateEvasion,
+                            currentTlsEch,
+                            candidateEchConfig,
                         )
                             ?.let { failure -> logEvent("Device key not verified: $failure") }
                     }
@@ -1517,6 +1560,9 @@ class TunnelService : VpnService() {
         const val EXTRA_THUMBPRINT = "thumbprint"
         const val EXTRA_BYPASS_CHINA = "bypassChina"
         const val EXTRA_EXCLUDE_ROUTES = "excludeRoutes"
+        const val EXTRA_EVASION = "evasion"
+        const val EXTRA_TLS_ECH = "tlsEch"
+        const val EXTRA_ECH_CONFIG = "echConfig"
         private const val ATTESTATION_PREFERENCES = "porta-attestation"
         private const val MANIFEST_REFRESH_INTERVAL_MILLIS = 30L * 60L * 1000L
 
@@ -1552,6 +1598,9 @@ class TunnelService : VpnService() {
                 .putExtra(EXTRA_THUMBPRINT, profile.thumbprint)
                 .putExtra(EXTRA_BYPASS_CHINA, profile.bypassChina)
                 .putExtra(EXTRA_EXCLUDE_ROUTES, profile.excludeRoutes.toTypedArray())
+                .putExtra(EXTRA_EVASION, profile.evasion)
+                .putExtra(EXTRA_TLS_ECH, profile.tlsEch)
+                .putExtra(EXTRA_ECH_CONFIG, profile.echConfig)
         const val EXTRA_TOKEN = "token"
         const val EXTRA_PROFILE_ID = "profile_id"
         const val EXTRA_PROFILE_NAME = "profile_name"
@@ -1579,6 +1628,9 @@ class TunnelService : VpnService() {
         @Volatile private var currentThumbprint = ""
         @Volatile private var currentBypassChina = false
         @Volatile private var currentExcludeRoutes = emptyList<String>()
+        @Volatile private var currentEvasion = ""
+        @Volatile private var currentTlsEch = ""
+        @Volatile private var currentEchConfig = ""
         @Volatile private var currentSessionId = NO_SESSION
         @Volatile private var currentSnapshot = TrafficSnapshot()
         private val nextSessionId = AtomicLong()

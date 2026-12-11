@@ -462,32 +462,21 @@ async fn establish_lane(group: &Group, index: usize) -> Result<LaneConnection, C
         .endpoint
         .port_or_known_default()
         .ok_or_else(|| ClientError::permanent("gateway URL has no port"))?;
-    let (tcp, remote_address) = dial_tcp(
+    let (stream, remote_address) = dial_and_handshake_tls(
         host,
         port,
         group.config.dial_address,
         &group.config.doh_urls,
+        &group.config.tls,
         group.config.browser,
+        false,
+        group.config.tls_sni.as_deref(),
+        group.config.evasion,
+        group.config.ech_config.as_deref(),
         group.config.socket_protector.as_ref(),
         &group.cancellation,
     )
     .await?;
-    tcp.set_nodelay(true).map_err(ClientError::unavailable)?;
-
-    let (tls, wire_sni) = super::prepare_tls_and_sni(
-        &group.config.tls,
-        group.config.browser,
-        false,
-        false,
-        host,
-        group.config.tls_sni.as_deref(),
-    )?;
-    let server_name = ServerName::try_from(wire_sni)
-        .map_err(|_| ClientError::permanent("gateway hostname is invalid for TLS"))?;
-    let stream = TlsConnector::from(Arc::new(tls))
-        .connect(server_name, tcp)
-        .await
-        .map_err(classify_tls_error)?;
     if stream.get_ref().1.alpn_protocol() != Some(b"h2") {
         return Err(ClientError::unavailable("gateway did not negotiate HTTP/2"));
     }
@@ -609,31 +598,22 @@ pub(super) async fn post_signed(
             .port_or_known_default()
             .ok_or_else(|| ClientError::permanent("gateway URL has no port"))?;
         let endpoint = url.join(path).map_err(ClientError::permanent)?;
-        let (tcp, _) = dial_tcp(
+        let prefer_http1 = matches!(config.transport, super::Transport::WebSocket);
+        let (stream, _) = dial_and_handshake_tls(
             &host,
             port,
             config.dial_address,
             &config.doh_urls,
+            &config.tls,
             config.browser,
+            prefer_http1,
+            config.tls_sni.as_deref(),
+            config.evasion,
+            config.ech_config.as_deref(),
             config.socket_protector.as_ref(),
             &config.cancellation,
         )
         .await?;
-        let prefer_http1 = matches!(config.transport, super::Transport::WebSocket);
-        let (tls, wire_sni) = super::prepare_tls_and_sni(
-            &config.tls,
-            config.browser,
-            false,
-            prefer_http1,
-            &host,
-            config.tls_sni.as_deref(),
-        )?;
-        let server_name = ServerName::try_from(wire_sni)
-            .map_err(|_| ClientError::permanent("gateway hostname is invalid for TLS"))?;
-        let stream = TlsConnector::from(Arc::new(tls))
-            .connect(server_name, tcp)
-            .await
-            .map_err(classify_tls_error)?;
         let (status, reason, received) = if stream.get_ref().1.alpn_protocol() == Some(b"h2") {
             let (requests, connection) = config
                 .browser
@@ -973,10 +953,155 @@ pub(super) async fn dial_tcp(
     crate::doh::connect_tcp_with_nat64_fallback(&addresses, protector, cancellation).await
 }
 
+/// Dials TCP (with DoH / NAT64 fallback) and completes a browser-impersonated
+/// TLS handshake, optionally wrapping the socket in [`crate::evasion::TlsFragmentStream`]
+/// for Tier 1 record-layer fragmentation.
+///
+/// When `evasion.tls_fragment == TlsFragmentMode::Auto` and `remote_address`
+/// has not yet been escalated, the initial handshake is attempted cleanly (no
+/// fragmentation, zero fingerprint impact) under
+/// [`crate::evasion::ADAPTIVE_CLEAN_HANDSHAKE_TIMEOUT`]. Only if that clean
+/// handshake fails with a DPI-indicative error (TCP RST, unexpected EOF,
+/// broken pipe, or timeout — never a certificate error or TLS alert) does
+/// Porta record a transient escalation for `remote_address` and retry once on
+/// a fresh socket with [`porta_wire::evasion::TlsFragmentMode::Header`].
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn dial_and_handshake_tls(
+    host: &str,
+    port: u16,
+    pinned: Option<SocketAddr>,
+    doh_urls: &[Url],
+    base_tls: &rustls::ClientConfig,
+    browser: Browser,
+    http1_only: bool,
+    tls_sni: Option<&str>,
+    evasion: porta_wire::evasion::EvasionConfig,
+    ech_config: Option<&[u8]>,
+    protector: Option<&Arc<dyn super::SocketProtector>>,
+    cancellation: &CancellationToken,
+) -> Result<
+    (
+        tokio_rustls::client::TlsStream<crate::evasion::TlsFragmentStream<TcpStream>>,
+        SocketAddr,
+    ),
+    ClientError,
+> {
+    let resolved_ech = super::resolve_ech_config_bytes(
+        evasion,
+        ech_config,
+        host,
+        doh_urls,
+        None,
+        browser,
+        protector,
+        cancellation,
+    )
+    .await?;
+    let (tcp, remote_address) = dial_tcp(
+        host,
+        port,
+        pinned,
+        doh_urls,
+        browser,
+        protector,
+        cancellation,
+    )
+    .await?;
+    let (tls_cfg, wire_sni) = super::prepare_tls_and_sni_with_ech(
+        base_tls,
+        browser,
+        false,
+        http1_only,
+        host,
+        tls_sni,
+        evasion,
+        resolved_ech.as_deref(),
+    )?;
+    let server_name = ServerName::try_from(wire_sni)
+        .map_err(|_| ClientError::permanent("gateway hostname is invalid for TLS"))?;
+    let connector = TlsConnector::from(Arc::new(tls_cfg));
+    let stream = handshake_tls_with_evasion(
+        tcp,
+        remote_address,
+        &connector,
+        server_name,
+        evasion.tls_fragment,
+        protector,
+        cancellation,
+    )
+    .await?;
+    Ok((stream, remote_address))
+}
+
+pub(crate) async fn handshake_tls_with_evasion(
+    tcp: TcpStream,
+    remote_address: SocketAddr,
+    connector: &TlsConnector,
+    server_name: ServerName<'static>,
+    configured_mode: crate::evasion::TlsFragmentMode,
+    protector: Option<&Arc<dyn super::SocketProtector>>,
+    cancellation: &CancellationToken,
+) -> Result<
+    tokio_rustls::client::TlsStream<crate::evasion::TlsFragmentStream<TcpStream>>,
+    ClientError,
+> {
+    tcp.set_nodelay(true).map_err(ClientError::unavailable)?;
+    let already_escalated = crate::failover::is_tls_evasion_escalated(remote_address);
+    let mode = crate::evasion::effective_tls_fragment_mode(configured_mode, already_escalated);
+    let should_try_auto_escalation =
+        configured_mode == crate::evasion::TlsFragmentMode::Auto && !already_escalated;
+    if mode != crate::evasion::TlsFragmentMode::Off {
+        crate::evasion::record_tls_fragmented_handshake();
+    }
+    let wrapped = crate::evasion::TlsFragmentStream::new(tcp, mode);
+
+    if !should_try_auto_escalation {
+        return tokio::select! {
+            _ = cancellation.cancelled() => Err(ClientError::Closed),
+            res = connector.connect(server_name, wrapped) => res.map_err(classify_tls_error),
+        };
+    }
+
+    let first_attempt = tokio::select! {
+        _ = cancellation.cancelled() => return Err(ClientError::Closed),
+        res = timeout(
+            crate::evasion::ADAPTIVE_CLEAN_HANDSHAKE_TIMEOUT,
+            connector.connect(server_name.clone(), wrapped),
+        ) => res,
+    };
+
+    let should_escalate = match first_attempt {
+        Ok(Ok(stream)) => return Ok(stream),
+        Ok(Err(io_err)) => {
+            if !crate::evasion::is_dpi_indicative_io_error(&io_err) {
+                return Err(classify_tls_error(io_err));
+            }
+            true
+        }
+        Err(_elapsed) => true,
+    };
+
+    debug_assert!(should_escalate);
+    crate::failover::record_tls_evasion_escalation(remote_address);
+    crate::evasion::record_tls_fragmented_handshake();
+    let (retry_tcp, _) =
+        crate::doh::connect_tcp_with_nat64_fallback(&[remote_address], protector, cancellation)
+            .await?;
+    retry_tcp
+        .set_nodelay(true)
+        .map_err(ClientError::unavailable)?;
+    let retry_wrapped =
+        crate::evasion::TlsFragmentStream::new(retry_tcp, crate::evasion::TlsFragmentMode::Header);
+    tokio::select! {
+        _ = cancellation.cancelled() => Err(ClientError::Closed),
+        res = connector.connect(server_name, retry_wrapped) => res.map_err(classify_tls_error),
+    }
+}
+
 /// Completes a TLS handshake with the gateway, verifying its certificate,
 /// without opening a tunnel. Supports pinned clean-IP `dial_addresses`,
-/// optional TLS `ClientHello` SNI cloaking (`tls_sni`), and anti-poisoning
-/// encrypted DoH resolution (`doh_urls`).
+/// optional TLS `ClientHello` SNI cloaking (`tls_sni`), wire-level TLS
+/// evasion (`evasion`), and anti-poisoning encrypted DoH resolution (`doh_urls`).
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn probe(
     url: &Url,
@@ -984,6 +1109,8 @@ pub(super) async fn probe(
     tls_sni: Option<&str>,
     dial_addresses: &[SocketAddr],
     doh_urls: Option<&[Url]>,
+    evasion: porta_wire::evasion::EvasionConfig,
+    ech_config: Option<&[u8]>,
     browser: Browser,
     cancellation: &CancellationToken,
 ) -> Result<(), ClientError> {
@@ -994,8 +1121,27 @@ pub(super) async fn probe(
     let port = url
         .port_or_known_default()
         .ok_or_else(|| ClientError::permanent("gateway URL has no port"))?;
-    let (tls_cfg, sni_host) =
-        super::prepare_tls_and_sni(tls, browser, false, false, host, tls_sni)?;
+    let resolved_ech = super::resolve_ech_config_bytes(
+        evasion,
+        ech_config,
+        host,
+        doh_urls.unwrap_or(&[]),
+        None,
+        browser,
+        None,
+        cancellation,
+    )
+    .await?;
+    let (tls_cfg, sni_host) = super::prepare_tls_and_sni_with_ech(
+        tls,
+        browser,
+        false,
+        false,
+        host,
+        tls_sni,
+        evasion,
+        resolved_ech.as_deref(),
+    )?;
     let server_name = ServerName::try_from(sni_host)
         .map_err(|_| ClientError::permanent("gateway hostname is invalid for TLS"))?;
     let connector = TlsConnector::from(Arc::new(tls_cfg));
@@ -1011,14 +1157,19 @@ pub(super) async fn probe(
             else {
                 break;
             };
-            let handshake = tokio::select! {
-                _ = cancellation.cancelled() => return Err(ClientError::Closed),
-                result = connector.connect(server_name.clone(), tcp) => result,
-            };
-            match handshake {
+            match handshake_tls_with_evasion(
+                tcp,
+                dialed,
+                &connector,
+                server_name.clone(),
+                evasion.tls_fragment,
+                None,
+                cancellation,
+            )
+            .await
+            {
                 Ok(_) => return Ok(()),
-                Err(err) => {
-                    let mapped = classify_tls_error(err);
+                Err(mapped) => {
                     if !mapped.is_retryable() && !mapped.is_intercepted() {
                         return Err(mapped);
                     }
@@ -1029,7 +1180,7 @@ pub(super) async fn probe(
     }
 
     let effective_doh = doh_urls.filter(|urls| !urls.is_empty());
-    let (tcp, _) = if let Some(doh) = effective_doh {
+    let (tcp, dialed) = if let Some(doh) = effective_doh {
         let bootstrap_tls = crate::tls::config(None, None, false)
             .map_err(|err| ClientError::permanent(err.to_string()))?;
         let addresses = crate::doh::resolve_host_resilient_with_protector(
@@ -1051,12 +1202,17 @@ pub(super) async fn probe(
     } else {
         dial_tcp(host, port, None, &[], browser, None, cancellation).await?
     };
-    tokio::select! {
-        _ = cancellation.cancelled() => Err(ClientError::Closed),
-        result = connector.connect(server_name, tcp) => {
-            result.map(drop).map_err(classify_tls_error)
-        }
-    }
+    handshake_tls_with_evasion(
+        tcp,
+        dialed,
+        &connector,
+        server_name,
+        evasion.tls_fragment,
+        None,
+        cancellation,
+    )
+    .await
+    .map(drop)
 }
 
 /// Measures how long the gateway at `url` takes to accept a TCP connection
@@ -1070,6 +1226,9 @@ pub(super) async fn measure(
     address: SocketAddr,
     tls: &Arc<rustls::ClientConfig>,
     tls_sni: Option<&str>,
+    evasion: porta_wire::evasion::EvasionConfig,
+    ech_config: Option<&[u8]>,
+    doh_urls: &[Url],
     browser: Browser,
     protector: Option<&Arc<dyn super::SocketProtector>>,
     limit: Duration,
@@ -1077,8 +1236,33 @@ pub(super) async fn measure(
 ) -> Option<Duration> {
     let deadline = Instant::now() + limit;
     let host = url.host_str()?.trim_matches(['[', ']']).to_owned();
-    let (tls_cfg, wire_sni) =
-        super::prepare_tls_and_sni(tls, browser, false, false, &host, tls_sni).ok()?;
+    let resolved_ech = tokio::time::timeout_at(
+        deadline,
+        super::resolve_ech_config_bytes(
+            evasion,
+            ech_config,
+            &host,
+            doh_urls,
+            None,
+            browser,
+            protector,
+            cancellation,
+        ),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    let (tls_cfg, wire_sni) = super::prepare_tls_and_sni_with_ech(
+        tls,
+        browser,
+        false,
+        false,
+        &host,
+        tls_sni,
+        evasion,
+        resolved_ech.as_deref(),
+    )
+    .ok()?;
     let server_name = ServerName::try_from(wire_sni).ok()?;
     let socket = match address {
         SocketAddr::V4(_) => TcpSocket::new_v4(),
@@ -1095,9 +1279,14 @@ pub(super) async fn measure(
     };
     let latency = started.elapsed();
     let _ = tcp.set_nodelay(true);
+    let mode = crate::evasion::effective_tls_fragment_mode(
+        evasion.tls_fragment,
+        crate::failover::is_tls_evasion_escalated(address),
+    );
+    let wrapped = crate::evasion::TlsFragmentStream::new(tcp, mode);
     // The handshake only shapes the connection; its outcome does not change
     // the measurement.
-    let handshake = TlsConnector::from(Arc::new(tls_cfg)).connect(server_name, tcp);
+    let handshake = TlsConnector::from(Arc::new(tls_cfg)).connect(server_name, wrapped);
     tokio::select! {
         _ = cancellation.cancelled() => {}
         _ = tokio::time::timeout_at(deadline, handshake) => {}
@@ -1819,6 +2008,8 @@ mod tests {
                     socket_protector: None,
                     cancellation: CancellationToken::new(),
                     browser: crate::fingerprint::Browser::Chrome,
+                    evasion: Default::default(),
+                    ech_config: None,
                 },
                 endpoint: Url::parse("https://porta.test/v1/tunnel").unwrap(),
                 session: "test".to_owned(),
@@ -2112,6 +2303,8 @@ mod tests {
             socket_protector: None,
             cancellation: CancellationToken::new(),
             browser: crate::fingerprint::Browser::Chrome,
+            evasion: Default::default(),
+            ech_config: None,
         };
         let out1 = post_signed(&ws_cfg, "/v1/attest", br#"{"hello":1}"#.to_vec())
             .await

@@ -91,8 +91,16 @@ impl Browser {
     }
 
     /// Prepares `base` for one TLS connection of this browser, over QUIC or
-    /// over TCP.
-    pub(crate) fn tls(self, base: &rustls::ClientConfig, quic: bool) -> rustls::ClientConfig {
+    /// over TCP, with optional ClientHello evasion mutations (SNI omit /
+    /// trailing-dot / RFC 7685 padding). When `evasion.is_hello_default()` is
+    /// true, the produced ClientHello is byte-for-byte identical to
+    /// [`Self::tls`].
+    pub(crate) fn tls_with_evasion(
+        self,
+        base: &rustls::ClientConfig,
+        quic: bool,
+        evasion: porta_wire::evasion::EvasionConfig,
+    ) -> rustls::ClientConfig {
         let mut config = base.clone();
         config.alpn_protocols = if quic {
             vec![b"h3".to_vec()]
@@ -107,15 +115,26 @@ impl Browser {
                 rustls::compress::BROTLI_DECOMPRESSOR,
             ],
         };
-        config.client_hello_customizer = Some(Arc::new(Hello(self)));
+        config.client_hello_customizer = Some(Arc::new(Hello(self, evasion)));
         config
     }
 
+    /// Prepares `base` for one TLS connection of this browser, over QUIC or
+    /// over TCP.
+    pub(crate) fn tls(self, base: &rustls::ClientConfig, quic: bool) -> rustls::ClientConfig {
+        self.tls_with_evasion(base, quic, porta_wire::evasion::EvasionConfig::default())
+    }
+
     /// Prepares `base` for an HTTP/1.1 TLS connection (such as a `wss://`
-    /// WebSocket upgrade), advertising only `http/1.1` ALPN so `Hello` omits
-    /// `application_settings` (ALPS) just as browsers do for WebSockets.
-    pub(crate) fn tls_http1(self, base: &rustls::ClientConfig) -> rustls::ClientConfig {
-        let mut config = self.tls(base, false);
+    /// WebSocket upgrade) with optional ClientHello evasion mutations,
+    /// advertising only `http/1.1` ALPN so `Hello` omits `application_settings`
+    /// (ALPS) just as browsers do for WebSockets.
+    pub(crate) fn tls_http1_with_evasion(
+        self,
+        base: &rustls::ClientConfig,
+        evasion: porta_wire::evasion::EvasionConfig,
+    ) -> rustls::ClientConfig {
+        let mut config = self.tls_with_evasion(base, false, evasion);
         config.alpn_protocols = vec![b"http/1.1".to_vec()];
         config
     }
@@ -199,8 +218,24 @@ impl Browser {
         transport: &mut quinn::TransportConfig,
         idle: quinn::IdleTimeout,
     ) {
+        self.quic_client_with_idle_and_decoy(config, transport, idle, false);
+    }
+
+    /// Like [`Self::quic_client_with_idle`], optionally enabling a bounded
+    /// non-retransmitted decoy CRYPTO frame on the client's first Initial
+    /// flight.
+    pub(crate) fn quic_client_with_idle_and_decoy(
+        self,
+        config: &mut quinn::ClientConfig,
+        transport: &mut quinn::TransportConfig,
+        idle: quinn::IdleTimeout,
+        decoy_crypto_frame: bool,
+    ) {
         let mut shape = self.quic_shape(config, transport);
         shape.advertised_max_idle_timeout(Some(quinn::VarInt::from_u32(BROWSER_IDLE_TIMEOUT_MS)));
+        if decoy_crypto_frame {
+            shape.decoy_crypto_frame(true);
+        }
         transport
             .max_idle_timeout(Some(idle))
             .handshake_shape(shape);
@@ -251,9 +286,11 @@ pub(crate) fn key_exchange_groups() -> Vec<&'static dyn rustls::crypto::Supporte
     ]
 }
 
-/// The ClientHello customizer that makes rustls hellos look like a browser's.
+/// The ClientHello customizer that makes rustls hellos look like a browser's,
+/// optionally applying opt-in circumvention tweaks (SNI omit / trailing dot /
+/// RFC 7685 padding) without changing default browser JA4 parity.
 #[derive(Debug)]
-struct Hello(Browser);
+struct Hello(Browser, porta_wire::evasion::EvasionConfig);
 
 impl ClientHelloCustomizer for Hello {
     fn customize(&self, hello: &mut ClientHelloParts) {
@@ -265,6 +302,13 @@ impl ClientHelloCustomizer for Hello {
             (Browser::Edge, true) => chromium::customize_quic(hello, &mut rng, false),
             (Browser::Firefox, false) => firefox::customize_tcp(hello, &mut rng),
             (Browser::Firefox, true) => firefox::customize_quic(hello, &mut rng),
+        }
+        if !self.1.is_hello_default() {
+            crate::evasion::apply_client_hello_evasion(
+                &mut hello.extensions,
+                self.1.tls_sni_mode,
+                self.1.tls_padding,
+            );
         }
     }
 }

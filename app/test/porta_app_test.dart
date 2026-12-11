@@ -17,7 +17,7 @@ class _FakeBackend extends PortaBackend {
 
   PortaSnapshot state = const PortaSnapshot(
     platform: 'linux',
-    version: '0.1.53',
+    version: '0.1.54',
     selectedProfileId: 'p1',
     status: 'Disconnected',
     detail: 'Choose a profile to connect securely.',
@@ -238,7 +238,8 @@ void main() {
   test('ParsedProfileUri parses fleet, bypass_china, backups and transport', () {
     final parsed = ParsedProfileUri.tryParse(
       'porta://profile?server=https://gw.example.com:443&backup=https://b1.example.com'
-      '&manifest=https://cdn.example.com/m&token=secret123&transport=ws&bypass_china=1&name=Global',
+      '&manifest=https://cdn.example.com/m&token=secret123&transport=ws&bypass_china=1'
+      '&evasion=aggressive&tls_ech=require&ech_config=QUFBQQ==&name=Global',
     );
     expect(parsed, isNotNull);
     expect(parsed!.name, 'Global');
@@ -248,8 +249,43 @@ void main() {
     expect(parsed.token, 'secret123');
     expect(parsed.transport, 'ws');
     expect(parsed.bypassChina, isTrue);
+    expect(parsed.evasion, 'aggressive');
+    expect(parsed.tlsEch, 'require');
+    expect(parsed.echConfig, 'QUFBQQ==');
 
     expect(ParsedProfileUri.tryParse('https://example.com'), isNull);
+  });
+
+  test('normalizeEvasion, normalizeTlsEch and PortaSnapshot evasionTelemetry parse cleanly', () {
+    expect(normalizeEvasion(''), 'auto');
+    expect(normalizeEvasion('AGGRESSIVE'), 'aggressive');
+    expect(normalizeEvasion('disabled'), 'off');
+    expect(normalizeEvasion('custom'), 'custom');
+    expect(normalizeTlsEch(''), 'auto');
+    expect(normalizeTlsEch('strict'), 'require');
+    expect(normalizeTlsEch('off'), 'off');
+
+    final snap = PortaSnapshot.fromJson(<String, dynamic>{
+      'status': 'Connected',
+      'tone': 'connected',
+      'connected': true,
+      'evasionTelemetry': <String, dynamic>{
+        'tlsFragmentedHandshakes': 3,
+        'tlsAutoEscalations': 1,
+        'quicDecoyHandshakes': 2,
+        'quicAutoEscalations': 0,
+        'echHandshakes': 4,
+        'echFallbacks': 0,
+        'dohFragmentRetries': 1,
+        'activeTlsEscalations': 1,
+        'activeQuicEscalations': 0,
+      },
+    });
+    expect(snap.evasionTelemetry, isNotNull);
+    expect(snap.evasionTelemetry!.totalEvadedHandshakes, 5);
+    expect(snap.evasionTelemetry!.totalAutoEscalations, 1);
+    expect(snap.evasionTelemetry!.echHandshakes, 4);
+    expect(snap.evasionTelemetry!.hasActivity, isTrue);
   });
 
   test('format helpers format bytes, rates, and durations cleanly', () {
@@ -348,10 +384,25 @@ void main() {
     expect(normalizeBrowser('safari'), 'auto');
 
     final parsed = ParsedProfileUri.tryParse(
-      'porta://profile?server=https://gw.example.com&token=tok&transport=WebSocket',
+      'porta://profile?server=https://gw.example.com&token=tok&transport=WebSocket&ech=require',
     );
     expect(parsed, isNotNull);
     expect(parsed!.transport, 'ws');
+    expect(parsed.tlsEch, 'require');
+
+    final promoted = ParsedProfileUri.tryParse(
+      'porta://profile?server=https://gw.example.com&token=tok&ech_config=AAT%2BDQAA',
+    );
+    expect(promoted, isNotNull);
+    expect(promoted!.tlsEch, 'auto');
+    expect(promoted.echConfig, 'AAT+DQAA');
+
+    final disabled = ParsedProfileUri.tryParse(
+      'porta://profile?server=https://gw.example.com&token=tok&evasion=off&ech_config=AAT%2BDQAA',
+    );
+    expect(disabled, isNotNull);
+    expect(disabled!.evasion, 'off');
+    expect(disabled.tlsEch, 'off');
   });
 
   test('PortaController tracks overlapping busy ops and tolerates early dispose',

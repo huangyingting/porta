@@ -1580,6 +1580,8 @@ mod tests {
                     thumbprint: String::new(),
                     sni: String::new(),
                     ws_path: "/api/v2/realtime".into(),
+                    evasion: Default::default(),
+                    ech_config: String::new(),
                 }],
                 vec!["https://cdn.porta.example/manifest.json".into()],
                 vec!["https://9.9.9.9/dns-query".into()],

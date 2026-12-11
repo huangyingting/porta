@@ -717,7 +717,7 @@ impl EchState {
         let max_name_len = if max_name_len > 0 { max_name_len } else { 255 };
 
         let name_padding_len = match &inner_hello.server_name {
-            Some(ServerNamePayload::SingleDnsName(name)) => {
+            Some(ServerNamePayload::SingleDnsName(name, _)) => {
                 // name.len() = D
                 // max(0, L - D)
                 Ord::max(0, max_name_len.saturating_sub(name.as_ref().len()))

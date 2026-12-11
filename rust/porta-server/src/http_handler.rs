@@ -907,6 +907,8 @@ mod tests {
             socket_protector: None,
             cancellation: CancellationToken::new(),
             browser: porta_client::fingerprint::Browser::Chrome,
+            evasion: Default::default(),
+            ech_config: None,
         })
         .await
         .unwrap();
@@ -1023,6 +1025,8 @@ mod tests {
                 socket_protector: None,
                 cancellation: CancellationToken::new(),
                 browser: porta_client::fingerprint::Browser::Chrome,
+                evasion: Default::default(),
+                ech_config: None,
             })
             .await
             .is_err()
@@ -1048,6 +1052,8 @@ mod tests {
             socket_protector: None,
             cancellation: CancellationToken::new(),
             browser: porta_client::fingerprint::Browser::Chrome,
+            evasion: Default::default(),
+            ech_config: None,
         })
         .await
         .unwrap();
@@ -1316,6 +1322,8 @@ mod tests {
                 socket_protector: None,
                 cancellation: CancellationToken::new(),
                 browser: porta_client::fingerprint::Browser::Chrome,
+                evasion: Default::default(),
+                ech_config: None,
             }
         };
 
@@ -1793,6 +1801,8 @@ mod tests {
             socket_protector: None,
             cancellation: CancellationToken::new(),
             browser: porta_client::fingerprint::Browser::Chrome,
+            evasion: Default::default(),
+            ech_config: None,
         })
         .await
         .unwrap();

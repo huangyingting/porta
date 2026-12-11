@@ -559,6 +559,8 @@ mod tests {
                     thumbprint: String::new(),
                     sni: String::new(),
                     ws_path: String::new(),
+                    evasion: Default::default(),
+                    ech_config: String::new(),
                 },
                 porta_wire::manifest::ManifestGateway {
                     url: cloaked_url.clone(),
@@ -569,6 +571,8 @@ mod tests {
                     thumbprint: String::new(),
                     sni: "cdn.benign.example.com".to_owned(),
                     ws_path: String::new(),
+                    evasion: Default::default(),
+                    ech_config: String::new(),
                 },
             ],
             bootstrap_urls: Vec::new(),

@@ -5,6 +5,7 @@
 //! signed manifest bootstrap URLs (`https://...` or `dns:...`), pinned
 //! `manifest_key`, optional `manifest_secret`, and DoH resolvers.
 
+use crate::evasion::EvasionConfig;
 use crate::manifest::{
     normalize_sha256_thumbprint, parse_verifying_keys, valid_bootstrap_source, valid_https_origin,
     valid_https_url, valid_tls_sni_host, valid_ws_path, ManifestTransport,
@@ -46,6 +47,10 @@ pub struct ProfileUri {
     pub sni: String,
     /// Optional 64-hex SHA-256 certificate thumbprint pin for zero-domain / private-CA gateways.
     pub thumbprint: String,
+    /// Optional wire-level DPI evasion settings (all off/normal by default).
+    pub evasion: EvasionConfig,
+    /// Optional base64/base64url-encoded RFC 9849 `ECHConfigList`.
+    pub ech_config: String,
 }
 
 #[derive(Clone, Debug, Error, Eq, PartialEq)]
@@ -80,6 +85,8 @@ pub enum ProfileUriError {
     InvalidSni,
     #[error("invalid certificate SHA-256 thumbprint in profile URI")]
     InvalidThumbprint,
+    #[error("invalid evasion setting in profile URI")]
+    InvalidEvasion,
     #[error("malformed percent-encoding in profile URI")]
     InvalidEncoding,
 }
@@ -168,6 +175,13 @@ impl ProfileUri {
         if !self.thumbprint.is_empty() && normalize_sha256_thumbprint(&self.thumbprint).is_none() {
             return Err(ProfileUriError::InvalidThumbprint);
         }
+        self.evasion
+            .validate()
+            .map_err(|_| ProfileUriError::InvalidEvasion)?;
+        if !self.ech_config.is_empty() && !crate::evasion::valid_ech_config_base64(&self.ech_config)
+        {
+            return Err(ProfileUriError::InvalidEvasion);
+        }
         Ok(())
     }
 
@@ -222,6 +236,33 @@ impl ProfileUri {
                 .ok_or(ProfileUriError::InvalidThumbprint)?;
             params.push(format!("thumbprint={}", urlencode(&norm)));
         }
+        if !self.evasion.tls_fragment.is_default() {
+            params.push(format!(
+                "tls_fragment={}",
+                self.evasion.tls_fragment.as_str()
+            ));
+        }
+        if !self.evasion.tls_sni_mode.is_default() {
+            params.push(format!(
+                "tls_sni_mode={}",
+                self.evasion.tls_sni_mode.as_str()
+            ));
+        }
+        if self.evasion.tls_padding > 0 {
+            params.push(format!("tls_padding={}", self.evasion.tls_padding));
+        }
+        if !self.evasion.quic_evasion.is_default() {
+            params.push(format!(
+                "quic_evasion={}",
+                self.evasion.quic_evasion.as_str()
+            ));
+        }
+        if !self.evasion.tls_ech.is_default() {
+            params.push(format!("tls_ech={}", self.evasion.tls_ech.as_str()));
+        }
+        if !self.ech_config.is_empty() {
+            params.push(format!("ech_config={}", urlencode(self.ech_config.trim())));
+        }
         params.push("v=1".to_owned());
         let uri = format!("{PROFILE_URI_PREFIX}{}", params.join("&"));
         if uri.len() > MAX_PROFILE_URI_LEN {
@@ -240,6 +281,7 @@ impl ProfileUri {
         };
         let mut profile = Self::default();
         let mut version = None;
+        let mut explicit_tls_ech = false;
         for pair in query.split('&') {
             if pair.is_empty() {
                 continue;
@@ -324,8 +366,56 @@ impl ProfileUri {
                             .ok_or(ProfileUriError::InvalidThumbprint)?;
                     }
                 }
+                "evasion" => {
+                    let preset = EvasionConfig::from_preset(&value)
+                        .map_err(|_| ProfileUriError::InvalidEvasion)?;
+                    if value.trim().eq_ignore_ascii_case("off") {
+                        explicit_tls_ech = true;
+                    }
+                    profile.evasion = preset.merge(profile.evasion);
+                }
+                "tls_fragment" => {
+                    profile.evasion.tls_fragment =
+                        value.parse().map_err(|_| ProfileUriError::InvalidEvasion)?;
+                }
+                "tls_sni_mode" => {
+                    profile.evasion.tls_sni_mode =
+                        value.parse().map_err(|_| ProfileUriError::InvalidEvasion)?;
+                }
+                "tls_padding" => {
+                    let trimmed_pad = value.trim();
+                    if !trimmed_pad.is_empty() {
+                        profile.evasion.tls_padding = trimmed_pad
+                            .parse::<u16>()
+                            .map_err(|_| ProfileUriError::InvalidEvasion)?;
+                    }
+                }
+                "quic_evasion" => {
+                    profile.evasion.quic_evasion =
+                        value.parse().map_err(|_| ProfileUriError::InvalidEvasion)?;
+                }
+                "tls_ech" | "ech" => {
+                    profile.evasion.tls_ech =
+                        value.parse().map_err(|_| ProfileUriError::InvalidEvasion)?;
+                    explicit_tls_ech = true;
+                }
+                "ech_config" => {
+                    let trimmed_ech = value.trim();
+                    if !trimmed_ech.is_empty() {
+                        if !crate::evasion::valid_ech_config_base64(trimmed_ech) {
+                            return Err(ProfileUriError::InvalidEvasion);
+                        }
+                        profile.ech_config = trimmed_ech.to_owned();
+                    }
+                }
                 _ => {}
             }
+        }
+        if !profile.ech_config.is_empty()
+            && !explicit_tls_ech
+            && profile.evasion.tls_ech == crate::evasion::TlsEchMode::Off
+        {
+            profile.evasion.tls_ech = crate::evasion::TlsEchMode::Auto;
         }
         if let Some(v) = version.as_deref() {
             if v != "1" {
@@ -463,6 +553,11 @@ mod tests {
             ws_path: "/api/v2/realtime".into(),
             sni: "cdn.cloudflare.com".into(),
             thumbprint: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".into(),
+            evasion: crate::evasion::EvasionConfig {
+                tls_ech: crate::evasion::TlsEchMode::Auto,
+                ..crate::evasion::EvasionConfig::from_preset("auto").unwrap()
+            },
+            ech_config: "AAj-DQAEAQIDBA".into(),
         };
         let uri = decentralized.to_uri().unwrap();
         assert_eq!(ProfileUri::parse(&uri).unwrap(), decentralized);
@@ -509,5 +604,31 @@ mod tests {
             max_fleet.validate(),
             Err(ProfileUriError::InvalidExcludeRoute)
         );
+    }
+
+    #[test]
+    fn ech_config_promotes_tls_ech_to_auto_unless_disabled() {
+        let valid_ech = "AAj-DQAEAQIDBA";
+        let promoted = ProfileUri::parse(&format!(
+            "porta://profile?v=1&server=https%3A%2F%2Fgw.example.com&token=secret&ech_config={valid_ech}"
+        ))
+        .unwrap();
+        assert_eq!(promoted.evasion.tls_ech, crate::evasion::TlsEchMode::Auto);
+        assert_eq!(promoted.ech_config, valid_ech);
+
+        let explicit_off = ProfileUri::parse(&format!(
+            "porta://profile?v=1&server=https%3A%2F%2Fgw.example.com&token=secret&tls_ech=off&ech_config={valid_ech}"
+        ))
+        .unwrap();
+        assert_eq!(
+            explicit_off.evasion.tls_ech,
+            crate::evasion::TlsEchMode::Off
+        );
+
+        let evasion_off = ProfileUri::parse(&format!(
+            "porta://profile?v=1&server=https%3A%2F%2Fgw.example.com&token=secret&evasion=off&ech_config={valid_ech}"
+        ))
+        .unwrap();
+        assert_eq!(evasion_off.evasion.tls_ech, crate::evasion::TlsEchMode::Off);
     }
 }

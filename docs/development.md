@@ -56,6 +56,7 @@ make test-exit-selection
 make test-dns-resolver
 make test-admin-identity
 make test-gateway-failover
+make test-opengfw
 make test-ipv6
 make test-graceful-restart
 make test-client-daemon
@@ -75,6 +76,17 @@ make android
 `make build` builds the production Rust server, Linux client, and key generator
 under `bin/`. Rust is the only supported implementation for shipped server and
 client components.
+
+`make test-opengfw` (also enforced in CI by the required `opengfw` job in
+`.github/workflows/ci.yml`) builds the debug server and client and runs
+`scripts/test-opengfw.sh` (requires Docker): a 3-container topology
+(`porta-client` <-> `OpenGFW` NFQUEUE DPI router <-> `porta-server`) validates
+that baseline TLS and QUIC handshakes to a blocked SNI are dropped by OpenGFW,
+while each RFC-compatible evasion mode (`sni`, `header`, `version_split`,
+`trailing_dot`, `omit` + leaf thumbprint, `tls_padding`, `auto` escalation, and
+QUIC `decoy_crypto`) bypasses OpenGFW cleanly. Loopback unit and integration
+coverage without Docker runs inside `make test` (`rust/porta-client/tests/evasion.rs`
+and `porta-wire` / `porta-server-rust` unit suites).
 
 `make test-cascade` needs passwordless `sudo`. It builds the debug server and
 client, then runs `scripts/test-cascade.sh` over HTTP/3 and HTTP/2: real
