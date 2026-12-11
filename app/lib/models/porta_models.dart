@@ -251,7 +251,7 @@ class PortaTrafficSample {
 class PortaSnapshot {
   const PortaSnapshot({
     this.platform = 'unknown',
-    this.version = '0.1.53',
+    this.version = '0.1.54',
     this.profiles = const <PortaProfile>[],
     this.selectedProfileId = '',
     this.activeProfileId = '',
@@ -337,7 +337,7 @@ class PortaSnapshot {
         : null;
     return PortaSnapshot(
       platform: _asString(json['platform'], fallback: 'unknown'),
-      version: _asString(json['version'], fallback: '0.1.53'),
+      version: _asString(json['version'], fallback: '0.1.54'),
       profiles: profiles,
       selectedProfileId: _asString(json['selectedProfileId']),
       activeProfileId: _asString(json['activeProfileId']),
