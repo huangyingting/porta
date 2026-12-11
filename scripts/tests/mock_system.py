@@ -197,7 +197,9 @@ elif name == "ip":
     elif args[:3] == ["-4", "route", "flush"]:
         state.setdefault("ip_routes", {}).pop(args[args.index("table") + 1], None)
 elif name == "nft":
-    if args[0] == "list" and state.get("fail_nft_list"):
+    if args == ["-v"]:
+        print(state.get("nft_version", "nftables v1.0.9 (Old Doc Yak #3)"))
+    elif args[0] == "list" and state.get("fail_nft_list"):
         code = 2
     elif args == ["list", "tables"]:
         tables = state.get("nft_tables")

@@ -184,6 +184,23 @@ class AutomationTests(unittest.TestCase):
         self.assertEqual(len(mutations), 1)
         self.assertEqual(len(self.state()["iptables_rules"]), 2)
 
+    def test_legacy_nftables_uses_inline_meters_for_input_guard(self):
+        self.update_state(
+            nft_version="nftables v1.0.2 (Lester Gooch)",
+            nft_tables={"ip porta": "old", "inet porta_guard": "old"},
+        )
+        self.run_script("server-up.sh", "porta0", "10.66.0.1/24", "10.66.0.0/24", "eth0", "8443")
+        transaction = self.state()["nft_transaction"]
+        self.assertNotIn("set tcp4", transaction)
+        self.assertIn(
+            "meter tcp4 size 65535 { ip saddr timeout 10s limit rate over 200/second burst 400 packets }",
+            transaction,
+        )
+        self.assertIn(
+            "meter udp6 size 65535 { ip6 saddr timeout 10s limit rate over 500/second burst 1000 packets }",
+            transaction,
+        )
+
     def test_mock_pipeline_preserves_concurrent_state_and_atomic_snapshots(self):
         self.update_state(nft_table="old")
         transaction = "delete table ip porta\ntable ip porta {}\n"
