@@ -424,7 +424,7 @@ class MainActivity : FlutterActivity() {
         val versionName = try {
             packageManager.getPackageInfo(packageName, 0).versionName.orEmpty()
         } catch (_: Exception) {
-            "0.1.54"
+            "0.1.55"
         }
 
         val evasionTelemetry = runCatching { JSONObject(Portamobile.evasionTelemetry()) }.getOrNull()
