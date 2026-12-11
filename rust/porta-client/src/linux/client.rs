@@ -87,6 +87,12 @@ pub struct Config {
     /// Keep the device key in the computer's TPM, so that the gateway can
     /// verify it is hardware-protected.
     pub hardware_key: bool,
+    /// Enable pure-Rust Linux NFQUEUE + raw-socket TCP/IP DPI evasion
+    /// (bad-checksum decoy ClientHello, mid-SNI TCP segmentation, inbound RST
+    /// dropping). Requires root or `CAP_NET_ADMIN` + `CAP_NET_RAW`.
+    pub tcp_evasion: bool,
+    /// Linux NFQUEUE queue number used when `tcp_evasion` is enabled.
+    pub tcp_evasion_queue: u16,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -148,6 +154,8 @@ pub enum RunError {
     Cleanup(NetworkError),
     #[error("restore network: deadline exceeded")]
     CleanupTimeout,
+    #[error(transparent)]
+    TcpEvasion(#[from] crate::tcp_evasion::TcpEvasionError),
 }
 
 #[derive(Default)]
@@ -369,6 +377,7 @@ pub async fn cleanup_network(
     state_path: PathBuf,
     cancellation: &CancellationToken,
 ) -> Result<(), RunError> {
+    crate::tcp_evasion::cleanup_stale_rules();
     let mut network = NetworkManager::open(state_path)?;
     tokio::select! {
         _ = cancellation.cancelled() => Err(RunError::Cancelled),
@@ -1046,6 +1055,8 @@ async fn run_loop(
     let hot_pool: Arc<std::sync::Mutex<Option<RefreshedManifestPool>>> =
         Arc::new(std::sync::Mutex::new(None));
     let mut fast_manifest_refresh = !manifest_bootstrapped && !config.manifest_sources.is_empty();
+    let mut active_tcp_evasion: Option<(Vec<SocketAddr>, crate::tcp_evasion::TcpEvasionGuard)> =
+        None;
     loop {
         if cancellation.is_cancelled() {
             return Err(RunError::Cancelled);
@@ -1249,6 +1260,41 @@ async fn run_loop(
         if tunnel_config.transport == Transport::Auto {
             if let Some(Some(override_transport)) = gateway_transports.get(gateway) {
                 tunnel_config.transport = *override_transport;
+            }
+        }
+        if config.tcp_evasion {
+            let mut targets = Vec::new();
+            if let Some(addr) = dial_address {
+                targets.push(addr);
+            } else if let Some(host) = gateways[gateway].host_str() {
+                let port = gateways[gateway].port_or_known_default().unwrap_or(443);
+                if let Ok(resolved) = tokio::net::lookup_host((host, port)).await {
+                    for addr in resolved {
+                        if !targets.contains(&addr) {
+                            targets.push(addr);
+                        }
+                    }
+                }
+            }
+            if !targets.is_empty()
+                && active_tcp_evasion.as_ref().map(|(prev, _)| prev) != Some(&targets)
+            {
+                drop(active_tcp_evasion.take());
+                let guard = crate::tcp_evasion::TcpEvasionGuard::start(
+                    crate::tcp_evasion::TcpEvasionConfig::new(
+                        config.tcp_evasion_queue,
+                        targets.clone(),
+                    ),
+                )?;
+                observer(runtime.event(
+                    State::Connecting,
+                    format!(
+                        "TCP/IP NFQUEUE evasion active on queue {} for {} target(s)",
+                        config.tcp_evasion_queue,
+                        targets.len()
+                    ),
+                ));
+                active_tcp_evasion = Some((targets, guard));
             }
         }
         let attestation_config = tunnel_config.clone();

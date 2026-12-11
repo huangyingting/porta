@@ -191,7 +191,7 @@ mod linux {
         #[arg(
             long,
             value_name = "MODE",
-            help = "TLS ClientHello SNI shaping: normal, omit, or trailing_dot"
+            help = "TLS ClientHello SNI shaping: normal, omit, trailing_dot, or hex_punycode"
         )]
         tls_sni_mode: Option<String>,
         #[arg(
@@ -203,7 +203,7 @@ mod linux {
         #[arg(
             long,
             value_name = "MODE",
-            help = "QUIC Initial DPI evasion: off, auto, or decoy_crypto"
+            help = "QUIC Initial DPI evasion: off, auto, decoy_crypto, ack_prefix, or decoy_and_ack"
         )]
         quic_evasion: Option<String>,
         #[arg(
@@ -218,6 +218,19 @@ mod linux {
             help = "Explicit base64-encoded RFC 9849 ECHConfigList (overrides DoH HTTPS RR discovery)"
         )]
         ech_config: Option<String>,
+        #[arg(
+            long,
+            action = ArgAction::SetTrue,
+            help = "Enable Linux NFQUEUE + raw-socket TCP/IP DPI evasion (bad-TCP-checksum decoy ClientHello, mid-SNI TCP segmentation, forged RST dropping); requires root or CAP_NET_ADMIN + CAP_NET_RAW"
+        )]
+        tcp_evasion: bool,
+        #[arg(
+            long,
+            value_name = "NUM",
+            default_value_t = porta_client::tcp_evasion::DEFAULT_QUEUE_NUM,
+            help = "Linux NFQUEUE queue number used when --tcp-evasion is enabled"
+        )]
+        tcp_evasion_queue: u16,
         #[arg(
             long,
             action = ArgAction::SetTrue,
@@ -446,6 +459,8 @@ mod linux {
             gateway_ech_configs: Vec::new(),
             exclude_routes,
             hardware_key: arguments.hardware_key,
+            tcp_evasion: arguments.tcp_evasion,
+            tcp_evasion_queue: arguments.tcp_evasion_queue,
         })
     }
 
@@ -752,7 +767,7 @@ mod windows {
         #[arg(
             long,
             value_name = "MODE",
-            help = "TLS ClientHello SNI shaping: normal, omit, or trailing_dot"
+            help = "TLS ClientHello SNI shaping: normal, omit, trailing_dot, or hex_punycode"
         )]
         tls_sni_mode: Option<String>,
         #[arg(
@@ -764,7 +779,7 @@ mod windows {
         #[arg(
             long,
             value_name = "MODE",
-            help = "QUIC Initial DPI evasion: off, auto, or decoy_crypto"
+            help = "QUIC Initial DPI evasion: off, auto, decoy_crypto, ack_prefix, or decoy_and_ack"
         )]
         quic_evasion: Option<String>,
         #[arg(
@@ -1309,22 +1324,36 @@ fn resolve_cli_ech_config(
 #[cfg(all(target_os = "linux", not(target_os = "android")))]
 fn evasion_telemetry_summary() -> String {
     let snapshot = porta_client::evasion::telemetry_snapshot();
+    let tcp = porta_client::tcp_evasion::telemetry_snapshot();
     if snapshot.tls_fragmented_handshakes == 0
         && snapshot.quic_decoy_handshakes == 0
+        && snapshot.quic_ack_prefix_handshakes == 0
         && snapshot.ech_handshakes == 0
         && snapshot.tls_auto_escalations == 0
         && snapshot.quic_auto_escalations == 0
+        && tcp.client_hellos_evaded == 0
+        && tcp.decoy_packets_sent == 0
+        && tcp.rst_packets_dropped == 0
     {
         return String::new();
     }
-    format!(
-        " evasion(tls_frag={} quic_decoy={} ech={} active_tls={} active_quic={})",
+    let mut out = format!(
+        " evasion(tls_frag={} quic_decoy={} quic_ack={} ech={} active_tls={} active_quic={}",
         snapshot.tls_fragmented_handshakes,
         snapshot.quic_decoy_handshakes,
+        snapshot.quic_ack_prefix_handshakes,
         snapshot.ech_handshakes,
         snapshot.active_tls_escalations,
         snapshot.active_quic_escalations,
-    )
+    );
+    if tcp.client_hellos_evaded > 0 || tcp.decoy_packets_sent > 0 || tcp.rst_packets_dropped > 0 {
+        out.push_str(&format!(
+            " tcp_ch={} tcp_decoy={} tcp_rst_drop={}",
+            tcp.client_hellos_evaded, tcp.decoy_packets_sent, tcp.rst_packets_dropped
+        ));
+    }
+    out.push(')');
+    out
 }
 
 #[cfg(all(test, target_os = "linux"))]

@@ -20,6 +20,13 @@ use thiserror::Error;
 pub const MAX_TLS_PADDING: u16 = 4096;
 /// Upper bound on decoded RFC 9849 `ECHConfigList` wire bytes.
 pub const MAX_ECH_CONFIG_BYTES: usize = 8192;
+/// Prefix used by CircumVolve Hex-Punycode SNI labels (`xn--<lowercase-hex>`).
+pub const HEX_PUNYCODE_PREFIX: &str = "xn--";
+/// Maximum raw hostname bytes encoded per DNS label so `"xn--" + 2 * N <= 63`
+/// (4 + 58 = 62 bytes), respecting RFC 1035 §2.3.4.
+pub const HEX_PUNYCODE_MAX_BYTES_PER_LABEL: usize = 29;
+/// Maximum RFC 1035 DNS hostname length (excluding optional trailing root dot).
+const MAX_DNS_HOSTNAME_BYTES: usize = 253;
 
 /// TLS `ClientHello` record-layer fragmentation strategy (CircumVolve Tier 1).
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
@@ -95,6 +102,13 @@ pub enum TlsSniMode {
     /// (e.g. `gw.example.com.`). Accepted by `porta-server` SNI cloaking while
     /// bypassing strict exact-string SNI matchers.
     TrailingDot,
+    /// Encode the `server_name` hostname as lowercase hexadecimal DNS labels
+    /// prefixed with `xn--` (CircumVolve Hex-Punycode SNI, e.g.
+    /// `xn--67772e6578616d706c652e636f6d`). Hostnames longer than 29 bytes are
+    /// split across dot-separated `xn--<hex>` labels within RFC 1035's 63-byte
+    /// label limit. Accepted by `porta-server` SNI cloaking while keeping
+    /// certificate verification pinned to the real gateway hostname.
+    HexPunycode,
 }
 
 impl TlsSniMode {
@@ -103,6 +117,7 @@ impl TlsSniMode {
             Self::Normal => "normal",
             Self::Omit => "omit",
             Self::TrailingDot => "trailing_dot",
+            Self::HexPunycode => "hex_punycode",
         }
     }
 
@@ -125,8 +140,120 @@ impl FromStr for TlsSniMode {
             "" | "normal" | "default" => Ok(Self::Normal),
             "omit" | "none" | "strip" => Ok(Self::Omit),
             "trailing_dot" | "trailing-dot" | "dot" => Ok(Self::TrailingDot),
+            "hex_punycode" | "hex-punycode" | "punycode" => Ok(Self::HexPunycode),
             _ => Err(EvasionParseError::InvalidTlsSniMode),
         }
+    }
+}
+
+fn is_valid_ascii_dns_hostname(host: &str) -> bool {
+    if host.is_empty() || host.len() > MAX_DNS_HOSTNAME_BYTES || !host.is_ascii() {
+        return false;
+    }
+    if host.parse::<std::net::IpAddr>().is_ok() {
+        return false;
+    }
+    for label in host.split('.') {
+        if label.is_empty() || label.len() > 63 {
+            return false;
+        }
+        let bytes = label.as_bytes();
+        if bytes[0] == b'-' || bytes[bytes.len() - 1] == b'-' {
+            return false;
+        }
+        if !bytes
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || *b == b'-')
+        {
+            return false;
+        }
+    }
+    true
+}
+
+/// Encodes an ASCII DNS hostname into CircumVolve Hex-Punycode SNI form
+/// (`xn--<lowercase-hex>`), splitting hostnames longer than
+/// [`HEX_PUNYCODE_MAX_BYTES_PER_LABEL`] across dot-separated `xn--<hex>` labels
+/// so every label stays valid under RFC 1035 (<= 63 bytes) and total hostname
+/// length remains <= 253 bytes.
+///
+/// Returns `None` if `host` is not a valid ASCII DNS hostname, is already an
+/// IP literal, or if the encoded form exceeds 253 bytes (raw hostnames > 110
+/// bytes).
+pub fn encode_hex_punycode_sni(host: &str) -> Option<String> {
+    let trimmed = host.trim().trim_end_matches('.');
+    if !is_valid_ascii_dns_hostname(trimmed) {
+        return None;
+    }
+    let normalized = trimmed.to_ascii_lowercase();
+    let bytes = normalized.as_bytes();
+    let mut encoded = String::with_capacity(
+        bytes.len() * 2 + (bytes.len() / HEX_PUNYCODE_MAX_BYTES_PER_LABEL + 1) * 5,
+    );
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    for (idx, chunk) in bytes.chunks(HEX_PUNYCODE_MAX_BYTES_PER_LABEL).enumerate() {
+        if idx > 0 {
+            encoded.push('.');
+        }
+        encoded.push_str(HEX_PUNYCODE_PREFIX);
+        for &byte in chunk {
+            encoded.push(HEX[(byte >> 4) as usize] as char);
+            encoded.push(HEX[(byte & 0x0f) as usize] as char);
+        }
+    }
+    if encoded.len() > MAX_DNS_HOSTNAME_BYTES {
+        return None;
+    }
+    Some(encoded)
+}
+
+/// Decodes a CircumVolve Hex-Punycode SNI hostname (`xn--<hex>[.xn--<hex>...]`)
+/// back to its normalized lowercase ASCII DNS hostname.
+///
+/// Returns `None` for normal hostnames, real IDN Punycode hostnames (which use
+/// non-hex characters or non-`xn--` TLD labels), malformed hex, or payloads
+/// that do not decode to a valid ASCII DNS hostname.
+pub fn decode_hex_punycode_sni(sni: &str) -> Option<String> {
+    let trimmed = sni.trim().trim_end_matches('.');
+    if trimmed.is_empty() || trimmed.len() > MAX_DNS_HOSTNAME_BYTES || !trimmed.is_ascii() {
+        return None;
+    }
+    let mut decoded_bytes = Vec::with_capacity(trimmed.len() / 2);
+    for label in trimmed.split('.') {
+        if label.len() > 63 || label.len() < HEX_PUNYCODE_PREFIX.len() + 2 {
+            return None;
+        }
+        let prefix = &label[..HEX_PUNYCODE_PREFIX.len()];
+        if !prefix.eq_ignore_ascii_case(HEX_PUNYCODE_PREFIX) {
+            return None;
+        }
+        let hex_part = &label[HEX_PUNYCODE_PREFIX.len()..];
+        if !hex_part.len().is_multiple_of(2)
+            || hex_part.len() > HEX_PUNYCODE_MAX_BYTES_PER_LABEL * 2
+        {
+            return None;
+        }
+        for &[hi_b, lo_b] in hex_part.as_bytes().as_chunks::<2>().0 {
+            let hi = decode_hex_nibble(hi_b)?;
+            let lo = decode_hex_nibble(lo_b)?;
+            decoded_bytes.push((hi << 4) | lo);
+        }
+    }
+    let decoded = String::from_utf8(decoded_bytes).ok()?;
+    let normalized = decoded.to_ascii_lowercase();
+    if !is_valid_ascii_dns_hostname(&normalized) {
+        return None;
+    }
+    Some(normalized)
+}
+
+#[inline]
+fn decode_hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
     }
 }
 
@@ -138,13 +265,21 @@ pub enum QuicEvasionMode {
     #[default]
     Off,
     /// Clean-first adaptive fallback: attempt a normal browser QUIC handshake
-    /// first and escalate to `DecoyCrypto` per endpoint on handshake timeout or
-    /// transport failure.
+    /// first, then escalate per endpoint to `DecoyCrypto`, and if still blocked
+    /// escalate further to `DecoyAndAck`.
     Auto,
     /// Inject one bounded, non-retransmitted high-offset decoy `CRYPTO` frame
     /// into the first QUIC Initial flight to defeat stateless QUIC SNI
     /// extractors while staying RFC 9000 compliant.
     DecoyCrypto,
+    /// Prepend one benign `ACK(largest=0, delay=0, first_ack_range=0)` frame
+    /// before `CRYPTO` frames in the client's first QUIC Initial packet
+    /// (CircumVolve QUIC leading-ACK strategy; requires a gateway with
+    /// Initial ACK prefix tolerance).
+    AckPrefix,
+    /// Combine both a leading `ACK(0)` prefix frame and a bounded high-offset
+    /// decoy `CRYPTO` frame in the client's first QUIC Initial flight.
+    DecoyAndAck,
 }
 
 impl QuicEvasionMode {
@@ -153,6 +288,8 @@ impl QuicEvasionMode {
             Self::Off => "off",
             Self::Auto => "auto",
             Self::DecoyCrypto => "decoy_crypto",
+            Self::AckPrefix => "ack_prefix",
+            Self::DecoyAndAck => "decoy_and_ack",
         }
     }
 
@@ -175,6 +312,8 @@ impl FromStr for QuicEvasionMode {
             "" | "off" | "none" => Ok(Self::Off),
             "auto" | "adaptive" => Ok(Self::Auto),
             "decoy_crypto" | "decoy-crypto" | "decoy" => Ok(Self::DecoyCrypto),
+            "ack_prefix" | "ack-prefix" | "ack" => Ok(Self::AckPrefix),
+            "decoy_and_ack" | "decoy-and-ack" | "both" => Ok(Self::DecoyAndAck),
             _ => Err(EvasionParseError::InvalidQuicEvasionMode),
         }
     }
@@ -434,7 +573,12 @@ impl EvasionConfig {
             },
             quic_evasion: match (self.quic_evasion, override_cfg.quic_evasion) {
                 (_, QuicEvasionMode::Off) => self.quic_evasion,
-                (QuicEvasionMode::DecoyCrypto, QuicEvasionMode::Auto) => self.quic_evasion,
+                (
+                    QuicEvasionMode::DecoyCrypto
+                    | QuicEvasionMode::AckPrefix
+                    | QuicEvasionMode::DecoyAndAck,
+                    QuicEvasionMode::Auto,
+                ) => self.quic_evasion,
                 (_, ov) => ov,
             },
             tls_ech: match (self.tls_ech, override_cfg.tls_ech) {
@@ -452,11 +596,13 @@ pub enum EvasionParseError {
     InvalidPreset,
     #[error("invalid tls_fragment mode (expected off, auto, sni, header, or version_split)")]
     InvalidTlsFragmentMode,
-    #[error("invalid tls_sni_mode (expected normal, omit, or trailing_dot)")]
+    #[error("invalid tls_sni_mode (expected normal, omit, trailing_dot, or hex_punycode)")]
     InvalidTlsSniMode,
     #[error("invalid tls_padding (must be 0..=4096)")]
     InvalidTlsPadding,
-    #[error("invalid quic_evasion mode (expected off, auto, or decoy_crypto)")]
+    #[error(
+        "invalid quic_evasion mode (expected off, auto, decoy_crypto, ack_prefix, or decoy_and_ack)"
+    )]
     InvalidQuicEvasionMode,
     #[error("invalid tls_ech mode (expected off, auto, or require)")]
     InvalidTlsEchMode,
@@ -496,8 +642,24 @@ mod tests {
             TlsSniMode::TrailingDot
         );
         assert_eq!(
+            "hex-punycode".parse::<TlsSniMode>().unwrap(),
+            TlsSniMode::HexPunycode
+        );
+        assert_eq!(
+            "punycode".parse::<TlsSniMode>().unwrap(),
+            TlsSniMode::HexPunycode
+        );
+        assert_eq!(
             "decoy-crypto".parse::<QuicEvasionMode>().unwrap(),
             QuicEvasionMode::DecoyCrypto
+        );
+        assert_eq!(
+            "ack-prefix".parse::<QuicEvasionMode>().unwrap(),
+            QuicEvasionMode::AckPrefix
+        );
+        assert_eq!(
+            "decoy-and-ack".parse::<QuicEvasionMode>().unwrap(),
+            QuicEvasionMode::DecoyAndAck
         );
         assert_eq!(
             "require".parse::<TlsEchMode>().unwrap(),
@@ -568,5 +730,70 @@ mod tests {
             EvasionConfig::adaptive()
         );
         assert_eq!(gateway.merge(EvasionConfig::default()), gateway);
+    }
+
+    #[test]
+    fn hex_punycode_sni_roundtrips_short_and_long_hostnames() {
+        let short = "porta-hk.i-csu.org";
+        let encoded = encode_hex_punycode_sni(short).expect("encode short host");
+        assert!(encoded.starts_with("xn--"));
+        assert!(!encoded.contains('.'));
+        assert!(encoded.len() <= 63);
+        assert_eq!(decode_hex_punycode_sni(&encoded).as_deref(), Some(short));
+        // Case-insensitive & trailing-dot tolerant on decode.
+        assert_eq!(
+            decode_hex_punycode_sni(&format!("{}.", encoded.to_ascii_uppercase())).as_deref(),
+            Some(short)
+        );
+
+        // Long hostname (> 29 bytes) splits across multiple RFC 1035 compliant labels.
+        let long = "very-long-gateway-subdomain.eu-central.example.org";
+        assert!(long.len() > HEX_PUNYCODE_MAX_BYTES_PER_LABEL);
+        let encoded_long = encode_hex_punycode_sni(long).expect("encode long host");
+        let labels: Vec<&str> = encoded_long.split('.').collect();
+        assert_eq!(labels.len(), 2);
+        assert!(labels
+            .iter()
+            .all(|l| l.starts_with("xn--") && l.len() <= 63));
+        assert_eq!(
+            decode_hex_punycode_sni(&encoded_long).as_deref(),
+            Some(long)
+        );
+    }
+
+    #[test]
+    fn hex_punycode_sni_rejects_invalid_and_real_idn_inputs() {
+        // IP literals and invalid hostnames cannot be encoded.
+        assert_eq!(encode_hex_punycode_sni("1.2.3.4"), None);
+        assert_eq!(encode_hex_punycode_sni("::1"), None);
+        assert_eq!(encode_hex_punycode_sni(""), None);
+        assert_eq!(encode_hex_punycode_sni("bad host"), None);
+
+        // Normal hostnames and real IDN punycode must NOT falsely decode.
+        assert_eq!(decode_hex_punycode_sni("porta-hk.i-csu.org"), None);
+        assert_eq!(decode_hex_punycode_sni("xn--bcher-kva.example"), None);
+        assert_eq!(decode_hex_punycode_sni("xn--123"), None); // odd hex length
+        assert_eq!(decode_hex_punycode_sni("xn--0000"), None); // NUL bytes != hostname
+        assert_eq!(decode_hex_punycode_sni("xn--2020"), None); // spaces != hostname
+    }
+
+    #[test]
+    fn merge_preserves_ack_prefix_modes_under_auto_profile() {
+        let ack = EvasionConfig {
+            quic_evasion: QuicEvasionMode::AckPrefix,
+            ..EvasionConfig::default()
+        };
+        assert_eq!(
+            ack.merge(EvasionConfig::adaptive()).quic_evasion,
+            QuicEvasionMode::AckPrefix
+        );
+        let both = EvasionConfig {
+            quic_evasion: QuicEvasionMode::DecoyAndAck,
+            ..EvasionConfig::default()
+        };
+        assert_eq!(
+            both.merge(EvasionConfig::adaptive()).quic_evasion,
+            QuicEvasionMode::DecoyAndAck
+        );
     }
 }

@@ -116,9 +116,11 @@ unreachable/poisoned resolvers for 90s without penalizing slower peers, and filt
 including NAT64-embedded bogons), `--tls-sni HOST` (`PORTA_TLS_SNI`),
 `--thumbprint SHA256_HEX` (`PORTA_THUMBPRINT`), `--evasion off|auto|aggressive`
 (`PORTA_EVASION`, default `off`, plus fine-grained `--tls-fragment
-off|auto|sni|header|version_split`, `--tls-sni-mode normal|omit|trailing_dot`,
+off|auto|sni|header|version_split`, `--tls-sni-mode normal|omit|trailing_dot|hex_punycode`,
 `--tls-padding 0..=4096`, `--tls-ech off|auto|require`, `--ech-config BASE64`,
-and `--quic-evasion off|auto|decoy_crypto`), repeatable
+`--quic-evasion off|auto|decoy_crypto|ack_prefix|decoy_and_ack`, and Linux
+optional `--tcp-evasion` / `--tcp-evasion-queue` pure-Rust NFQUEUE + raw-socket
+TCP/IP evasion), repeatable
 `--relay ORIGIN=IP:PORT` mappings,
 repeatable `--exclude-route CIDR`, and `--bypass-china` (to bypass Mainland
 China domestic prefixes locally in full-tunnel mode while keeping DNS protected

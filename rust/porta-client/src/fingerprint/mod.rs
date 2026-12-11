@@ -231,10 +231,27 @@ impl Browser {
         idle: quinn::IdleTimeout,
         decoy_crypto_frame: bool,
     ) {
+        self.quic_client_with_idle_and_evasion(config, transport, idle, decoy_crypto_frame, false);
+    }
+
+    /// Like [`Self::quic_client_with_idle`], optionally enabling CircumVolve
+    /// QUIC Initial evasion frames (`decoy_crypto_frame` and/or leading
+    /// `ack_prefix_frame`) on the client's first Initial flight.
+    pub(crate) fn quic_client_with_idle_and_evasion(
+        self,
+        config: &mut quinn::ClientConfig,
+        transport: &mut quinn::TransportConfig,
+        idle: quinn::IdleTimeout,
+        decoy_crypto_frame: bool,
+        ack_prefix_frame: bool,
+    ) {
         let mut shape = self.quic_shape(config, transport);
         shape.advertised_max_idle_timeout(Some(quinn::VarInt::from_u32(BROWSER_IDLE_TIMEOUT_MS)));
         if decoy_crypto_frame {
             shape.decoy_crypto_frame(true);
+        }
+        if ack_prefix_frame {
+            shape.ack_prefix_frame(true);
         }
         transport
             .max_idle_timeout(Some(idle))

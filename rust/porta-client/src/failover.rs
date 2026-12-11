@@ -82,7 +82,16 @@ static QUIC_DEMOTIONS: LazyLock<Mutex<HashMap<String, Instant>>> =
 static TLS_EVASION_ESCALATIONS: LazyLock<Mutex<HashMap<SocketAddr, Instant>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
-static QUIC_EVASION_ESCALATIONS: LazyLock<Mutex<HashMap<SocketAddr, Instant>>> =
+#[derive(Clone, Copy, Debug)]
+struct QuicEscalationState {
+    /// Escalation stage under `QuicEvasionMode::Auto`:
+    /// `1` = bounded decoy CRYPTO frame,
+    /// `2` = decoy CRYPTO + leading `ACK(0)` prefix frame.
+    level: u8,
+    expires_at: Instant,
+}
+
+static QUIC_EVASION_ESCALATIONS: LazyLock<Mutex<HashMap<SocketAddr, QuicEscalationState>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
 static LAST_KNOWN_GOOD: LazyLock<Mutex<HashMap<String, LkgEndpointEntry>>> =
@@ -164,51 +173,80 @@ pub fn active_tls_evasion_escalation_count() -> usize {
     map.len()
 }
 
-/// Returns true if `addr` recently experienced a clean QUIC Initial handshake
-/// timeout/failure and is currently escalated to bounded decoy CRYPTO framing
-/// under `QuicEvasionMode::Auto`.
-pub fn is_quic_evasion_escalated(addr: SocketAddr) -> bool {
+/// Returns the active adaptive QUIC evasion escalation level for `addr` under
+/// `QuicEvasionMode::Auto`:
+/// - `0`: clean browser QUIC Initial
+/// - `1`: bounded decoy CRYPTO frame
+/// - `2`: bounded decoy CRYPTO + leading `ACK(0)` prefix frame
+pub fn quic_evasion_escalation_level(addr: SocketAddr) -> u8 {
     let now = Instant::now();
     let Ok(mut map) = QUIC_EVASION_ESCALATIONS.lock() else {
-        return false;
+        return 0;
     };
     match map.get(&addr).copied() {
-        Some(expires_at) if expires_at > now => true,
+        Some(state) if state.expires_at > now => state.level,
         Some(_) => {
             map.remove(&addr);
-            false
+            0
         }
-        None => false,
+        None => 0,
     }
 }
 
-/// Records a transient adaptive QUIC decoy CRYPTO escalation for `addr`
-/// lasting [`EVASION_ESCALATION_TTL`].
-pub fn record_quic_evasion_escalation(addr: SocketAddr) {
+/// Returns true if `addr` recently experienced a clean QUIC Initial handshake
+/// timeout/failure and is currently escalated under `QuicEvasionMode::Auto`.
+pub fn is_quic_evasion_escalated(addr: SocketAddr) -> bool {
+    quic_evasion_escalation_level(addr) > 0
+}
+
+/// Records a transient adaptive QUIC evasion escalation at `level` (`1` or `2`)
+/// for `addr` lasting [`EVASION_ESCALATION_TTL`]. Never downgrades an existing
+/// higher active escalation level.
+pub fn record_quic_evasion_escalation_level(addr: SocketAddr, level: u8) {
+    let level = level.clamp(1, 2);
     let now = Instant::now();
-    let mut newly_recorded = false;
+    let mut escalated = false;
     if let Ok(mut map) = QUIC_EVASION_ESCALATIONS.lock() {
-        map.retain(|_, expires_at| *expires_at > now);
+        map.retain(|_, state| state.expires_at > now);
         if map.len() >= MAX_PENALTY_ENTRIES && !map.contains_key(&addr) {
-            if let Some(oldest) = map.iter().min_by_key(|(_, exp)| *exp).map(|(key, _)| *key) {
+            if let Some(oldest) = map
+                .iter()
+                .min_by_key(|(_, state)| state.expires_at)
+                .map(|(key, _)| *key)
+            {
                 map.remove(&oldest);
             }
         }
-        newly_recorded = map.insert(addr, now + EVASION_ESCALATION_TTL).is_none();
+        let prev_level = map.get(&addr).map_or(0, |state| state.level);
+        let next_level = prev_level.max(level);
+        map.insert(
+            addr,
+            QuicEscalationState {
+                level: next_level,
+                expires_at: now + EVASION_ESCALATION_TTL,
+            },
+        );
+        escalated = next_level > prev_level;
     }
-    if newly_recorded {
+    if escalated {
         crate::evasion::record_quic_auto_escalation_event();
     }
 }
 
-/// Number of gateway endpoints currently escalated to QUIC decoy CRYPTO framing
+/// Records a transient adaptive QUIC decoy CRYPTO escalation (level 1) for
+/// `addr` lasting [`EVASION_ESCALATION_TTL`].
+pub fn record_quic_evasion_escalation(addr: SocketAddr) {
+    record_quic_evasion_escalation_level(addr, 1);
+}
+
+/// Number of gateway endpoints currently escalated to QUIC Initial evasion
 /// under `QuicEvasionMode::Auto`.
 pub fn active_quic_evasion_escalation_count() -> usize {
     let now = Instant::now();
     let Ok(mut map) = QUIC_EVASION_ESCALATIONS.lock() else {
         return 0;
     };
-    map.retain(|_, expires_at| *expires_at > now);
+    map.retain(|_, state| state.expires_at > now);
     map.len()
 }
 

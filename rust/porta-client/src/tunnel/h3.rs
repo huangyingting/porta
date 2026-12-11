@@ -178,7 +178,7 @@ async fn connect_quic_once(
     host: &str,
     remote_address: SocketAddr,
     deadline: Instant,
-    decoy_crypto_frame: bool,
+    evasion_flags: crate::evasion::QuicEvasionFlags,
     resolved_ech: Option<&[u8]>,
     cancellation: &CancellationToken,
 ) -> Result<(Endpoint, quinn::Connection), ClientError> {
@@ -210,19 +210,23 @@ async fn connect_quic_once(
         config.evasion,
         resolved_ech,
     )?;
-    if decoy_crypto_frame {
+    if evasion_flags.decoy_crypto {
         crate::evasion::record_quic_decoy_handshake();
+    }
+    if evasion_flags.ack_prefix {
+        crate::evasion::record_quic_ack_prefix_handshake();
     }
     let crypto = QuicClientConfig::try_from(tls)
         .map_err(|error| ClientError::permanent(format!("configure QUIC TLS: {error}")))?;
     let mut quinn_config = QuinnClientConfig::new(Arc::new(crypto));
     let mut transport = quinn::TransportConfig::default();
     if let Ok(idle_timeout) = quinn::IdleTimeout::try_from(Duration::from_secs(24)) {
-        config.browser.quic_client_with_idle_and_decoy(
+        config.browser.quic_client_with_idle_and_evasion(
             &mut quinn_config,
             &mut transport,
             idle_timeout,
-            decoy_crypto_frame,
+            evasion_flags.decoy_crypto,
+            evasion_flags.ack_prefix,
         );
     } else {
         config
@@ -271,56 +275,57 @@ async fn connect_address(
         &cancellation,
     )
     .await?;
-    let already_escalated = crate::failover::is_quic_evasion_escalated(remote_address);
-    let decoy =
-        crate::evasion::effective_quic_decoy(config.evasion.quic_evasion, already_escalated);
-    let should_try_auto_escalation = config.evasion.quic_evasion
-        == porta_wire::evasion::QuicEvasionMode::Auto
-        && !already_escalated;
+    let escalation_level = crate::failover::quic_evasion_escalation_level(remote_address);
+    let initial_flags =
+        crate::evasion::effective_quic_evasion_flags(config.evasion.quic_evasion, escalation_level);
+    let is_auto = config.evasion.quic_evasion == porta_wire::evasion::QuicEvasionMode::Auto;
 
-    let (endpoint, quic) = if should_try_auto_escalation {
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        let clean_budget = crate::evasion::ADAPTIVE_CLEAN_QUIC_TIMEOUT.min(remaining / 2);
-        if clean_budget >= Duration::from_millis(300) {
-            let clean_deadline = Instant::now() + clean_budget;
+    let (endpoint, quic) = if is_auto && escalation_level < 2 {
+        let mut current_level = escalation_level;
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let steps_after = usize::from(2u8.saturating_sub(current_level));
+            let attempt_flags = crate::evasion::effective_quic_evasion_flags(
+                porta_wire::evasion::QuicEvasionMode::Auto,
+                current_level,
+            );
+            let can_escalate = steps_after > 0;
+            let stage_budget = if can_escalate {
+                let divisor = u32::try_from(steps_after + 1).unwrap_or(2);
+                crate::evasion::ADAPTIVE_CLEAN_QUIC_TIMEOUT.min(remaining / divisor)
+            } else {
+                remaining
+            };
+            let stage_deadline = if can_escalate && stage_budget >= Duration::from_millis(300) {
+                Instant::now() + stage_budget
+            } else {
+                deadline
+            };
             match connect_quic_once(
                 config,
                 host,
                 remote_address,
-                clean_deadline,
-                false,
+                stage_deadline,
+                attempt_flags,
                 resolved_ech.as_deref(),
                 &cancellation,
             )
             .await
             {
-                Ok(pair) => pair,
-                Err(err) if err.is_transport_unavailable() => {
-                    crate::failover::record_quic_evasion_escalation(remote_address);
-                    connect_quic_once(
-                        config,
-                        host,
+                Ok(pair) => break pair,
+                Err(err)
+                    if err.is_transport_unavailable()
+                        && can_escalate
+                        && stage_deadline < deadline =>
+                {
+                    current_level = current_level.saturating_add(1).min(2);
+                    crate::failover::record_quic_evasion_escalation_level(
                         remote_address,
-                        deadline,
-                        true,
-                        resolved_ech.as_deref(),
-                        &cancellation,
-                    )
-                    .await?
+                        current_level,
+                    );
                 }
                 Err(err) => return Err(err),
             }
-        } else {
-            connect_quic_once(
-                config,
-                host,
-                remote_address,
-                deadline,
-                decoy,
-                resolved_ech.as_deref(),
-                &cancellation,
-            )
-            .await?
         }
     } else {
         connect_quic_once(
@@ -328,7 +333,7 @@ async fn connect_address(
             host,
             remote_address,
             deadline,
-            decoy,
+            initial_flags,
             resolved_ech.as_deref(),
             &cancellation,
         )

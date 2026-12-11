@@ -977,6 +977,8 @@ impl Daemon {
                 gateway_ech_configs: Vec::new(),
                 exclude_routes,
                 hardware_key: self.config.hardware_key,
+                tcp_evasion: false,
+                tcp_evasion_queue: crate::tcp_evasion::DEFAULT_QUEUE_NUM,
             },
             &cancellation,
             observer,

@@ -861,3 +861,195 @@ async fn tls_ech_auto_falls_back_while_require_fails_without_ech_config() {
 
     server.close().await;
 }
+
+#[tokio::test]
+async fn hex_punycode_sni_evasion_bypasses_mock_dpi_sni_filter() {
+    let server = H2TestServer::start().await;
+    let (proxy_addr, blocked, passed, proxy_cancel, proxy_task) =
+        start_mock_dpi_proxy(server.address, b"localhost").await;
+
+    // 1. Plaintext SNI is blocked by the mock DPI proxy.
+    let baseline_cfg = server.client_config(proxy_addr, EvasionConfig::default());
+    assert!(tunnel::connect(baseline_cfg).await.is_err());
+    assert!(blocked.load(Ordering::Relaxed) >= 1);
+
+    // 2. Hex-Punycode SNI (`xn--6c6f63616c686f7374`) hides "localhost" from DPI
+    //    while the server's single-cert TLS config accepts the connection and
+    //    client verifies the certificate against the real hostname ("localhost").
+    let hex_cfg = server.client_config(
+        proxy_addr,
+        EvasionConfig {
+            tls_sni_mode: TlsSniMode::HexPunycode,
+            ..Default::default()
+        },
+    );
+    let conn = tunnel::connect(hex_cfg)
+        .await
+        .expect("HexPunycode SNI should bypass plaintext SNI DPI filter");
+    assert!(passed.load(Ordering::Relaxed) >= 1);
+    conn.close().await;
+
+    proxy_cancel.cancel();
+    let _ = timeout(Duration::from_secs(1), proxy_task).await;
+    server.close().await;
+}
+
+#[tokio::test]
+async fn h3_tunnel_completes_handshake_with_quic_ack_prefix_and_decoy_and_ack() {
+    use quinn::crypto::rustls::QuicServerConfig;
+
+    let CertifiedKey { cert, signing_key } =
+        generate_simple_self_signed(vec!["localhost".to_owned()]).unwrap();
+    let certificate = cert.der().clone();
+    let key_der = signing_key.serialize_der();
+
+    let make_endpoint = |tolerate_ack_prefix: bool| {
+        let mut server_tls = rustls::ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![certificate.clone()],
+                PrivatePkcs8KeyDer::from(key_der.clone()).into(),
+            )
+            .unwrap();
+        server_tls.alpn_protocols = vec![b"h3".to_vec()];
+        let mut server_config = quinn::ServerConfig::with_crypto(Arc::new(
+            QuicServerConfig::try_from(server_tls).unwrap(),
+        ));
+        if tolerate_ack_prefix {
+            let mut transport = quinn::TransportConfig::default();
+            transport.tolerate_initial_ack_prefix(true);
+            server_config.transport_config(Arc::new(transport));
+        }
+        let socket = std::net::UdpSocket::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).unwrap();
+        socket.set_nonblocking(true).unwrap();
+        quinn::Endpoint::new(
+            quinn::EndpointConfig::default(),
+            Some(server_config),
+            socket,
+            Arc::new(quinn::TokioRuntime),
+        )
+        .unwrap()
+    };
+
+    let make_client_cfg = |address: SocketAddr, quic_evasion: QuicEvasionMode| {
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(certificate.clone()).unwrap();
+        let tls = rustls::ClientConfig::builder()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        ClientConfig {
+            url: format!("https://localhost:{}", address.port()),
+            token: "test-account-token".to_owned(),
+            transport: Transport::Http3,
+            tls: Arc::new(tls),
+            tls_sni: None,
+            ws_path: None,
+            doh_urls: Vec::new(),
+            timeout: Duration::from_secs(3),
+            dial_address: Some(address),
+            proof: Arc::new(move |method: &str, path: &str| {
+                assert_eq!(method, "CONNECT");
+                assert_eq!(path, tunnel::MASQUE_AUTH_PATH);
+                Ok(Proof {
+                    device_id: "d-AAAAAAAAAAAAAAAAAAAAAA".to_owned(),
+                    name: "rust-evasion-h3-ack-test".to_owned(),
+                    public_key: "AA".to_owned(),
+                    timestamp: "1800000000".to_owned(),
+                    nonce: "AAAAAAAAAAAAAAAAAAAAAA".to_owned(),
+                    signature: "AA".to_owned(),
+                })
+            }),
+            socket_protector: None,
+            cancellation: CancellationToken::new(),
+            browser: porta_client::fingerprint::Browser::Chrome,
+            evasion: EvasionConfig {
+                quic_evasion,
+                ..Default::default()
+            },
+            ech_config: None,
+        }
+    };
+
+    // 1. Both AckPrefix and DecoyAndAck succeed against a Porta-configured QUIC
+    //    server with `tolerate_initial_ack_prefix(true)`.
+    let tolerant_ep = make_endpoint(true);
+    let tolerant_addr = tolerant_ep.local_addr().unwrap();
+
+    for mode in [QuicEvasionMode::AckPrefix, QuicEvasionMode::DecoyAndAck] {
+        let before = porta_client::evasion::telemetry_snapshot();
+        let client = tokio::spawn(tunnel::connect(make_client_cfg(tolerant_addr, mode)));
+        let remote = timeout(Duration::from_secs(3), async {
+            tolerant_ep.accept().await.unwrap().await.unwrap()
+        })
+        .await
+        .unwrap();
+        let mut server = h3::server::builder()
+            .enable_extended_connect(true)
+            .build::<_, Bytes>(h3_quinn::Connection::new(remote))
+            .await
+            .unwrap();
+        let resolver = timeout(Duration::from_secs(3), server.accept())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let (_request, mut stream) = resolver.resolve_request().await.unwrap();
+        let response = http::Response::builder()
+            .status(200)
+            .header("capsule-protocol", "?1")
+            .header(frame::HEADER_VERSION, frame::VERSION)
+            .header("x-porta-mtu", "1100")
+            .header("x-porta-dns", "1.1.1.1")
+            .body(())
+            .unwrap();
+        stream.send_response(response).await.unwrap();
+        timeout(Duration::from_secs(3), stream.recv_data())
+            .await
+            .unwrap()
+            .unwrap()
+            .expect("client requested its tunnel address");
+        let address_assign = masque::encode_address_assign(&[masque::Address {
+            request_id: 1,
+            prefix: "10.66.0.3/32".parse().unwrap(),
+        }])
+        .unwrap();
+        let mut capsule = Vec::new();
+        masque::Encoder::new(&mut capsule)
+            .write(masque::CAPSULE_ADDRESS_ASSIGN, &address_assign)
+            .unwrap();
+        stream.send_data(Bytes::from(capsule)).await.unwrap();
+
+        let conn = timeout(Duration::from_secs(3), client)
+            .await
+            .unwrap()
+            .unwrap()
+            .expect("H3 tunnel with QUIC ACK(0) prefix should complete handshake");
+        let after = porta_client::evasion::telemetry_snapshot();
+        assert!(
+            after.quic_ack_prefix_handshakes > before.quic_ack_prefix_handshakes,
+            "expected quic_ack_prefix_handshakes to increment for {mode:?}"
+        );
+        conn.close().await;
+    }
+
+    // 2. A stock RFC 9000 server (tolerate_initial_ack_prefix=false) rejects the
+    //    synthetic Initial ACK(0) prefix with PROTOCOL_VIOLATION.
+    let strict_ep = make_endpoint(false);
+    let strict_addr = strict_ep.local_addr().unwrap();
+    let strict_accept = tokio::spawn(async move {
+        if let Some(inc) = strict_ep.accept().await {
+            let _ = inc.await;
+        }
+    });
+    let strict_res = timeout(
+        Duration::from_secs(4),
+        tunnel::connect(make_client_cfg(strict_addr, QuicEvasionMode::AckPrefix)),
+    )
+    .await
+    .unwrap();
+    assert!(
+        strict_res.is_err(),
+        "stock QUIC server without tolerate_initial_ack_prefix must reject Initial ACK(0)"
+    );
+    let _ = timeout(Duration::from_secs(1), strict_accept).await;
+}
