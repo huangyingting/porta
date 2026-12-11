@@ -905,6 +905,9 @@ PY
 ) || die "invalid --ipv6-pool $ipv6_pool"
   read -r ipv6_gateway_cidr ipv6_pool <<<"$ipv6_layout"
   ipv6_arguments=" --ipv6-pool $ipv6_pool"
+  if $ipv6_routed; then
+    ipv6_arguments+=" --ipv6-routed"
+  fi
 elif $ipv6_routed; then
   die "--ipv6-routed requires --ipv6 or --ipv6-pool"
 fi
@@ -2295,6 +2298,7 @@ else
   rm -f /etc/porta/manifest-extra-signing.key
 fi
 chmod 0600 "$environment_file"
+chown root:root "$environment_file"
 {
   echo "# Written by deploy.sh; later runs reuse these options. Edit with care."
   for name in "${saved_option_names[@]}"; do

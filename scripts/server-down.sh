@@ -230,16 +230,31 @@ if [[ -e $ip6_forward_state ]]; then
   fi
 fi
 if [[ -e $accept_ra_state ]]; then
-  read -r ra_interface original_accept_ra <"$accept_ra_state" || true
-  if [[ $original_accept_ra == 1 && $ra_interface =~ ^[A-Za-z0-9_.:-]{1,15}$ ]]; then
-    # Leave a value something else changed since.
-    current_accept_ra=$(sysctl -n "net/ipv6/conf/$ra_interface/accept_ra" 2>/dev/null) || current_accept_ra=
-    if [[ $current_accept_ra == 2 ]] && ! sysctl -w "net/ipv6/conf/$ra_interface/accept_ra=1"; then
+  if ! command -v sysctl >/dev/null; then
+    echo "sysctl is not installed; cannot restore IPv6 accept_ra state" >&2
+    status=1
+  else
+    ra_interface=
+    original_accept_ra=
+    read -r ra_interface original_accept_ra <"$accept_ra_state" || true
+    if [[ ! $ra_interface =~ ^[A-Za-z0-9_.:-]{1,15}$ ||
+          ($original_accept_ra != 0 && $original_accept_ra != 1 && $original_accept_ra != 2) ]]; then
+      echo "could not validate the IPv6 accept_ra state" >&2
       status=1
+    elif [[ $original_accept_ra != 1 || ! -e /proc/sys/net/ipv6/conf/$ra_interface/accept_ra ]]; then
+      rm -f "$accept_ra_state"
+    else
+      # Leave a value something else changed since.
+      current_accept_ra=$(sysctl -n "net/ipv6/conf/$ra_interface/accept_ra" 2>/dev/null) || current_accept_ra=
+      if [[ $current_accept_ra != 0 && $current_accept_ra != 1 && $current_accept_ra != 2 ]]; then
+        echo "could not validate the IPv6 accept_ra state" >&2
+        status=1
+      elif [[ $current_accept_ra == 2 ]] && ! sysctl -w "net/ipv6/conf/$ra_interface/accept_ra=1"; then
+        status=1
+      else
+        rm -f "$accept_ra_state"
+      fi
     fi
-  fi
-  if [[ $status -eq 0 ]]; then
-    rm -f "$accept_ra_state"
   fi
 fi
 if [[ $status -eq 0 ]]; then

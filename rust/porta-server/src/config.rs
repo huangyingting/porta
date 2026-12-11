@@ -281,6 +281,16 @@ pub struct Config {
     /// PREFIX::5); scripts/server-up.sh forwards and masquerades it.
     #[arg(long, value_name = "CIDR")]
     pub ipv6_pool: Option<ipnet::Ipv6Net>,
+    /// The IPv6 pool is globally routed by the host's provider rather than
+    /// masqueraded in nftables (`server-up.sh --ipv6-routed`).
+    #[arg(
+        long,
+        default_value_t = false,
+        num_args = 0..=1,
+        default_missing_value = "true",
+        action = ArgAction::Set
+    )]
+    pub ipv6_routed: bool,
     #[arg(long, num_args = 0..=1, default_missing_value = "", value_parser = parse_path)]
     pub lease_state: Option<PathBuf>,
     #[arg(long, default_value = "1.1.1.1")]
@@ -692,6 +702,7 @@ impl fmt::Debug for Config {
             .field("interface", &self.interface)
             .field("pool", &self.pool)
             .field("ipv6_pool", &self.ipv6_pool)
+            .field("ipv6_routed", &self.ipv6_routed)
             .field("lease_state", &self.lease_state)
             .field("dns", &self.dns)
             .field("mtu", &self.mtu)
@@ -1664,6 +1675,9 @@ impl Config {
 
     fn validate_ipv6(&mut self) -> Result<()> {
         let Some(prefix) = self.ipv6_pool else {
+            if self.ipv6_routed {
+                bail!("--ipv6-routed requires --ipv6-pool");
+            }
             return Ok(());
         };
         crate::state::pool::Ipv6Pool::new(self.pool, prefix)
@@ -3457,5 +3471,31 @@ mod tests {
         ])
         .is_err());
         assert!(parse_manifest_gateway_spec("https://jp1.example.com;tls_padding=9999").is_err());
+    }
+
+    #[test]
+    fn ipv6_routed_requires_ipv6_pool() {
+        let error = Config::try_parse_and_validate_from([
+            "porta-server",
+            "--behind-proxy",
+            "--listen=127.0.0.1:8443",
+            "--admin-listen=",
+            "--ipv6-routed",
+        ])
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("--ipv6-routed"));
+
+        let cfg = Config::try_parse_and_validate_from([
+            "porta-server",
+            "--behind-proxy",
+            "--listen=127.0.0.1:8443",
+            "--admin-listen=",
+            "--ipv6-pool=fd00:1::/64",
+            "--ipv6-routed",
+        ])
+        .unwrap();
+        assert!(cfg.ipv6_routed);
+        assert_eq!(cfg.ipv6_pool, Some("fd00:1::/64".parse().unwrap()));
     }
 }

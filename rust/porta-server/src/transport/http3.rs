@@ -909,7 +909,12 @@ where
                         CAPSULE_DATAGRAM => {
                             if assigned {
                                 if let Ok(packet) = decode_ip_bytes(value) {
-                                    inject_packet(session, packet, selected_mtu(&mtu, config.mtu)).await?;
+                                    inject_packet(
+                                        session,
+                                        packet,
+                                        selected_mtu(&mtu, config.mtu, session.lease.ipv6.is_some()),
+                                    )
+                                    .await?;
                                 } else {
                                     session.services().metrics.dropped_from_client();
                                 }
@@ -977,7 +982,12 @@ where
                 }
                 match decode_ip_bytes(value) {
                     Ok(packet) => {
-                        inject_packet(session, packet, selected_mtu(&mtu, config.mtu)).await?;
+                        inject_packet(
+                            session,
+                            packet,
+                            selected_mtu(&mtu, config.mtu, session.lease.ipv6.is_some()),
+                        )
+                        .await?;
                     }
                     Err(_) => session.services().metrics.dropped_from_client(),
                 }
@@ -997,7 +1007,7 @@ where
                 send_downlink(
                     session,
                     packet,
-                    selected_mtu(&mtu, config.mtu),
+                    selected_mtu(&mtu, config.mtu, session.lease.ipv6.is_some()),
                     &mut H3Datagrams {
                         sender: &mut datagram_sender,
                         connection: &connection,
@@ -2033,23 +2043,32 @@ async fn send_downlink(
         } else {
             usize::from(mtu)
         };
-        let packet = clamp_packet_mss(packet, limit);
-        if packet.len() > limit
+        let is_ipv6 = crate::wire::ip::ip_version(&packet) == Some(6);
+        let effective_limit = if is_ipv6
             && diagnostics.datagrams_enabled
             && limit < crate::wire::ip::IPV6_MIN_MTU
-            && packet.len() <= usize::from(mtu)
-            && crate::wire::ip::ip_version(&packet) == Some(6)
+            && usize::from(mtu) >= crate::wire::ip::IPV6_MIN_MTU
+        {
+            crate::wire::ip::IPV6_MIN_MTU
+        } else {
+            limit
+        };
+        let packet = clamp_packet_mss(packet, effective_limit);
+        if is_ipv6
+            && diagnostics.datagrams_enabled
+            && packet.len() > limit
+            && packet.len() <= effective_limit
         {
             // IPv6 senders cannot go below 1280 bytes, so a smaller datagram
-            // path carries the packet on the reliable stream instead.
+            // path carries packets up to 1280 bytes on the reliable stream.
             writer.packet(&packet)?;
             session.services().metrics.datagram_oversize();
             diagnostics.fallback(DatagramErrorKind::TooLarge, packet.len());
             diagnostics.sends.capsule_submitted(packet.len(), 1);
             continue;
         }
-        if packet.len() > limit {
-            match fragment_ipv4(&packet, limit) {
+        if packet.len() > effective_limit {
+            match fragment_ipv4(&packet, effective_limit) {
                 Ok(fragments) => {
                     session.services().metrics.mtu_fragmented();
                     // Only unsent data is re-fragmented when the path shrinks mid-packet.
@@ -2062,13 +2081,13 @@ async fn send_downlink(
                     match icmp_fragmentation_needed(
                         &packet,
                         &session.lease,
-                        limit,
+                        effective_limit,
                         ICMP_IDENTIFICATION.fetch_add(1, Ordering::Relaxed) as u16,
                     ) {
                         Ok(reply) => {
                             let decision = diagnostics.feedback.on_oversized(
                                 &packet,
-                                limit,
+                                effective_limit,
                                 usize::from(mtu),
                                 now,
                                 diagnostics.connection.rtt(),
@@ -2227,11 +2246,17 @@ pub(crate) fn take_capsule(buffer: &mut BytesMut) -> Result<Option<(u64, Bytes)>
     Ok(Some((capsule_type, buffer.split_to(length).freeze())))
 }
 
-fn selected_mtu(responder: &Option<MtuResponder>, configured: u16) -> u16 {
-    responder
+fn selected_mtu(responder: &Option<MtuResponder>, configured: u16, has_ipv6: bool) -> u16 {
+    let selected = responder
         .as_ref()
         .map(|responder| responder.selected)
-        .unwrap_or(configured)
+        .unwrap_or(configured);
+    let min_ipv6 = crate::wire::ip::IPV6_MIN_MTU as u16;
+    if has_ipv6 && selected < min_ipv6 && configured >= min_ipv6 {
+        min_ipv6
+    } else {
+        selected
+    }
 }
 
 struct MtuResponder {
@@ -3731,6 +3756,140 @@ mod tests {
                 .unwrap(),
             encode_mtu_selection(token, 1200)
         );
+    }
+
+    #[test]
+    fn selected_mtu_enforces_ipv6_minimum_only_for_dual_stack_sessions() {
+        let mut responder = MtuResponder::new(1400);
+        responder.selected = 1152;
+        assert_eq!(selected_mtu(&Some(responder), 1400, true), 1280);
+
+        let mut responder = MtuResponder::new(1400);
+        responder.selected = 1152;
+        assert_eq!(selected_mtu(&Some(responder), 1400, false), 1152);
+
+        let mut responder = MtuResponder::new(1400);
+        responder.selected = 1360;
+        assert_eq!(selected_mtu(&Some(responder), 1400, true), 1360);
+
+        let mut responder = MtuResponder::new(1200);
+        responder.selected = 1152;
+        assert_eq!(selected_mtu(&Some(responder), 1200, true), 1152);
+    }
+
+    struct FakeDualStackLeases;
+
+    impl LeaseAllocator for FakeDualStackLeases {
+        fn acquire(&self, _request: LeaseRequest) -> BoxFuture<'static, Result<Lease, LeaseError>> {
+            Box::pin(async {
+                let mut l = lease();
+                l.ipv6 = Some(crate::transport::session::Ipv6Lease {
+                    address: "fd66::2".parse().unwrap(),
+                    prefix_len: 64,
+                    gateway: "fd66::1".parse().unwrap(),
+                });
+                Ok(l)
+            })
+        }
+        fn release(&self, _lease: &Lease) {}
+    }
+
+    fn ipv6_packet(length: usize) -> Bytes {
+        let mut packet = vec![0x5a_u8; length];
+        packet[..40].fill(0);
+        packet[0] = 0x60;
+        packet[4..6].copy_from_slice(&((length - 40) as u16).to_be_bytes());
+        packet[6] = 17;
+        packet[7] = 64;
+        packet[8..24].copy_from_slice(&"2001:db8::1".parse::<Ipv6Addr>().unwrap().octets());
+        packet[24..40].copy_from_slice(&"fd66::2".parse::<Ipv6Addr>().unwrap().octets());
+        Bytes::from(packet)
+    }
+
+    #[tokio::test]
+    async fn send_downlink_capsules_ipv6_up_to_1280_and_ptbs_above_1280() {
+        let pair = quic_pair(64 << 10).await;
+        let metrics = Arc::new(TestMetrics::default());
+        let router = Arc::new(FakeRouter {
+            packets: Arc::new(Mutex::new(Vec::new())),
+            downlink: PacketQueue::new(QueueConfig::MASQUE, -1, metrics.clone()),
+        });
+        let services = Arc::new(Services {
+            authenticator: Arc::new(FakeAuthenticator),
+            leases: Arc::new(FakeDualStackLeases),
+            router: router.clone(),
+            usage: Arc::new(NoopUsage),
+            metrics: metrics.clone(),
+            routing: Default::default(),
+            capacity: Default::default(),
+            shutdown: tokio_util::sync::CancellationToken::new(),
+        });
+        let session = Arc::new(
+            services
+                .open(OpenSessionRequest {
+                    authentication: AuthenticationRequest {
+                        bearer_token: "test-token".into(),
+                        proof: DeviceProof::default(),
+                        method: http::Method::CONNECT,
+                        path: MASQUE_PATH.into(),
+                        peer: "127.0.0.1:1234".parse().unwrap(),
+                        standard: false,
+                        client_version: None,
+                    },
+                    group_id: None,
+                    route: RouteKind::ConnectIp,
+                    transport: "masque-h3-test".into(),
+                })
+                .await
+                .unwrap(),
+        );
+
+        let mut diagnostics = Http3Diagnostics::new(pair.server.clone(), 0, true, 1280);
+        let (writer, mut commands) = ReliableQueue::new();
+        let mut datagrams = FakeDatagrams::new(Some(1152));
+
+        // 1280-byte IPv6 packet must take the reliable capsule stream, never emit an invalid PTB < 1280.
+        let packet_1280 = ipv6_packet(1280);
+        send_downlink(
+            &session,
+            packet_1280.clone(),
+            1280,
+            &mut datagrams,
+            &writer,
+            &mut diagnostics,
+            Instant::now(),
+        )
+        .await
+        .unwrap();
+        let capsule = commands.data.try_recv().expect("expected reliable capsule for 1280B IPv6");
+        let mut buf = BytesMut::from(capsule.data.as_ref());
+        let (kind, value) = take_capsule(&mut buf).unwrap().unwrap();
+        assert_eq!(kind, CAPSULE_DATAGRAM);
+        assert_eq!(decode_ip_bytes(value).unwrap(), packet_1280);
+        assert!(router.packets.lock().unwrap().is_empty());
+
+        // 1320-byte IPv6 packet must emit ICMPv6 Packet Too Big with MTU = 1280.
+        let packet_1320 = ipv6_packet(1320);
+        send_downlink(
+            &session,
+            packet_1320,
+            1280,
+            &mut datagrams,
+            &writer,
+            &mut diagnostics,
+            Instant::now(),
+        )
+        .await
+        .unwrap();
+        assert!(commands.data.try_recv().is_err());
+        let replies = router.packets.lock().unwrap();
+        assert_eq!(replies.len(), 1);
+        let ptb = &replies[0];
+        assert_eq!(ptb[0] >> 4, 6);
+        assert_eq!(ptb[6], 58);
+        assert_eq!(ptb[40], 2);
+        assert_eq!(ptb[41], 0);
+        assert_eq!(u32::from_be_bytes([ptb[44], ptb[45], ptb[46], ptb[47]]), 1280);
     }
 
     struct FakeAuthenticator;
