@@ -1367,6 +1367,72 @@ impl Drop for PendingLease {
     }
 }
 
+const PEER_UDP_PINHOLE_TTL: std::time::Duration = std::time::Duration::from_secs(60);
+const MAX_PEER_UDP_PINHOLES: usize = 4096;
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+struct PeerUdpFlowKey {
+    sender_ip: IpAddr,
+    sender_port: u16,
+    peer_ip: IpAddr,
+    peer_port: u16,
+}
+
+#[derive(Default)]
+struct PeerUdpPinholeTable {
+    entries: HashMap<PeerUdpFlowKey, std::time::Instant>,
+}
+
+impl PeerUdpPinholeTable {
+    fn allow_or_record(
+        &mut self,
+        source: IpAddr,
+        destination: IpAddr,
+        ports: (u16, u16),
+        directly_permitted: bool,
+        now: std::time::Instant,
+    ) -> bool {
+        let (src_port, dst_port) = ports;
+        if directly_permitted {
+            if self.entries.len() >= MAX_PEER_UDP_PINHOLES {
+                self.entries.retain(|_, &mut expires_at| expires_at > now);
+            }
+            let reverse_key = PeerUdpFlowKey {
+                sender_ip: destination,
+                sender_port: dst_port,
+                peer_ip: source,
+                peer_port: src_port,
+            };
+            if self.entries.len() < MAX_PEER_UDP_PINHOLES || self.entries.contains_key(&reverse_key)
+            {
+                self.entries.insert(reverse_key, now + PEER_UDP_PINHOLE_TTL);
+            }
+            return true;
+        }
+        let reply_key = PeerUdpFlowKey {
+            sender_ip: source,
+            sender_port: src_port,
+            peer_ip: destination,
+            peer_port: dst_port,
+        };
+        if let Some(expires_at) = self.entries.get_mut(&reply_key) {
+            if *expires_at > now {
+                *expires_at = now + PEER_UDP_PINHOLE_TTL;
+                return true;
+            }
+            self.entries.remove(&reply_key);
+        }
+        false
+    }
+}
+
+type SharedExitGrant = Option<(Arc<ExitRules>, u64)>;
+
+struct LeaseLaneGroup {
+    active_handles: usize,
+    exit: SharedExitGrant,
+}
+
 pub struct RouterAdapter {
     router: Arc<Router>,
     leases: Arc<PoolAdapter>,
@@ -1375,6 +1441,12 @@ pub struct RouterAdapter {
     uplink: Arc<parking_lot::RwLock<HashMap<Ipv4Addr, Arc<AccountRateLimiter>>>>,
     /// Account and network policy of each live session, by lease.
     contexts: Arc<parking_lot::RwLock<HashMap<Ipv4Addr, Arc<RouteContext>>>>,
+    /// Reference counts per `(address, lease.opaque_id)` so multi-lane HTTP/2
+    /// tunnels keep their shared policy, uplink limiter, peers, and exit rule
+    /// alive until the final lane closes.
+    lane_groups: Arc<Mutex<HashMap<(Ipv4Addr, u64), LeaseLaneGroup>>>,
+    /// Short-lived reverse UDP pinholes for permitted client-to-client queries.
+    peer_udp_pinholes: Arc<Mutex<PeerUdpPinholeTable>>,
     peers: Arc<PeerDirectory>,
     switching: SwitchConfig,
 }
@@ -1709,6 +1781,8 @@ impl RouterAdapter {
             limiters,
             uplink: Arc::default(),
             contexts: Arc::default(),
+            lane_groups: Arc::default(),
+            peer_udp_pinholes: Arc::default(),
             peers: Arc::new(PeerDirectory {
                 client_to_client: switching.client_to_client,
                 ..PeerDirectory::default()
@@ -1776,9 +1850,28 @@ impl RouterAdapter {
                     (Some(sender), Some(receiver)) => self.peers(sender, receiver),
                     _ => false,
                 };
-            let permitted = sender
-                .is_none_or(|sender| sender.network.permits_packet(destination, &transport))
-                && receiver.is_none_or(|receiver| receiver.network.permits(source));
+            let sender_permitted = sender.is_some_and(|sender_ctx| {
+                let direct = sender_ctx.network.permits_packet(destination, &transport);
+                if peers
+                    && !transport.obscured
+                    && transport.protocol == 17
+                    && !sender_ctx.network.denies_packet(destination, &transport)
+                    && sender_ctx.network.permits(destination)
+                {
+                    if let Some(ports) = transport.ports {
+                        return self.peer_udp_pinholes.lock().allow_or_record(
+                            source,
+                            destination,
+                            ports,
+                            direct,
+                            std::time::Instant::now(),
+                        );
+                    }
+                }
+                direct
+            });
+            let permitted = sender_permitted
+                && receiver.is_some_and(|receiver| receiver.network.permits(source));
             return Ok(if peers && permitted {
                 Verdict::Deliver(target)
             } else {
@@ -1790,7 +1883,7 @@ impl RouterAdapter {
             return Ok(Verdict::Drop(DropReason::PolicyDenied));
         }
         if self.switching.always_reachable.contains(&destination)
-            || sender.is_none_or(|sender| sender.network.permits_packet(destination, &transport))
+            || sender.is_some_and(|sender| sender.network.permits_packet(destination, &transport))
         {
             Ok(Verdict::Kernel)
         } else {
@@ -1819,14 +1912,14 @@ impl RouterAdapter {
 struct RouteHandle {
     session: RouterSession,
     address: Ipv4Addr,
+    lease_opaque_id: u64,
     limiter: Arc<AccountRateLimiter>,
     limiters: Arc<RateLimiters>,
     uplink: Arc<parking_lot::RwLock<HashMap<Ipv4Addr, Arc<AccountRateLimiter>>>>,
     context: Arc<RouteContext>,
     contexts: Arc<parking_lot::RwLock<HashMap<Ipv4Addr, Arc<RouteContext>>>>,
+    lane_groups: Arc<Mutex<HashMap<(Ipv4Addr, u64), LeaseLaneGroup>>>,
     peers: Arc<PeerDirectory>,
-    /// The exit rule this session installed, released when it closes.
-    exit: Option<(Arc<ExitRules>, u64)>,
 }
 
 impl RouteHandle {
@@ -1873,24 +1966,38 @@ impl PacketSource for RouteHandle {
 impl Cleanup for RouteHandle {
     fn close(&self) {
         self.session.close();
-        let mut uplink = self.uplink.write();
-        if uplink
-            .get(&self.address)
-            .is_some_and(|limiter| Arc::ptr_eq(limiter, &self.limiter))
-        {
-            uplink.remove(&self.address);
-        }
+        let exit_to_release = {
+            let mut groups = self.lane_groups.lock();
+            let key = (self.address, self.lease_opaque_id);
+            match groups.get_mut(&key) {
+                Some(group) if group.active_handles > 1 => {
+                    group.active_handles -= 1;
+                    return;
+                }
+                Some(_) => groups.remove(&key).and_then(|group| group.exit),
+                None => None,
+            }
+        };
         let mut contexts = self.contexts.write();
-        if contexts
+        let still_owns_address = contexts
             .get(&self.address)
-            .is_some_and(|context| Arc::ptr_eq(context, &self.context))
-        {
+            .is_some_and(|context| Arc::ptr_eq(context, &self.context));
+        if still_owns_address {
             contexts.remove(&self.address);
         }
         drop(contexts);
+        if still_owns_address {
+            let mut uplink = self.uplink.write();
+            if uplink
+                .get(&self.address)
+                .is_some_and(|limiter| Arc::ptr_eq(limiter, &self.limiter))
+            {
+                uplink.remove(&self.address);
+            }
+        }
         self.peers.withdraw(self.address, &self.context);
-        if let Some((exits, generation)) = &self.exit {
-            exits.release(self.address, *generation);
+        if let Some((exits, generation)) = exit_to_release {
+            exits.release(self.address, generation);
         }
     }
 }
@@ -1902,11 +2009,13 @@ impl PacketRouter for RouterAdapter {
     ) -> BoxFuture<'static, Result<RouteSession, RouteError>> {
         let router = self.router.clone();
         let pool = self.leases.pool.clone();
-        let lease = self.leases.lease(request.lease.opaque_id);
+        let lease_opaque_id = request.lease.opaque_id;
+        let lease = self.leases.lease(lease_opaque_id);
         let limiter = self.limiters.limiter(&request.account_id);
         let limiters = self.limiters.clone();
         let uplink = self.uplink.clone();
         let contexts = self.contexts.clone();
+        let lane_groups = self.lane_groups.clone();
         let peers = self.peers.clone();
         let exits = self.switching.exits.clone();
         Box::pin(async move {
@@ -1943,43 +2052,80 @@ impl PacketRouter for RouterAdapter {
                 .map_err(map_route_error)?;
             let cancellation = session.cancellation();
             let address = request.lease.address;
+            let need_exit_assign = {
+                let groups = lane_groups.lock();
+                !groups.contains_key(&(address, lease_opaque_id))
+            };
             // The exit rule is in place before the client can send.
-            let exit = match (&request.network.exit, exits) {
-                (None, _) => None,
-                (Some(exit), Some(exits)) => match exits.assign(address, exit).await {
-                    Ok(generation) => Some((exits, generation)),
-                    Err(error) => {
-                        tracing::warn!(%error, %address, "refusing a tunnel whose exit is unavailable");
+            let assigned_exit = if need_exit_assign {
+                match (&request.network.exit, exits) {
+                    (None, _) => None,
+                    (Some(exit), Some(exits)) => match exits.assign(address, exit).await {
+                        Ok(generation) => Some((exits, generation)),
+                        Err(error) => {
+                            tracing::warn!(%error, %address, "refusing a tunnel whose exit is unavailable");
+                            session.close();
+                            return Err(RouteError::Unavailable);
+                        }
+                    },
+                    (Some(exit), None) => {
+                        tracing::warn!(exit, %address, "refusing a tunnel for an exit this gateway does not offer");
                         session.close();
                         return Err(RouteError::Unavailable);
                     }
-                },
-                (Some(exit), None) => {
-                    tracing::warn!(exit, %address, "refusing a tunnel for an exit this gateway does not offer");
-                    session.close();
-                    return Err(RouteError::Unavailable);
+                }
+            } else {
+                None
+            };
+            let context = {
+                let mut contexts_guard = contexts.write();
+                if let Some(existing) = contexts_guard.get(&address).filter(|existing| {
+                    !need_exit_assign
+                        && existing.account_id == request.account_id
+                        && existing.device_id == request.device_id
+                }) {
+                    existing.clone()
+                } else {
+                    let created = Arc::new(RouteContext {
+                        account_id: request.account_id,
+                        device_id: request.device_id,
+                        network: request.network,
+                        ipv6: request.lease.ipv6.map(|ipv6| ipv6.address),
+                        client_ip: request.client_ip,
+                    });
+                    contexts_guard.insert(address, created.clone());
+                    created
                 }
             };
+            {
+                let mut groups = lane_groups.lock();
+                let group =
+                    groups
+                        .entry((address, lease_opaque_id))
+                        .or_insert_with(|| LeaseLaneGroup {
+                            active_handles: 0,
+                            exit: None,
+                        });
+                group.active_handles += 1;
+                if group.exit.is_none() {
+                    group.exit = assigned_exit;
+                } else if let Some((dup_exits, dup_gen)) = assigned_exit {
+                    dup_exits.release(address, dup_gen);
+                }
+            }
             uplink.write().insert(address, limiter.clone());
-            let context = Arc::new(RouteContext {
-                account_id: request.account_id,
-                device_id: request.device_id,
-                network: request.network,
-                ipv6: request.lease.ipv6.map(|ipv6| ipv6.address),
-                client_ip: request.client_ip,
-            });
-            contexts.write().insert(address, context.clone());
             router.set_subnets(address, &context.network.subnets);
             let handle = Arc::new(RouteHandle {
                 session,
                 address,
+                lease_opaque_id,
                 limiter,
                 limiters,
                 uplink,
                 context,
                 contexts,
+                lane_groups,
                 peers,
-                exit,
             });
             Ok(RouteSession {
                 downlink: handle.clone(),
@@ -3346,6 +3492,142 @@ mod tests {
         assert!((40..60).contains(&written), "{written} packets passed");
         route.cleanup.close();
         assert!(router.uplink.read().is_empty());
+    }
+
+    #[tokio::test]
+    async fn closing_one_http2_lane_preserves_sibling_policy_and_rate_limiter_and_udp_replies_flow()
+    {
+        let pool = Arc::new(Pool::new("10.66.0.0/29").unwrap());
+        let leases = PoolAdapter::new(pool);
+        let lease_a = leases
+            .acquire(LeaseRequest {
+                lease_id: "client-a".into(),
+                group_id: None,
+                mode: LeaseMode::Exclusive,
+            })
+            .await
+            .unwrap();
+        let lease_b = leases
+            .acquire(LeaseRequest {
+                lease_id: "client-b".into(),
+                group_id: None,
+                mode: LeaseMode::Exclusive,
+            })
+            .await
+            .unwrap();
+        let device = Arc::new(MemoryDevice::default());
+        let limiters = RateLimiters::new();
+        limiters.configure([("acct".to_owned(), Some(64))]);
+        let adapter = RouterAdapter::with_switching(
+            Arc::new(Router::new(device, None)),
+            leases.clone(),
+            limiters,
+            SwitchConfig::default(),
+        );
+        let restricted = NetworkPolicy {
+            allow: vec![
+                "198.51.100.10/32 udp/53".parse().unwrap(),
+                format!("{}/32 udp/9999", lease_b.address).parse().unwrap(),
+            ],
+            ..NetworkPolicy::default()
+        };
+        let parent = CancellationToken::new();
+        let lane0 = adapter
+            .register(RouteRequest {
+                lease: lease_a.clone(),
+                kind: RouteKind::Http2Lane {
+                    session_id: "sess-7".into(),
+                    lane: 0,
+                    lanes: 2,
+                    backend_connection: "conn-1".into(),
+                },
+                parent: parent.clone(),
+                account_id: "acct".into(),
+                device_id: "dev-a".into(),
+                network: restricted.clone(),
+                client_ip: None,
+            })
+            .await
+            .unwrap();
+        let lane1 = adapter
+            .register(RouteRequest {
+                lease: lease_a.clone(),
+                kind: RouteKind::Http2Lane {
+                    session_id: "sess-7".into(),
+                    lane: 1,
+                    lanes: 2,
+                    backend_connection: "conn-2".into(),
+                },
+                parent: parent.clone(),
+                account_id: "acct".into(),
+                device_id: "dev-a".into(),
+                network: restricted,
+                client_ip: None,
+            })
+            .await
+            .unwrap();
+        let peer_b = adapter
+            .register(RouteRequest {
+                lease: lease_b.clone(),
+                kind: RouteKind::ConnectIp,
+                parent,
+                account_id: "acct".into(),
+                device_id: "dev-b".into(),
+                network: NetworkPolicy::default(),
+                client_ip: None,
+            })
+            .await
+            .unwrap();
+
+        // Closing lane 0 must NOT remove the policy context or uplink rate limiter while lane 1 lives!
+        lane0.cleanup.close();
+        assert!(adapter.contexts.read().contains_key(&lease_a.address));
+        assert!(adapter.uplink.read().contains_key(&lease_a.address));
+        let blocked_dst: Ipv4Addr = "198.51.100.99".parse().unwrap();
+        assert_eq!(
+            adapter
+                .classify(
+                    lease_a.address,
+                    &service_packet(lease_a.address, blocked_dst, 17, (53, 8080), 0),
+                )
+                .unwrap(),
+            Verdict::Drop(DropReason::PolicyDenied)
+        );
+
+        // Unsolicited UDP from A:5353 -> B:40000 is blocked even if A spoofs source port 9999.
+        assert_eq!(
+            adapter
+                .classify(
+                    lease_a.address,
+                    &service_packet(lease_a.address, lease_b.address, 17, (9999, 40000), 0),
+                )
+                .unwrap(),
+            Verdict::Drop(DropReason::PolicyDenied)
+        );
+        // B (unrestricted) queries A:5353 from B:40000 -> opens reverse pinhole so A's reply flows!
+        assert_eq!(
+            adapter
+                .classify(
+                    lease_b.address,
+                    &service_packet(lease_b.address, lease_a.address, 17, (40000, 5353), 0),
+                )
+                .unwrap(),
+            Verdict::Deliver(lease_a.address)
+        );
+        assert_eq!(
+            adapter
+                .classify(
+                    lease_a.address,
+                    &service_packet(lease_a.address, lease_b.address, 17, (5353, 40000), 0),
+                )
+                .unwrap(),
+            Verdict::Deliver(lease_b.address)
+        );
+
+        lane1.cleanup.close();
+        assert!(!adapter.contexts.read().contains_key(&lease_a.address));
+        assert!(!adapter.uplink.read().contains_key(&lease_a.address));
+        peer_b.cleanup.close();
     }
 
     fn ipv4_packet(source: Ipv4Addr) -> Bytes {

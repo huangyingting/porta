@@ -425,14 +425,27 @@ exit; point `--dns-upstream` at a resolver you trust there. The daemon needs
 
 To give users more than one gateway, for capacity, nearby regions or
 availability, run one gateway as the **primary** and the others as
-**replicas** that mirror its accounts, devices and access policies. Use the
-same secret of at least 32 characters on all of them:
+**replicas** that mirror its accounts, devices, access policies, and signed
+gateway manifest—avoiding any external database dependency while keeping a
+single client profile valid across every region.
+
+> **Control plane vs. data plane:** "Replica" refers **only** to account,
+> policy, and manifest mirroring. Every replica is a full, independent VPN
+> gateway: user traffic connected to a replica exits directly to the internet
+> from that region using its own IPv4/IPv6 pool and is **never** routed through
+> the primary. See
+> [Multi-region federation and keyless edge replicas](architecture.md#multi-region-federation-and-keyless-edge-replicas)
+> for the full responsibility matrix and outage semantics.
+
+Use the same secret of at least 32 characters on all of them:
 
 ```sh
+read -rsp "Federation token (>=32 chars): " PORTA_FEDERATION_TOKEN && echo
+export PORTA_FEDERATION_TOKEN
 # On the primary:
-sudo PORTA_FEDERATION_TOKEN=... ./scripts/deploy.sh --domain eu.example.com
+sudo --preserve-env=PORTA_FEDERATION_TOKEN ./scripts/deploy.sh --domain eu.example.com
 # On each replica:
-sudo PORTA_FEDERATION_TOKEN=... ./scripts/deploy.sh --domain us.example.com \
+sudo --preserve-env=PORTA_FEDERATION_TOKEN ./scripts/deploy.sh --domain us.example.com \
   --federation-primary https://eu.example.com
 ```
 
@@ -486,17 +499,17 @@ into the single `porta://profile` URI on `/portal/downloads` (`deploy.sh
 key and the AES-256-GCM manifest secret automatically on first deployment):
 
 ```sh
-porta-keygen --manifest-signing-key ./manifest.key --manifest-public-key ./manifest.pub
+porta-keygen --manifest-signing-key /etc/porta/manifest.key --manifest-public-key ./manifest.pub
 read -rsp "Manifest secret (optional): " PORTA_MANIFEST_SECRET && echo
 export PORTA_MANIFEST_SECRET
 sudo --preserve-env=PORTA_MANIFEST_SECRET ./scripts/deploy.sh \
   --domain hk.example.com \
   --max-tunnels 200 \
-  --manifest-signing-key ./manifest.key \
+  --manifest-signing-key /etc/porta/manifest.key \
   --manifest-gateways "https://hk.example.com+region=hk+weight=100+transport=prefer-h2,https://jp.example.com+region=jp+weight=100+transport=prefer-h2,https://cdn-rescue.example.com+region=us+weight=25+transport=ws" \
   --manifest-bootstrap-urls "https://manifest.example.com/manifest.json,dns:_porta.example.com" \
   --manifest-doh-urls "https://1.1.1.1/dns-query,https://9.9.9.9/dns-query" \
-  --profile-transport prefer-h2 \
+  --profile-transport prefer_h2 \
   --profile-doh auto
 ```
 
@@ -546,12 +559,14 @@ sudo --preserve-env=PORTA_MANIFEST_SECRET ./scripts/deploy.sh \
     `ETag` (`304 Not Modified`) and bounded `gzip` compression—eliminating idle
     control-plane transfer costs and cutting active registry sync egress by over
     90%—and report their live tunnel capacity, monthly transfer ratios, and
-    health (`--public-origin` or inferred from TLS certificates) to
-    the primary so `GET /v1/manifest` dynamically scales down overloaded,
-    bandwidth-draining, or unhealthy gateways across the entire global fleet
-    (served with `ETag`, `Cache-Control`, and `CDN-Cache-Control` /
+    health (`--public-origin` or inferred from TLS certificates) every 15
+    seconds to the primary so `GET /v1/manifest` dynamically scales down
+    overloaded, bandwidth-draining, or unhealthy gateways across the entire
+    global fleet (and automatically drains a replica to `weight = 0` if its
+    telemetry is stale for more than 90 seconds). Manifests are served with
+    `ETag`, `Cache-Control`, and `CDN-Cache-Control` /
     `Surrogate-Control` `stale-if-error=86400` for zero-cost CDN edge offload
-    even during 24-hour origin maintenance), and replicas automatically mirror the primary's pre-signed /
+    even during 24-hour origin maintenance, and replicas automatically mirror the primary's pre-signed /
     AES-256-GCM encrypted manifest snapshot over `/federation/v1/manifest`
     (`ETag` / `304`) and atomically persist a cryptographically re-verified
     `mirrored-manifest.json` sidecar across cold restarts so every edge replica
@@ -646,7 +661,10 @@ Name each additional next hop with `--exits`, and offer this host's own
 egress with `--local-exit` on a relay:
 
 ```sh
-sudo PORTA_UPSTREAM_TOKEN=... PORTA_EXIT_TOKEN_US=... ./scripts/deploy.sh \
+read -rsp "Upstream token: " PORTA_UPSTREAM_TOKEN && echo
+read -rsp "US exit token: " PORTA_EXIT_TOKEN_US && echo
+export PORTA_UPSTREAM_TOKEN PORTA_EXIT_TOKEN_US
+sudo --preserve-env=PORTA_UPSTREAM_TOKEN,PORTA_EXIT_TOKEN_US ./scripts/deploy.sh \
   --upstream https://eu.example.com --exits us=https://us.example.com --local-exit
 ```
 

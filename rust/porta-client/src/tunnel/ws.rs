@@ -16,7 +16,9 @@ use base64::Engine as _;
 use bytes::{Buf as _, Bytes, BytesMut};
 use http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
 use porta_wire::frame;
-use porta_wire::ws::{decode_frame, encode_frame, Opcode, WS_GUID, WS_TUNNEL_PATH};
+use porta_wire::ws::{
+    decode_frame, encode_frame, Opcode, MAX_WS_FRAME_PAYLOAD, WS_GUID, WS_TUNNEL_PATH,
+};
 use rand::Rng as _;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::sync::{mpsc, Mutex};
@@ -538,6 +540,7 @@ async fn run_ws_reader<R>(
     R: tokio::io::AsyncRead + Unpin,
 {
     let mut chunk = [0_u8; 16 * 1024];
+    let mut fragment_accumulator: Option<Vec<u8>> = None;
     let fail = |err: ClientError| {
         if failure.set(err.clone()) {
             let _ = inbound.try_send(Inbound::Failure(err));
@@ -550,26 +553,40 @@ async fn run_ws_reader<R>(
             match decode_frame(&buffer, false) {
                 Ok(Some((frame, consumed))) => {
                     buffer.advance(consumed);
-                    match frame.opcode {
+                    let completed_binary = match frame.opcode {
                         Opcode::Binary => {
-                            if frame.payload.is_empty()
-                                || frame.payload.len() > usize::from(lease.mtu)
-                            {
-                                continue;
+                            if fragment_accumulator.is_some() {
+                                fail(ClientError::retryable(
+                                    "gateway sent new WebSocket binary frame before FIN",
+                                ));
+                                return;
                             }
-                            let Ok(info) = porta_wire::ip::parse_ip(&frame.payload) else {
-                                continue;
+                            if frame.fin {
+                                Some(frame.payload)
+                            } else {
+                                fragment_accumulator = Some(frame.payload);
+                                None
+                            }
+                        }
+                        Opcode::Continuation => {
+                            let Some(acc) = fragment_accumulator.as_mut() else {
+                                fail(ClientError::retryable(
+                                    "gateway sent unexpected WebSocket continuation frame",
+                                ));
+                                return;
                             };
-                            if !lease.owns(info.destination) && !routing.serves(info.destination) {
-                                continue;
+                            if acc.len().saturating_add(frame.payload.len()) > MAX_WS_FRAME_PAYLOAD
+                            {
+                                fail(ClientError::retryable(
+                                    "gateway sent oversized fragmented WebSocket message",
+                                ));
+                                return;
                             }
-                            tokio::select! {
-                                _ = cancellation.cancelled() => return,
-                                res = inbound.send(Inbound::Packet(Bytes::from(frame.payload))) => {
-                                    if res.is_err() {
-                                        return;
-                                    }
-                                }
+                            acc.extend_from_slice(&frame.payload);
+                            if frame.fin {
+                                fragment_accumulator.take()
+                            } else {
+                                None
                             }
                         }
                         Opcode::Ping => {
@@ -577,8 +594,9 @@ async fn run_ws_reader<R>(
                                 _ = cancellation.cancelled() => return,
                                 _ = ctrl.send((Opcode::Pong, Bytes::from(frame.payload))) => {}
                             }
+                            None
                         }
-                        Opcode::Pong => {}
+                        Opcode::Pong => None,
                         Opcode::Close => {
                             let close_code = (frame.payload.len() >= 2)
                                 .then(|| u16::from_be_bytes([frame.payload[0], frame.payload[1]]));
@@ -600,11 +618,30 @@ async fn run_ws_reader<R>(
                             }
                             return;
                         }
-                        Opcode::Continuation | Opcode::Text => {
+                        Opcode::Text => {
                             fail(ClientError::retryable(
                                 "gateway sent unexpected non-binary WebSocket frame",
                             ));
                             return;
+                        }
+                    };
+                    if let Some(payload) = completed_binary {
+                        if payload.is_empty() || payload.len() > usize::from(lease.mtu) {
+                            continue;
+                        }
+                        let Ok(info) = porta_wire::ip::parse_ip(&payload) else {
+                            continue;
+                        };
+                        if !lease.owns(info.destination) && !routing.serves(info.destination) {
+                            continue;
+                        }
+                        tokio::select! {
+                            _ = cancellation.cancelled() => return,
+                            res = inbound.send(Inbound::Packet(Bytes::from(payload))) => {
+                                if res.is_err() {
+                                    return;
+                                }
+                            }
                         }
                     }
                 }

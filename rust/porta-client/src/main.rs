@@ -335,9 +335,12 @@ mod linux {
             arguments.manifest_secret_file.as_deref(),
             "PORTA_MANIFEST_SECRET",
         )?;
-        let mut thumbprint = arguments.thumbprint;
+        let mut thumbprint = arguments
+            .thumbprint
+            .or_else(|| super::env_non_empty("PORTA_THUMBPRINT"));
         let mut tls_sni = arguments
             .tls_sni
+            .or_else(|| super::env_non_empty("PORTA_TLS_SNI"))
             .map(|s| s.trim().trim_end_matches('.').to_ascii_lowercase())
             .filter(|s| !s.is_empty());
         let mut transport: Transport = arguments.transport.into();
@@ -346,8 +349,10 @@ mod linux {
         let mut profile_excludes: Vec<String> = Vec::new();
         let mut ws_path = arguments
             .ws_path
+            .or_else(|| super::env_non_empty("PORTA_WS_PATH"))
             .map(|p| p.trim().to_owned())
             .filter(|p| !p.is_empty());
+        let env_evasion = super::env_non_empty("PORTA_EVASION");
         let mut profile_evasion = porta_wire::evasion::EvasionConfig::default();
         let mut profile_ech_config = String::new();
 
@@ -403,7 +408,7 @@ mod linux {
         }
         let evasion = super::resolve_cli_evasion(
             profile_evasion,
-            arguments.evasion.as_deref(),
+            arguments.evasion.as_deref().or(env_evasion.as_deref()),
             arguments.tls_fragment.as_deref(),
             arguments.tls_sni_mode.as_deref(),
             arguments.tls_padding,
@@ -837,15 +842,20 @@ mod windows {
         .map_err(client::RunError::Invalid)?;
         let mut bypass_china = arguments.bypass_china;
         let mut profile_excludes: Vec<String> = Vec::new();
-        let mut thumbprint = arguments.thumbprint;
+        let mut thumbprint = arguments
+            .thumbprint
+            .or_else(|| super::env_non_empty("PORTA_THUMBPRINT"));
         let mut tls_sni = arguments
             .tls_sni
+            .or_else(|| super::env_non_empty("PORTA_TLS_SNI"))
             .map(|s| s.trim().trim_end_matches('.').to_ascii_lowercase())
             .filter(|s| !s.is_empty());
         let mut ws_path = arguments
             .ws_path
+            .or_else(|| super::env_non_empty("PORTA_WS_PATH"))
             .map(|p| p.trim().to_owned())
             .filter(|p| !p.is_empty());
+        let env_evasion = super::env_non_empty("PORTA_EVASION");
         if let Some(ref raw_ws) = ws_path {
             if !porta_wire::manifest::valid_ws_path(raw_ws) {
                 return Err(client::RunError::Invalid(format!(
@@ -905,7 +915,7 @@ mod windows {
         }
         let evasion = super::resolve_cli_evasion(
             profile_evasion,
-            arguments.evasion.as_deref(),
+            arguments.evasion.as_deref().or(env_evasion.as_deref()),
             arguments.tls_fragment.as_deref(),
             arguments.tls_sni_mode.as_deref(),
             arguments.tls_padding,
@@ -1212,6 +1222,17 @@ fn token(path: Option<&std::path::Path>) -> Result<String, String> {
         ));
     }
     Ok(token.to_owned())
+}
+
+#[cfg(any(
+    all(target_os = "linux", not(target_os = "android")),
+    target_os = "windows"
+))]
+fn env_non_empty(env_name: &str) -> Option<String> {
+    std::env::var(env_name)
+        .ok()
+        .map(|v| v.trim().to_owned())
+        .filter(|v| !v.is_empty())
 }
 
 #[cfg(any(

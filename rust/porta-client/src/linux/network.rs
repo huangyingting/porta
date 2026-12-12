@@ -809,60 +809,6 @@ impl NetworkManager {
                 ));
             }
         }
-        if split {
-            // Only tunneled destinations are guarded: they may not leave
-            // through any other interface. Other traffic, including IPv6
-            // without an IPv6 lease, uses the device's own network.
-            let (ipv6, ipv4): (Vec<_>, Vec<_>) = self
-                .state
-                .split_prefixes
-                .iter()
-                .map(String::as_str)
-                .partition(|prefix| prefix.contains(':'));
-            if !ipv4.is_empty() {
-                add(&format!("ip daddr {{ {} }} drop", ipv4.join(", ")));
-            }
-            if !ipv6.is_empty() {
-                add(&format!("ip6 daddr {{ {} }} drop", ipv6.join(", ")));
-            }
-            self.invoke("nft", &["-f", "-"], &script).await?;
-            return Ok(());
-        }
-        add("udp dport { 53, 853 } drop");
-        add("tcp dport { 53, 853 } drop");
-        if !self.state.excluded_routes.is_empty() {
-            let (ipv6, ipv4): (Vec<_>, Vec<_>) = self
-                .state
-                .excluded_routes
-                .iter()
-                .map(String::as_str)
-                .partition(|network| network.contains(':'));
-            if !ipv4.is_empty() {
-                add(&format!("ip daddr {{ {} }} accept", ipv4.join(", ")));
-            }
-            if !ipv6.is_empty() {
-                add(&format!("ip6 daddr {{ {} }} accept", ipv6.join(", ")));
-            }
-        }
-        // Local network access: connected private networks, and the
-        // multicast and broadcast that discovery (mDNS, SSDP) uses. DNS
-        // stays in the tunnel because the rules above come first.
-        if !self.state.local_networks.is_empty() {
-            let (ipv6, ipv4): (Vec<_>, Vec<_>) = self
-                .state
-                .local_networks
-                .iter()
-                .map(String::as_str)
-                .partition(|network| network.contains(':'));
-            if !ipv4.is_empty() {
-                add(&format!("ip daddr {{ {} }} accept", ipv4.join(", ")));
-            }
-            if !ipv6.is_empty() {
-                add(&format!("ip6 daddr {{ {} }} accept", ipv6.join(", ")));
-            }
-            add("ip daddr { 224.0.0.0/4, 255.255.255.255 } accept");
-            add("ip6 daddr { fe80::/10, ff00::/8 } accept");
-        }
         let mut ipv6 = false;
         for endpoint in &self.state.endpoints {
             let family = if endpoint.address()?.is_ipv4() {
@@ -880,6 +826,61 @@ impl NetworkManager {
         }
         if ipv6 {
             add("ip6 daddr { fe80::/10, ff02::/16 } ip6 hoplimit 255 icmpv6 type { nd-router-solicit, nd-neighbor-solicit, nd-neighbor-advert } accept");
+        }
+        if split {
+            // Only tunneled destinations are guarded: they may not leave
+            // through any other interface, except the pinned gateway endpoints
+            // exempted immediately above. Other traffic, including IPv6
+            // without an IPv6 lease, uses the device's own network.
+            let (ipv6_split, ipv4_split): (Vec<_>, Vec<_>) = self
+                .state
+                .split_prefixes
+                .iter()
+                .map(String::as_str)
+                .partition(|prefix| prefix.contains(':'));
+            if !ipv4_split.is_empty() {
+                add(&format!("ip daddr {{ {} }} drop", ipv4_split.join(", ")));
+            }
+            if !ipv6_split.is_empty() {
+                add(&format!("ip6 daddr {{ {} }} drop", ipv6_split.join(", ")));
+            }
+            self.invoke("nft", &["-f", "-"], &script).await?;
+            return Ok(());
+        }
+        add("udp dport { 53, 853 } drop");
+        add("tcp dport { 53, 853 } drop");
+        if !self.state.excluded_routes.is_empty() {
+            let (ipv6_excl, ipv4_excl): (Vec<_>, Vec<_>) = self
+                .state
+                .excluded_routes
+                .iter()
+                .map(String::as_str)
+                .partition(|network| network.contains(':'));
+            if !ipv4_excl.is_empty() {
+                add(&format!("ip daddr {{ {} }} accept", ipv4_excl.join(", ")));
+            }
+            if !ipv6_excl.is_empty() {
+                add(&format!("ip6 daddr {{ {} }} accept", ipv6_excl.join(", ")));
+            }
+        }
+        // Local network access: connected private networks, and the
+        // multicast and broadcast that discovery (mDNS, SSDP) uses. DNS
+        // stays in the tunnel because the rules above come first.
+        if !self.state.local_networks.is_empty() {
+            let (ipv6_lan, ipv4_lan): (Vec<_>, Vec<_>) = self
+                .state
+                .local_networks
+                .iter()
+                .map(String::as_str)
+                .partition(|network| network.contains(':'));
+            if !ipv4_lan.is_empty() {
+                add(&format!("ip daddr {{ {} }} accept", ipv4_lan.join(", ")));
+            }
+            if !ipv6_lan.is_empty() {
+                add(&format!("ip6 daddr {{ {} }} accept", ipv6_lan.join(", ")));
+            }
+            add("ip daddr { 224.0.0.0/4, 255.255.255.255 } accept");
+            add("ip6 daddr { fe80::/10, ff00::/8 } accept");
         }
         self.invoke("nft", &["-f", "-"], &script).await?;
         Ok(())

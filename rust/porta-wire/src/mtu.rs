@@ -375,8 +375,10 @@ pub fn icmpv6_packet_too_big(
         || !unicast6(gateway)
         || !unicast6(source)
         || !unicast6(destination)
-        // Never answer an ICMPv6 error with another (RFC 4443 2.4).
-        || packet[6] == 58 && packet.get(IPV6_HEADER_LENGTH).is_none_or(|kind| *kind < 128)
+        // Never answer an ICMPv6 error with another (RFC 4443 2.4), including
+        // when IPv6 extension headers precede the ICMPv6 payload.
+        || crate::ip::transport(packet).is_icmp_error()
+        || (packet[6] == 58 && packet.len() <= IPV6_HEADER_LENGTH)
     {
         return Err(MtuError::IcmpSuppressed);
     }
@@ -1209,6 +1211,15 @@ mod tests {
         let error = crate::ip::tests::ipv6_packet(sender, client, 58, &vec![1; 1400]);
         assert_eq!(
             icmpv6_packet_too_big(&error, gateway, 1300),
+            Err(MtuError::IcmpSuppressed)
+        );
+        // ICMPv6 error preceded by an 8-byte Destination Options header (next=58, hdr_ext_len=0)
+        // must also be suppressed per RFC 4443 §2.4.
+        let mut ext_payload = vec![58, 0, 0, 0, 0, 0, 0, 0];
+        ext_payload.extend_from_slice(&vec![1; 1400]);
+        let wrapped_error = crate::ip::tests::ipv6_packet(sender, client, 60, &ext_payload);
+        assert_eq!(
+            icmpv6_packet_too_big(&wrapped_error, gateway, 1300),
             Err(MtuError::IcmpSuppressed)
         );
         let multicast =

@@ -77,6 +77,8 @@ private struct ParsedPortaProfileLink {
   let tlsSni: String
   let thumbprint: String
   let relay: String
+  let relays: [String]
+  let excludeRoutes: [String]
   let transport: String
   let evasion: String
   let tlsEch: String
@@ -119,19 +121,34 @@ private struct ParsedPortaProfileLink {
     default: bypassChina = nil
     }
 
+    let rawRelays = all(["relay"])
+    let singleRelay = (rawRelays.count == 1 && !rawRelays[0].contains("=")) ? rawRelays[0] : ""
+    let originRelays = rawRelays.filter { $0.contains("=") }
+    var manifestKeys: [String] = []
+    for rawKey in all(["manifest_key", "manifestKey"]) {
+      for part in rawKey.split(separator: ",") {
+        let k = part.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !k.isEmpty && !manifestKeys.contains(k) {
+          manifestKeys.append(k)
+        }
+      }
+    }
+
     return ParsedPortaProfileLink(
       name: first(["name"]),
       serverOrigin: first(["server", "url"]),
       token: first(["token", "t"]),
       backupServers: all(["backup", "backups"]),
       manifestUrls: all(["manifest", "manifests"]),
-      manifestKey: first(["manifest_key", "manifestKey"]),
+      manifestKey: manifestKeys.joined(separator: ","),
       manifestSecret: first(["manifest_secret", "manifestSecret"]),
       dohUrls: all(["doh"]),
       wsPath: first(["ws_path", "wsPath"]),
       tlsSni: first(["sni", "tls_sni", "tlsSni"]),
       thumbprint: first(["thumbprint", "sha256"]),
-      relay: first(["relay"]),
+      relay: singleRelay,
+      relays: originRelays,
+      excludeRoutes: all(["exclude"]),
       transport: first(["transport"]),
       evasion: first(["evasion"]),
       tlsEch: first(["tls_ech", "ech", "tlsEch"]),
@@ -380,7 +397,12 @@ private final class PortaAppleBridge: NSObject, FlutterStreamHandler {
       ?? (prevOpts["tlsSni"] as? String)
     let thumbprint = (parsedLink?.thumbprint.isEmpty == false ? parsedLink?.thumbprint : nil)
       ?? (prevOpts["thumbprint"] as? String)
-    let relays = prevOpts["relays"] as? [String] ?? []
+    let relays: [String]
+    if let link = parsedLink, !link.relays.isEmpty {
+      relays = link.relays
+    } else {
+      relays = prevOpts["relays"] as? [String] ?? []
+    }
     let relay = !rawRelay.isEmpty ? rawRelay : (parsedLink?.relay ?? "")
     let normalizedArgTransport = normalizePortaTransport(rawTransport)
     let transport: String
@@ -462,7 +484,12 @@ private final class PortaAppleBridge: NSObject, FlutterStreamHandler {
     }
 
     let fullTunnel = prevOpts["fullTunnel"] as? Bool ?? true
-    let excludeRoutes = prevOpts["excludeRoutes"] as? [String] ?? []
+    let excludeRoutes: [String]
+    if let link = parsedLink, !link.excludeRoutes.isEmpty {
+      excludeRoutes = link.excludeRoutes
+    } else {
+      excludeRoutes = prevOpts["excludeRoutes"] as? [String] ?? []
+    }
     let hasBypassRoutes = bypassChina || !excludeRoutes.isEmpty
     var options: [String: Any] = [
       "profileID": id,
@@ -491,6 +518,9 @@ private final class PortaAppleBridge: NSObject, FlutterStreamHandler {
 
     proto.providerConfiguration = options
     proto.includeAllNetworks = fullTunnel && !hasBypassRoutes
+    if #available(iOS 14.2, *) {
+      proto.enforceRoutes = !proto.includeAllNetworks
+    }
     proto.excludeLocalNetworks = allowLan
 
     manager.protocolConfiguration = proto
@@ -672,7 +702,7 @@ private final class PortaAppleBridge: NSObject, FlutterStreamHandler {
     let running = [.connecting, .connected, .reasserting].contains(activeStatus)
     let disconnecting = activeStatus == .disconnecting
     let tone = connected ? "connected" : (running || disconnecting ? "working" : "offline")
-    let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.1.57"
+    let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.1.58"
     let connectedAt = (connected ? activeConnectedDate : nil).map { isoFormatter.string(from: $0) } ?? ""
     let reportInfo = connected ? latestReportInfo : nil
 

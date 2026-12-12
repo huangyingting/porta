@@ -65,6 +65,18 @@ final class ProfileTests: XCTestCase {
         XCTAssertEqual(evasionOff.evasion, "off")
         XCTAssertEqual(evasionOff.tlsEch, "off")
 
+        let canonicalAuto = try Profile(
+            setupLink: "porta://profile?v=1&server=https%3A%2F%2F203.0.113.10&tls_fragment=auto&quic_evasion=auto&tls_ech=auto&token=t0ken"
+        )
+        XCTAssertEqual(canonicalAuto.evasion, "auto")
+        XCTAssertEqual(canonicalAuto.tlsEch, "auto")
+
+        let canonicalCustom = try Profile(
+            setupLink: "porta://profile?v=1&server=https%3A%2F%2F203.0.113.10&tls_fragment=sni&tls_sni_mode=hex_punycode&tls_padding=256&quic_evasion=ack_prefix&token=t0ken"
+        )
+        XCTAssertEqual(canonicalCustom.evasion?.hasPrefix("{"), true)
+        XCTAssertEqual(Profile.normalizeEvasion(canonicalCustom.evasion ?? ""), canonicalCustom.evasion)
+
         let sixteenBackups = (1...16)
             .map { "backup=https%3A%2F%2Fgw\($0).example.com" }
             .joined(separator: "&")

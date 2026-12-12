@@ -548,6 +548,7 @@ async fn run() -> Result<Stop> {
     }
     let mut attestation = AttestationService::new(registry.clone(), android_attestation)
         .with_federation_proxy(federation_proxy_client)
+        .with_abuse_guard(Some(abuse.clone()))
         .with_camouflage(camouflage_stealth);
     if let Some(directory) = &config.tpm_ca_dir {
         let tpm = TpmVerifier::from_directory(directory)

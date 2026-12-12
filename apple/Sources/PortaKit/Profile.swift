@@ -78,8 +78,9 @@ public struct Profile: Equatable {
         guard setupLink.hasPrefix(prefix) else { throw invalid("not a Porta profile") }
         let singleFields: Set<String> = [
             "v", "server", "token", "name", "manifest_secret", "transport",
-            "ws_path", "sni", "thumbprint", "evasion", "tls_ech", "ech",
-            "ech_config", "bypass_china",
+            "ws_path", "sni", "thumbprint", "evasion",
+            "tls_fragment", "tls_sni_mode", "tls_padding", "quic_evasion",
+            "tls_ech", "ech", "ech_config", "bypass_china",
         ]
         let repeatableFields: Set<String> = ["backup", "manifest", "manifest_key", "doh", "relay", "exclude"]
         var fields: [String: String] = [:]
@@ -218,14 +219,14 @@ public struct Profile: Equatable {
         } else {
             normalizedThumbprint = nil
         }
-        let normalizedEvasion: String?
+        let baseEvasionPreset: String?
         if let rawEvasion = fields["evasion"] {
-            guard let cleanEvasion = Profile.normalizeEvasion(rawEvasion) else {
+            guard let cleanEvasion = Profile.normalizeEvasionPreset(rawEvasion) else {
                 throw invalid("unsupported evasion \(rawEvasion)")
             }
-            normalizedEvasion = cleanEvasion
+            baseEvasionPreset = cleanEvasion
         } else {
-            normalizedEvasion = nil
+            baseEvasionPreset = nil
         }
         if fields["tls_ech"] != nil && fields["ech"] != nil {
             throw invalid("duplicate field tls_ech")
@@ -239,12 +240,40 @@ public struct Profile: Equatable {
         } else {
             normalizedEchConfig = nil
         }
-        let normalizedTlsEch: String?
+        let explicitTlsEch: String?
         if let rawTlsEch = fields["tls_ech"] ?? fields["ech"] {
             guard let cleanTlsEch = Profile.normalizeTlsEch(rawTlsEch) else {
                 throw invalid("unsupported tls_ech \(rawTlsEch)")
             }
-            normalizedTlsEch = cleanTlsEch
+            explicitTlsEch = cleanTlsEch
+        } else {
+            explicitTlsEch = nil
+        }
+        let hasFineGrainedEvasion =
+            fields["tls_fragment"] != nil ||
+            fields["tls_sni_mode"] != nil ||
+            fields["tls_padding"] != nil ||
+            fields["quic_evasion"] != nil
+        let normalizedEvasion: String?
+        if hasFineGrainedEvasion {
+            guard let resolved = Profile.resolveFineGrainedEvasion(
+                basePreset: baseEvasionPreset,
+                rawTlsFragment: fields["tls_fragment"],
+                rawTlsSniMode: fields["tls_sni_mode"],
+                rawTlsPadding: fields["tls_padding"],
+                rawQuicEvasion: fields["quic_evasion"],
+                explicitTlsEch: explicitTlsEch,
+                hasEchConfig: normalizedEchConfig != nil
+            ) else {
+                throw invalid("invalid fine-grained evasion settings")
+            }
+            normalizedEvasion = resolved.isEmpty ? nil : resolved
+        } else {
+            normalizedEvasion = baseEvasionPreset
+        }
+        let normalizedTlsEch: String?
+        if let explicitTlsEch {
+            normalizedTlsEch = explicitTlsEch
         } else if normalizedEvasion == "off" {
             normalizedTlsEch = "off"
         } else if normalizedEchConfig != nil {
@@ -301,12 +330,130 @@ public struct Profile: Equatable {
         )
     }
 
-    public static func normalizeEvasion(_ value: String) -> String? {
+    public static func normalizeEvasionPreset(_ value: String) -> String? {
         guard value == value.trimmingCharacters(in: .whitespacesAndNewlines) else { return nil }
         switch value.lowercased() {
         case "off", "auto", "aggressive": return value.lowercased()
         default: return nil
         }
+    }
+
+    public static func normalizeTlsFragment(_ value: String) -> String? {
+        switch value.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "", "off", "none": return "off"
+        case "auto", "adaptive": return "auto"
+        case "sni": return "sni"
+        case "header", "hdr": return "header"
+        case "version_split", "version-split", "version": return "version_split"
+        default: return nil
+        }
+    }
+
+    public static func normalizeTlsSniMode(_ value: String) -> String? {
+        switch value.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "", "normal", "default": return "normal"
+        case "omit", "none", "strip": return "omit"
+        case "trailing_dot", "trailing-dot", "dot": return "trailing_dot"
+        case "hex_punycode", "hex-punycode", "punycode": return "hex_punycode"
+        default: return nil
+        }
+    }
+
+    public static func normalizeQuicEvasion(_ value: String) -> String? {
+        switch value.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "", "off", "none": return "off"
+        case "auto", "adaptive": return "auto"
+        case "decoy_crypto", "decoy-crypto", "decoy": return "decoy_crypto"
+        case "ack_prefix", "ack-prefix", "ack": return "ack_prefix"
+        case "decoy_and_ack", "decoy-and-ack", "both": return "decoy_and_ack"
+        default: return nil
+        }
+    }
+
+    public static func resolveFineGrainedEvasion(
+        basePreset: String?,
+        rawTlsFragment: String?,
+        rawTlsSniMode: String?,
+        rawTlsPadding: String?,
+        rawQuicEvasion: String?,
+        explicitTlsEch: String?,
+        hasEchConfig: Bool
+    ) -> String? {
+        var tlsFragment: String = switch basePreset {
+        case "auto": "auto"
+        case "aggressive": "header"
+        default: "off"
+        }
+        var tlsSniMode: String = (basePreset == "aggressive") ? "trailing_dot" : "normal"
+        var tlsPadding = 0
+        var quicEvasion: String = switch basePreset {
+        case "auto": "auto"
+        case "aggressive": "decoy_crypto"
+        default: "off"
+        }
+        let tlsEch: String = if let explicitTlsEch, !explicitTlsEch.isEmpty {
+            explicitTlsEch
+        } else if basePreset == "auto" || basePreset == "aggressive" {
+            "auto"
+        } else if hasEchConfig && basePreset != "off" {
+            "auto"
+        } else {
+            "off"
+        }
+        if let rawTlsFragment {
+            guard let clean = normalizeTlsFragment(rawTlsFragment) else { return nil }
+            tlsFragment = clean
+        }
+        if let rawTlsSniMode {
+            guard let clean = normalizeTlsSniMode(rawTlsSniMode) else { return nil }
+            tlsSniMode = clean
+        }
+        if let rawTlsPadding {
+            guard let parsed = Int(rawTlsPadding.trimmingCharacters(in: .whitespacesAndNewlines)),
+                  (0 ... 4096).contains(parsed)
+            else { return nil }
+            tlsPadding = parsed
+        }
+        if let rawQuicEvasion {
+            guard let clean = normalizeQuicEvasion(rawQuicEvasion) else { return nil }
+            quicEvasion = clean
+        }
+        if tlsFragment == "auto" && tlsSniMode == "normal" && tlsPadding == 0 && quicEvasion == "auto" {
+            return "auto"
+        }
+        if tlsFragment == "header" && tlsSniMode == "trailing_dot" && tlsPadding == 0 && quicEvasion == "decoy_crypto" {
+            return "aggressive"
+        }
+        if tlsFragment == "off" && tlsSniMode == "normal" && tlsPadding == 0 && quicEvasion == "off" {
+            return basePreset == "off" ? "off" : ""
+        }
+        return "{\"tls_fragment\":\"\(tlsFragment)\",\"tls_sni_mode\":\"\(tlsSniMode)\",\"tls_padding\":\(tlsPadding),\"quic_evasion\":\"\(quicEvasion)\",\"tls_ech\":\"\(tlsEch)\"}"
+    }
+
+    public static func normalizeEvasion(_ value: String) -> String? {
+        if let preset = normalizeEvasionPreset(value) {
+            return preset
+        }
+        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.hasPrefix("{"), trimmed.hasSuffix("}"),
+              let data = trimmed.data(using: .utf8),
+              let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+        else { return nil }
+        guard let frag = normalizeTlsFragment((obj["tls_fragment"] as? String) ?? "off"),
+              let sni = normalizeTlsSniMode((obj["tls_sni_mode"] as? String) ?? "normal"),
+              let quic = normalizeQuicEvasion((obj["quic_evasion"] as? String) ?? "off")
+        else { return nil }
+        let pad = (obj["tls_padding"] as? Int) ?? 0
+        guard (0 ... 4096).contains(pad) else { return nil }
+        let echRaw = (obj["tls_ech"] as? String) ?? "off"
+        let ech: String
+        if echRaw.isEmpty {
+            ech = "off"
+        } else {
+            guard let cleanEch = normalizeTlsEch(echRaw) else { return nil }
+            ech = cleanEch
+        }
+        return "{\"tls_fragment\":\"\(frag)\",\"tls_sni_mode\":\"\(sni)\",\"tls_padding\":\(pad),\"quic_evasion\":\"\(quic)\",\"tls_ech\":\"\(ech)\"}"
     }
 
     public static func normalizeTlsEch(_ value: String) -> String? {

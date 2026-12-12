@@ -1134,7 +1134,7 @@ pub(crate) fn prepare_tls_and_sni_with_ech(
     } else {
         browser.tls_with_evasion(base_tls, quic, evasion)
     };
-    if let Some(raw_sni) = tls_sni.map(str::trim).filter(|s| !s.is_empty()) {
+    let resolved_sni = if let Some(raw_sni) = tls_sni.map(str::trim).filter(|s| !s.is_empty()) {
         let normalized_sni = raw_sni.to_ascii_lowercase();
         if !porta_wire::manifest::valid_tls_sni_host(&normalized_sni) {
             return Err(ClientError::permanent(format!(
@@ -1143,10 +1143,18 @@ pub(crate) fn prepare_tls_and_sni_with_ech(
         }
         crate::tls::override_verify_hostname(&mut tls, clean_host)
             .map_err(|err| ClientError::permanent(err.to_string()))?;
-        Ok((tls, normalized_sni))
+        normalized_sni
     } else {
-        Ok((tls, clean_host.to_owned()))
+        clean_host.to_owned()
+    };
+    if evasion.tls_sni_mode == porta_wire::evasion::TlsSniMode::HexPunycode
+        && porta_wire::evasion::encode_hex_punycode_sni(&resolved_sni).is_none()
+    {
+        return Err(ClientError::permanent(format!(
+            "TLS SNI hostname {resolved_sni:?} cannot be encoded as Hex-Punycode (must be an ASCII DNS hostname of at most 110 bytes)"
+        )));
     }
+    Ok((tls, resolved_sni))
 }
 
 /// Checks that the gateway at `url` answers with a certificate `tls`

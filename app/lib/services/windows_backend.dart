@@ -121,7 +121,7 @@ class WindowsFfiBackend extends PortaBackend {
         final decoded = jsonDecode(raw);
         if (decoded is! Map<String, dynamic>) continue;
         final kind = decoded['event'];
-        final payload = decoded['payload'];
+        final payload = decoded['payload'] ?? decoded['data'];
         if (payload is! Map) continue;
         final map = Map<String, dynamic>.from(payload);
         if (kind == 'snapshot') {

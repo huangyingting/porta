@@ -21,6 +21,8 @@ use tokio_util::io::ReaderStream;
 use tokio_util::sync::CancellationToken;
 
 const MAX_WEB_BODY: usize = 16 << 10;
+const MAX_FEDERATION_BODY: usize = 2 << 20;
+const BODY_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 
 #[derive(Clone, Copy)]
 pub struct EffectiveClientAddress(pub IpAddr);
@@ -200,10 +202,25 @@ impl PublicHttpHandler {
             return Ok(plain_response(StatusCode::NOT_FOUND, "not found\n"));
         }
 
-        let context = match collect_request(request, peer.ip(), client_ip).await {
-            Ok(context) => context,
-            Err(response) => return Ok(*response),
+        let max_body = if request
+            .uri()
+            .path()
+            .starts_with(crate::ops::federation::FEDERATION_PREFIX)
+            && self.portal.is_federation_authorized(
+                request
+                    .headers()
+                    .get(http::header::AUTHORIZATION)
+                    .and_then(|v| v.to_str().ok()),
+            ) {
+            MAX_FEDERATION_BODY
+        } else {
+            MAX_WEB_BODY
         };
+        let context =
+            match collect_request_with_limit(request, peer.ip(), client_ip, max_body).await {
+                Ok(context) => context,
+                Err(response) => return Ok(*response),
+            };
         if let Some(attestation) = &self.attestation {
             let allow_attestation = !camouflage_active
                 || context
@@ -321,11 +338,20 @@ async fn collect_request(
     peer_ip: IpAddr,
     client_ip: IpAddr,
 ) -> std::result::Result<RequestContext, Box<Response<ResponseBody>>> {
+    collect_request_with_limit(request, peer_ip, client_ip, MAX_WEB_BODY).await
+}
+
+async fn collect_request_with_limit(
+    request: Request<Incoming>,
+    peer_ip: IpAddr,
+    client_ip: IpAddr,
+    max_body: usize,
+) -> std::result::Result<RequestContext, Box<Response<ResponseBody>>> {
     if request
         .body()
         .size_hint()
         .upper()
-        .is_some_and(|size| size > MAX_WEB_BODY as u64)
+        .is_some_and(|size| size > max_body as u64)
     {
         return Err(Box::new(plain_response(
             StatusCode::BAD_REQUEST,
@@ -335,26 +361,39 @@ async fn collect_request(
     let mut context = request_context(&request, peer_ip, client_ip, Bytes::new());
     let mut body = request.into_body();
     let mut collected = BytesMut::new();
-    while let Some(frame) = body.frame().await {
-        let frame = frame.map_err(|_| {
-            Box::new(plain_response(
-                StatusCode::BAD_REQUEST,
-                "invalid request body\n",
-            ))
-        })?;
-        let Ok(data) = frame.into_data() else {
-            continue;
-        };
-        if collected.len().saturating_add(data.len()) > MAX_WEB_BODY {
-            return Err(Box::new(plain_response(
-                StatusCode::BAD_REQUEST,
-                "invalid request body\n",
-            )));
+    let read_result = tokio::time::timeout(BODY_READ_TIMEOUT, async {
+        while let Some(frame) = body.frame().await {
+            let frame = frame.map_err(|_| {
+                Box::new(plain_response(
+                    StatusCode::BAD_REQUEST,
+                    "invalid request body\n",
+                ))
+            })?;
+            let Ok(data) = frame.into_data() else {
+                continue;
+            };
+            if collected.len().saturating_add(data.len()) > max_body {
+                return Err(Box::new(plain_response(
+                    StatusCode::BAD_REQUEST,
+                    "invalid request body\n",
+                )));
+            }
+            collected.extend_from_slice(&data);
         }
-        collected.extend_from_slice(&data);
+        Ok(())
+    })
+    .await;
+    match read_result {
+        Ok(Ok(())) => {
+            context.body = collected.to_vec();
+            Ok(context)
+        }
+        Ok(Err(response)) => Err(response),
+        Err(_) => Err(Box::new(plain_response(
+            StatusCode::REQUEST_TIMEOUT,
+            "request body timed out\n",
+        ))),
     }
-    context.body = collected.to_vec();
-    Ok(context)
 }
 
 fn request_context(

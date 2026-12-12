@@ -214,15 +214,24 @@ impl NetworkPolicy {
     /// Whether the device may send a packet with `transport` fields to
     /// `destination`. Port rules decide which connections it may open; see
     /// [`crate::policy`].
+    /// Whether an explicit `deny` rule blocks `transport` to `destination`.
+    pub fn denies_packet(
+        &self,
+        destination: IpAddr,
+        transport: &porta_wire::ip::Transport,
+    ) -> bool {
+        self.deny.iter().any(|rule| {
+            rule.matches(destination, transport)
+                || (transport.obscured && rule.prefix.contains(&destination))
+        })
+    }
+
     pub fn permits_packet(
         &self,
         destination: IpAddr,
         transport: &porta_wire::ip::Transport,
     ) -> bool {
-        if self.deny.iter().any(|rule| {
-            rule.matches(destination, transport)
-                || (transport.obscured && rule.prefix.contains(&destination))
-        }) {
+        if self.denies_packet(destination, transport) {
             return false;
         }
         if self.allow.is_empty() {

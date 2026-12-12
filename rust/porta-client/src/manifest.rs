@@ -829,7 +829,7 @@ pub async fn resolve_manifest_with_protector_and_evasion(
         .duration_since(UNIX_EPOCH)
         .map_err(|_| ManifestClientError::Fetch("system clock is before 1970".to_owned()))?
         .as_secs() as i64;
-    let min_sequence = cache.and_then(ManifestCache::highest_sequence);
+    let mut min_sequence = cache.and_then(ManifestCache::highest_sequence);
     let mut effective_sources: Vec<String> = sources
         .iter()
         .map(|s| s.trim())
@@ -841,6 +841,9 @@ pub async fn resolve_manifest_with_protector_and_evasion(
     let inline_seed =
         match decode_first_inline_manifest(sources, trusted_public_key_b64, secret, min_sequence) {
             Ok(Some((seed_manifest, seed_raw))) => {
+                min_sequence = Some(min_sequence.map_or(seed_manifest.sequence, |cur| {
+                    cur.max(seed_manifest.sequence)
+                }));
                 for learned in &seed_manifest.bootstrap_urls {
                     let trimmed = learned.trim();
                     if !trimmed.is_empty()

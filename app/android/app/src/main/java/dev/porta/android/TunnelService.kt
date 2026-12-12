@@ -93,7 +93,7 @@ class TunnelService : VpnService() {
         val profileId = intent.getStringExtra(EXTRA_PROFILE_ID).orEmpty()
         val profileLabel = intent.getStringExtra(EXTRA_PROFILE_NAME).orEmpty()
         val backupServers = intent.getStringArrayExtra(EXTRA_BACKUP_SERVERS)
-            ?.filter(::isHttpsOrigin)?.take(7).orEmpty()
+            ?.filter(::isHttpsOrigin)?.take(16).orEmpty()
         val manifestUrls = intent.getStringArrayExtra(EXTRA_MANIFEST_URLS)
             ?.map { it.trim() }
             ?.filter { it.startsWith("https://") || it.startsWith("dns:") || it.startsWith("inline:") }

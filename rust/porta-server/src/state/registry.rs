@@ -210,6 +210,14 @@ fn approved_devices(client: &ClientRecord) -> usize {
         .count()
 }
 
+fn pending_devices(client: &ClientRecord) -> usize {
+    client
+        .devices
+        .iter()
+        .filter(|device| device.status == DeviceStatus::Pending)
+        .count()
+}
+
 fn unapproved_devices(client: &ClientRecord) -> usize {
     client.devices.len() - approved_devices(client)
 }
@@ -451,6 +459,12 @@ struct NonceWindow {
 }
 
 #[derive(Default)]
+struct ReplicaBootTracker {
+    boot_id: String,
+    last_boot_bytes: HashMap<String, u64>,
+}
+
+#[derive(Default)]
 struct RegistryState {
     clients: Vec<ClientRecord>,
     token_index: HashMap<[u8; 32], usize>,
@@ -468,6 +482,7 @@ struct RegistryState {
     federated_quota_months: HashMap<String, String>,
     replica_synced_local_bytes: HashMap<String, u64>,
     replica_usage: HashMap<String, HashMap<String, u64>>,
+    replica_boots: HashMap<String, ReplicaBootTracker>,
 }
 
 struct PersistenceState {
@@ -844,9 +859,14 @@ impl ClientRegistry {
         };
         for old in &previous {
             let current = candidate.iter().find(|client| client.id == old.id);
-            let account_revoked =
-                current.is_none_or(|client| !client.enabled || client.token_hash != old.token_hash);
-            if account_revoked {
+            let account_invalidated = current.is_none_or(|client| {
+                !client.enabled
+                    || client.token_hash != old.token_hash
+                    || client.access != old.access
+                    || client.standard_clients != old.standard_clients
+                    || (!old.require_hardware && client.require_hardware)
+            });
+            if account_invalidated {
                 let _drain = self.begin_account_drain(&old.id);
                 if self.inner.sessions.cancel_account(&old.id).await > 0 {
                     sync.ended_accounts += 1;
@@ -855,10 +875,13 @@ impl ClientRegistry {
             }
             let current = current.expect("account is present");
             for device in &old.devices {
-                let still_approved = current.devices.iter().any(|candidate| {
-                    candidate.id == device.id && candidate.status == DeviceStatus::Approved
+                let still_valid = current.devices.iter().any(|candidate| {
+                    candidate.id == device.id
+                        && candidate.status == DeviceStatus::Approved
+                        && candidate.subnets == device.subnets
+                        && (!current.require_hardware || candidate.hardware.is_some())
                 });
-                if !still_approved {
+                if !still_valid {
                     let key = DeviceKey::new(&old.id, &device.id);
                     let _drain = self.begin_device_drain(&key);
                     if self.inner.sessions.cancel_device(&old.id, &device.id).await > 0 {
@@ -1201,6 +1224,19 @@ impl ClientRegistry {
         path: &str,
     ) -> Result<(String, String, Vec<u8>), RegistryError> {
         self.ensure_open()?;
+        {
+            let state = self.inner.state.lock();
+            let client_index = client_index_for_token(&state, token)?;
+            let client = &state.clients[client_index];
+            let device = client
+                .devices
+                .iter()
+                .find(|device| device.id == proof.device_id)
+                .ok_or(RegistryError::Unauthorized)?;
+            if device.status == DeviceStatus::Denied {
+                return Err(RegistryError::DeviceDenied);
+            }
+        }
         let verified = device_auth::verify(proof, token, method, path, OffsetDateTime::now_utc())
             .map_err(|_| RegistryError::Unauthorized)?;
         let canonical_key = URL_SAFE_NO_PAD.encode(&verified.encoded_public_key);
@@ -1629,26 +1665,157 @@ impl ClientRegistry {
     /// Records a replica gateway's lifetime per-account traffic totals so the
     /// primary can enforce global quotas across all gateways.
     pub fn record_replica_usage(&self, replica_id: &str, accounts: HashMap<String, u64>) {
+        self.record_replica_usage_with_context(replica_id, accounts, None, None, None);
+    }
+
+    /// Epoch- and month-aware variant of [`Self::record_replica_usage`] that
+    /// preserves accurate byte deltas across replica `usage.json` resets and
+    /// adjusts new-month baselines when delayed previous-month reports arrive.
+    pub async fn record_replica_usage_report(
+        &self,
+        replica_id: &str,
+        accounts: HashMap<String, u64>,
+        boot_id: Option<&str>,
+        boot_accounts: Option<HashMap<String, u64>>,
+        report_month: Option<&str>,
+    ) {
+        let baseline_adjustments = self.record_replica_usage_with_context(
+            replica_id,
+            accounts,
+            boot_id,
+            boot_accounts,
+            report_month,
+        );
+        for (account_id, period) in baseline_adjustments {
+            let _ = self.set_usage_period(&account_id, period).await;
+        }
+    }
+
+    fn record_replica_usage_with_context(
+        &self,
+        replica_id: &str,
+        accounts: HashMap<String, u64>,
+        boot_id: Option<&str>,
+        boot_accounts: Option<HashMap<String, u64>>,
+        report_month: Option<&str>,
+    ) -> Vec<(String, UsagePeriod)> {
+        let mut baseline_adjustments = Vec::new();
         if replica_id.is_empty() || replica_id.len() > 64 {
-            return;
+            return baseline_adjustments;
         }
         let mut state = self.inner.state.lock();
         if !state.replica_usage.contains_key(replica_id) && state.replica_usage.len() >= 256 {
-            return;
+            return baseline_adjustments;
         }
         let known: HashSet<String> = state.clients.iter().map(|c| c.id.clone()).collect();
-        let entry = state
-            .replica_usage
-            .entry(replica_id.to_owned())
-            .or_default();
-        entry.retain(|id, _| known.contains(id));
-        for (account_id, bytes) in accounts {
-            if known.contains(&account_id) {
-                let current = entry.entry(account_id).or_insert(0);
-                // Monotonic per replica so transient lags never wind usage backwards.
-                *current = (*current).max(bytes);
+        let had_existing_replica = state.replica_usage.contains_key(replica_id);
+        let mut deltas: HashMap<String, u64> = HashMap::new();
+        let updated_boot: Option<ReplicaBootTracker>;
+        let prev_boot_tracker = state.replica_boots.remove(replica_id);
+        {
+            let entry = state
+                .replica_usage
+                .entry(replica_id.to_owned())
+                .or_default();
+            entry.retain(|id, _| known.contains(id));
+
+            match (
+                boot_id.filter(|b| !b.is_empty() && b.len() <= 64),
+                boot_accounts,
+            ) {
+                (Some(bid), Some(boot_map)) if had_existing_replica => {
+                    // Already-tracked replica reporting per-boot deltas: immune to
+                    // `usage.json` wipes or backup rollbacks across restarts.
+                    let mut last_boot = prev_boot_tracker.unwrap_or_default();
+                    if last_boot.boot_id != bid {
+                        last_boot.boot_id = bid.to_owned();
+                        last_boot.last_boot_bytes.clear();
+                    }
+                    last_boot.last_boot_bytes.retain(|id, _| known.contains(id));
+                    for (account_id, boot_bytes) in boot_map {
+                        if !known.contains(&account_id) {
+                            continue;
+                        }
+                        let prev_boot = last_boot
+                            .last_boot_bytes
+                            .entry(account_id.clone())
+                            .or_insert(0);
+                        let delta = boot_bytes.saturating_sub(*prev_boot);
+                        *prev_boot = (*prev_boot).max(boot_bytes);
+                        let current = entry.entry(account_id.clone()).or_insert(0);
+                        let next = current
+                            .saturating_add(delta)
+                            .max(accounts.get(&account_id).copied().unwrap_or(0));
+                        let effective_delta = next.saturating_sub(*current);
+                        *current = next;
+                        if effective_delta > 0 {
+                            deltas.insert(account_id, effective_delta);
+                        }
+                    }
+                    for (account_id, bytes) in accounts {
+                        if known.contains(&account_id) {
+                            let current = entry.entry(account_id.clone()).or_insert(0);
+                            if bytes > *current {
+                                let effective_delta = bytes - *current;
+                                *current = bytes;
+                                *deltas.entry(account_id).or_insert(0) += effective_delta;
+                            }
+                        }
+                    }
+                    updated_boot = Some(last_boot);
+                }
+                (opt_bid, opt_boot_map) => {
+                    if let (Some(bid), Some(boot_map)) = (opt_bid, opt_boot_map) {
+                        let mut tracker = ReplicaBootTracker {
+                            boot_id: bid.to_owned(),
+                            last_boot_bytes: HashMap::new(),
+                        };
+                        for (account_id, boot_bytes) in boot_map {
+                            if known.contains(&account_id) {
+                                tracker.last_boot_bytes.insert(account_id, boot_bytes);
+                            }
+                        }
+                        updated_boot = Some(tracker);
+                    } else {
+                        updated_boot = prev_boot_tracker;
+                    }
+                    for (account_id, bytes) in accounts {
+                        if known.contains(&account_id) {
+                            let current = entry.entry(account_id.clone()).or_insert(0);
+                            if bytes > *current {
+                                let effective_delta = bytes - *current;
+                                *current = bytes;
+                                deltas.insert(account_id, effective_delta);
+                            }
+                        }
+                    }
+                }
             }
         }
+        if let Some(tracker) = updated_boot {
+            state.replica_boots.insert(replica_id.to_owned(), tracker);
+        }
+
+        // If a delayed/offline replica reports traffic captured in an earlier
+        // UTC month (`YYYY-MM`) after the primary has already rolled over to a
+        // newer `usage_period.month`, fold that pre-rollover delta into
+        // `baseline_bytes` so previous-month bytes are not charged to the new month.
+        if let Some(rm) = report_month.filter(|m| m.len() == 7) {
+            for (account_id, delta) in deltas {
+                if delta == 0 {
+                    continue;
+                }
+                if let Some(client) = state.clients.iter_mut().find(|c| c.id == account_id) {
+                    if let Some(period) = &mut client.usage_period {
+                        if period.month.len() == 7 && rm < period.month.as_str() {
+                            period.baseline_bytes = period.baseline_bytes.saturating_add(delta);
+                            baseline_adjustments.push((account_id, period.clone()));
+                        }
+                    }
+                }
+            }
+        }
+        baseline_adjustments
     }
 
     /// Restores persisted replica lifetime usage snapshots at primary startup.
@@ -2673,8 +2840,10 @@ fn validate_stored_client(client: &ClientRecord) -> Result<(), RegistryError> {
             )));
         }
     }
+    const MAX_TOTAL_DEVICES_PER_CLIENT: usize = 100 + MAX_UNAPPROVED_DEVICES;
     if approved_devices(client) > client.max_devices
-        || unapproved_devices(client) > MAX_UNAPPROVED_DEVICES
+        || pending_devices(client) > MAX_UNAPPROVED_DEVICES
+        || client.devices.len() > MAX_TOTAL_DEVICES_PER_CLIENT
     {
         return Err(RegistryError::InvalidInput(
             "enrolled devices exceed device limit".into(),
@@ -4613,6 +4782,101 @@ mod tests {
             Err(RegistryError::EnrollmentClosed)
         ));
 
+        registry.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn denying_more_than_sixteen_approved_devices_reloads_and_syncs_cleanly() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("clients.json");
+        let registry = ClientRegistry::open(&path, BOOTSTRAP_TOKEN).await.unwrap();
+        let client_id = registry.list()[0].id.clone();
+        registry
+            .update(&client_id, "Fleet client", 25, true)
+            .await
+            .unwrap();
+
+        let mut enrolled_ids = Vec::new();
+        for nonce in 0..18_u8 {
+            let key = SigningKey::generate();
+            let proof = signed_proof(&key, &format!("dev-{nonce}"), BOOTSTRAP_TOKEN, nonce + 1);
+            enrolled_ids.push(proof.device_id.clone());
+            drop(
+                registry
+                    .authenticate_device_session(BOOTSTRAP_TOKEN, &proof, "POST", "/v1/tunnel")
+                    .await
+                    .unwrap(),
+            );
+        }
+        for dev_id in &enrolled_ids[..17] {
+            registry.deny_device(&client_id, dev_id).await.unwrap();
+        }
+        registry.close().await.unwrap();
+
+        let reopened = ClientRegistry::open(&path, "").await.unwrap();
+        assert_eq!(reopened.list()[0].devices.len(), 18);
+        reopened.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn replica_usage_tracks_boot_resets_and_folds_previous_month_deltas_into_baseline() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("clients.json");
+        let registry = ClientRegistry::open(&path, BOOTSTRAP_TOKEN).await.unwrap();
+        let client_id = registry.list()[0].id.clone();
+
+        // Initial replica boot "b1" reports 1000 bytes in December.
+        registry
+            .record_replica_usage_report(
+                "0123456789abcdef",
+                HashMap::from([(client_id.clone(), 1000)]),
+                Some("boot-1"),
+                Some(HashMap::from([(client_id.clone(), 1000)])),
+                Some("2026-12"),
+            )
+            .await;
+        assert_eq!(registry.replica_usage_bytes(&client_id), 1000);
+
+        // Replica wipes usage.json to 0 and restarts as "boot-2", transferring 600 new bytes.
+        registry
+            .record_replica_usage_report(
+                "0123456789abcdef",
+                HashMap::from([(client_id.clone(), 600)]),
+                Some("boot-2"),
+                Some(HashMap::from([(client_id.clone(), 600)])),
+                Some("2026-12"),
+            )
+            .await;
+        assert_eq!(registry.replica_usage_bytes(&client_id), 1600);
+
+        // Primary rolls into 2027-01 with baseline 1600; delayed 2026-12 report from
+        // offline replica "fedcba9876543210" (400 bytes) bumps baseline to 2000 so
+        // January used bytes stay 0.
+        registry
+            .set_usage_period(
+                &client_id,
+                UsagePeriod {
+                    month: "2027-01".into(),
+                    baseline_bytes: 1600,
+                },
+            )
+            .await
+            .unwrap();
+        registry
+            .record_replica_usage_report(
+                "fedcba9876543210",
+                HashMap::from([(client_id.clone(), 400)]),
+                Some("boot-offline"),
+                Some(HashMap::from([(client_id.clone(), 400)])),
+                Some("2026-12"),
+            )
+            .await;
+        assert_eq!(registry.replica_usage_bytes(&client_id), 2000);
+        let policies = registry.account_policies();
+        assert_eq!(
+            policies[0].usage_period.as_ref().unwrap().baseline_bytes,
+            2000
+        );
         registry.close().await.unwrap();
     }
 }
