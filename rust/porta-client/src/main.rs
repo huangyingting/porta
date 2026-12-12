@@ -1184,10 +1184,22 @@ fn format_bytes(bytes: u64) -> String {
     target_os = "windows"
 ))]
 fn token(path: Option<&std::path::Path>) -> Result<String, String> {
+    use std::io::Read as _;
     let Some(path) = path else {
         return Ok(std::env::var("PORTA_TOKEN").unwrap_or_default());
     };
-    let metadata = std::fs::metadata(path)
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(libc::O_NOFOLLOW);
+    }
+    let mut file = options
+        .open(path)
+        .map_err(|error| format!("read token file {}: {error}", path.display()))?;
+    let metadata = file
+        .metadata()
         .map_err(|error| format!("read token file {}: {error}", path.display()))?;
     if !metadata.is_file() {
         return Err(format!(
@@ -1212,7 +1224,8 @@ fn token(path: Option<&std::path::Path>) -> Result<String, String> {
             ));
         }
     }
-    let contents = std::fs::read_to_string(path)
+    let mut contents = String::new();
+    file.read_to_string(&mut contents)
         .map_err(|error| format!("read token file {}: {error}", path.display()))?;
     let token = contents.trim();
     if token.is_empty() || token.contains(char::is_whitespace) {

@@ -252,8 +252,10 @@ impl Tpm {
 
     /// The parent to create device keys under, and whether to flush it.
     fn storage_root(&self) -> Result<(Parent, u32, bool), TpmError> {
-        if self.read_public(PERSISTENT_SRK).is_ok() {
-            return Ok((Parent::Persistent, PERSISTENT_SRK, false));
+        if let Ok(public) = self.read_public(PERSISTENT_SRK) {
+            if is_usable_storage_parent(&public) {
+                return Ok((Parent::Persistent, PERSISTENT_SRK, false));
+            }
         }
         let (handle, _) = self.create_primary(RH_OWNER, &Public::storage_root_ecc())?;
         Ok((Parent::Primary, handle, true))
@@ -271,14 +273,29 @@ impl Tpm {
 
     /// Generates a new device key in the TPM.
     pub fn create_device_key(self: &Arc<Self>) -> Result<DeviceKey, TpmError> {
-        let (parent, handle, transient) = self.storage_root()?;
+        let (mut parent, handle, transient) = self.storage_root()?;
         let mut parameters = sensitive_create();
         put_sized(&mut parameters, &Public::device_key().encode());
         parameters.extend(0_u16.to_be_bytes());
         parameters.extend(0_u32.to_be_bytes());
-        let result = self.run(CC_CREATE, &[handle], &[Auth::Password], &parameters, 0);
+        let mut result = self.run(CC_CREATE, &[handle], &[Auth::Password], &parameters, 0);
         if transient {
             self.flush(handle);
+        }
+        if matches!(
+            (parent, &result),
+            (Parent::Persistent, Err(TpmError::Code(_)))
+        ) {
+            let (primary_handle, _) = self.create_primary(RH_OWNER, &Public::storage_root_ecc())?;
+            parent = Parent::Primary;
+            result = self.run(
+                CC_CREATE,
+                &[primary_handle],
+                &[Auth::Password],
+                &parameters,
+                0,
+            );
+            self.flush(primary_handle);
         }
         let (_, response) = result?;
         let mut reader = Reader(&response);
@@ -358,6 +375,14 @@ fn sensitive_create() -> Vec<u8> {
 fn put_sized(out: &mut Vec<u8>, value: &[u8]) {
     out.extend((value.len() as u16).to_be_bytes());
     out.extend(value);
+}
+
+fn is_usable_storage_parent(public: &[u8]) -> bool {
+    use porta_wire::tpm::attributes::{DECRYPT, RESTRICTED, USER_WITH_AUTH};
+    Public::decode(public).is_ok_and(|public| {
+        let required = RESTRICTED | DECRYPT | USER_WITH_AUTH;
+        public.attributes & required == required && public.auth_policy.is_empty()
+    })
 }
 
 fn is_rsa_endorsement(public: &[u8]) -> bool {

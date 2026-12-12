@@ -281,6 +281,8 @@ struct Status {
     connected: bool,
     disconnecting: bool,
     restoring: bool,
+    shutting_down: bool,
+    op_generation: u64,
     recovery: bool,
     status: String,
     detail: String,
@@ -309,6 +311,8 @@ struct Daemon {
     config: DaemonConfig,
     store: Mutex<StoreFile>,
     status: Mutex<Status>,
+    daemon_cancel: CancellationToken,
+    tasks: tokio_util::task::TaskTracker,
 }
 
 /// Serves the control socket until cancelled, then ends any tunnel.
@@ -327,6 +331,8 @@ pub async fn run(config: DaemonConfig, cancellation: &CancellationToken) -> Resu
             recovery,
             ..Status::default()
         }),
+        daemon_cancel: cancellation.child_token(),
+        tasks: tokio_util::task::TaskTracker::new(),
     });
     daemon.log("Porta service started");
     let automatic = daemon
@@ -349,23 +355,29 @@ pub async fn run(config: DaemonConfig, cancellation: &CancellationToken) -> Resu
                 let Ok((stream, _)) = accepted else { continue };
                 let Ok(permit) = clients.clone().try_acquire_owned() else { continue };
                 let daemon = daemon.clone();
-                tokio::spawn(async move {
+                let tasks = daemon.tasks.clone();
+                tasks.spawn(async move {
                     let _permit = permit;
                     daemon.serve(stream).await;
                 });
             }
         }
     }
-    let session = daemon.lock_status().cancellation.clone();
-    if let Some(session) = session {
-        session.cancel();
-        for _ in 0..200 {
-            if !daemon.lock_status().running {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(100)).await;
+    {
+        let mut status = daemon.lock_status();
+        status.shutting_down = true;
+        status.op_generation = status.op_generation.wrapping_add(1);
+        status.sign_in_after_stop = None;
+        if let Some(sign_in) = status.sign_in.take() {
+            sign_in.cancellation.cancel();
+        }
+        if let Some(session) = status.cancellation.clone() {
+            session.cancel();
         }
     }
+    daemon.daemon_cancel.cancel();
+    daemon.tasks.close();
+    let _ = tokio::time::timeout(Duration::from_secs(20), daemon.tasks.wait()).await;
     let _ = fs::remove_file(&daemon.config.control_socket);
     Ok(())
 }
@@ -405,6 +417,11 @@ impl Daemon {
     }
 
     fn handle(self: &Arc<Self>, request: Request) -> Result<Snapshot, String> {
+        if !matches!(request, Request::Snapshot | Request::Disconnect)
+            && self.lock_status().shutting_down
+        {
+            return Err("Porta daemon is shutting down".to_owned());
+        }
         match request {
             Request::Snapshot => {}
             Request::SelectProfile { id } => self.select_profile(&id)?,
@@ -907,7 +924,7 @@ impl Daemon {
     }
 
     fn connect(self: &Arc<Self>, id: &str) -> Result<(), String> {
-        let cancellation = CancellationToken::new();
+        let cancellation = self.daemon_cancel.child_token();
         let profile = {
             let mut store = self.lock_store();
             let id = if id.trim().is_empty() {
@@ -926,9 +943,14 @@ impl Daemon {
                 let _ = persist_store(&self.config.profiles, &store);
             }
             let mut status = self.lock_status();
+            if status.shutting_down {
+                return Err("Porta daemon is shutting down".to_owned());
+            }
             if status.running || status.restoring {
                 return Err("Porta is already connecting or restoring the network".to_owned());
             }
+            status.op_generation = status.op_generation.wrapping_add(1);
+            status.sign_in_after_stop = None;
             if let Some(sign_in) = status.sign_in.take() {
                 sign_in.cancellation.cancel();
             }
@@ -961,7 +983,8 @@ impl Daemon {
             profile
         };
         let daemon = Arc::clone(self);
-        tokio::spawn(async move { daemon.run_connection(profile, cancellation).await });
+        self.tasks
+            .spawn(async move { daemon.run_connection(profile, cancellation).await });
         Ok(())
     }
 
@@ -1066,7 +1089,7 @@ impl Daemon {
                 status.detail = "Choose a profile to reconnect securely.".to_owned();
                 status.tone = "offline".to_owned();
                 add_activity(&mut status.activity, "Disconnected");
-                if let Some(id) = sign_in.filter(|_| !recovery) {
+                if let Some(id) = sign_in.filter(|_| !recovery && !status.shutting_down) {
                     drop(status);
                     self.start_sign_in(&id);
                 }
@@ -1167,6 +1190,8 @@ impl Daemon {
 
     fn disconnect(&self) {
         let mut status = self.lock_status();
+        status.op_generation = status.op_generation.wrapping_add(1);
+        status.sign_in_after_stop = None;
         if let Some(sign_in) = status.sign_in.take() {
             sign_in.cancellation.cancel();
             status.status = "Disconnected".to_owned();
@@ -1219,24 +1244,28 @@ impl Daemon {
             );
         }
         // Protection was retained after an error: remove it, then pause.
+        status.op_generation = status.op_generation.wrapping_add(1);
+        let expected_gen = status.op_generation;
         status.restoring = true;
         status.status = "Pausing protection".to_owned();
         status.detail = "Lifting leak protection for network sign-in...".to_owned();
         status.tone = "warning".to_owned();
         drop(status);
         let daemon = Arc::clone(self);
-        tokio::spawn(async move {
-            let result = client::cleanup_network(
-                daemon.config.network_state.clone(),
-                &CancellationToken::new(),
-            )
-            .await;
+        let cleanup_cancel = self.daemon_cancel.child_token();
+        self.tasks.spawn(async move {
+            let result =
+                client::cleanup_network(daemon.config.network_state.clone(), &cleanup_cancel).await;
             let recovery = network_recovery(&daemon.config.network_state);
             let mut status = daemon.lock_status();
             status.restoring = false;
             status.recovery = recovery;
             match result {
-                Ok(()) if !recovery => {
+                Ok(())
+                    if !recovery
+                        && !status.shutting_down
+                        && status.op_generation == expected_gen =>
+                {
                     drop(status);
                     daemon.start_sign_in(&selected);
                 }
@@ -1278,9 +1307,13 @@ impl Daemon {
                 return;
             }
         };
-        let cancellation = CancellationToken::new();
-        {
+        let cancellation = self.daemon_cancel.child_token();
+        let expected_gen = {
             let mut status = self.lock_status();
+            if status.shutting_down {
+                return;
+            }
+            status.op_generation = status.op_generation.wrapping_add(1);
             status.sign_in = Some(SignIn {
                 until: SystemTime::now() + captive::SIGN_IN_PAUSE,
                 cancellation: cancellation.clone(),
@@ -1294,9 +1327,10 @@ impl Daemon {
                 &mut status.activity,
                 "Leak protection paused for network sign-in",
             );
-        }
+            status.op_generation
+        };
         let daemon = Arc::clone(self);
-        tokio::spawn(async move {
+        self.tasks.spawn(async move {
             let tls_sni = (!profile.tls_sni.is_empty()).then_some(profile.tls_sni.as_str());
             let decoded_ech = (!profile.ech_config.trim().is_empty())
                 .then(|| {
@@ -1333,8 +1367,11 @@ impl Daemon {
             }
             {
                 let mut status = daemon.lock_status();
-                // A connect or disconnect ended the pause first.
-                if cancellation.is_cancelled() {
+                // A connect, disconnect, or shutdown ended the pause first.
+                if cancellation.is_cancelled()
+                    || status.shutting_down
+                    || status.op_generation != expected_gen
+                {
                     return;
                 }
                 status.sign_in = None;
@@ -1351,6 +1388,9 @@ impl Daemon {
     fn restore_network(self: &Arc<Self>) -> Result<(), String> {
         {
             let mut status = self.lock_status();
+            if status.shutting_down {
+                return Err("Porta daemon is shutting down".to_owned());
+            }
             if status.running || status.restoring {
                 return Err("disconnect before restoring the network".to_owned());
             }
@@ -1360,12 +1400,10 @@ impl Daemon {
             status.tone = "warning".to_owned();
         }
         let daemon = Arc::clone(self);
-        tokio::spawn(async move {
-            let result = client::cleanup_network(
-                daemon.config.network_state.clone(),
-                &CancellationToken::new(),
-            )
-            .await;
+        let cleanup_cancel = self.daemon_cancel.child_token();
+        self.tasks.spawn(async move {
+            let result =
+                client::cleanup_network(daemon.config.network_state.clone(), &cleanup_cancel).await;
             let recovery = network_recovery(&daemon.config.network_state);
             let mut status = daemon.lock_status();
             status.restoring = false;
@@ -1514,9 +1552,15 @@ fn network_recovery(path: &Path) -> bool {
 }
 
 fn load_store(path: &Path) -> Result<StoreFile, RunError> {
+    use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
+
     let invalid =
         |message: String| RunError::Invalid(format!("profile store {}: {message}", path.display()));
-    let mut file = match File::open(path) {
+    let mut file = match OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)
+    {
         Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             return Ok(StoreFile {
@@ -1529,6 +1573,14 @@ fn load_store(path: &Path) -> Result<StoreFile, RunError> {
     let metadata = file
         .metadata()
         .map_err(|error| invalid(error.to_string()))?;
+    if !metadata.is_file() || metadata.nlink() != 1 {
+        return Err(invalid("must be a singly linked regular file".to_owned()));
+    }
+    if metadata.uid() != unsafe { libc::geteuid() } {
+        return Err(invalid(
+            "must be owned by the user running the daemon".to_owned(),
+        ));
+    }
     if metadata.len() > MAX_STORE_SIZE {
         return Err(invalid("is too large".to_owned()));
     }
@@ -1550,11 +1602,20 @@ fn load_store(path: &Path) -> Result<StoreFile, RunError> {
 }
 
 fn persist_store(path: &Path, store: &StoreFile) -> std::io::Result<()> {
+    use std::os::unix::fs::MetadataExt as _;
+
     let directory = match path.parent() {
         Some(parent) if !parent.as_os_str().is_empty() => parent,
         _ => Path::new("."),
     };
     fs::create_dir_all(directory)?;
+    let dir_meta = fs::symlink_metadata(directory)?;
+    if !dir_meta.is_dir() || dir_meta.uid() != unsafe { libc::geteuid() } {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "profile store directory is not owned by the daemon user",
+        ));
+    }
     fs::set_permissions(directory, fs::Permissions::from_mode(0o700))?;
     let mut data = serde_json::to_vec_pretty(store).map_err(std::io::Error::other)?;
     data.push(b'\n');
@@ -1588,10 +1649,12 @@ fn persist_store(path: &Path, store: &StoreFile) -> std::io::Result<()> {
 /// an active daemon's socket.
 fn bind_control_socket(path: &Path, group: Option<&str>) -> Result<(UnixListener, File), RunError> {
     use std::os::fd::AsRawFd as _;
+    use std::os::unix::fs::MetadataExt as _;
 
     let invalid = |message: String| {
         RunError::Invalid(format!("control socket {}: {message}", path.display()))
     };
+    let euid = unsafe { libc::geteuid() };
     let gid = match group {
         Some(group) => {
             Some(group_id(group).ok_or_else(|| invalid(format!("group {group} does not exist")))?)
@@ -1600,6 +1663,20 @@ fn bind_control_socket(path: &Path, group: Option<&str>) -> Result<(UnixListener
     };
     if let Some(directory) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         fs::create_dir_all(directory).map_err(|error| invalid(error.to_string()))?;
+        let dir_meta =
+            fs::symlink_metadata(directory).map_err(|error| invalid(error.to_string()))?;
+        let mode = dir_meta.permissions().mode();
+        let egid = unsafe { libc::getegid() };
+        let unsafe_world_write = mode & 0o002 != 0 && mode & 0o1000 == 0;
+        let unsafe_group_write =
+            mode & 0o020 != 0 && mode & 0o1000 == 0 && (euid == 0 || dir_meta.gid() != egid);
+        if !dir_meta.is_dir() || dir_meta.uid() != euid || unsafe_world_write || unsafe_group_write
+        {
+            return Err(invalid(
+                "parent directory must be owned by the daemon user and not writable by unprivileged users"
+                    .to_owned(),
+            ));
+        }
     }
     let mut lock_os = path.as_os_str().to_os_string();
     lock_os.push(".lock");
@@ -1609,6 +1686,7 @@ fn bind_control_socket(path: &Path, group: Option<&str>) -> Result<(UnixListener
         .create(true)
         .truncate(false)
         .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
         .open(Path::new(&lock_os))
         .map_err(|error| invalid(error.to_string()))?;
     // SAFETY: `lock_file` is an open file descriptor owned for the lifetime of the daemon.
@@ -1625,8 +1703,16 @@ fn bind_control_socket(path: &Path, group: Option<&str>) -> Result<(UnixListener
         Err(_) => {}
     }
     let listener = UnixListener::bind(path).map_err(|error| invalid(error.to_string()))?;
+    let bound_meta = fs::symlink_metadata(path).map_err(|error| invalid(error.to_string()))?;
+    if !std::os::unix::fs::FileTypeExt::is_socket(&bound_meta.file_type())
+        || bound_meta.uid() != euid
+    {
+        return Err(invalid(
+            "bound path changed unexpectedly after bind".to_owned(),
+        ));
+    }
     if let Some(gid) = gid {
-        std::os::unix::fs::chown(path, Some(0), Some(gid))
+        std::os::unix::fs::lchown(path, Some(0), Some(gid))
             .map_err(|error| invalid(error.to_string()))?;
     }
     fs::set_permissions(
