@@ -171,6 +171,8 @@ struct TargetKey {
     url: String,
     dial_address: Option<SocketAddr>,
     transport: &'static str,
+    tls_sni: Option<String>,
+    ws_path: Option<String>,
 }
 
 #[derive(Clone)]
@@ -180,6 +182,8 @@ struct PreparedTarget {
     dial_address: Option<SocketAddr>,
     tls_sni: Option<String>,
     ws_path: Option<String>,
+    evasion: porta_wire::evasion::EvasionConfig,
+    ech_config: Option<Vec<u8>>,
     weight: u16,
     from_manifest: bool,
     tls: Arc<rustls::ClientConfig>,
@@ -191,6 +195,8 @@ impl PreparedTarget {
             url: self.url.clone(),
             dial_address: self.dial_address,
             transport: self.transport.as_str(),
+            tls_sni: self.tls_sni.clone(),
+            ws_path: self.ws_path.clone(),
         }
     }
 }
@@ -205,6 +211,7 @@ enum RelayExit {
 struct TargetSelector {
     cooldowns: Vec<Option<Instant>>,
     strikes: Vec<u32>,
+    permanent_failures: Vec<bool>,
     weights: Vec<u16>,
     from_manifest: Vec<bool>,
 }
@@ -216,6 +223,7 @@ impl TargetSelector {
         Self {
             cooldowns: vec![None; len],
             strikes: vec![0; len],
+            permanent_failures: vec![false; len],
             weights: vec![100; len],
             from_manifest: vec![false; len],
         }
@@ -226,6 +234,7 @@ impl TargetSelector {
             return Self {
                 cooldowns: vec![None],
                 strikes: vec![0],
+                permanent_failures: vec![false],
                 weights: vec![100],
                 from_manifest: vec![false],
             };
@@ -236,6 +245,7 @@ impl TargetSelector {
         Self {
             cooldowns: vec![None; len],
             strikes: vec![0; len],
+            permanent_failures: vec![false; len],
             weights,
             from_manifest: flags,
         }
@@ -252,27 +262,34 @@ impl TargetSelector {
         if new_targets.is_empty() {
             return;
         }
-        let mut prior: HashMap<&TargetKey, (Option<Instant>, u32)> =
+        let mut prior: HashMap<&TargetKey, (Option<Instant>, u32, bool)> =
             HashMap::with_capacity(old_keys.len());
         for (idx, key) in old_keys.iter().enumerate() {
-            if let (Some(&cd), Some(&st)) = (self.cooldowns.get(idx), self.strikes.get(idx)) {
-                prior.insert(key, (cd, st));
+            if let (Some(&cd), Some(&st), Some(&perm)) = (
+                self.cooldowns.get(idx),
+                self.strikes.get(idx),
+                self.permanent_failures.get(idx),
+            ) {
+                prior.insert(key, (cd, st, perm));
             }
         }
         let mut cooldowns = Vec::with_capacity(new_targets.len());
         let mut strikes = Vec::with_capacity(new_targets.len());
+        let mut permanent_failures = Vec::with_capacity(new_targets.len());
         let mut weights = Vec::with_capacity(new_targets.len());
         let mut from_manifest = Vec::with_capacity(new_targets.len());
         for target in new_targets {
             let key = target.key();
-            let (cd, st) = prior.get(&key).copied().unwrap_or((None, 0));
+            let (cd, st, perm) = prior.get(&key).copied().unwrap_or((None, 0, false));
             cooldowns.push(cd);
             strikes.push(st);
+            permanent_failures.push(perm);
             weights.push(target.weight);
             from_manifest.push(target.from_manifest);
         }
         self.cooldowns = cooldowns;
         self.strikes = strikes;
+        self.permanent_failures = permanent_failures;
         self.weights = weights;
         self.from_manifest = from_manifest;
     }
@@ -411,8 +428,9 @@ impl TargetSelector {
             return;
         }
         self.strikes[index] = self.strikes[index].saturating_add(1);
+        self.permanent_failures[index] = !retryable;
         let duration = if !retryable {
-            MAX_RECONNECT_DELAY
+            Duration::from_secs(300)
         } else {
             let exp = self.strikes[index].saturating_sub(1).min(2);
             Duration::from_secs(15_u64 << exp).min(Duration::from_secs(60))
@@ -423,8 +441,13 @@ impl TargetSelector {
     fn record_stable(&mut self, index: usize) {
         if index < self.cooldowns.len() {
             self.strikes[index] = 0;
+            self.permanent_failures[index] = false;
             self.cooldowns[index] = None;
         }
+    }
+
+    fn is_permanently_failed(&self, index: usize) -> bool {
+        self.permanent_failures.get(index).copied().unwrap_or(false)
     }
 }
 
@@ -547,6 +570,21 @@ fn manifest_to_targets(
                 continue;
             }
         };
+        let ech_config = if gw.ech_config.trim().is_empty() {
+            None
+        } else {
+            match porta_wire::evasion::decode_ech_config_base64(&gw.ech_config) {
+                Ok(bytes) => Some(bytes),
+                Err(error) => {
+                    tracing::warn!(
+                        gateway = %gw.url,
+                        %error,
+                        "skipping --upstream-manifest gateway with invalid ECHConfigList"
+                    );
+                    continue;
+                }
+            }
+        };
         let parsed_dials: Vec<SocketAddr> = gw.dial.iter().copied().take(4).collect();
         if parsed_dials.is_empty() {
             targets.push(PreparedTarget {
@@ -555,6 +593,8 @@ fn manifest_to_targets(
                 dial_address: None,
                 tls_sni,
                 ws_path,
+                evasion: gw.evasion,
+                ech_config,
                 weight: gw.weight,
                 from_manifest: true,
                 tls,
@@ -567,6 +607,8 @@ fn manifest_to_targets(
                     dial_address: Some(dial),
                     tls_sni: tls_sni.clone(),
                     ws_path: ws_path.clone(),
+                    evasion: gw.evasion,
+                    ech_config: ech_config.clone(),
                     weight: gw.weight,
                     from_manifest: true,
                     tls: tls.clone(),
@@ -655,6 +697,8 @@ impl Upstream {
                 dial_address: config.dial_address,
                 tls_sni: config.tls_sni.clone(),
                 ws_path: config.ws_path.clone(),
+                evasion: porta_wire::evasion::EvasionConfig::default(),
+                ech_config: None,
                 weight: 100,
                 from_manifest: false,
                 tls: primary_tls,
@@ -687,6 +731,8 @@ impl Upstream {
                 dial_address: backup.dial_address,
                 tls_sni: backup.tls_sni.clone(),
                 ws_path: backup.ws_path.clone(),
+                evasion: porta_wire::evasion::EvasionConfig::default(),
+                ech_config: None,
                 weight: 100,
                 from_manifest: false,
                 tls: backup_tls,
@@ -878,7 +924,7 @@ impl Upstream {
                     let now = Instant::now();
                     selector.record_failure(target_idx, now, error.is_retryable());
                     self.status.failed(error.to_string());
-                    if error.is_retryable() && selector.has_ready_alternative(target_idx, now) {
+                    if selector.has_ready_alternative(target_idx, now) {
                         tracing::warn!(
                             upstream = %target.url,
                             error = %error,
@@ -939,6 +985,7 @@ impl Upstream {
                     &targets,
                     target_idx,
                     primary_wait,
+                    selector.is_permanently_failed(0),
                     connection,
                     &cancellation,
                 )
@@ -1083,30 +1130,33 @@ impl Upstream {
         cancellation: &CancellationToken,
     ) -> Option<Duration> {
         let parsed = reqwest::Url::parse(&target.url).ok()?;
-        let dial = if let Some(dial) = target.dial_address {
-            Some(dial)
+        let raw_host = parsed.host_str().unwrap_or_default();
+        let clean_host = raw_host
+            .strip_prefix('[')
+            .and_then(|s| s.strip_suffix(']'))
+            .unwrap_or(raw_host);
+        let manifest_doh = self.manifest_doh_urls.lock().clone();
+        let doh_urls = effective_doh_urls_for_host(
+            &self.config.doh_urls,
+            &manifest_doh,
+            &self.builtin_doh_urls,
+            clean_host,
+        );
+        let addr = if let Some(dial) = target.dial_address {
+            dial
         } else {
-            let raw_host = parsed.host_str()?;
-            let host = raw_host
-                .strip_prefix('[')
-                .and_then(|s| s.strip_suffix(']'))
-                .unwrap_or(raw_host);
+            if raw_host.is_empty() {
+                return None;
+            }
             let port = parsed.port_or_known_default().unwrap_or(443);
-            if let Ok(ip) = host.parse::<std::net::IpAddr>() {
-                Some(SocketAddr::new(ip, port))
+            if let Ok(ip) = clean_host.parse::<std::net::IpAddr>() {
+                SocketAddr::new(ip, port)
             } else {
-                let manifest_doh = self.manifest_doh_urls.lock().clone();
-                let doh_urls = effective_doh_urls_for_host(
-                    &self.config.doh_urls,
-                    &manifest_doh,
-                    &self.builtin_doh_urls,
-                    host,
-                );
                 tokio::time::timeout(
                     PROBE_TIMEOUT,
                     porta_client::doh::resolve_host_resilient(
                         &doh_urls,
-                        host,
+                        clean_host,
                         port,
                         self.doh_tls.as_ref(),
                         porta_client::fingerprint::Browser::Chrome,
@@ -1116,15 +1166,18 @@ impl Upstream {
                 .await
                 .ok()
                 .and_then(|res| res.ok())
-                .and_then(|addrs| addrs.into_iter().next())
+                .and_then(|addrs| addrs.into_iter().next())?
             }
         };
-        let addr = dial?;
-        tunnel::measure_verified_tls_with_sni(
+        tunnel::measure_verified_endpoint_rtt(
+            target.transport,
             &parsed,
             addr,
             &target.tls,
             target.tls_sni.as_deref(),
+            target.evasion,
+            target.ech_config.as_deref(),
+            &doh_urls,
             porta_client::fingerprint::Browser::platform_default(),
             None,
             PROBE_TIMEOUT,
@@ -1174,8 +1227,8 @@ impl Upstream {
             socket_protector: None,
             cancellation: cancellation.child_token(),
             browser: porta_client::fingerprint::Browser::platform_default(),
-            evasion: porta_wire::evasion::EvasionConfig::default(),
-            ech_config: None,
+            evasion: target.evasion,
+            ech_config: target.ech_config.clone(),
         }
     }
 
@@ -1191,6 +1244,7 @@ impl Upstream {
         targets: &[PreparedTarget],
         target_idx: usize,
         initial_failback_wait: Duration,
+        primary_failed_permanently: bool,
         connection: Connection,
         cancellation: &CancellationToken,
     ) -> RelayExit {
@@ -1305,6 +1359,7 @@ impl Upstream {
         let download_abort = download.abort_handle();
         let failback_check = async {
             if target_idx == 0
+                || primary_failed_permanently
                 || targets.len() <= 1
                 || targets
                     .first()
@@ -1645,9 +1700,11 @@ mod tests {
             dial_address: None,
             tls_sni: None,
             ws_path: None,
+            evasion: porta_wire::evasion::EvasionConfig::default(),
+            ech_config: None,
             weight: 100,
             from_manifest: false,
-            tls,
+            tls: tls.clone(),
         }];
 
         let dynamic = manifest_to_targets(
@@ -1754,5 +1811,20 @@ mod tests {
             &["dns:_porta.exit-net.org".to_owned()],
         )
         .is_empty());
+
+        // Distinct SNI or WS-path overrides on the same endpoint preserve distinct TargetKeys,
+        // and permanent primary failures mark the primary permanently failed for 300s while
+        // keeping backup alternatives immediately eligible.
+        let sni_variant = PreparedTarget {
+            tls_sni: Some("alt-sni.exit-net.org".to_owned()),
+            ..static_backup[0].clone()
+        };
+        assert_eq!(merge_fleet_targets(&[sni_variant], &static_backup).len(), 2);
+        let mut perm_selector = TargetSelector::new(2);
+        let now = Instant::now();
+        perm_selector.record_failure(0, now, false);
+        assert!(perm_selector.is_permanently_failed(0));
+        assert!(perm_selector.has_ready_alternative(0, now));
+        assert_eq!(perm_selector.select(now), 1);
     }
 }

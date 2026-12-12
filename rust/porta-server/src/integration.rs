@@ -2051,6 +2051,43 @@ impl PacketRouter for RouterAdapter {
                 .map_err(map_route_error)?;
             let cancellation = session.cancellation();
             let address = request.lease.address;
+            struct RegisterAttemptGuard {
+                session: Option<RouterSession>,
+                lane_reserved: bool,
+                assigned_exit: SharedExitGrant,
+                address: Ipv4Addr,
+                lease_generation: u64,
+                lane_groups: Arc<Mutex<HashMap<(Ipv4Addr, u64), LeaseLaneGroup>>>,
+            }
+            impl Drop for RegisterAttemptGuard {
+                fn drop(&mut self) {
+                    if let Some((exits, generation)) = self.assigned_exit.take() {
+                        exits.release(self.address, generation);
+                    }
+                    if self.lane_reserved {
+                        let mut groups = self.lane_groups.lock();
+                        if let Some(group) = groups.get_mut(&(self.address, self.lease_generation))
+                        {
+                            if group.active_handles > 1 {
+                                group.active_handles -= 1;
+                            } else {
+                                groups.remove(&(self.address, self.lease_generation));
+                            }
+                        }
+                    }
+                    if let Some(session) = self.session.take() {
+                        session.close();
+                    }
+                }
+            }
+            let mut attempt_guard = RegisterAttemptGuard {
+                session: Some(session),
+                lane_reserved: false,
+                assigned_exit: None,
+                address,
+                lease_generation,
+                lane_groups: lane_groups.clone(),
+            };
             let _exit_guard = if request.network.exit.is_some() {
                 Some(exit_assign_lock.lock().await)
             } else {
@@ -2068,34 +2105,20 @@ impl PacketRouter for RouterAdapter {
                 group.active_handles += 1;
                 (first, group.exit.is_some())
             };
-            let rollback_lane_reservation =
-                |lane_groups: &Mutex<HashMap<(Ipv4Addr, u64), LeaseLaneGroup>>| {
-                    let mut groups = lane_groups.lock();
-                    if let Some(group) = groups.get_mut(&(address, lease_generation)) {
-                        if group.active_handles > 1 {
-                            group.active_handles -= 1;
-                        } else {
-                            groups.remove(&(address, lease_generation));
-                        }
-                    }
-                };
+            attempt_guard.lane_reserved = true;
             // The exit rule is in place before the client can send.
-            let assigned_exit = match (&request.network.exit, exits) {
+            attempt_guard.assigned_exit = match (&request.network.exit, exits) {
                 (None, _) => None,
                 (Some(_), Some(_)) if has_exit => None,
                 (Some(exit), Some(exits)) => match exits.assign(address, exit).await {
                     Ok(generation) => Some((exits, generation)),
                     Err(error) => {
-                        rollback_lane_reservation(&lane_groups);
                         tracing::warn!(%error, %address, "refusing a tunnel whose exit is unavailable");
-                        session.close();
                         return Err(RouteError::Unavailable);
                     }
                 },
                 (Some(exit), None) => {
-                    rollback_lane_reservation(&lane_groups);
                     tracing::warn!(exit, %address, "refusing a tunnel for an exit this gateway does not offer");
-                    session.close();
                     return Err(RouteError::Unavailable);
                 }
             };
@@ -2119,7 +2142,7 @@ impl PacketRouter for RouterAdapter {
                     created
                 }
             };
-            if let Some(assigned) = assigned_exit {
+            if let Some(assigned) = attempt_guard.assigned_exit.take() {
                 let mut groups = lane_groups.lock();
                 if let Some(group) = groups.get_mut(&(address, lease_generation)) {
                     if group.exit.is_none() {
@@ -2132,6 +2155,8 @@ impl PacketRouter for RouterAdapter {
             drop(_exit_guard);
             uplink.write().insert(address, limiter.clone());
             router.set_subnets(address, &context.network.subnets);
+            let session = attempt_guard.session.take().expect("armed");
+            attempt_guard.lane_reserved = false;
             let handle = Arc::new(RouteHandle {
                 session,
                 address,

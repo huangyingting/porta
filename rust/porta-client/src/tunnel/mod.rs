@@ -1067,6 +1067,56 @@ pub async fn measure_verified_tls_with_sni(
     .await
 }
 
+/// Measures a verified TLS/QUIC handshake appropriate for `transport`: QUIC
+/// (`h3`) for explicit HTTP/3 targets, and TCP TLS 1.3 otherwise.
+#[allow(clippy::too_many_arguments)]
+pub async fn measure_verified_endpoint_rtt(
+    transport: Transport,
+    url: &url::Url,
+    address: SocketAddr,
+    tls: &Arc<RustlsClientConfig>,
+    tls_sni: Option<&str>,
+    evasion: porta_wire::evasion::EvasionConfig,
+    ech_config: Option<&[u8]>,
+    doh_urls: &[url::Url],
+    browser: crate::fingerprint::Browser,
+    protector: Option<&Arc<dyn SocketProtector>>,
+    timeout: Duration,
+    cancellation: &CancellationToken,
+) -> Option<Duration> {
+    if transport == Transport::Http3 {
+        h3::measure_verified_quic(
+            url,
+            address,
+            tls,
+            tls_sni,
+            evasion,
+            ech_config,
+            doh_urls,
+            browser,
+            protector,
+            timeout,
+            cancellation,
+        )
+        .await
+    } else {
+        h2::measure_verified_tls(
+            url,
+            address,
+            tls,
+            tls_sni,
+            evasion,
+            ech_config,
+            doh_urls,
+            browser,
+            protector,
+            timeout,
+            cancellation,
+        )
+        .await
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn resolve_ech_config_bytes(
     evasion: porta_wire::evasion::EvasionConfig,

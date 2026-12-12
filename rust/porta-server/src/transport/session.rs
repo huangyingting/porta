@@ -1040,6 +1040,32 @@ impl Services {
             authenticated.cleanup.close();
             return Err(OpenSessionError::Unavailable("server-overloaded"));
         };
+        struct OpenSessionRollback<'a> {
+            leases: &'a dyn LeaseAllocator,
+            lease: Option<Lease>,
+            cancellation: Option<Arc<dyn Cancellation>>,
+            cleanup: Option<Arc<dyn Cleanup>>,
+        }
+        impl Drop for OpenSessionRollback<'_> {
+            fn drop(&mut self) {
+                if let Some(lease) = self.lease.take() {
+                    self.leases.release(&lease);
+                }
+                if let Some(cancellation) = self.cancellation.take() {
+                    cancellation.cancel();
+                }
+                if let Some(cleanup) = self.cleanup.take() {
+                    cleanup.close();
+                }
+            }
+        }
+        let auth_token = authenticated.cancellation.token();
+        let mut rollback = OpenSessionRollback {
+            leases: self.leases.as_ref(),
+            lease: None,
+            cancellation: Some(authenticated.cancellation),
+            cleanup: Some(authenticated.cleanup),
+        };
         let lease_request = LeaseRequest {
             lease_id: authenticated.identity.lease_id.clone(),
             group_id: request.group_id.clone(),
@@ -1049,40 +1075,25 @@ impl Services {
                 LeaseMode::Exclusive
             },
         };
-        let mut lease = match self.leases.acquire(lease_request).await {
-            Ok(lease) => lease,
-            Err(error) => {
-                authenticated.cancellation.cancel();
-                authenticated.cleanup.close();
-                return Err(error.into());
-            }
-        };
+        let mut lease = self.leases.acquire(lease_request).await?;
         // Named exits carry IPv4 only; their devices get no IPv6 address so
         // that IPv6 never leaves through the default exit instead.
         if authenticated.network.exit.is_some() {
             lease.ipv6 = None;
         }
-        let route = match self
+        rollback.lease = Some(lease.clone());
+        let route = self
             .router
             .register(RouteRequest {
                 lease: lease.clone(),
                 kind: request.route,
-                parent: authenticated.cancellation.token(),
+                parent: auth_token,
                 account_id: authenticated.identity.account_id.clone(),
                 device_id: proof.device_id.clone(),
                 network: authenticated.network.clone(),
                 client_ip: Some(peer.ip()),
             })
-            .await
-        {
-            Ok(route) => route,
-            Err(error) => {
-                self.leases.release(&lease);
-                authenticated.cancellation.cancel();
-                authenticated.cleanup.close();
-                return Err(error.into());
-            }
-        };
+            .await?;
         let usage = Arc::new(CountedUsage {
             metrics: Some(self.metrics.clone()),
             ..CountedUsage::new(self.usage.begin(UsageMetadata {
@@ -1123,6 +1134,9 @@ impl Services {
                     .expect("validated IPv6 lease prefix")
             }),
         );
+        let auth_cancellation = rollback.cancellation.take().expect("armed");
+        let auth_cleanup = rollback.cleanup.take().expect("armed");
+        rollback.lease = None;
         Ok(Session {
             services: self.clone(),
             identity: authenticated.identity,
@@ -1136,8 +1150,8 @@ impl Services {
             downlink: route.downlink,
             cancellation: route.cancellation,
             collapsed_backend: route.collapsed_backend,
-            auth_cancellation: authenticated.cancellation,
-            auth_cleanup: authenticated.cleanup,
+            auth_cancellation,
+            auth_cleanup,
             route_cleanup: route.cleanup,
             usage: usage.clone(),
             counted_usage: usage,

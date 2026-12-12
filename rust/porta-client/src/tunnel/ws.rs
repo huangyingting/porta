@@ -90,97 +90,100 @@ pub(super) async fn connect(config: ClientConfig) -> Result<Connection, ClientEr
     let cancellation = config.cancellation.child_token();
     let mut setup_guard = CancellationGuard::new(cancellation.clone());
 
-    let established = timeout(config.timeout, async {
-        let (mut stream, remote_address) = dial_and_handshake_tls(
-            &host,
-            port,
-            config.dial_address,
-            &config.doh_urls,
-            &config.tls,
-            config.browser,
-            true,
-            config.tls_sni.as_deref(),
-            config.evasion,
-            config.ech_config.as_deref(),
-            config.socket_protector.as_ref(),
-            &cancellation,
-        )
-        .await?;
-        if let Some(alpn) = stream.get_ref().1.alpn_protocol() {
-            if alpn != b"http/1.1" {
-                return Err(ClientError::unavailable(
-                    "gateway did not negotiate HTTP/1.1 for WebSocket upgrade",
-                ));
-            }
-        }
-
-        let mut key_nonce = [0_u8; 16];
-        rand::rng().fill_bytes(&mut key_nonce);
-        let ws_key = STANDARD.encode(key_nonce);
-        let expected_accept = ws_accept_key(&ws_key);
-
-        let ws_path = match config.ws_path.as_deref().map(str::trim) {
-            Some(path) if !path.is_empty() => {
-                if !porta_wire::manifest::valid_ws_path(path) {
-                    return Err(ClientError::permanent(format!(
-                        "invalid WebSocket tunnel path {path:?}"
-                    )));
+    let established = tokio::select! {
+        biased;
+        _ = cancellation.cancelled() => Err(ClientError::Closed),
+        result = timeout(config.timeout, async {
+            let (mut stream, remote_address) = dial_and_handshake_tls(
+                &host,
+                port,
+                config.dial_address,
+                &config.doh_urls,
+                &config.tls,
+                config.browser,
+                true,
+                config.tls_sni.as_deref(),
+                config.evasion,
+                config.ech_config.as_deref(),
+                config.socket_protector.as_ref(),
+                &cancellation,
+            )
+            .await?;
+            if let Some(alpn) = stream.get_ref().1.alpn_protocol() {
+                if alpn != b"http/1.1" {
+                    return Err(ClientError::unavailable(
+                        "gateway did not negotiate HTTP/1.1 for WebSocket upgrade",
+                    ));
                 }
-                path
             }
-            _ => WS_TUNNEL_PATH,
-        };
-        let proof = config.proof.proof("GET", ws_path)?;
-        let mut proof_headers = HeaderMap::new();
-        insert_proof(&mut proof_headers, proof)?;
 
-        let mut req = String::with_capacity(768);
-        req.push_str(&format!("GET {ws_path} HTTP/1.1\r\n"));
-        req.push_str(&format!("Host: {host_header}\r\n"));
-        req.push_str(&format!("User-Agent: {}\r\n", config.browser.user_agent()));
-        req.push_str(&format!("Origin: {origin}\r\n"));
-        req.push_str("Upgrade: websocket\r\n");
-        req.push_str("Connection: Upgrade\r\n");
-        req.push_str("Pragma: no-cache\r\n");
-        req.push_str("Cache-Control: no-cache\r\n");
-        req.push_str("Accept-Encoding: gzip, deflate, br\r\n");
-        req.push_str("Accept-Language: en-US,en;q=0.9\r\n");
-        req.push_str(&format!("Sec-WebSocket-Key: {ws_key}\r\n"));
-        req.push_str("Sec-WebSocket-Version: 13\r\n");
-        req.push_str(&format!("Authorization: Bearer {}\r\n", config.token));
-        req.push_str(&format!(
-            "{}: {}\r\n",
-            frame::HEADER_VERSION,
-            frame::VERSION
-        ));
-        req.push_str(&format!(
-            "{HEADER_CLIENT_VERSION}: {}\r\n",
-            crate::VERSION.trim_ascii()
-        ));
-        for (name, value) in &proof_headers {
-            let value_str = value
-                .to_str()
-                .map_err(|_| ClientError::permanent("invalid proof header"))?;
-            req.push_str(&format!("{}: {value_str}\r\n", name.as_str()));
-        }
-        req.push_str("\r\n");
+            let mut key_nonce = [0_u8; 16];
+            rand::rng().fill_bytes(&mut key_nonce);
+            let ws_key = STANDARD.encode(key_nonce);
+            let expected_accept = ws_accept_key(&ws_key);
 
-        stream
-            .write_all(req.as_bytes())
-            .await
-            .map_err(ClientError::unavailable)?;
-        stream.flush().await.map_err(ClientError::unavailable)?;
+            let ws_path = match config.ws_path.as_deref().map(str::trim) {
+                Some(path) if !path.is_empty() => {
+                    if !porta_wire::manifest::valid_ws_path(path) {
+                        return Err(ClientError::permanent(format!(
+                            "invalid WebSocket tunnel path {path:?}"
+                        )));
+                    }
+                    path
+                }
+                _ => WS_TUNNEL_PATH,
+            };
+            let proof = config.proof.proof("GET", ws_path)?;
+            let mut proof_headers = HeaderMap::new();
+            insert_proof(&mut proof_headers, proof)?;
 
-        let (status, headers, leftover) = read_http_upgrade_response(&mut stream).await?;
-        validate_ws_upgrade(status, &headers, &expected_accept)?;
-        let lease = lease_from_headers(&headers)?;
-        let account = parse_account_status(&headers);
-        let routing = parse_routing(&headers)?;
+            let mut req = String::with_capacity(768);
+            req.push_str(&format!("GET {ws_path} HTTP/1.1\r\n"));
+            req.push_str(&format!("Host: {host_header}\r\n"));
+            req.push_str(&format!("User-Agent: {}\r\n", config.browser.user_agent()));
+            req.push_str(&format!("Origin: {origin}\r\n"));
+            req.push_str("Upgrade: websocket\r\n");
+            req.push_str("Connection: Upgrade\r\n");
+            req.push_str("Pragma: no-cache\r\n");
+            req.push_str("Cache-Control: no-cache\r\n");
+            req.push_str("Accept-Encoding: gzip, deflate, br\r\n");
+            req.push_str("Accept-Language: en-US,en;q=0.9\r\n");
+            req.push_str(&format!("Sec-WebSocket-Key: {ws_key}\r\n"));
+            req.push_str("Sec-WebSocket-Version: 13\r\n");
+            req.push_str(&format!("Authorization: Bearer {}\r\n", config.token));
+            req.push_str(&format!(
+                "{}: {}\r\n",
+                frame::HEADER_VERSION,
+                frame::VERSION
+            ));
+            req.push_str(&format!(
+                "{HEADER_CLIENT_VERSION}: {}\r\n",
+                crate::VERSION.trim_ascii()
+            ));
+            for (name, value) in &proof_headers {
+                let value_str = value
+                    .to_str()
+                    .map_err(|_| ClientError::permanent("invalid proof header"))?;
+                req.push_str(&format!("{}: {value_str}\r\n", name.as_str()));
+            }
+            req.push_str("\r\n");
 
-        Ok::<_, ClientError>((stream, remote_address, lease, account, routing, leftover))
-    })
-    .await
-    .map_err(|_| ClientError::unavailable("WebSocket tunnel handshake timed out"))??;
+            stream
+                .write_all(req.as_bytes())
+                .await
+                .map_err(ClientError::unavailable)?;
+            stream.flush().await.map_err(ClientError::unavailable)?;
+
+            let (status, headers, leftover) = read_http_upgrade_response(&mut stream).await?;
+            validate_ws_upgrade(status, &headers, &expected_accept)?;
+            let lease = lease_from_headers(&headers)?;
+            let account = parse_account_status(&headers);
+            let routing = parse_routing(&headers)?;
+
+            Ok::<_, ClientError>((stream, remote_address, lease, account, routing, leftover))
+        }) => result
+            .map_err(|_| ClientError::unavailable("WebSocket tunnel handshake timed out"))?,
+    }?;
 
     let (stream, remote_address, lease, account_val, routing, leftover) = established;
     let (reader, writer) = tokio::io::split(stream);
@@ -306,6 +309,15 @@ where
     }
 }
 
+fn header_has_token(headers: &HeaderMap, name: &str, expected: &str) -> bool {
+    headers
+        .get_all(name)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(','))
+        .any(|part| part.trim().eq_ignore_ascii_case(expected))
+}
+
 fn header_str<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
     headers
         .get(name)
@@ -347,12 +359,8 @@ fn validate_ws_upgrade(
         };
     }
 
-    let upgrade_ok =
-        header_str(headers, "upgrade").is_some_and(|v| v.eq_ignore_ascii_case("websocket"));
-    let conn_ok = header_str(headers, "connection").is_some_and(|v| {
-        v.split(',')
-            .any(|part| part.trim().eq_ignore_ascii_case("upgrade"))
-    });
+    let upgrade_ok = header_has_token(headers, "upgrade", "websocket");
+    let conn_ok = header_has_token(headers, "connection", "upgrade");
     let accept_ok = header_str(headers, "sec-websocket-accept") == Some(expected_accept);
     if !upgrade_ok || !conn_ok || !accept_ok {
         return Err(ClientError::permanent(
@@ -832,5 +840,18 @@ mod tests {
 
         cancellation.cancel();
         writer_task.await.unwrap();
+    }
+
+    #[test]
+    fn upgrade_validator_accepts_split_connection_and_upgrade_headers() {
+        let accept = ws_accept_key("dGhlIHNhbXBsZSBub25jZQ==");
+        let mut headers = HeaderMap::new();
+        headers.append("connection", "keep-alive".parse().unwrap());
+        headers.append("connection", "Upgrade".parse().unwrap());
+        headers.append("upgrade", "h2c".parse().unwrap());
+        headers.append("upgrade", "websocket".parse().unwrap());
+        headers.insert("sec-websocket-accept", accept.parse().unwrap());
+        headers.insert(frame::HEADER_VERSION, frame::VERSION.parse().unwrap());
+        validate_ws_upgrade(StatusCode::SWITCHING_PROTOCOLS, &headers, &accept).unwrap();
     }
 }

@@ -863,8 +863,10 @@ where
         let mut writer_finished = false;
         let mut result = async {
         'tunnel: loop {
+            if session.cancellation.is_cancelled() {
+                break Ok("cancelled");
+            }
             tokio::select! {
-            biased;
             _ = session.cancellation.cancelled() => break Ok("cancelled"),
             result = &mut writing => {
                 writer_finished = true;

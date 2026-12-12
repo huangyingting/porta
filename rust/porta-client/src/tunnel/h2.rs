@@ -1812,11 +1812,23 @@ async fn send_h2_data(
     mut data: Bytes,
     cancellation: &CancellationToken,
 ) -> Result<(), ClientError> {
+    const UPLOAD_FLOW_CONTROL_TIMEOUT: Duration = Duration::from_secs(15);
     while data.has_remaining() {
         sender.reserve_capacity(data.remaining());
         let capacity = tokio::select! {
             _ = cancellation.cancelled() => return Err(ClientError::Closed),
-            result = poll_fn(|context| sender.poll_capacity(context)) => result,
+            result = tokio::time::timeout(
+                UPLOAD_FLOW_CONTROL_TIMEOUT,
+                poll_fn(|context| sender.poll_capacity(context)),
+            ) => match result {
+                Ok(result) => result,
+                Err(_) => {
+                    sender.send_reset(::h2::Reason::CANCEL);
+                    return Err(ClientError::retryable(
+                        "HTTP/2 upload flow-control window stalled",
+                    ));
+                }
+            },
         };
         let capacity = capacity
             .ok_or_else(|| ClientError::retryable("HTTP/2 upload stream closed"))?
