@@ -28,10 +28,6 @@ private enum PortaMacKeychain {
   static let tokenService = "dev.porta.token"
   static let manifestSecretService = "dev.porta.manifest-secret"
 
-  static func save(
-    token: String,
-    profileID: String,
-    accessGroup: String?,
   static func saveStaged(
     token: String,
     profileID: String,
@@ -643,6 +639,12 @@ private final class PortaMacBridge: NSObject, FlutterStreamHandler {
     }
     proto.excludeLocalNetworks = allowLan
 
+    let prevProto = manager.protocolConfiguration
+    let prevDesc = manager.localizedDescription
+    let prevRules = manager.onDemandRules
+    let prevEnabled = manager.isEnabled
+    let prevOnDemand = manager.isOnDemandEnabled
+
     manager.protocolConfiguration = proto
     manager.localizedDescription = name
     let rule = NEOnDemandRuleConnect()
@@ -654,6 +656,11 @@ private final class PortaMacBridge: NSObject, FlutterStreamHandler {
     manager.saveToPreferences { [weak self] error in
       DispatchQueue.main.async {
         if let error {
+          manager.protocolConfiguration = prevProto
+          manager.localizedDescription = prevDesc
+          manager.onDemandRules = prevRules
+          manager.isEnabled = prevEnabled
+          manager.isOnDemandEnabled = prevOnDemand
           for item in stagedToRollback {
             PortaMacKeychain.delete(account: item.account, accessGroup: self?.keychainGroup, service: item.service)
           }

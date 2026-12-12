@@ -340,6 +340,22 @@ pub struct DeviceNetwork {
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+struct ReplicaQuotaSidecar {
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    quota_used_bytes: std::collections::BTreeMap<String, u64>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    synced_local_bytes: HashMap<String, u64>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    quota_months: HashMap<String, String>,
+}
+
+fn replica_quota_sidecar_path(registry_path: &Path) -> PathBuf {
+    let mut os = registry_path.as_os_str().to_os_string();
+    os.push(".replica-quota.json");
+    PathBuf::from(os)
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 pub struct RegistryFile {
     pub version: u32,
     pub clients: Vec<ClientRecord>,
@@ -701,7 +717,19 @@ impl ClientRegistry {
                 .await
                 .map_err(|error| io::Error::other(error.to_string()))??;
         }
-        let registry = Self::open(path, "").await?;
+        let registry = Self::open(path.clone(), "").await?;
+        if let Ok(raw) = tokio::fs::read(replica_quota_sidecar_path(&path)).await {
+            if let Ok(sidecar) = serde_json::from_slice::<ReplicaQuotaSidecar>(&raw) {
+                let mut state = registry.inner.state.lock();
+                if !sidecar.quota_used_bytes.is_empty() || state.federated_quota_used.is_empty() {
+                    state.federated_quota_used = sidecar.quota_used_bytes;
+                }
+                state.replica_synced_local_bytes = sidecar.synced_local_bytes;
+                if !sidecar.quota_months.is_empty() {
+                    state.federated_quota_months = sidecar.quota_months;
+                }
+            }
+        }
         let has_cached_accounts = !registry.inner.state.lock().clients.is_empty();
         registry
             .inner
@@ -709,6 +737,20 @@ impl ClientRegistry {
             .store(has_cached_accounts, Ordering::Release);
         registry.inner.replica.store(true, Ordering::Release);
         Ok(registry)
+    }
+
+    /// Seeds missing `replica_synced_local_bytes` entries from the local usage
+    /// store at boot when upgrading from an older state file that stored
+    /// `quota_used_bytes` without a `.replica-quota.json` baseline sidecar.
+    pub fn seed_unanchored_replica_baselines(&self, boot_local: &HashMap<String, u64>) {
+        let mut state = self.inner.state.lock();
+        let ids: Vec<String> = state.federated_quota_used.keys().cloned().collect();
+        for id in ids {
+            state
+                .replica_synced_local_bytes
+                .entry(id.clone())
+                .or_insert_with(|| boot_local.get(&id).copied().unwrap_or(0));
+        }
     }
 
     pub fn is_replica(&self) -> bool {
@@ -800,7 +842,7 @@ impl ClientRegistry {
             })
             .collect();
         let incoming_blocked: HashSet<String> = file.quota_blocked.into_iter().collect();
-        let (newly_blocked, unblocked) = {
+        let (newly_blocked, unblocked, quota_sidecar) = {
             let mut state = self.inner.state.lock();
             state.federated_quota_used = file.quota_used_bytes;
             state.federated_quota_months = primary_months;
@@ -823,6 +865,11 @@ impl ClientRegistry {
                         .or_insert_with(|| current.get(&id).copied().unwrap_or(0));
                 }
             }
+            let sidecar = ReplicaQuotaSidecar {
+                quota_used_bytes: state.federated_quota_used.clone(),
+                synced_local_bytes: state.replica_synced_local_bytes.clone(),
+                quota_months: state.federated_quota_months.clone(),
+            };
             let previous_primary =
                 std::mem::replace(&mut state.primary_quota_blocked, incoming_blocked.clone());
             let newly_blocked = incoming_blocked
@@ -833,8 +880,18 @@ impl ClientRegistry {
                 .difference(&incoming_blocked)
                 .cloned()
                 .collect::<Vec<_>>();
-            (newly_blocked, unblocked)
+            (newly_blocked, unblocked, sidecar)
         };
+        if !self.inner.path.as_os_str().is_empty() {
+            if let Ok(mut sidecar_bytes) = serde_json::to_vec_pretty(&quota_sidecar) {
+                sidecar_bytes.push(b'\n');
+                let sidecar_path = replica_quota_sidecar_path(&self.inner.path);
+                let _ = tokio::task::spawn_blocking(move || {
+                    atomic_write_registry(&sidecar_path, &sidecar_bytes)
+                })
+                .await;
+            }
+        }
         let mut quota_ended_accounts = 0_usize;
         for account_id in newly_blocked {
             if self.set_quota_blocked(&account_id, true).await {
@@ -5028,6 +5085,49 @@ mod tests {
         let exported = reopened.export();
         assert_eq!(exported.quota_blocked, vec![client_id.clone()]);
         assert_eq!(exported.quota_used_bytes.get(&client_id), Some(&987_654));
+        reopened.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn replica_reopen_preserves_synced_local_baseline_without_double_counting() {
+        let dir = tempfile::tempdir().unwrap();
+        let primary_path = dir.path().join("primary.json");
+        let replica_path = dir.path().join("replica.json");
+
+        let primary = ClientRegistry::open(&primary_path, "secret-tok-baseline")
+            .await
+            .unwrap();
+        let snapshot = primary.export();
+        let client_id = snapshot.clients[0].id.clone();
+        primary.close().await.unwrap();
+
+        let replica = ClientRegistry::open_replica(&replica_path).await.unwrap();
+        let mut fed = snapshot;
+        fed.clients[0].usage_period = Some(UsagePeriod {
+            month: "2027-02".into(),
+            baseline_bytes: 0,
+        });
+        fed.quota_used_bytes = std::collections::BTreeMap::from([(client_id.clone(), 600)]);
+        let pushed = HashMap::from([(client_id.clone(), 600)]);
+        replica
+            .replace_from_primary_with_usage(fed, Some(&pushed), Some(&pushed))
+            .await
+            .unwrap();
+        assert_eq!(
+            replica.effective_federated_quota_used(&client_id, Some(600), Some("2027-02")),
+            Some(600)
+        );
+        replica.close().await.unwrap();
+
+        let reopened = ClientRegistry::open_replica(&replica_path).await.unwrap();
+        assert_eq!(
+            reopened.effective_federated_quota_used(&client_id, Some(600), Some("2027-02")),
+            Some(600)
+        );
+        assert_eq!(
+            reopened.effective_federated_quota_used(&client_id, Some(750), Some("2027-02")),
+            Some(750)
+        );
         reopened.close().await.unwrap();
     }
 }

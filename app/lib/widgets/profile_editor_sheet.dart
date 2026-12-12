@@ -49,6 +49,7 @@ class _ProfileEditorSheetState extends State<ProfileEditorSheet> {
   bool _obscureToken = true;
   bool _showAdvanced = false;
   bool _saving = false;
+  bool _quickUriSynced = false;
   String? _quickFeedback;
   String? _saveError;
 
@@ -119,6 +120,7 @@ class _ProfileEditorSheetState extends State<ProfileEditorSheet> {
       _evasion = parsed.evasion.isEmpty ? 'auto' : normalizeEvasion(parsed.evasion);
       _tlsEch = parsed.tlsEch.isEmpty ? 'auto' : normalizeTlsEch(parsed.tlsEch);
       _echConfigCtrl.text = parsed.echConfig;
+      _quickUriSynced = true;
       _saveError = null;
       _quickFeedback = widget.strings.t(
         'Profile link parsed — tap Save Profile to finish.',
@@ -159,20 +161,23 @@ class _ProfileEditorSheetState extends State<ProfileEditorSheet> {
     final token = _tokenCtrl.text.trim();
     final relay = _relayCtrl.text.trim();
     final echConfig = _echConfigCtrl.text.trim();
-    final serverUrl = ParsedProfileUri.syncFormOverrides(
-      _serverCtrl.text.trim(),
-      name: name,
-      backupServers: backups,
-      transport: _transport,
-      token: token,
-      allowLan: _allowLan,
-      bypassChina: _bypassChina,
-      relay: relay,
-      browser: _browser,
-      evasion: _evasion,
-      tlsEch: _tlsEch,
-      echConfig: echConfig,
-    );
+    final rawServer = _serverCtrl.text.trim();
+    final serverUrl = (_quickUriSynced || _isEdit)
+        ? ParsedProfileUri.syncFormOverrides(
+            rawServer,
+            name: name,
+            backupServers: backups,
+            transport: _transport,
+            token: token,
+            allowLan: _allowLan,
+            bypassChina: _bypassChina,
+            relay: relay,
+            browser: _browser,
+            evasion: _evasion,
+            tlsEch: _tlsEch,
+            echConfig: echConfig,
+          )
+        : rawServer;
 
     final draft = ProfileDraft(
       id: widget.existing?.id ?? '',

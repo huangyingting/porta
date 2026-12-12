@@ -864,8 +864,25 @@ where
         let mut upload_streak = 0_u8;
         let mut result = async {
         'tunnel: loop {
-            let allow_upload =
-                upload_streak < 16 || !downlink_ready || session.downlink.queued_bytes() == 0;
+            if upload_streak >= 16 && downlink_ready {
+                upload_streak = 0;
+                if let Some(packet) = session.downlink.try_packet() {
+                    send_downlink(
+                        session,
+                        packet,
+                        selected_mtu(&mtu, config.mtu, session.lease.ipv6.is_some()),
+                        &mut H3Datagrams {
+                            sender: &mut datagram_sender,
+                            connection: &connection,
+                            stream_id: stream_id.into_inner(),
+                        },
+                        &writer,
+                        diagnostics,
+                        Instant::now(),
+                    )
+                    .await?;
+                }
+            }
             tokio::select! {
             biased;
             _ = session.cancellation.cancelled() => break Ok("cancelled"),
@@ -879,7 +896,7 @@ where
                 assignment_ack = None;
                 downlink_ready = true;
             }
-            incoming = receive_stream.recv_data(), if allow_upload => {
+            incoming = receive_stream.recv_data() => {
                 upload_streak = upload_streak.saturating_add(1);
                 let Some(mut incoming) = incoming? else {
                     break Ok("client_eof");
@@ -969,7 +986,7 @@ where
                     }
                 }
             }
-            datagram = datagram_rx.recv(), if diagnostics.datagrams_enabled && allow_upload => {
+            datagram = datagram_rx.recv(), if diagnostics.datagrams_enabled => {
                 upload_streak = upload_streak.saturating_add(1);
                 let Some(datagram) = datagram else {
                     diagnostics.disable_datagrams("reader_ended");

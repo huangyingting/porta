@@ -579,6 +579,25 @@ void main() {
     expect(uri.queryParameters['evasion'], 'aggressive');
     expect(uri.queryParameters['tls_ech'], 'require');
     expect(uri.queryParameters['ech_config'], 'QUFBQQ==');
+
+    // Empty token/name arguments must preserve embedded credentials in the URI.
+    final preservedCreds = ParsedProfileUri.syncFormOverrides(
+      imported,
+      name: '',
+      backupServers: const <String>[],
+      transport: 'auto',
+      token: '',
+      allowLan: false,
+      bypassChina: false,
+      relay: '',
+      browser: 'auto',
+      evasion: 'auto',
+      tlsEch: 'auto',
+      echConfig: '',
+    );
+    final preservedUri = Uri.parse(preservedCreds);
+    expect(preservedUri.queryParameters['token'], 'oldtok');
+    expect(preservedUri.queryParameters['name'], 'OldName');
   });
 
   test('PortaController ignores stale refresh snapshots and guards disconnecting state', () async {

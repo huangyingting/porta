@@ -706,9 +706,15 @@ class ParsedProfileUri {
 
     if (name.trim().isNotEmpty) {
       out['name'] = <String>[name.trim()];
+    } else if (existing.containsKey('name')) {
+      out['name'] = List<String>.from(existing['name']!);
     }
     if (token.trim().isNotEmpty) {
       out['token'] = <String>[token.trim()];
+    } else if (existing.containsKey('token')) {
+      out['token'] = List<String>.from(existing['token']!);
+    } else if (existing.containsKey('t')) {
+      out['t'] = List<String>.from(existing['t']!);
     }
     if (backupServers.isNotEmpty) {
       out['backup'] = backupServers;

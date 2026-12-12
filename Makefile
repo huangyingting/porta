@@ -14,13 +14,15 @@ WINTUN_SHA256 := 07c256185d6ee3652e09fa55c0b673e2624b565e02c4b9091c79ca7d2f24ef5
 	test-rust-interop test-live-vpn test-cascade test-transport-relay test-tpm-attestation test-split-tunnel test-subnet-router test-exit-selection test-dns-resolver test-admin-identity test-gateway-failover test-opengfw test-ipv6 test-graceful-restart test-client-daemon test-peer-to-peer test-standard-masque test-apple-ffi test-apple test-service-user test-windows-cross test-native-firewall test-server-web \
 	verify-wintun vet
 
+VERSION_BASE ?=
+
 all: build
 
 bump-version:
 	./scripts/bump-version.sh $(VERSION)
 
 check-version:
-	./scripts/check-version.sh HEAD
+	./scripts/check-version.sh $(VERSION_BASE)
 
 test: test-rust test-automation test-server-web
 

@@ -23,7 +23,7 @@ use crate::tunnel::{Lease, Routing};
 
 const STATE_VERSION: u8 = 2;
 const ROUTE_PROTOCOL: u16 = 186;
-const MAX_STATE_SIZE: u64 = 1024 * 1024;
+const MAX_STATE_SIZE: u64 = 4 * 1024 * 1024;
 const MAX_ENDPOINTS: usize = 256;
 const MAX_ACTIONS: usize = 8192;
 const MAX_DERIVED_EXCLUSIONS: usize = 2048;
@@ -49,7 +49,7 @@ impl NetworkError {
     /// temporarily lacks a default/escape route during Wi-Fi/cellular roam.
     pub fn is_transient_underlay_loss(&self) -> bool {
         match self {
-            Self::Command { command, .. } => command == "ip",
+            Self::Command { command, .. } => command == "ip" || command.starts_with("ip "),
             Self::Invalid(msg) => {
                 msg.contains("unique physical endpoint route")
                     || msg.contains("no supported physical gateway route")
@@ -1474,6 +1474,11 @@ impl NetworkManager {
 
     fn persist(&self) -> Result<(), NetworkError> {
         let encoded = serde_json::to_vec(&self.state)?;
+        if encoded.len() as u64 > MAX_STATE_SIZE {
+            return Err(NetworkError::Invalid(
+                "network recovery state exceeds maximum size".to_owned(),
+            ));
+        }
         let mut random = [0_u8; 8];
         rand::rng().fill_bytes(&mut random);
         let pending = self
@@ -2109,6 +2114,21 @@ mod tests {
         ));
         assert!(!valid_link_address("02:00:00:00:00"));
         assert!(!valid_link_address("02:00:00:00:00:zz"));
+    }
+
+    #[test]
+    fn transient_underlay_loss_matches_full_ip_route_command_strings() {
+        let err = NetworkError::Command {
+            command: "ip -j -4 route get 203.0.113.10".to_owned(),
+            detail: "RTNETLINK answers: Network is unreachable".to_owned(),
+        };
+        assert!(err.is_transient_underlay_loss());
+
+        let nft_err = NetworkError::Command {
+            command: "nft -f -".to_owned(),
+            detail: "syntax error".to_owned(),
+        };
+        assert!(!nft_err.is_transient_underlay_loss());
     }
 }
 

@@ -214,6 +214,7 @@ struct FederationClientInner {
     mirrored_manifest_cache_path: Option<PathBuf>,
     manifest_export_path: Option<PathBuf>,
     sync_lock: tokio::sync::Mutex<()>,
+    apply_epoch: std::sync::atomic::AtomicU64,
     last_registry_sync: Mutex<Option<(String, usize)>>,
 }
 
@@ -283,6 +284,7 @@ impl FederationClient {
                     .collect::<HashMap<_, _>>()
             })
             .unwrap_or_default();
+        registry.seed_unanchored_replica_baselines(&boot_baseline);
         let mirrored_manifest_cache_path = registry
             .path()
             .parent()
@@ -316,6 +318,7 @@ impl FederationClient {
                 mirrored_manifest_cache_path,
                 manifest_export_path,
                 sync_lock: tokio::sync::Mutex::new(()),
+                apply_epoch: std::sync::atomic::AtomicU64::new(0),
                 last_registry_sync: Mutex::new(None),
             }),
         })
@@ -484,11 +487,24 @@ impl FederationClient {
                 None
             }
         };
-        let cached_sync = if pushed_accounts.is_none() && self.inner.registry.is_ready() {
-            self.inner.last_registry_sync.lock().clone()
-        } else {
-            None
-        };
+        let clients = self.sync_registry_locked(pushed_accounts, true).await?;
+        if let Err(error) = self.sync_manifest().await {
+            tracing::debug!(%error, "could not mirror signed manifest from primary gateway");
+        }
+        Ok(clients)
+    }
+
+    async fn sync_registry_locked(
+        &self,
+        pushed_accounts: Option<HashMap<String, u64>>,
+        allow_etag: bool,
+    ) -> Result<usize, String> {
+        let cached_sync =
+            if allow_etag && pushed_accounts.is_none() && self.inner.registry.is_ready() {
+                self.inner.last_registry_sync.lock().clone()
+            } else {
+                None
+            };
         let (status, headers, raw_body) = self
             .get_with_failover_etag(
                 REGISTRY_PATH,
@@ -498,9 +514,6 @@ impl FederationClient {
             .await?;
         if status == 304 {
             if let Some((_, cached_clients)) = cached_sync {
-                if let Err(error) = self.sync_manifest().await {
-                    tracing::debug!(%error, "could not mirror signed manifest from primary gateway");
-                }
                 return Ok(cached_clients);
             }
         }
@@ -558,6 +571,9 @@ impl FederationClient {
             )
             .await
             .map_err(|error| error.to_string())?;
+        self.inner
+            .apply_epoch
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         *self.inner.last_registry_sync.lock() = response_etag.map(|etag| (etag, sync.clients));
         if sync.ended_accounts > 0 || sync.ended_devices > 0 {
             tracing::info!(
@@ -565,9 +581,6 @@ impl FederationClient {
                 devices = sync.ended_devices,
                 "ended sessions the primary gateway revoked"
             );
-        }
-        if let Err(error) = self.sync_manifest().await {
-            tracing::debug!(%error, "could not mirror signed manifest from primary gateway");
         }
         Ok(sync.clients)
     }
@@ -725,6 +738,10 @@ impl FederationClient {
             method: method.to_owned(),
             path: path.to_owned(),
         };
+        let epoch_before = self
+            .inner
+            .apply_epoch
+            .load(std::sync::atomic::Ordering::Acquire);
         let body = serde_json::to_vec(&payload).map_err(|_| RegistryError::EnrollOnPrimary)?;
         let (status, bytes) = self
             .post_json_with_failover(ENROLL_PATH, &body, MAX_REGISTRY_BYTES)
@@ -741,11 +758,25 @@ impl FederationClient {
         if let Some(file) = parsed.registry {
             let _sync_guard = self.inner.sync_lock.lock().await;
             *self.inner.last_registry_sync.lock() = None;
-            let current_local = self.local_account_totals();
-            self.inner
-                .registry
-                .replace_from_primary_with_usage(file, None, current_local.as_ref())
-                .await?;
+            if self
+                .inner
+                .apply_epoch
+                .load(std::sync::atomic::Ordering::Acquire)
+                == epoch_before
+            {
+                let current_local = self.local_account_totals();
+                self.inner
+                    .registry
+                    .replace_from_primary_with_usage(file, None, current_local.as_ref())
+                    .await?;
+                self.inner
+                    .apply_epoch
+                    .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            } else {
+                self.sync_registry_locked(None, false)
+                    .await
+                    .map_err(|_| RegistryError::EnrollOnPrimary)?;
+            }
         }
         match parsed.outcome.as_str() {
             "enrolled" => Ok(()),
@@ -777,6 +808,10 @@ impl FederationClient {
                 b"{\"error\":\"the gateway cannot verify devices right now\"}".to_vec(),
             );
         };
+        let epoch_before = self
+            .inner
+            .apply_epoch
+            .load(std::sync::atomic::Ordering::Acquire);
         let bytes = match self
             .post_json_with_failover(ATTESTATION_PROXY_PATH, &body, MAX_REGISTRY_BYTES)
             .await
@@ -799,12 +834,24 @@ impl FederationClient {
         if let Some(file) = parsed.registry {
             let _sync_guard = self.inner.sync_lock.lock().await;
             *self.inner.last_registry_sync.lock() = None;
-            let current_local = self.local_account_totals();
-            let _ = self
+            if self
                 .inner
-                .registry
-                .replace_from_primary_with_usage(file, None, current_local.as_ref())
-                .await;
+                .apply_epoch
+                .load(std::sync::atomic::Ordering::Acquire)
+                == epoch_before
+            {
+                let current_local = self.local_account_totals();
+                let _ = self
+                    .inner
+                    .registry
+                    .replace_from_primary_with_usage(file, None, current_local.as_ref())
+                    .await;
+                self.inner
+                    .apply_epoch
+                    .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            } else {
+                let _ = self.sync_registry_locked(None, false).await;
+            }
         }
         let decoded_body = STANDARD.decode(&parsed.body_base64).unwrap_or_default();
         let mut out = Response::new(parsed.status);

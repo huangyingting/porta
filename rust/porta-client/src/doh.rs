@@ -785,6 +785,7 @@ async fn resolve_ips_with_protector_inner(
                 let mut raw_ips = Vec::new();
                 let mut min_ttl: Option<u32> = None;
                 let mut any_valid_response = false;
+                let mut any_query_failed = false;
                 let mut err_out: Option<ClientError> = None;
                 match res_a {
                     Ok(bytes) => match decode_dns_ips_for_host_with_ttl(&bytes, &host_ref, QTYPE_A)
@@ -796,10 +797,16 @@ async fn resolve_ips_with_protector_inner(
                             }
                             raw_ips.extend(found);
                         }
-                        Err(error) => err_out = Some(error),
+                        Err(error) => {
+                            any_query_failed = true;
+                            err_out = Some(error);
+                        }
                     },
                     Err(ClientError::Closed) => return (resolver, DohAttemptOutcome::Cancelled),
-                    Err(error) => err_out = Some(error),
+                    Err(error) => {
+                        any_query_failed = true;
+                        err_out = Some(error);
+                    }
                 }
                 match res_aaaa {
                     Ok(bytes) => {
@@ -811,11 +818,17 @@ async fn resolve_ips_with_protector_inner(
                                 }
                                 raw_ips.extend(found);
                             }
-                            Err(error) => err_out = Some(error),
+                            Err(error) => {
+                                any_query_failed = true;
+                                err_out = Some(error);
+                            }
                         }
                     }
                     Err(ClientError::Closed) => return (resolver, DohAttemptOutcome::Cancelled),
-                    Err(error) => err_out = Some(error),
+                    Err(error) => {
+                        any_query_failed = true;
+                        err_out = Some(error);
+                    }
                 }
                 if !any_valid_response {
                     fail_flag.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -857,6 +870,16 @@ async fn resolve_ips_with_protector_inner(
                         DohAttemptOutcome::Failed(ClientError::unavailable(format!(
                             "DoH resolver {resolver} returned sinkhole/bogon address for {host_ref}"
                         ))),
+                    )
+                } else if any_query_failed {
+                    fail_flag.store(true, std::sync::atomic::Ordering::Relaxed);
+                    (
+                        resolver.clone(),
+                        DohAttemptOutcome::Failed(err_out.unwrap_or_else(|| {
+                            ClientError::unavailable(format!(
+                                "DoH resolver {resolver} partially failed for {host_ref}"
+                            ))
+                        })),
                     )
                 } else {
                     clean_flag.store(true, std::sync::atomic::Ordering::Relaxed);

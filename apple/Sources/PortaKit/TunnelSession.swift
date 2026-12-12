@@ -459,9 +459,6 @@ public final class TunnelSession {
     }
 
     private init(handle: OpaquePointer, identity: DeviceIdentity) throws {
-        var needed = porta_session_info(handle, nil, 0)
-        guard needed > 0 else {
-            throw PortaError.permanent("the tunnel has no network settings")
         self.info = try Self.readSessionInfo(handle: handle)
         self.handle = handle
         self.identity = identity
