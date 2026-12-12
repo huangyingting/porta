@@ -59,7 +59,7 @@ class PortaStrings {
   String get transport => t('Transport', '传输协议');
   String get transportAuto => t('Auto (QUIC -> H2 -> WS)', '自动 (QUIC -> H2 -> WS)');
   String get transportPreferH2 =>
-      t('Prefer HTTP/2 (H2 -> WS -> QUIC)', '优先 HTTP/2 (H2 -> WS -> QUIC)');
+      t('Prefer HTTP/2 (H2 -> WS)', '优先 HTTP/2 (H2 -> WS)');
   String get transportH3 => t('HTTP/3 (QUIC)', 'HTTP/3 (QUIC)');
   String get transportH2 => t('HTTP/2 (TLS)', 'HTTP/2 (TLS)');
   String get transportWs => t('WebSocket (CDN Rescue)', 'WebSocket (CDN 救援)');

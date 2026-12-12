@@ -152,7 +152,7 @@ class PortaController extends ChangeNotifier {
           selectedProfileId: _snapshot.selectedProfileId,
           status: 'Disconnected',
           detail: error.message,
-          tone: 'danger',
+          tone: PortaTone.danger,
           activity: _snapshot.activity,
         );
       }

@@ -350,6 +350,7 @@ class _ProfileEditorSheetState extends State<ProfileEditorSheet> {
               DropdownButtonFormField<String>(
                 key: ValueKey<String>('transport-$_transport'),
                 initialValue: _transport,
+                isExpanded: true,
                 decoration: InputDecoration(labelText: s.transport),
                 items: <DropdownMenuItem<String>>[
                   DropdownMenuItem(value: 'auto', child: Text(s.transportAuto)),
