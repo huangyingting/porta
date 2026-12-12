@@ -103,7 +103,7 @@ impl RateLimiters {
                 .min(burst),
             None => burst,
         };
-        bucket.updated = Some(now);
+        bucket.updated = Some(bucket.updated.map_or(now, |updated| updated.max(now)));
         let bytes = bytes as f64;
         if bucket.tokens >= bytes {
             bucket.tokens -= bytes;
@@ -215,7 +215,7 @@ impl AccountRateLimiter {
                 .min(burst),
             None => burst,
         };
-        bucket.updated = Some(now);
+        bucket.updated = Some(bucket.updated.map_or(now, |updated| updated.max(now)));
         let bytes = bytes as f64;
         if bucket.tokens >= bytes {
             bucket.tokens -= bytes;
@@ -316,5 +316,19 @@ mod tests {
         limiters.set_node_egress_mbps(None);
         assert!(!limiters.any_limited());
         assert!(limiters.allow_node_at(10_000, t1));
+    }
+
+    #[test]
+    fn out_of_order_timestamps_do_not_rewind_bucket_and_double_credit() {
+        let limiters = RateLimiters::new();
+        limiters.set_node_egress_mbps(Some(16));
+        let t0 = Instant::now();
+        while limiters.allow_node_at(1000, t0) {}
+        let t2 = t0 + Duration::from_millis(50);
+        while limiters.allow_node_at(1000, t2) {}
+        // Delayed thread arriving with stale timestamp t1 < t2 must not rewind `updated`.
+        let t1 = t0 + Duration::from_millis(10);
+        assert!(!limiters.allow_node_at(1000, t1));
+        assert!(!limiters.allow_node_at(1000, t2));
     }
 }

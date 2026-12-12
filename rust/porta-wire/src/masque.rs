@@ -440,12 +440,30 @@ pub struct Route {
 
 pub fn encode_route_advertisement(routes: &[Route]) -> Result<Vec<u8>> {
     let mut value = Vec::new();
+    let mut proto_zero_v4: Vec<Route> = Vec::new();
+    let mut proto_zero_v6: Vec<Route> = Vec::new();
     for (index, route) in routes.iter().copied().enumerate() {
         if !same_address_family(route.start, route.end) || route.start > route.end {
             return Err(MasqueError::MalformedRoute);
         }
         if index > 0 && compare_routes(routes[index - 1], route) != Ordering::Less {
             return Err(MasqueError::RoutesNotOrdered);
+        }
+        if route.protocol == 0 {
+            if route.start.is_ipv4() {
+                proto_zero_v4.push(route);
+            } else {
+                proto_zero_v6.push(route);
+            }
+        } else {
+            let zero_set = if route.start.is_ipv4() {
+                &proto_zero_v4
+            } else {
+                &proto_zero_v6
+            };
+            if overlaps_sorted_routes(zero_set, route) {
+                return Err(MasqueError::RoutesNotOrdered);
+            }
         }
         match (route.start, route.end) {
             (IpAddr::V4(start), IpAddr::V4(end)) => {
@@ -467,6 +485,8 @@ pub fn encode_route_advertisement(routes: &[Route]) -> Result<Vec<u8>> {
 
 pub fn decode_route_advertisement(mut value: &[u8]) -> Result<Vec<Route>> {
     let mut routes = Vec::new();
+    let mut proto_zero_v4: Vec<Route> = Vec::new();
+    let mut proto_zero_v6: Vec<Route> = Vec::new();
     while !value.is_empty() {
         let version = value[0];
         value = &value[1..];
@@ -512,9 +532,32 @@ pub fn decode_route_advertisement(mut value: &[u8]) -> Result<Vec<Route>> {
         {
             return Err(MasqueError::DecodedRoutesNotOrdered);
         }
+        if route.protocol == 0 {
+            if route.start.is_ipv4() {
+                proto_zero_v4.push(route);
+            } else {
+                proto_zero_v6.push(route);
+            }
+        } else {
+            let zero_set = if route.start.is_ipv4() {
+                &proto_zero_v4
+            } else {
+                &proto_zero_v6
+            };
+            if overlaps_sorted_routes(zero_set, route) {
+                return Err(MasqueError::DecodedRoutesNotOrdered);
+            }
+        }
         routes.push(route);
     }
     Ok(routes)
+}
+
+fn overlaps_sorted_routes(sorted_disjoint: &[Route], candidate: Route) -> bool {
+    let idx = sorted_disjoint.partition_point(|existing| existing.end < candidate.start);
+    sorted_disjoint
+        .get(idx)
+        .is_some_and(|existing| existing.start <= candidate.end)
 }
 
 fn same_address_family(first: IpAddr, second: IpAddr) -> bool {
@@ -818,6 +861,30 @@ mod tests {
         assert!(matches!(
             encode_route_advertisement(&overlapping),
             Err(MasqueError::RoutesNotOrdered)
+        ));
+        let wildcard_overlap = [
+            Route {
+                start: "10.0.0.0".parse().unwrap(),
+                end: "10.0.0.255".parse().unwrap(),
+                protocol: 0,
+            },
+            Route {
+                start: "10.0.0.10".parse().unwrap(),
+                end: "10.0.0.20".parse().unwrap(),
+                protocol: 6,
+            },
+        ];
+        assert!(matches!(
+            encode_route_advertisement(&wildcard_overlap),
+            Err(MasqueError::RoutesNotOrdered)
+        ));
+        let wildcard_overlap_wire = [
+            4, 10, 0, 0, 0, 10, 0, 0, 255, 0, // proto 0
+            4, 10, 0, 0, 10, 10, 0, 0, 20, 6, // proto 6 overlapping proto 0
+        ];
+        assert!(matches!(
+            decode_route_advertisement(&wildcard_overlap_wire),
+            Err(MasqueError::DecodedRoutesNotOrdered)
         ));
         assert!(matches!(
             decode_route_advertisement(&[5]),
