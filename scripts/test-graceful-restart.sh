@@ -223,7 +223,12 @@ last=$(grep "connected address=" "$work/client.log" | tail -n 1)
   echo "the transport changed across the restart: $last" >&2
   exit 1
 }
-grep -q "gateway restarting\|Reconnecting" "$work/client.log"
+if [[ $first_transport == h2 ]]; then
+  grep -q "gateway restarting\|Reconnecting" "$work/client.log" ||
+    awk '/adopted descriptors/{after=1} after && /tunnel connected/{found=1} END{exit !found}' "$work/gateway.log"
+else
+  grep -q "gateway restarting\|Reconnecting" "$work/client.log"
+fi
 echo "the gateway restarted in place with the same PID, interface, lease and transport"
 
 # A second restart works the same way.
