@@ -496,6 +496,14 @@ class AutomationTests(unittest.TestCase):
         self.assertEqual(state["ip6tables_rules"], [])
         self.assertFalse(any((self.root / "runtime").glob("*6*")))
 
+        # If the external interface disappeared before teardown, accept_ra state cleans up cleanly.
+        self.run_script(*dual)
+        sysctl_without_ra = dict(self.state()["sysctl"])
+        sysctl_without_ra.pop("net.ipv6.conf.eth0.accept_ra", None)
+        self.update_state(sysctl=sysctl_without_ra)
+        self.run_script("server-down.sh", "porta0", "eth0")
+        self.assertFalse((self.root / "runtime/accept-ra-porta0").exists())
+
         # Without --ipv6 a later start removes the IPv6 table and rules.
         self.run_script(*dual)
         self.run_script("server-up.sh", "porta0", "10.66.0.1/24", "10.66.0.0/24", "eth0", "8443")

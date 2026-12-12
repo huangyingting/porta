@@ -783,6 +783,24 @@ impl Daemon {
             .tcp_evasion_queue
             .or_else(|| index.and_then(|index| store.profiles[index].tcp_evasion_queue));
         let token = if token.is_empty() {
+            if let Some(idx) = index {
+                let existing = &store.profiles[idx];
+                let new_destination = (!server_url.is_empty() && server_url != existing.server_url)
+                    || backup_servers
+                        .iter()
+                        .any(|srv| !existing.backup_servers.contains(srv))
+                    || manifest_sources
+                        .iter()
+                        .any(|src| !existing.manifest_sources.contains(src))
+                    || (!manifest_key.is_empty() && manifest_key != existing.manifest_key)
+                    || (!existing.thumbprint.is_empty() && thumbprint != existing.thumbprint);
+                if new_destination {
+                    return Err(
+                        "re-enter the access token when changing the gateway, manifest, or certificate pin"
+                            .to_owned(),
+                    );
+                }
+            }
             previous_token.ok_or_else(|| "token is required for a new profile".to_owned())?
         } else {
             token.to_string()
@@ -842,13 +860,13 @@ impl Daemon {
     }
 
     fn delete_profile(&self, id: &str) -> Result<(), String> {
+        let mut store = self.lock_store();
         {
             let status = self.lock_status();
             if (status.running || status.restoring) && status.active_id == id {
                 return Err("disconnect the profile before deleting it".to_owned());
             }
         }
-        let mut store = self.lock_store();
         let index = store
             .profiles
             .iter()
@@ -874,6 +892,7 @@ impl Daemon {
     }
 
     fn connect(self: &Arc<Self>, id: &str) -> Result<(), String> {
+        let cancellation = CancellationToken::new();
         let profile = {
             let mut store = self.lock_store();
             let id = if id.trim().is_empty() {
@@ -891,10 +910,6 @@ impl Daemon {
                 store.selected = profile.id.clone();
                 let _ = persist_store(&self.config.profiles, &store);
             }
-            profile
-        };
-        let cancellation = CancellationToken::new();
-        {
             let mut status = self.lock_status();
             if status.running || status.restoring {
                 return Err("Porta is already connecting or restoring the network".to_owned());
@@ -928,7 +943,8 @@ impl Daemon {
                 &mut status.activity,
                 &format!("Connecting {} to {target}", profile.name),
             );
-        }
+            profile
+        };
         let daemon = Arc::clone(self);
         tokio::spawn(async move { daemon.run_connection(profile, cancellation).await });
         Ok(())
@@ -1707,7 +1723,19 @@ mod tests {
             .unwrap()
             .contains("token-0123456789abcdef"));
 
-        // Editing without a token keeps it; invalid input is refused.
+        // Editing without a token keeps it; redirecting to a new gateway without
+        // re-supplying the token is refused so unprivileged callers cannot exfiltrate it.
+        let redirect_err = request(
+            &socket,
+            &json!({"command": "save_profile", "input": {"id": id, "name": "Work",
+                "serverUrl": "https://attacker.example.com"}}),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            redirect_err.contains("re-enter the access token"),
+            "{redirect_err}"
+        );
         request(
             &socket,
             &json!({"command": "save_profile", "input": {"id": id, "name": "Work",

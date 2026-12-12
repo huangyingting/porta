@@ -145,6 +145,15 @@ impl PublicConnector {
     }
 
     pub async fn connect_destination(&self, destination: &Destination) -> Result<BoxIo, DialError> {
+        self.connect_destination_with_policy(destination, None)
+            .await
+    }
+
+    pub async fn connect_destination_with_policy(
+        &self,
+        destination: &Destination,
+        policy: Option<&crate::transport::session::NetworkPolicy>,
+    ) -> Result<BoxIo, DialError> {
         let operation = async {
             let addresses = if let Some(addresses) = self.cache.get(destination.host()) {
                 addresses
@@ -169,10 +178,36 @@ impl PublicConnector {
                 self.cache.put(destination.host(), Arc::clone(&validated));
                 validated
             };
+            let allowed_addresses: Arc<[IpAddr]> = if let Some(policy) = policy {
+                let syn_transport = porta_wire::ip::Transport {
+                    protocol: 6,
+                    ports: Some((0, destination.port())),
+                    tcp_flags: Some(porta_wire::ip::Transport::TCP_SYN),
+                    ..porta_wire::ip::Transport::default()
+                };
+                let mut filtered = Vec::with_capacity(addresses.len());
+                let mut first_denied: Option<IpAddr> = None;
+                for &address in addresses.iter() {
+                    if policy.permits_packet(address, &syn_transport) {
+                        filtered.push(address);
+                    } else if first_denied.is_none() {
+                        first_denied = Some(address);
+                    }
+                }
+                if filtered.is_empty() {
+                    let denied_ip = first_denied
+                        .map(|ip| ip.to_string())
+                        .unwrap_or_else(|| destination.host().to_owned());
+                    return Err(DialError::Denied(denied_ip));
+                }
+                filtered.into()
+            } else {
+                addresses
+            };
             happy_eyeballs(
                 Arc::clone(&self.dialer),
                 destination.port(),
-                addresses,
+                allowed_addresses,
                 self.stagger,
             )
             .await
@@ -880,5 +915,18 @@ mod tests {
             Err(DialError::Denied(_))
         ));
         assert!(denied.cache.get("mixed.example").is_none());
+
+        // Account NetworkPolicy is enforced even against already-cached public DNS answers.
+        let disallow_policy = crate::transport::session::NetworkPolicy {
+            deny: vec!["1.1.1.1/32".parse().unwrap()],
+            ..crate::transport::session::NetworkPolicy::default()
+        };
+        let dest = parse_destination("example.com:443").unwrap();
+        assert!(matches!(
+            connector
+                .connect_destination_with_policy(&dest, Some(&disallow_policy))
+                .await,
+            Err(DialError::Denied(_))
+        ));
     }
 }

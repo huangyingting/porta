@@ -24,7 +24,8 @@ for target in "${targets[@]}"; do
     --target "$target" "${cargo_profile[@]}" --locked
 done
 
-library() { printf '%s/rust/target/%s/%s/libporta.a' "$repository_root" "$1" "$profile"; }
+target_dir=${CARGO_TARGET_DIR:-$repository_root/rust/target}
+library() { printf '%s/%s/%s/libporta.a' "$target_dir" "$1" "$profile"; }
 build=$repository_root/apple/build
 rm -rf "$build"
 mkdir -p "$build/macos" "$build/include"

@@ -60,6 +60,8 @@ pub enum WsError {
     NonMinimalLength,
     #[error("WebSocket frame payload exceeds {MAX_WS_FRAME_PAYLOAD} bytes")]
     PayloadTooLarge,
+    #[error("invalid WebSocket Close frame payload")]
+    InvalidClosePayload,
 }
 
 /// Appends an RFC 6455 frame to `out`. Client-to-server frames MUST pass
@@ -175,6 +177,9 @@ pub fn decode_frame(
     if let Some(key) = mask_key {
         apply_mask(&mut payload, key);
     }
+    if opcode == Opcode::Close {
+        validate_close_payload(&payload)?;
+    }
     Ok(Some((
         WsFrame {
             fin,
@@ -183,6 +188,21 @@ pub fn decode_frame(
         },
         offset + payload_len,
     )))
+}
+
+fn validate_close_payload(payload: &[u8]) -> Result<(), WsError> {
+    match payload.len() {
+        0 => Ok(()),
+        1 => Err(WsError::InvalidClosePayload),
+        _ => {
+            let code = u16::from_be_bytes([payload[0], payload[1]]);
+            let valid_code = matches!(code, 1000..=1003 | 1007..=1014 | 3000..=4999);
+            if !valid_code || std::str::from_utf8(&payload[2..]).is_err() {
+                return Err(WsError::InvalidClosePayload);
+            }
+            Ok(())
+        }
+    }
 }
 
 pub fn apply_mask(bytes: &mut [u8], key: [u8; 4]) {
@@ -228,5 +248,28 @@ mod tests {
             assert_eq!(used_srv, server_wire.len());
             assert_eq!(decoded_srv.payload, payload);
         }
+    }
+
+    #[test]
+    fn close_frames_validate_rfc6455_status_code_and_utf8_reason() {
+        // Empty Close payload and 1000 + UTF-8 reason are valid.
+        assert!(decode_frame(&[0x88, 0x00], false).unwrap().is_some());
+        assert!(decode_frame(&[0x88, 0x04, 0x03, 0xe8, b'o', b'k'], false)
+            .unwrap()
+            .is_some());
+
+        // 1-byte Close payload, wire-forbidden 1005/1006, and invalid UTF-8 reason are rejected.
+        assert_eq!(
+            decode_frame(&[0x88, 0x01, 0x00], false),
+            Err(WsError::InvalidClosePayload)
+        );
+        assert_eq!(
+            decode_frame(&[0x88, 0x02, 0x03, 0xed], false),
+            Err(WsError::InvalidClosePayload)
+        );
+        assert_eq!(
+            decode_frame(&[0x88, 0x03, 0x03, 0xe8, 0xff], false),
+            Err(WsError::InvalidClosePayload)
+        );
     }
 }

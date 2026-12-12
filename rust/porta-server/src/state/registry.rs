@@ -1722,11 +1722,11 @@ impl ClientRegistry {
             match (
                 boot_id.filter(|b| !b.is_empty() && b.len() <= 64),
                 boot_accounts,
+                prev_boot_tracker,
             ) {
-                (Some(bid), Some(boot_map)) if had_existing_replica => {
-                    // Already-tracked replica reporting per-boot deltas: immune to
-                    // `usage.json` wipes or backup rollbacks across restarts.
-                    let mut last_boot = prev_boot_tracker.unwrap_or_default();
+                (Some(bid), Some(boot_map), Some(mut last_boot)) if had_existing_replica => {
+                    // Already-tracked replica with an established boot watermark:
+                    // immune to `usage.json` wipes or backup rollbacks across restarts.
                     if last_boot.boot_id != bid {
                         last_boot.boot_id = bid.to_owned();
                         last_boot.last_boot_bytes.clear();
@@ -1764,7 +1764,11 @@ impl ClientRegistry {
                     }
                     updated_boot = Some(last_boot);
                 }
-                (opt_bid, opt_boot_map) => {
+                (opt_bid, opt_boot_map, prev_tracker) => {
+                    // First sighting of this replica (or first report after primary
+                    // restarted from `federation-usage.json` without an in-memory
+                    // boot watermark): seed `last_boot_bytes` from `boot_map` without
+                    // re-adding already-persisted boot bytes to `replica_usage`.
                     if let (Some(bid), Some(boot_map)) = (opt_bid, opt_boot_map) {
                         let mut tracker = ReplicaBootTracker {
                             boot_id: bid.to_owned(),
@@ -1777,7 +1781,7 @@ impl ClientRegistry {
                         }
                         updated_boot = Some(tracker);
                     } else {
-                        updated_boot = prev_boot_tracker;
+                        updated_boot = prev_tracker;
                     }
                     for (account_id, bytes) in accounts {
                         if known.contains(&account_id) {
@@ -4877,6 +4881,34 @@ mod tests {
             policies[0].usage_period.as_ref().unwrap().baseline_bytes,
             2000
         );
+
+        // Simulate primary restart restoring `replica_usage` without in-memory boot watermarks:
+        // an unchanged report from "0123456789abcdef" must NOT double-count its 600 boot bytes!
+        let snapshot = registry.replica_usage_snapshot();
         registry.close().await.unwrap();
+        let restarted = ClientRegistry::open(&path, "").await.unwrap();
+        restarted.restore_replica_usage(snapshot);
+        restarted
+            .record_replica_usage_report(
+                "0123456789abcdef",
+                HashMap::from([(client_id.clone(), 600)]),
+                Some("boot-2"),
+                Some(HashMap::from([(client_id.clone(), 600)])),
+                Some("2027-01"),
+            )
+            .await;
+        assert_eq!(restarted.replica_usage_bytes(&client_id), 2000);
+        // Subsequent +250 bytes on that same boot increments cleanly to 2250.
+        restarted
+            .record_replica_usage_report(
+                "0123456789abcdef",
+                HashMap::from([(client_id.clone(), 850)]),
+                Some("boot-2"),
+                Some(HashMap::from([(client_id.clone(), 850)])),
+                Some("2027-01"),
+            )
+            .await;
+        assert_eq!(restarted.replica_usage_bytes(&client_id), 2250);
+        restarted.close().await.unwrap();
     }
 }

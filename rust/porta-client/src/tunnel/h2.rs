@@ -1390,6 +1390,69 @@ pub(super) async fn measure(
     limit: Duration,
     cancellation: &CancellationToken,
 ) -> Option<Duration> {
+    measure_inner(
+        url,
+        address,
+        tls,
+        tls_sni,
+        evasion,
+        ech_config,
+        doh_urls,
+        browser,
+        protector,
+        limit,
+        false,
+        cancellation,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn measure_verified_tls(
+    url: &Url,
+    address: SocketAddr,
+    tls: &Arc<rustls::ClientConfig>,
+    tls_sni: Option<&str>,
+    evasion: porta_wire::evasion::EvasionConfig,
+    ech_config: Option<&[u8]>,
+    doh_urls: &[Url],
+    browser: Browser,
+    protector: Option<&Arc<dyn super::SocketProtector>>,
+    limit: Duration,
+    cancellation: &CancellationToken,
+) -> Option<Duration> {
+    measure_inner(
+        url,
+        address,
+        tls,
+        tls_sni,
+        evasion,
+        ech_config,
+        doh_urls,
+        browser,
+        protector,
+        limit,
+        true,
+        cancellation,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn measure_inner(
+    url: &Url,
+    address: SocketAddr,
+    tls: &Arc<rustls::ClientConfig>,
+    tls_sni: Option<&str>,
+    evasion: porta_wire::evasion::EvasionConfig,
+    ech_config: Option<&[u8]>,
+    doh_urls: &[Url],
+    browser: Browser,
+    protector: Option<&Arc<dyn super::SocketProtector>>,
+    limit: Duration,
+    require_tls_handshake: bool,
+    cancellation: &CancellationToken,
+) -> Option<Duration> {
     let deadline = Instant::now() + limit;
     let host = url.host_str()?.trim_matches(['[', ']']).to_owned();
     let resolved_ech = tokio::time::timeout_at(
@@ -1445,9 +1508,12 @@ pub(super) async fn measure(
     // The handshake only shapes the connection; its outcome does not change
     // the measurement.
     let handshake = TlsConnector::from(Arc::new(tls_cfg)).connect(server_name, wrapped);
-    tokio::select! {
-        _ = cancellation.cancelled() => {}
-        _ = tokio::time::timeout_at(deadline, handshake) => {}
+    let handshake_ok = tokio::select! {
+        _ = cancellation.cancelled() => false,
+        res = tokio::time::timeout_at(deadline, handshake) => matches!(res, Ok(Ok(_))),
+    };
+    if require_tls_handshake && !handshake_ok {
+        return None;
     }
     Some(latency)
 }

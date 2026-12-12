@@ -135,12 +135,13 @@ elif name == "systemctl":
         raise RuntimeError(f"unexpected systemctl call: {args}")
 elif name == "sysctl":
     values = state.setdefault("sysctl", {})
-    operation = [arg for arg in args if arg != "-q"]
+    ignore_missing = "-e" in args
+    operation = [arg for arg in args if arg not in ("-q", "-e")]
     if operation[0] == "-n":
         key = operation[1].replace("/", ".")
         if key in values:
             print(values[key])
-        else:
+        elif not ignore_missing:
             code = 1
     elif operation[0] == "-w":
         key, value = operation[1].split("=", 1)

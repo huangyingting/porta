@@ -106,7 +106,16 @@ impl ExitRules {
             .with_context(|| format!("exit {exit:?} is not offered by this gateway"))?;
         let generation = self.generation.fetch_add(1, Ordering::Relaxed) + 1;
         self.desired.lock().insert(lease, (table, generation));
-        self.reconcile().await?;
+        if let Err(error) = self.reconcile().await {
+            let mut desired = self.desired.lock();
+            if desired
+                .get(&lease)
+                .is_some_and(|(_, current)| *current == generation)
+            {
+                desired.remove(&lease);
+            }
+            return Err(error);
+        }
         Ok(generation)
     }
 

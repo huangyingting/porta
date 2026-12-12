@@ -178,6 +178,19 @@ class MainActivity : FlutterActivity() {
                         result.error("NO_PROFILE", "Select or create a profile first.", null)
                         return
                     }
+                    val activeId = TunnelService.currentProfileId().orEmpty()
+                    val rawStatus = TunnelService.currentStatus()
+                    if (activeId.isNotEmpty() &&
+                        !rawStatus.equals("Disconnected", ignoreCase = true) &&
+                        activeId != profile.id
+                    ) {
+                        result.error(
+                            "ALREADY_RUNNING",
+                            "Disconnect the active profile before connecting another one.",
+                            null,
+                        )
+                        return
+                    }
                     store.select(profile.id)
                     val prepareIntent = VpnService.prepare(this)
                     if (prepareIntent != null) {
@@ -334,6 +347,9 @@ class MainActivity : FlutterActivity() {
         )
         require(profile.hasEndpointOrManifest()) { "Enter a valid https:// gateway URL or porta://profile link." }
         require(isValidToken(profile.token)) { "Enter a valid access token." }
+        require(profile.relay.isEmpty() || profile.backupServers.isEmpty()) {
+            "A single relay address cannot be combined with backup servers; use per-gateway origin=IP:PORT relays."
+        }
         return profile
     }
 
@@ -424,7 +440,7 @@ class MainActivity : FlutterActivity() {
         val versionName = try {
             packageManager.getPackageInfo(packageName, 0).versionName.orEmpty()
         } catch (_: Exception) {
-            "0.1.58"
+            "0.1.59"
         }
 
         val evasionTelemetry = runCatching { JSONObject(Portamobile.evasionTelemetry()) }.getOrNull()

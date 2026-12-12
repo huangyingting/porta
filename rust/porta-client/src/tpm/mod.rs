@@ -619,8 +619,8 @@ pub async fn attest(
 #[cfg(windows)]
 mod windows_ek {
     use windows_sys::Win32::Security::Cryptography::{
-        CertCloseStore, CertEnumCertificatesInStore, CertOpenStore, NCryptFreeObject,
-        NCryptGetProperty, NCryptOpenStorageProvider, CERT_QUERY_ENCODING_TYPE,
+        CertCloseStore, CertEnumCertificatesInStore, CertFreeCertificateContext, CertOpenStore,
+        NCryptFreeObject, NCryptGetProperty, NCryptOpenStorageProvider, CERT_QUERY_ENCODING_TYPE,
         CERT_STORE_PROV_SERIALIZED, CRYPT_INTEGER_BLOB, NCRYPT_PROV_HANDLE,
     };
 
@@ -686,16 +686,21 @@ mod windows_ek {
         }
         // SAFETY: enumerating from the start of a valid store.
         let context = unsafe { CertEnumCertificatesInStore(store, std::ptr::null()) };
-        let certificate = (!context.is_null()).then(|| {
+        let certificate = if !context.is_null() {
             // SAFETY: a valid certificate context from the store.
-            let context = unsafe { &*context };
+            let cert_ref = unsafe { &*context };
             // SAFETY: the encoded certificate is valid for its length.
-            unsafe {
-                std::slice::from_raw_parts(context.pbCertEncoded, context.cbCertEncoded as usize)
+            let bytes = unsafe {
+                std::slice::from_raw_parts(cert_ref.pbCertEncoded, cert_ref.cbCertEncoded as usize)
             }
-            .to_vec()
-        });
-        // SAFETY: closing the store also frees the context.
+            .to_vec();
+            // SAFETY: CertCloseStore(store, 0) does not release active contexts;
+            // explicitly free the enumerated context before closing the store.
+            unsafe { CertFreeCertificateContext(context) };
+            Some(bytes)
+        } else {
+            None
+        };
         unsafe { CertCloseStore(store, 0) };
         certificate
     }

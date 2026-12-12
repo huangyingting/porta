@@ -31,6 +31,7 @@ pub struct Identity {
 
 pub struct AuthorizedSession {
     identity: Identity,
+    network: crate::transport::session::NetworkPolicy,
     cancellation: CancellationToken,
     release: Option<Box<dyn FnOnce() + Send>>,
 }
@@ -43,13 +44,26 @@ impl AuthorizedSession {
     ) -> Self {
         Self {
             identity,
+            network: crate::transport::session::NetworkPolicy::default(),
             cancellation,
             release: Some(Box::new(release)),
         }
     }
 
+    pub fn with_network_policy(
+        mut self,
+        network: crate::transport::session::NetworkPolicy,
+    ) -> Self {
+        self.network = network;
+        self
+    }
+
     pub fn identity(&self) -> &Identity {
         &self.identity
+    }
+
+    pub fn network(&self) -> &crate::transport::session::NetworkPolicy {
+        &self.network
     }
 
     pub fn cancellation(&self) -> CancellationToken {
@@ -79,6 +93,15 @@ pub trait Connector: Send + Sync + 'static {
         &'a self,
         destination: &'a Destination,
     ) -> BoxFuture<'a, Result<BoxIo, DialError>>;
+
+    fn connect_with_policy<'a>(
+        &'a self,
+        destination: &'a Destination,
+        policy: &'a crate::transport::session::NetworkPolicy,
+    ) -> BoxFuture<'a, Result<BoxIo, DialError>> {
+        let _ = policy;
+        self.connect(destination)
+    }
 }
 
 impl Connector for PublicConnector {
@@ -87,6 +110,17 @@ impl Connector for PublicConnector {
         destination: &'a Destination,
     ) -> BoxFuture<'a, Result<BoxIo, DialError>> {
         Box::pin(async move { self.connect_destination(destination).await })
+    }
+
+    fn connect_with_policy<'a>(
+        &'a self,
+        destination: &'a Destination,
+        policy: &'a crate::transport::session::NetworkPolicy,
+    ) -> BoxFuture<'a, Result<BoxIo, DialError>> {
+        Box::pin(async move {
+            self.connect_destination_with_policy(destination, Some(policy))
+                .await
+        })
     }
 }
 
@@ -154,7 +188,7 @@ pub struct ProxyRequest<'a> {
 pub enum ProxyAction {
     Fallthrough(FallthroughReason),
     Respond(ProxyResponse),
-    Connect(ConnectPlan),
+    Connect(Box<ConnectPlan>),
 }
 
 #[derive(Debug)]
@@ -352,7 +386,7 @@ impl ForwardProxy {
             remote = %request.client_ip,
             "forward proxy request"
         );
-        ProxyAction::Connect(ConnectPlan {
+        ProxyAction::Connect(Box::new(ConnectPlan {
             destination,
             target: target.into(),
             session,
@@ -360,10 +394,13 @@ impl ForwardProxy {
             client_ip: request.client_ip,
             started: Instant::now(),
             _permit: permit,
-        })
+        }))
     }
 
-    pub async fn establish(&self, plan: ConnectPlan) -> Result<EstablishedTunnel, ProxyResponse> {
+    pub async fn establish(
+        &self,
+        plan: Box<ConnectPlan>,
+    ) -> Result<EstablishedTunnel, ProxyResponse> {
         let ConnectPlan {
             destination,
             target,
@@ -372,7 +409,7 @@ impl ForwardProxy {
             client_ip,
             started,
             _permit,
-        } = plan;
+        } = *plan;
         let cancellation = session.cancellation();
         let upstream = tokio::select! {
             _ = request_cancellation.cancelled() => Err(response(
@@ -383,7 +420,7 @@ impl ForwardProxy {
                 StatusCode::BAD_GATEWAY,
                 "proxy destination unavailable\n",
             )),
-            result = self.connector.connect(&destination) => {
+            result = self.connector.connect_with_policy(&destination, session.network()) => {
                 result.map_err(dial_response)
             }
         };
