@@ -861,12 +861,13 @@ where
             run_reliable_writer(&mut send_stream, commands, session, &writer_cancellation);
         tokio::pin!(writing);
         let mut writer_finished = false;
+        let mut upload_streak = 0_u8;
         let mut result = async {
         'tunnel: loop {
-            if session.cancellation.is_cancelled() {
-                break Ok("cancelled");
-            }
+            let allow_upload =
+                upload_streak < 16 || !downlink_ready || session.downlink.queued_bytes() == 0;
             tokio::select! {
+            biased;
             _ = session.cancellation.cancelled() => break Ok("cancelled"),
             result = &mut writing => {
                 writer_finished = true;
@@ -878,7 +879,8 @@ where
                 assignment_ack = None;
                 downlink_ready = true;
             }
-            incoming = receive_stream.recv_data() => {
+            incoming = receive_stream.recv_data(), if allow_upload => {
+                upload_streak = upload_streak.saturating_add(1);
                 let Some(mut incoming) = incoming? else {
                     break Ok("client_eof");
                 };
@@ -967,7 +969,8 @@ where
                     }
                 }
             }
-            datagram = datagram_rx.recv(), if diagnostics.datagrams_enabled => {
+            datagram = datagram_rx.recv(), if diagnostics.datagrams_enabled && allow_upload => {
+                upload_streak = upload_streak.saturating_add(1);
                 let Some(datagram) = datagram else {
                     diagnostics.disable_datagrams("reader_ended");
                     continue;
@@ -1017,6 +1020,7 @@ where
                 writer.control(peers_capsule(&peers)?, None)?;
             }
             packet = session.downlink.next_packet(), if downlink_ready => {
+                upload_streak = 0;
                 let Some(packet) = packet else {
                     break Ok("downlink_closed");
                 };

@@ -458,10 +458,18 @@ struct NonceWindow {
     next_expiry: Option<OffsetDateTime>,
 }
 
-#[derive(Default)]
-struct ReplicaBootTracker {
-    boot_id: String,
-    last_boot_bytes: HashMap<String, u64>,
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+pub struct ReplicaBootTracker {
+    pub boot_id: String,
+    #[serde(default)]
+    pub last_boot_bytes: HashMap<String, u64>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+pub struct PersistedReplicaUsage {
+    pub usage: HashMap<String, HashMap<String, u64>>,
+    #[serde(default)]
+    pub boots: HashMap<String, ReplicaBootTracker>,
 }
 
 #[derive(Default)]
@@ -1852,9 +1860,36 @@ impl ClientRegistry {
         state.replica_usage = snapshot;
     }
 
+    /// Restores both cumulative replica usage and per-replica boot watermarks.
+    pub fn restore_replica_usage_state(&self, persisted: PersistedReplicaUsage) {
+        let mut state = self.inner.state.lock();
+        state.replica_usage = persisted.usage;
+        state.replica_boots = persisted.boots;
+    }
+
     /// Exports current replica lifetime usage snapshots for persistence.
     pub fn replica_usage_snapshot(&self) -> HashMap<String, HashMap<String, u64>> {
         self.inner.state.lock().replica_usage.clone()
+    }
+
+    /// Exports both cumulative replica usage and per-replica boot watermarks.
+    pub fn replica_usage_state_snapshot(&self) -> PersistedReplicaUsage {
+        let state = self.inner.state.lock();
+        PersistedReplicaUsage {
+            usage: state.replica_usage.clone(),
+            boots: state.replica_boots.clone(),
+        }
+    }
+
+    /// Returns the primary's last acknowledged boot watermark (`boot_id` +
+    /// per-account `last_boot_bytes`) for `replica_id`, when known.
+    pub fn replica_boot_watermark(&self, replica_id: &str) -> Option<ReplicaBootTracker> {
+        self.inner
+            .state
+            .lock()
+            .replica_boots
+            .get(replica_id)
+            .cloned()
     }
 
     /// Sum of lifetime IP bytes reported by all replicas for `account_id`.

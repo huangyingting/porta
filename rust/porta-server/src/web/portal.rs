@@ -381,6 +381,15 @@ impl ManifestPublisher {
     /// pre-compressed `<path>.gz` sibling) to local disk for zero-egress R2/S3/CDN sync.
     pub fn with_export_path(mut self, export_path: Option<std::path::PathBuf>) -> Self {
         self.export_path = export_path.filter(|p| !p.as_os_str().is_empty());
+        if let Some(path) = &self.export_path {
+            let seq_path = std::path::PathBuf::from(format!("{}.seq", path.display()));
+            if let Ok(raw) = std::fs::read_to_string(&seq_path) {
+                if let Ok(saved_seq) = raw.trim().parse::<u64>() {
+                    self.last_sequence
+                        .fetch_max(saved_seq, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
+        }
         self
     }
 
@@ -479,9 +488,10 @@ impl ManifestPublisher {
         fallback_origin: Option<&str>,
         now_unix: u64,
     ) -> Result<(String, String), String> {
+        let effective_fallback = self.self_origin.as_deref().or(fallback_origin);
         let mut gateways = if !self.gateways.is_empty() {
             self.gateways.clone()
-        } else if let Some(origin) = fallback_origin {
+        } else if let Some(origin) = effective_fallback {
             vec![porta_wire::manifest::ManifestGateway {
                 url: origin.to_owned(),
                 region: String::new(),
@@ -499,7 +509,7 @@ impl ManifestPublisher {
         };
         let peer_loads = self.peer_loads.as_ref().map(|provider| provider());
         let local_load = self.local_load.as_ref().map(|provider| provider());
-        let fallback_norm = fallback_origin.and_then(|o| client_access_origin(o).ok());
+        let fallback_norm = effective_fallback.and_then(|o| client_access_origin(o).ok());
         if local_load.is_some() || peer_loads.is_some() {
             for gw in &mut gateways {
                 let gw_origin = client_access_origin(&gw.url).ok();
@@ -620,16 +630,26 @@ impl ManifestPublisher {
         let gzip_document =
             porta_client::manifest::gzip_compress_manifest(document.as_bytes()).unwrap_or_default();
         let gzip_etag = manifest_gzip_etag(&document);
-        if let Some(export_path) = &self.export_path {
-            if let Err(error) = atomic_export_file(export_path, document.as_bytes()) {
-                tracing::warn!(
-                    path = %export_path.display(),
-                    %error,
-                    "could not export signed manifest file"
-                );
-            } else if !gzip_document.is_empty() {
-                let gz_path = std::path::PathBuf::from(format!("{}.gz", export_path.display()));
-                let _ = atomic_export_file(&gz_path, &gzip_document);
+        // Never export a request-derived Host origin when neither explicit
+        // `--manifest-gateway` entries nor `--public-origin` (`self_origin`) are set.
+        if (!self.gateways.is_empty() || self.self_origin.is_some()) && self.export_path.is_some() {
+            if let Some(export_path) = &self.export_path {
+                if let Err(error) = atomic_export_file(export_path, document.as_bytes()) {
+                    tracing::warn!(
+                        path = %export_path.display(),
+                        %error,
+                        "could not export signed manifest file"
+                    );
+                } else {
+                    let seq_path =
+                        std::path::PathBuf::from(format!("{}.seq", export_path.display()));
+                    let _ = atomic_export_file(&seq_path, format!("{sequence}\n").as_bytes());
+                    if !gzip_document.is_empty() {
+                        let gz_path =
+                            std::path::PathBuf::from(format!("{}.gz", export_path.display()));
+                        let _ = atomic_export_file(&gz_path, &gzip_document);
+                    }
+                }
             }
         }
         let snapshot = CachedManifestSnapshot {
@@ -916,11 +936,15 @@ impl Portal {
             response.set_header("Allow", "GET, HEAD");
             return Some(response);
         }
-        let fallback_origin = client_access_origin(&format!(
-            "https://{}",
-            portal_request_host_with_proxies(request, &self.trusted_proxies)
-        ))
-        .ok();
+        let fallback_origin = if let Some(origin) = publisher.self_origin() {
+            Some(origin.to_owned())
+        } else {
+            client_access_origin(&format!(
+                "https://{}",
+                portal_request_host_with_proxies(request, &self.trusted_proxies)
+            ))
+            .ok()
+        };
         let accepts_gzip = accept_encoding_allows_gzip(request.header("accept-encoding"));
         match publisher.render_negotiated(fallback_origin.as_deref(), now, accepts_gzip) {
             Ok((body, etag, is_gzip)) => {

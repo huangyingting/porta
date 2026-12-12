@@ -562,6 +562,20 @@ impl TrustedProxies {
         self.networks.iter().any(|net| net.contains(&normalized))
     }
 
+    /// Returns `true` only when `address` is both configured as trusted AND
+    /// falls within Cloudflare's published edge CIDRs (the only peers allowed
+    /// to supply `CF-Connecting-IP` directly).
+    pub fn is_cloudflare(&self, address: IpAddr) -> bool {
+        if !self.contains(address) {
+            return false;
+        }
+        let normalized = Self::normalize_ip(address);
+        CLOUDFLARE_PROXY_CIDRS.iter().any(|cidr| {
+            cidr.parse::<ipnet::IpNet>()
+                .is_ok_and(|net| net.contains(&normalized))
+        })
+    }
+
     pub fn normalize_ip(address: IpAddr) -> IpAddr {
         match address {
             IpAddr::V6(v6) => v6

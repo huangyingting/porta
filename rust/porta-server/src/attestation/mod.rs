@@ -19,6 +19,9 @@ pub enum AttestationError {
     /// The evidence is well formed but not trustworthy.
     #[error("{0}")]
     Untrusted(&'static str),
+    /// Temporary verifier state (such as an uninitialized revocation list) prevents checking right now.
+    #[error("{0}")]
+    Unavailable(&'static str),
 }
 
 impl AttestationError {
@@ -28,5 +31,9 @@ impl AttestationError {
 
     pub const fn untrusted(message: &'static str) -> Self {
         Self::Untrusted(message)
+    }
+
+    pub const fn unavailable(message: &'static str) -> Self {
+        Self::Unavailable(message)
     }
 }

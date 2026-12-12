@@ -24,6 +24,7 @@ pub struct AttestationService {
     android: Arc<AndroidVerifier>,
     tpm: Option<Arc<TpmVerifier>>,
     federation_proxy: Option<crate::ops::federation::FederationClient>,
+    proxy_permits: Arc<tokio::sync::Semaphore>,
     abuse: Option<Arc<AbuseGuard>>,
     camouflage: bool,
 }
@@ -35,6 +36,7 @@ impl AttestationService {
             android,
             tpm: None,
             federation_proxy: None,
+            proxy_permits: Arc::new(tokio::sync::Semaphore::new(8)),
             abuse: None,
             camouflage: false,
         }
@@ -101,8 +103,38 @@ impl AttestationService {
         };
         if let Some(proxy) = &self.federation_proxy {
             if self.registry.is_replica() {
+                let token = request
+                    .header("authorization")
+                    .and_then(|value| value.strip_prefix("Bearer "))
+                    .unwrap_or_default();
+                let Some(proof) = proof(request) else {
+                    if self.camouflage {
+                        return None;
+                    }
+                    return Some(error(401, "the request has no device proof"));
+                };
+                if token.is_empty()
+                    || device_auth::verify(
+                        &proof,
+                        token,
+                        "POST",
+                        &request.path,
+                        OffsetDateTime::now_utc(),
+                    )
+                    .is_err()
+                {
+                    if self.camouflage {
+                        return None;
+                    }
+                    return Some(error(401, "the token or device proof is not valid"));
+                }
+                let Ok(_permit) = self.proxy_permits.try_acquire() else {
+                    let mut response = error(503, "the gateway is busy verifying devices");
+                    response.set_header("Retry-After", "2");
+                    return Some(response);
+                };
                 let upstream_resp = proxy.proxy_attestation(request).await;
-                if (200..300).contains(&upstream_resp.status) || upstream_resp.status >= 500 {
+                if (200..300).contains(&upstream_resp.status) {
                     if let Some(res) = reservation {
                         res.refund();
                     }
@@ -191,6 +223,11 @@ impl AttestationService {
         };
         Some(match result {
             Ok(result) => self.record(&account, &device, result).await,
+            Err(AttestationError::Unavailable(message)) => {
+                let mut response = error(503, message);
+                response.set_header("Retry-After", "5");
+                response
+            }
             Err(reason) => {
                 tracing::info!(account_id = %account, device_id = %device, %reason, "device attestation refused");
                 error(422, &reason.to_string())

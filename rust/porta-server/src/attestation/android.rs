@@ -56,6 +56,8 @@ pub struct AndroidVerifier {
     require_verified_boot: bool,
     /// Serial numbers (lowercase hex) of revoked attestation certificates.
     revoked: Arc<RwLock<HashSet<String>>>,
+    revocations_loaded: std::sync::atomic::AtomicBool,
+    require_loaded_revocations: std::sync::atomic::AtomicBool,
 }
 
 impl AndroidVerifier {
@@ -83,11 +85,61 @@ impl AndroidVerifier {
             challenge,
             require_verified_boot,
             revoked: Arc::default(),
+            revocations_loaded: std::sync::atomic::AtomicBool::new(false),
+            require_loaded_revocations: std::sync::atomic::AtomicBool::new(false),
         }
+    }
+
+    /// Requires at least one successful revocation snapshot load (from disk
+    /// cache or live HTTPS refresh) before accepting Android attestations.
+    pub fn require_revocation_list(&self) {
+        self.require_loaded_revocations
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    pub fn has_loaded_revocations(&self) -> bool {
+        self.revocations_loaded
+            .load(std::sync::atomic::Ordering::Acquire)
     }
 
     pub fn set_revoked(&self, revoked: HashSet<String>) {
         *self.revoked.write() = revoked;
+        self.revocations_loaded
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    pub fn load_cached_revocations(&self, path: &std::path::Path) -> bool {
+        let Ok(bytes) = std::fs::read(path) else {
+            return false;
+        };
+        let Ok(entries) = serde_json::from_slice::<Vec<String>>(&bytes) else {
+            return false;
+        };
+        self.set_revoked(entries.into_iter().collect());
+        true
+    }
+
+    pub fn save_cached_revocations(&self, path: &std::path::Path) -> std::io::Result<()> {
+        use std::io::Write as _;
+        let mut sorted: Vec<String> = self.revoked.read().iter().cloned().collect();
+        sorted.sort();
+        let encoded = serde_json::to_vec(&sorted).map_err(std::io::Error::other)?;
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| std::path::Path::new("."));
+        let temp = path.with_extension(format!("tmp-{}", std::process::id()));
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .write(true)
+            .open(&temp)?;
+        file.write_all(&encoded)?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&temp, path)?;
+        let _ = std::fs::File::open(parent).and_then(|d| d.sync_all());
+        Ok(())
     }
 
     /// Replaces the revocation list with Google's current one. The previous
@@ -97,15 +149,25 @@ impl AndroidVerifier {
         struct Status {
             entries: std::collections::HashMap<String, serde_json::Value>,
         }
-        let response = http
+        const MAX_CRL_BYTES: usize = 16 << 20;
+        let mut response = http
             .get(STATUS_URL)
             .send()
             .await
             .and_then(reqwest::Response::error_for_status)
             .map_err(|error| error.to_string())?;
-        let body = response.bytes().await.map_err(|error| error.to_string())?;
-        if body.len() > 16 << 20 {
+        if response
+            .content_length()
+            .is_some_and(|len| len > MAX_CRL_BYTES as u64)
+        {
             return Err("the attestation status list is too large".to_owned());
+        }
+        let mut body = Vec::new();
+        while let Some(chunk) = response.chunk().await.map_err(|error| error.to_string())? {
+            if body.len() + chunk.len() > MAX_CRL_BYTES {
+                return Err("the attestation status list is too large".to_owned());
+            }
+            body.extend_from_slice(&chunk);
         }
         let status: Status = serde_json::from_slice(&body).map_err(|error| error.to_string())?;
         let revoked = status
@@ -129,6 +191,17 @@ impl AndroidVerifier {
         if chain.len() < 2 {
             return Err(AttestationError::invalid(
                 "the key has no attestation certificate chain",
+            ));
+        }
+        if self
+            .require_loaded_revocations
+            .load(std::sync::atomic::Ordering::Acquire)
+            && !self
+                .revocations_loaded
+                .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return Err(AttestationError::unavailable(
+                "the Android attestation revocation list is still loading; retry shortly",
             ));
         }
         let certificates = chain
