@@ -78,7 +78,9 @@ PORTA_SERVER_ARGS="--camouflage-upstream https://example.org --disable-public-po
 
 ## 多区域低成本全球集群（无密钥联邦 + 签名清单）
 
-当需要在香港、新加坡、东京、法兰克福、美西等多地部署多个廉价 VPS 实现跨境加速、容灾和负载均衡时，推荐使用 **主控制台 + 无密钥边缘副本 + 签名清单** 架构：
+当需要在香港、新加坡、东京、法兰克福、美西等多地部署多个廉价 VPS 实现跨境加速、容灾和负载均衡时，推荐使用 **主网关（Primary）+ 无密钥边缘副本（Replica）+ 签名清单** 架构：
+
+> **控制面与数据面分离：** “副本”仅表示账户、设备公钥、策略与签名清单的只读同步（无需外部数据库）；**所有 VPN 数据流量均在用户所连的副本节点本地直接出网，绝不绕回主网关**。详细职责对比与主/备离线容灾机制见 [全球多区域联邦与签名加密清单](architecture.md#全球多区域联邦与签名加密清单)。
 
 1. **边缘节点零数据库、无明文私钥：**
    - 在主节点部署时指定 `PORTA_FEDERATION_TOKEN`；在各边缘副本上通过 `--federation-primary` 连接主节点（可选搭配 `--federation-backups`、`--federation-dials` 与 `--federation-proxy-enrollment`）：
@@ -91,7 +93,7 @@ PORTA_SERVER_ARGS="--camouflage-upstream https://example.org --disable-public-po
        --domain hk.example.com \
        --federation-primary https://eu.example.com
      ```
-   - 边缘节点周期性拉取非敏感的账户散列、设备公钥、全局配额汇总与已签名清单，并在本地保留只读缓存；即使主节点暂时不可达，已预热的边缘副本仍可继续服务既有设备。
+   - 边缘节点每 15 秒周期性拉取非敏感的账户散列、设备公钥、全局配额汇总与已签名清单，并向主网关上报活跃隧道数、月流量与健康状态（连续 90 秒失联时主网关自动将其清单权重置为 `0` 实现无感摘除）；本地持久化的只读缓存确保即使主节点暂时不可达，已预热的边缘副本仍可继续服务既有设备。
 2. **使用 `porta-keygen` 生成离线签名清单：**
    ```sh
    # 1. 生成一次离线 ECDSA P-256 签名私钥与 Base64URL SPKI 公钥

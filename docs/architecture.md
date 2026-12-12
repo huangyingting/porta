@@ -510,12 +510,25 @@ the final partial buffer is flushed when the copy direction completes.
 
 ## Multi-region federation and keyless edge replicas
 
-Multi-country deployments separate control-plane secrets from edge data-plane
-nodes (`federation.rs`):
+Multi-country deployments use a **primary + keyless replica** topology so a
+single client profile works seamlessly across every region without running or
+paying for a shared external database (such as PostgreSQL or etcd). Crucially,
+**"replica" applies only to the control plane** (accounts, devices, policies,
+and signed manifests) — **never the VPN data plane**:
+
+- **VPN data traffic is 100% local on every replica:** When a client connects to
+  a regional replica (for example, Tokyo or Hong Kong), the replica terminates
+  TLS/QUIC locally, allocates a tunnel IP from its own IPv4/IPv6 pool, and
+  routes internet traffic directly out of that region. User traffic is never
+  hairpinned through the primary.
+- **Control-plane state is centralized on the primary:** Only one node holds
+  writable account state, admin/SSO controls, audit logs, and the manifest
+  signing key (`--manifest-signing-key`). Replicas stay stateless with respect
+  to signing secrets and maintain only a persisted read-only mirror on disk.
 
 ```mermaid
 flowchart TB
-    subgraph Control["Primary Control Plane (Hidden)"]
+    subgraph Control["Primary Control Plane (Can Also Serve Local Tunnels)"]
         P["Primary Gateway<br/>Accounts · SSO · Audit · Manifest Signing Key"]
     end
 
@@ -525,7 +538,7 @@ flowchart TB
         M3["Inline Cold-Boot Seed<br/>(inline:base64url)"]
     end
 
-    subgraph Replicas["Keyless Regional Edge Replicas"]
+    subgraph Replicas["Keyless Regional Edge Replicas (Direct Local Internet Exit)"]
         R1["Hong Kong / Tokyo Edge"]
         R2["Singapore Edge"]
         R3["Frankfurt / US West Edge"]
@@ -534,7 +547,7 @@ flowchart TB
     C["Single-Profile Client<br/>(porta://profile)"]
 
     P -->|"Signed + AES-256-GCM Manifest"| Mirrors
-    P <-->|"/federation/v1/* (ETag + gzip + usage deltas)"| R1
+    P <-->|"/federation/v1/* (ETag + gzip + usage & health telemetry)"| R1
     P <-->|"/federation/v1/*"| R2
     P <-->|"/federation/v1/*"| R3
 
@@ -544,25 +557,56 @@ flowchart TB
     C -.->|"3. Failover / Drain / In-Tunnel Gossip"| R3
 ```
 
-- **Primary control plane**: A small hidden primary holds account management,
-  SSO, audit logs, and the manifest ECDSA signing key (`--manifest-signing-key`),
-  and exposes `/federation/v1/*` authenticated by `PORTA_FEDERATION_TOKEN`.
+### Primary vs. replica responsibilities
+
+| Function | Primary gateway | Replica gateway |
+| --- | --- | --- |
+| **VPN data plane & internet exit** | Full gateway (optional if hidden control-plane-only) | Full independent gateway; traffic exits directly from the replica's region |
+| **Tunnel IPv4/IPv6 leases** | Local pool (`leases.json`) | Independent local pool (`leases.json`) |
+| **Account, device & policy writes** | Authoritative read/write (`clients.json`, admin UI/API, SSO, audit log) | Read-only mirror (admin mutations refused) |
+| **Account & policy sync** | Serves `GET /federation/v1/state` & `/registry` (`ETag` + `gzip`) | Polls primary every 15s and persists the last copy on disk |
+| **First-time device enrollment & attestation** | Processes locally and records device key | Transparently proxies `/federation/v1/enroll` & `/attestation` to primary (`--federation-proxy-enrollment`) to prevent split-brain writes |
+| **Global monthly account quotas** | Aggregates per-replica snapshots (`federation-usage.json`) | Pushes local usage deltas every 15s (`POST /federation/v1/usage`) and enforces `global + unsynced_local` locally every 5s |
+| **Signed fleet manifest (`/v1/manifest`)** | Signs with ECDSA P-256 (`--manifest-signing-key`) and dynamically weights every node | Keyless mirror (`GET /federation/v1/manifest` -> `mirrored-manifest.json`); never holds signing private keys |
+| **Health & capacity telemetry** | Tracks live replica health (`porta_federation_replicas_total` / `stale`) and drains stale replicas (`>90s` -> `weight = 0`) | Pushes `active_tunnels`, `monthly_bytes`, and `healthy` every 15s (`porta_federation_connected` / `clients`) |
+
+*(Standalone gateways — such as a development or isolated staging host — run
+without `PORTA_FEDERATION_TOKEN` / `--federation-primary` and maintain their own
+independent registry outside the production cluster.)*
+
+### Synchronization, telemetry, and outage behavior
+
+- **Primary control plane**: The primary holds account management, SSO, audit
+  logs, and the manifest ECDSA signing key (`--manifest-signing-key`), and
+  exposes `/federation/v1/*` authenticated by `PORTA_FEDERATION_TOKEN`.
 - **Keyless regional replicas**: Public edge gateways in Hong Kong, Tokyo,
   Singapore, Frankfurt, or US West run with `--federation-primary` (plus
   optional `--federation-backups` and `--federation-dials` clean-IP overrides).
   Replicas sync account token hashes, device keys, policies, global quota usage,
-  and pre-signed manifests (`GET /federation/v1/state` / `/registry` /
+  and pre-signed manifests (`GET /federation/v1/state`, `/registry`, and
   `/manifest`) using conditional `If-None-Match` (`304 Not Modified`) and `gzip`
-  compression, persisting mirrored state and `mirrored-manifest.json` on disk so
-  restarts during a primary outage continue serving both tunnels and
-  `/v1/manifest` without holding any signing private key.
+  compression, persisting mirrored state and `mirrored-manifest.json` on disk.
 - **Global quota convergence & enrollment proxying**: Replicas push local usage
-  deltas via `POST /federation/v1/usage` and enforce
+  deltas and live node telemetry (`active_tunnels`, `monthly_bytes`, `healthy`)
+  every 15 seconds via `POST /federation/v1/usage`, and enforce
   `global_quota_used_bytes + local_unsynced_delta >= monthly_quota_bytes` in
   real time across active sessions. With `--federation-proxy-enrollment`,
   replicas proxy first-time device enrollment (`POST /federation/v1/enroll`) and
   Android / TPM hardware attestation (`POST /federation/v1/attestation`) to the
   primary so client profiles never need the primary's address.
+- **Primary outage resilience**: Because each warmed replica persists its last
+  synced registry and `mirrored-manifest.json` on disk, **existing enrolled
+  devices continue connecting to and routing traffic through every healthy
+  replica even if the primary goes offline or restarts**. Only new device
+  enrollments, admin changes/revocations, and freshly signed manifest updates
+  wait for the primary to return. Cold-booting replicas with no cached registry
+  hold `/readyz` (`federation_sync`) and return retryable `503` until their
+  first sync succeeds.
+- **Replica outage auto-draining**: If a replica stops pushing telemetry for
+  more than 90 seconds (6 missed 15-second ticks), the primary increments
+  `porta_federation_replicas_stale` and advertises `weight = 0` for that
+  replica in `/v1/manifest`, causing clients to automatically shift traffic to
+  healthy regions.
 
 ## Device identity and attestation
 
