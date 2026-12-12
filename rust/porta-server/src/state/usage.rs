@@ -637,6 +637,9 @@ impl Session {
         self.counters
             .packets_up
             .fetch_add(packets, Ordering::Relaxed);
+        let _ = self
+            .store
+            .ensure_month(ym_from_datetime(OffsetDateTime::now_utc()));
         self.store.monthly_bytes.fetch_add(bytes, Ordering::Relaxed);
         self.counters.end_update();
     }
@@ -649,6 +652,9 @@ impl Session {
         self.counters
             .packets_down
             .fetch_add(packets, Ordering::Relaxed);
+        let _ = self
+            .store
+            .ensure_month(ym_from_datetime(OffsetDateTime::now_utc()));
         self.store.monthly_bytes.fetch_add(bytes, Ordering::Relaxed);
         self.counters.end_update();
     }

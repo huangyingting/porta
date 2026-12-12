@@ -1488,8 +1488,6 @@ async fn run_loop(
             SessionExit::Run(error) => {
                 if started.elapsed() >= STABLE_CONNECTION {
                     failures = 0;
-                } else {
-                    attempts = attempts.wrapping_add(1);
                 }
                 match error {
                     RunError::Tunnel(error) => retry_error = Some(error),

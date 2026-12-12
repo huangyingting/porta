@@ -111,22 +111,14 @@ class _ProfileEditorSheetState extends State<ProfileEditorSheet> {
       // Preserve the raw porta://profile URI in serverUrl so the native backend
       // extracts manifest keys, secrets, DoH resolvers, SNI, and thumbprints!
       _serverCtrl.text = raw.trim();
-      if (parsed.token.isNotEmpty) _tokenCtrl.text = parsed.token;
-      if (parsed.backupServers.isNotEmpty) {
-        _backupsCtrl.text = parsed.backupServers.join('\n');
-      }
-      if (parsed.relay.isNotEmpty) _relayCtrl.text = parsed.relay;
+      _tokenCtrl.text = parsed.token;
+      _backupsCtrl.text = parsed.backupServers.join('\n');
+      _relayCtrl.text = parsed.relay;
       _transport = normalizeTransport(parsed.transport);
       _bypassChina = parsed.bypassChina;
-      if (parsed.evasion.isNotEmpty) {
-        _evasion = normalizeEvasion(parsed.evasion);
-      }
-      if (parsed.tlsEch.isNotEmpty) {
-        _tlsEch = normalizeTlsEch(parsed.tlsEch);
-      }
-      if (parsed.echConfig.isNotEmpty) {
-        _echConfigCtrl.text = parsed.echConfig;
-      }
+      _evasion = parsed.evasion.isEmpty ? 'auto' : normalizeEvasion(parsed.evasion);
+      _tlsEch = parsed.tlsEch.isEmpty ? 'auto' : normalizeTlsEch(parsed.tlsEch);
+      _echConfigCtrl.text = parsed.echConfig;
       _saveError = null;
       _quickFeedback = widget.strings.t(
         'Profile link parsed — tap Save Profile to finish.',

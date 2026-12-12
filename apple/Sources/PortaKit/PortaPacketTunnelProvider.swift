@@ -532,7 +532,7 @@ open class PortaPacketTunnelProvider: NEPacketTunnelProvider {
                     let family = packet.first.map { $0 >> 4 } == 6 ? AF_INET6 : AF_INET
                     self.packetFlow.writePackets([packet], withProtocols: [NSNumber(value: family)])
                 } catch let error as PortaError {
-                    guard self.lock.withLock({ self.running && !self.stopped }) else { return }
+                    guard self.lock.withLock({ self.running && !self.stopped && self.session === session }) else { return }
                     if case .retryable = error {
                         self.record("Connection lost: \(error)")
                         self.reconnect()
@@ -542,7 +542,7 @@ open class PortaPacketTunnelProvider: NEPacketTunnelProvider {
                     }
                     return
                 } catch {
-                    guard self.lock.withLock({ self.running && !self.stopped }) else { return }
+                    guard self.lock.withLock({ self.running && !self.stopped && self.session === session }) else { return }
                     self.record("Connection ended: \(error.localizedDescription)")
                     self.cancelTunnelWithError(error)
                     return

@@ -328,9 +328,11 @@ impl RetryController {
 }
 
 fn refill_retry(bucket: &mut RetryBucket, rate: f64, burst: f64, now: Instant) {
-    let elapsed = now.saturating_duration_since(bucket.updated);
-    bucket.tokens = (bucket.tokens + elapsed.as_secs_f64() * rate).min(burst);
-    bucket.updated = now;
+    if now > bucket.updated {
+        let elapsed = now.duration_since(bucket.updated);
+        bucket.tokens = (bucket.tokens + elapsed.as_secs_f64() * rate).min(burst);
+        bucket.updated = now;
+    }
 }
 
 fn normalize_mapped_address(address: IpAddr) -> IpAddr {

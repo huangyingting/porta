@@ -768,9 +768,32 @@ impl Connection {
     }
 
     pub async fn receive(&self) -> Result<Bytes, ClientError> {
-        let mut inbound = self.inner.inbound.lock().await;
+        let mut inbound = tokio::select! {
+            biased;
+            guard = self.inner.inbound.lock() => guard,
+            _ = self.inner.cancellation.cancelled() => {
+                return Err(self.inner.failure.current().unwrap_or(ClientError::Closed));
+            }
+        };
         loop {
-            match self.inner.failure.next(&mut inbound).await? {
+            let item = tokio::select! {
+                biased;
+                next = self.inner.failure.next(&mut inbound) => next?,
+                _ = self.inner.cancellation.cancelled() => {
+                    if let Some(error) = self.inner.failure.current() {
+                        if !error.is_retryable() && !matches!(error, ClientError::Closed) {
+                            return Err(error);
+                        }
+                    }
+                    match inbound.try_recv() {
+                        Ok(item) => item,
+                        Err(_) => {
+                            return Err(self.inner.failure.current().unwrap_or(ClientError::Closed));
+                        }
+                    }
+                }
+            };
+            match item {
                 Inbound::Packet(packet) => {
                     if packet.len() > usize::from(self.lease.mtu) {
                         continue;
@@ -795,6 +818,7 @@ impl Connection {
 
     pub async fn close(&self) {
         self.inner.failure.report_clean_close();
+        let _ = self.inner.failure.set(ClientError::Closed);
         if !self.inner.closed.swap(true, Ordering::AcqRel) {
             self.inner.cancellation.cancel();
             self.inner.tasks.close();

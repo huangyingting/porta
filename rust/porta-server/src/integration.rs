@@ -2078,12 +2078,28 @@ impl PacketRouter for RouterAdapter {
                 None
             };
             let (is_first_lane, has_exit) = {
-                let groups = lane_groups.lock();
-                match groups.get(&(address, lease_generation)) {
-                    Some(group) => (false, group.exit.is_some()),
-                    None => (true, false),
-                }
+                let mut groups = lane_groups.lock();
+                let group = groups
+                    .entry((address, lease_generation))
+                    .or_insert_with(|| LeaseLaneGroup {
+                        active_handles: 0,
+                        exit: None,
+                    });
+                let first = group.active_handles == 0;
+                group.active_handles += 1;
+                (first, group.exit.is_some())
             };
+            let rollback_lane_reservation =
+                |lane_groups: &Mutex<HashMap<(Ipv4Addr, u64), LeaseLaneGroup>>| {
+                    let mut groups = lane_groups.lock();
+                    if let Some(group) = groups.get_mut(&(address, lease_generation)) {
+                        if group.active_handles > 1 {
+                            group.active_handles -= 1;
+                        } else {
+                            groups.remove(&(address, lease_generation));
+                        }
+                    }
+                };
             // The exit rule is in place before the client can send.
             let assigned_exit = match (&request.network.exit, exits) {
                 (None, _) => None,
@@ -2091,12 +2107,14 @@ impl PacketRouter for RouterAdapter {
                 (Some(exit), Some(exits)) => match exits.assign(address, exit).await {
                     Ok(generation) => Some((exits, generation)),
                     Err(error) => {
+                        rollback_lane_reservation(&lane_groups);
                         tracing::warn!(%error, %address, "refusing a tunnel whose exit is unavailable");
                         session.close();
                         return Err(RouteError::Unavailable);
                     }
                 },
                 (Some(exit), None) => {
+                    rollback_lane_reservation(&lane_groups);
                     tracing::warn!(exit, %address, "refusing a tunnel for an exit this gateway does not offer");
                     session.close();
                     return Err(RouteError::Unavailable);
@@ -2122,17 +2140,14 @@ impl PacketRouter for RouterAdapter {
                     created
                 }
             };
-            {
+            if let Some(assigned) = assigned_exit {
                 let mut groups = lane_groups.lock();
-                let group = groups
-                    .entry((address, lease_generation))
-                    .or_insert_with(|| LeaseLaneGroup {
-                        active_handles: 0,
-                        exit: None,
-                    });
-                group.active_handles += 1;
-                if let Some(assigned) = assigned_exit {
-                    group.exit = Some(assigned);
+                if let Some(group) = groups.get_mut(&(address, lease_generation)) {
+                    if group.exit.is_none() {
+                        group.exit = Some(assigned);
+                    } else {
+                        assigned.0.release(address, assigned.1);
+                    }
                 }
             }
             drop(_exit_guard);

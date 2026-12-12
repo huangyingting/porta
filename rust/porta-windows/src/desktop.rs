@@ -454,10 +454,39 @@ impl Controller {
             })?;
             let mut profile = match existing {
                 Some(mut profile) => {
+                    if effective_token.is_empty() {
+                        let allowed_origins = std::iter::once(profile.server_url.as_str())
+                            .chain(profile.backup_servers.iter().map(String::as_str))
+                            .filter_map(|s| parse_origin(s.trim()).ok())
+                            .collect::<Vec<_>>();
+                        let next_origins = std::iter::once(raw_server_url)
+                            .chain(backup_servers.iter().map(String::as_str))
+                            .filter(|s| !s.trim().is_empty())
+                            .map(parse_origin)
+                            .collect::<Result<Vec<_>, _>>()?;
+                        if next_origins.iter().any(|u| !allowed_origins.contains(u)) {
+                            return Err(
+                                "re-enter the access token when changing the gateway or adding backup servers"
+                                    .to_owned(),
+                            );
+                        }
+                    }
                     profile.name = name.to_owned();
                     profile.server_url = raw_server_url.to_owned();
                     profile.backup_servers.clone_from(&backup_servers);
                     profile.transport = transport;
+                    if profile.manifest_sources.is_empty() {
+                        let next_gateways = std::iter::once(profile.server_url.as_str())
+                            .chain(profile.backup_servers.iter().map(String::as_str))
+                            .filter_map(|s| parse_origin(s.trim()).ok())
+                            .collect::<Vec<_>>();
+                        profile.relays.retain(|entry| match entry.split_once('=') {
+                            Some((orig, _)) => {
+                                parse_origin(orig.trim()).is_ok_and(|u| next_gateways.contains(&u))
+                            }
+                            None => true,
+                        });
+                    }
                     profile
                 }
                 None => {

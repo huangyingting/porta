@@ -101,7 +101,7 @@ class PortaController extends ChangeNotifier {
     }
   }
 
-  Future<void> start() async {
+  Future<void> start({bool connectAtLogin = false}) async {
     if (_disposed) return;
     _loading = true;
     _errorMessage = null;
@@ -119,6 +119,12 @@ class PortaController extends ChangeNotifier {
       _trafficSub = backend.traffic.listen(_applyTraffic);
       _initialized = true;
       await refresh();
+      if (connectAtLogin && !_disposed) {
+        final snap = await backend.connectAtLogin();
+        if (snap != null && !_disposed) {
+          _applySnapshot(snap);
+        }
+      }
     } on PortaBackendException catch (e) {
       _serviceUnavailable = e.isServiceUnavailable;
       _errorMessage = e.message;
@@ -144,18 +150,26 @@ class PortaController extends ChangeNotifier {
     if (error is PortaBackendException && error.isServiceUnavailable) {
       _serviceUnavailable = true;
       _errorMessage = error.message;
-      if (_snapshot.connected || _snapshot.running) {
-        _snapshot = PortaSnapshot(
-          platform: _snapshot.platform,
-          version: _snapshot.version,
-          profiles: _snapshot.profiles,
-          selectedProfileId: _snapshot.selectedProfileId,
-          status: 'Disconnected',
-          detail: error.message,
-          tone: PortaTone.danger,
-          activity: _snapshot.activity,
-        );
-      }
+      _trafficHistory.clear();
+      final clearedProfiles = _snapshot.profiles
+          .map(
+            (p) => p.active || p.status.isNotEmpty
+                ? PortaProfile.fromJson(
+                    <String, dynamic>{...p.toJson(), 'active': false, 'status': ''},
+                  )
+                : p,
+          )
+          .toList(growable: false);
+      _snapshot = PortaSnapshot(
+        platform: _snapshot.platform,
+        version: _snapshot.version,
+        profiles: clearedProfiles,
+        selectedProfileId: _snapshot.selectedProfileId,
+        status: 'Disconnected',
+        detail: error.message,
+        tone: PortaTone.danger,
+        activity: _snapshot.activity,
+      );
       _notify();
     }
   }
@@ -167,7 +181,10 @@ class PortaController extends ChangeNotifier {
         (_snapshot.activeProfileId != next.activeProfileId &&
             next.activeProfileId.isNotEmpty);
     _snapshot = next;
-    _serviceUnavailable = false;
+    if (_serviceUnavailable) {
+      _serviceUnavailable = false;
+      _errorMessage = null;
+    }
     if (resetHistory) {
       _trafficHistory.clear();
     }

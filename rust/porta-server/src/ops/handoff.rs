@@ -104,7 +104,7 @@ fn claim(fd: RawFd) -> Option<OwnedFd> {
 }
 
 /// An inherited socket of `kind` bound to `address`, if any. An unspecified
-/// address matches any inherited address on the same port.
+/// address matches only an unspecified inherited listener covering that family.
 pub fn take_socket(kind: Type, address: SocketAddr) -> Option<Socket> {
     let mut state = state().lock();
     let index = state.sockets.iter().position(|socket| {
@@ -114,8 +114,20 @@ pub fn take_socket(kind: Type, address: SocketAddr) -> Option<Socket> {
                 .ok()
                 .and_then(|local| local.as_socket())
                 .is_some_and(|local| {
-                    local.port() == address.port()
-                        && (address.ip().is_unspecified() || local.ip() == address.ip())
+                    if local.port() != address.port() {
+                        return false;
+                    }
+                    if !address.ip().is_unspecified() {
+                        return local.ip() == address.ip();
+                    }
+                    match (address.is_ipv4(), local.is_ipv4()) {
+                        (true, true) | (false, false) => true,
+                        // Dual-stack `[::]:port` (`IPV6_V6ONLY == false`) also covers `0.0.0.0:port`.
+                        (true, false) => {
+                            local.ip().is_unspecified() && matches!(socket.only_v6(), Ok(false))
+                        }
+                        (false, true) => false,
+                    }
                 })
     })?;
     Some(state.sockets.remove(index))
@@ -268,9 +280,28 @@ mod tests {
         pass_socket(tcp.as_fd()).unwrap();
         pass_tun("porta0", udp.as_fd()).unwrap();
         pass_tun("porta0", udp.as_fd()).unwrap();
-        let state = state().lock();
-        assert_eq!(state.passed_tuns.len(), 1);
-        assert_eq!(state.passed_sockets.len(), 1);
+        {
+            let locked = state().lock();
+            assert_eq!(locked.passed_tuns.len(), 1);
+            assert_eq!(locked.passed_sockets.len(), 1);
+        }
+
+        // IPv6 loopback listener must not be claimed by an IPv4 wildcard request.
+        if let Ok(v6_loopback) = Socket::new(Domain::IPV6, Type::STREAM, Some(Protocol::TCP)) {
+            if v6_loopback
+                .bind(&SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, 0)).into())
+                .is_ok()
+            {
+                let v6_addr = v6_loopback.local_addr().unwrap().as_socket().unwrap();
+                state().lock().sockets.push(v6_loopback);
+                assert!(take_socket(
+                    Type::STREAM,
+                    SocketAddr::from(([0, 0, 0, 0], v6_addr.port()))
+                )
+                .is_none());
+                assert!(take_socket(Type::STREAM, v6_addr).is_some());
+            }
+        }
     }
 
     #[test]

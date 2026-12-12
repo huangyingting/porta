@@ -315,7 +315,8 @@ struct Daemon {
 pub async fn run(config: DaemonConfig, cancellation: &CancellationToken) -> Result<(), RunError> {
     let store = load_store(&config.profiles)?;
     let recovery = network_recovery(&config.network_state);
-    let listener = bind_control_socket(&config.control_socket, config.group.as_deref())?;
+    let (listener, _socket_lock) =
+        bind_control_socket(&config.control_socket, config.group.as_deref())?;
     let daemon = Arc::new(Daemon {
         config,
         store: Mutex::new(store),
@@ -651,19 +652,33 @@ impl Daemon {
             if !gateways.is_empty() || !relay.is_empty() {
                 crate::failover::relay_candidate(&gateways, Some(&relay))?;
             }
+            let existing_manifest_sources = existing_profile
+                .as_ref()
+                .map_or_else(Vec::new, |p| p.manifest_sources.clone());
+            let pruned_relays = existing_profile.as_ref().map_or_else(Vec::new, |p| {
+                if !existing_manifest_sources.is_empty() {
+                    return p.relays.clone();
+                }
+                p.relays
+                    .iter()
+                    .filter(|entry| match entry.split_once('=') {
+                        Some((orig, _)) => {
+                            parse_origin(orig.trim()).is_ok_and(|u| gateways.contains(&u))
+                        }
+                        None => true,
+                    })
+                    .cloned()
+                    .collect()
+            });
             (
                 raw_server_url,
                 backup_servers,
                 relay,
-                existing_profile
-                    .as_ref()
-                    .map_or_else(Vec::new, |p| p.relays.clone()),
+                pruned_relays,
                 existing_profile
                     .as_ref()
                     .map_or_else(Vec::new, |p| p.doh_urls.clone()),
-                existing_profile
-                    .as_ref()
-                    .map_or_else(Vec::new, |p| p.manifest_sources.clone()),
+                existing_manifest_sources,
                 existing_profile
                     .as_ref()
                     .map_or_else(String::new, |p| p.manifest_key.clone()),
@@ -1528,11 +1543,20 @@ fn load_store(path: &Path) -> Result<StoreFile, RunError> {
 }
 
 fn persist_store(path: &Path, store: &StoreFile) -> std::io::Result<()> {
-    let directory = path.parent().unwrap_or_else(|| Path::new("."));
+    let directory = match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    };
     fs::create_dir_all(directory)?;
     fs::set_permissions(directory, fs::Permissions::from_mode(0o700))?;
     let mut data = serde_json::to_vec_pretty(store).map_err(std::io::Error::other)?;
     data.push(b'\n');
+    if data.len() as u64 > MAX_STORE_SIZE {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "profile store exceeds the 1 MiB limit",
+        ));
+    }
     let pending = directory.join(format!(".profiles-{}.tmp", random_id()));
     let result = (|| {
         let mut file = OpenOptions::new()
@@ -1552,13 +1576,39 @@ fn persist_store(path: &Path, store: &StoreFile) -> std::io::Result<()> {
 }
 
 /// Binds the control socket: owner root, and the control group's members
-/// may connect when a group is configured.
-fn bind_control_socket(path: &Path, group: Option<&str>) -> Result<UnixListener, RunError> {
+/// may connect when a group is configured. Holds an exclusive `flock` on a
+/// sibling `.lock` file so a duplicate daemon start fails before unlinking
+/// an active daemon's socket.
+fn bind_control_socket(path: &Path, group: Option<&str>) -> Result<(UnixListener, File), RunError> {
+    use std::os::fd::AsRawFd as _;
+
     let invalid = |message: String| {
         RunError::Invalid(format!("control socket {}: {message}", path.display()))
     };
-    if let Some(directory) = path.parent() {
+    let gid = match group {
+        Some(group) => {
+            Some(group_id(group).ok_or_else(|| invalid(format!("group {group} does not exist")))?)
+        }
+        None => None,
+    };
+    if let Some(directory) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         fs::create_dir_all(directory).map_err(|error| invalid(error.to_string()))?;
+    }
+    let mut lock_os = path.as_os_str().to_os_string();
+    lock_os.push(".lock");
+    let lock_file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(Path::new(&lock_os))
+        .map_err(|error| invalid(error.to_string()))?;
+    // SAFETY: `lock_file` is an open file descriptor owned for the lifetime of the daemon.
+    if unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        return Err(invalid(
+            "another Porta daemon is already listening on this control socket".to_owned(),
+        ));
     }
     match fs::symlink_metadata(path) {
         Ok(metadata) if std::os::unix::fs::FileTypeExt::is_socket(&metadata.file_type()) => {
@@ -1567,12 +1617,6 @@ fn bind_control_socket(path: &Path, group: Option<&str>) -> Result<UnixListener,
         Ok(_) => return Err(invalid("exists and is not a socket".to_owned())),
         Err(_) => {}
     }
-    let gid = match group {
-        Some(group) => {
-            Some(group_id(group).ok_or_else(|| invalid(format!("group {group} does not exist")))?)
-        }
-        None => None,
-    };
     let listener = UnixListener::bind(path).map_err(|error| invalid(error.to_string()))?;
     if let Some(gid) = gid {
         std::os::unix::fs::chown(path, Some(0), Some(gid))
@@ -1583,7 +1627,7 @@ fn bind_control_socket(path: &Path, group: Option<&str>) -> Result<UnixListener,
         fs::Permissions::from_mode(if gid.is_some() { 0o660 } else { 0o600 }),
     )
     .map_err(|error| invalid(error.to_string()))?;
-    Ok(listener)
+    Ok((listener, lock_file))
 }
 
 /// The numeric ID of a group from /etc/group.

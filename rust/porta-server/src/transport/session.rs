@@ -937,15 +937,38 @@ impl TunnelRouting {
             }
             Some(pool) => {
                 let pool = ipnet::IpNet::V6(pool.trunc());
-                if !routing.is_full_tunnel() && !routing.routes.contains(&pool) {
+                if !routing.is_full_tunnel()
+                    && routing.routes.len() < 64
+                    && !routing
+                        .routes
+                        .iter()
+                        .any(|existing| match (existing, pool) {
+                            (ipnet::IpNet::V6(existing), ipnet::IpNet::V6(pool)) => {
+                                existing.contains(&pool)
+                            }
+                            _ => false,
+                        })
+                {
                     routing.routes.push(pool);
                 }
             }
         }
         if !routing.is_full_tunnel() {
             for subnet in &network.published {
+                if routing.routes.len() >= 64 {
+                    break;
+                }
                 let subnet = ipnet::IpNet::V4(*subnet);
-                if !routing.routes.contains(&subnet) {
+                if !routing
+                    .routes
+                    .iter()
+                    .any(|existing| match (existing, subnet) {
+                        (ipnet::IpNet::V4(existing), ipnet::IpNet::V4(subnet)) => {
+                            existing.contains(&subnet)
+                        }
+                        _ => false,
+                    })
+                {
                     routing.routes.push(subnet);
                 }
             }

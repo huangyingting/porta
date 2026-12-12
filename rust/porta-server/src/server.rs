@@ -25,9 +25,21 @@ use tokio_util::task::TaskTracker;
 pub type BoxError = Box<dyn std::error::Error + Send + Sync>;
 pub type ResponseBody = http_body_util::combinators::BoxBody<Bytes, BoxError>;
 
+#[derive(Clone)]
+pub(crate) struct AdmissionHandle {
+    _permit: Arc<dyn Send + Sync>,
+}
+
+impl std::fmt::Debug for AdmissionHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("AdmissionHandle(..)")
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct ConnectionMetadata {
     pub tls_server_name: Option<Arc<str>>,
+    pub(crate) permit: Option<AdmissionHandle>,
 }
 
 pub trait Handler: Send + Sync + 'static {
@@ -169,7 +181,10 @@ pub async fn serve_tcp(
                 let handler = handler.clone();
                 let drain = drain.clone();
                 connections.spawn(async move {
-                    let _permit = permit;
+                    let permit = permit.map(|p| AdmissionHandle {
+                        _permit: Arc::new(p),
+                    });
+                    let _permit = permit.clone();
                     let result = if let Some(acceptor) = tls {
                         match tokio::time::timeout(
                             std::time::Duration::from_secs(10),
@@ -184,6 +199,7 @@ pub async fn serve_tcp(
                                         .1
                                         .server_name()
                                         .map(Arc::<str>::from),
+                                    permit,
                                 };
                                 serve_connection(
                                     stream,
@@ -205,7 +221,10 @@ pub async fn serve_tcp(
                             handler,
                             drain,
                             peer,
-                            ConnectionMetadata::default(),
+                            ConnectionMetadata {
+                                tls_server_name: None,
+                                permit,
+                            },
                             initial_timeout,
                             idle_timeout,
                         )
@@ -258,6 +277,7 @@ where
         let first_request_seen = first_request_seen.clone();
         let first_request_tx = first_request_tx.clone();
         async move {
+            let permit = metadata.permit.clone();
             request.extensions_mut().insert(metadata);
             let activity = activity.begin();
             if !first_request_seen.swap(true, Ordering::Relaxed) {
@@ -268,10 +288,10 @@ where
             let Some(request_guard) = drain.begin_request() else {
                 return Ok::<_, Infallible>(track_response(
                     plain_response(StatusCode::SERVICE_UNAVAILABLE, "server shutting down\n"),
-                    RequestLifetime::new(None, activity),
+                    RequestLifetime::with_permit(None, activity, permit),
                 ));
             };
-            let lifetime = RequestLifetime::new(Some(request_guard), activity);
+            let lifetime = RequestLifetime::with_permit(Some(request_guard), activity, permit);
             request.extensions_mut().insert(lifetime.clone());
             let response = match handler.call(request, peer).await {
                 Ok(response) => response,
@@ -406,14 +426,25 @@ pub(crate) struct RequestLifetime {
 struct RequestLifetimeInner {
     _request: Option<RequestGuard>,
     _activity: ConnectionRequest,
+    _permit: Option<AdmissionHandle>,
 }
 
 impl RequestLifetime {
+    #[cfg(test)]
     fn new(request: Option<RequestGuard>, activity: ConnectionRequest) -> Self {
+        Self::with_permit(request, activity, None)
+    }
+
+    fn with_permit(
+        request: Option<RequestGuard>,
+        activity: ConnectionRequest,
+        permit: Option<AdmissionHandle>,
+    ) -> Self {
         Self {
             _inner: Arc::new(RequestLifetimeInner {
                 _request: request,
                 _activity: activity,
+                _permit: permit,
             }),
         }
     }

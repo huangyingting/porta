@@ -664,6 +664,27 @@ where
     } else {
         None
     };
+    // Reserve the connection's single tunnel slot before opening/replacing the
+    // device lease so a duplicate CONNECT stream on an active connection fails
+    // with 409 without cancelling the live session.
+    let (grant_tx, grant_rx) = tokio::sync::oneshot::channel();
+    if datagram_tx.send((stream.id(), grant_tx)).is_err() {
+        return Ok(());
+    }
+    let (datagram_sender, datagram_reader, _tunnel_slot) = match grant_rx.await {
+        Ok(Some(granted)) => granted,
+        Ok(None) => {
+            send_error(
+                &mut stream,
+                http::StatusCode::CONFLICT,
+                "one CONNECT-IP tunnel is allowed per HTTP/3 connection\n",
+                false,
+            )
+            .await?;
+            return Ok(());
+        }
+        Err(_) => return Ok(()),
+    };
     let client_ip =
         crate::http_handler::client_address(peer.ip(), request.headers(), &server.trusted_proxies);
     let effective_peer = SocketAddr::new(client_ip, peer.port());
@@ -695,34 +716,12 @@ where
     {
         Ok(session) => session,
         Err(error) => {
+            drop(_tunnel_slot);
             if stealth && matches!(error, OpenSessionError::Unauthorized) {
                 send_stealth_or_not_found(&request, &mut stream, peer, &server).await?;
             } else {
                 send_open_error(&mut stream, error).await?;
             }
-            return Ok(());
-        }
-    };
-    let (grant_tx, grant_rx) = tokio::sync::oneshot::channel();
-    if datagram_tx.send((stream.id(), grant_tx)).is_err() {
-        session.close_with_reason("connection_closed");
-        return Ok(());
-    }
-    let (datagram_sender, datagram_reader, _tunnel_slot) = match grant_rx.await {
-        Ok(Some(granted)) => granted,
-        Ok(None) => {
-            session.close_with_reason("duplicate_tunnel");
-            send_error(
-                &mut stream,
-                http::StatusCode::CONFLICT,
-                "one CONNECT-IP tunnel is allowed per HTTP/3 connection\n",
-                false,
-            )
-            .await?;
-            return Ok(());
-        }
-        Err(_) => {
-            session.close_with_reason("connection_closed");
             return Ok(());
         }
     };

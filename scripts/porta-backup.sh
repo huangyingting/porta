@@ -217,6 +217,24 @@ restore() {
     while IFS= read -r entry; do
       chown -R porta:porta "$state_directory/$entry"
     done < <(state_entries)
+    for key_file in manifest-signing.key manifest-extra-signing.key; do
+      if [[ -f $config_directory/$key_file ]]; then
+        chmod 0640 "$config_directory/$key_file"
+        chgrp porta "$config_directory/$key_file"
+      fi
+    done
+    if [[ -d $config_directory/landing ]]; then
+      chgrp -R porta "$config_directory/landing"
+      chmod -R g+rX "$config_directory/landing"
+    fi
+    if [[ -d $config_directory/tls ]]; then
+      chgrp porta "$config_directory/tls"
+      chmod 0750 "$config_directory/tls"
+      if [[ -f $config_directory/tls/server.key ]]; then
+        chgrp porta "$config_directory/tls/server.key"
+        chmod 0640 "$config_directory/tls/server.key"
+      fi
+    fi
   fi
   if [[ -f $directory/systemd/$service ]]; then
     if [[ -f $systemd_unit_path ]]; then

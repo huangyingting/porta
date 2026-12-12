@@ -2316,8 +2316,6 @@ chmod 0600 "$deploy_config.new"
 mv "$deploy_config.new" "$deploy_config"
 
 if [[ -n $downloads_stage ]]; then
-  chown root:root /var/lib/porta
-  chmod 0755 /var/lib/porta
   local_downloads_stage=$(mktemp -d /var/lib/porta/downloads.new.XXXXXX)
   cp -a "$downloads_stage/." "$local_downloads_stage/"
   chmod 0755 "$local_downloads_stage"

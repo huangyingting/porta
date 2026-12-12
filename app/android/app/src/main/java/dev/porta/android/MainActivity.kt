@@ -165,7 +165,10 @@ class MainActivity : FlutterActivity() {
                     if (TunnelService.currentProfileId() == id) {
                         stopTunnelService()
                     }
-                    store.delete(id)
+                    if (!store.delete(id)) {
+                        result.error("DELETE_FAILED", "Could not delete VPN profile.", null)
+                        return
+                    }
                     val snap = snapshotJson()
                     emitEvent("snapshot", snap)
                     result.success(snap.toString())
@@ -337,11 +340,40 @@ class MainActivity : FlutterActivity() {
                 "Re-enter the access token when changing the gateway or adding backup servers."
             }
         }
+        val effectiveTlsEch = if (tlsEchArg != null) normalizeProfileTlsEch(tlsEchArg) else existing?.tlsEch.orEmpty()
         val resolvedEvasion = when {
             evasionArg == null -> existing?.evasion.orEmpty()
             evasionArg.trim().equals("custom", ignoreCase = true) &&
-                existing?.evasion?.trim()?.startsWith("{") == true -> existing.evasion
+                existing?.evasion?.trim()?.startsWith("{") == true -> {
+                if (tlsEchArg != null) {
+                    runCatching {
+                        JSONObject(existing.evasion).put("tls_ech", effectiveTlsEch).toString()
+                    }.getOrElse { existing.evasion }
+                } else {
+                    existing.evasion
+                }
+            }
             else -> normalizeProfileEvasion(evasionArg)
+        }
+        require(rawRelay.isEmpty() || isRelayAddress(rawRelay)) {
+            "Enter a valid relay IP:PORT address."
+        }
+        val existingManifests = existing?.manifestUrls.orEmpty()
+        val validOriginSet = buildSet {
+            if (server.isNotEmpty()) add(server.trim().trimEnd('/').lowercase())
+            for (bk in filteredBackups) {
+                if (bk.isNotEmpty()) add(bk.trim().trimEnd('/').lowercase())
+            }
+        }
+        val prunedRelays = existing?.relays.orEmpty().let { list ->
+            if (existingManifests.isNotEmpty()) {
+                list
+            } else {
+                list.filter { entry ->
+                    val originPart = entry.substringBefore('=', missingDelimiterValue = "")
+                    originPart.isEmpty() || originPart.trim().trimEnd('/').lowercase() in validOriginSet
+                }
+            }
         }
         val profile = VpnProfile(
             id = existing?.id ?: UUID.randomUUID().toString(),
@@ -355,8 +387,8 @@ class MainActivity : FlutterActivity() {
             apps = existing?.apps.orEmpty(),
             relay = rawRelay,
             transport = normalizeProfileTransport(rawTransport),
-            relays = existing?.relays.orEmpty(),
-            manifestUrls = existing?.manifestUrls.orEmpty(),
+            relays = prunedRelays,
+            manifestUrls = existingManifests,
             manifestKey = existing?.manifestKey.orEmpty(),
             manifestSecret = existing?.manifestSecret.orEmpty(),
             dohUrls = existing?.dohUrls.orEmpty(),
@@ -366,7 +398,7 @@ class MainActivity : FlutterActivity() {
             bypassChina = bypassChinaArg ?: (existing?.bypassChina ?: false),
             excludeRoutes = existing?.excludeRoutes.orEmpty(),
             evasion = resolvedEvasion,
-            tlsEch = if (tlsEchArg != null) normalizeProfileTlsEch(tlsEchArg) else existing?.tlsEch.orEmpty(),
+            tlsEch = effectiveTlsEch,
             echConfig = normalizedEchConfig ?: existing?.echConfig.orEmpty(),
         )
         require(profile.hasEndpointOrManifest()) { "Enter a valid https:// gateway URL or porta://profile link." }
@@ -467,7 +499,7 @@ class MainActivity : FlutterActivity() {
         val versionName = try {
             packageManager.getPackageInfo(packageName, 0).versionName.orEmpty()
         } catch (_: Exception) {
-            "0.1.60"
+            "0.1.61"
         }
 
         val evasionTelemetry = runCatching { JSONObject(Portamobile.evasionTelemetry()) }.getOrNull()

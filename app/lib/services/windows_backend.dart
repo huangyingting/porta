@@ -219,6 +219,10 @@ class WindowsFfiBackend extends PortaBackend {
   }
 
   @override
+  Future<PortaSnapshot?> connectAtLogin() =>
+      _callSnapshot(<String, dynamic>{'command': 'connect_at_login'});
+
+  @override
   void dispose() {
     _disposed = true;
     _eventTimer?.cancel();

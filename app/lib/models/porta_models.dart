@@ -251,7 +251,7 @@ class PortaTrafficSample {
 class PortaSnapshot {
   const PortaSnapshot({
     this.platform = 'unknown',
-    this.version = '0.1.60',
+    this.version = '0.1.61',
     this.profiles = const <PortaProfile>[],
     this.selectedProfileId = '',
     this.activeProfileId = '',
@@ -337,7 +337,7 @@ class PortaSnapshot {
         : null;
     return PortaSnapshot(
       platform: _asString(json['platform'], fallback: 'unknown'),
-      version: _asString(json['version'], fallback: '0.1.60'),
+      version: _asString(json['version'], fallback: '0.1.61'),
       profiles: profiles,
       selectedProfileId: _asString(json['selectedProfileId']),
       activeProfileId: _asString(json['activeProfileId']),
@@ -555,7 +555,12 @@ class ParsedProfileUri {
     final uri = Uri.tryParse(trimmed);
     if (uri == null || uri.host.toLowerCase() != 'profile') return null;
 
-    final params = uri.queryParametersAll;
+    final Map<String, List<String>> params;
+    try {
+      params = uri.queryParametersAll;
+    } on FormatException {
+      return null;
+    }
     String firstOf(List<String> keys) {
       for (final key in keys) {
         final values = params[key];
@@ -587,7 +592,11 @@ class ParsedProfileUri {
     final manifests = allOf(<String>['manifest', 'manifests']);
     final token = firstOf(<String>['token', 't']);
     final transport = firstOf(<String>['transport']);
-    final relay = firstOf(<String>['relay']);
+    final relayValues = allOf(<String>['relay']);
+    final relay = relayValues.firstWhere(
+      (v) => !v.contains('='),
+      orElse: () => '',
+    );
     final bypassRaw = firstOf(<String>['bypass_china', 'bypassChina']).toLowerCase();
     final bypassChina = bypassRaw == '1' || bypassRaw == 'true' || bypassRaw == 'yes';
     final evasionRaw = firstOf(<String>['evasion']);

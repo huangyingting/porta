@@ -1298,21 +1298,6 @@ pub extern "system" fn Java_portamobile_Portamobile_nativeSessionMTU(
     .resolve::<jni::errors::ThrowRuntimeExAndDefault>()
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn parse_evasion_settings_preserves_json_tls_ech() {
-        let auto = parse_evasion_settings(Some("auto"), Some("require")).unwrap();
-        assert_eq!(auto.tls_ech, porta_wire::evasion::TlsEchMode::Require);
-        let json = serde_json::to_string(&auto).unwrap();
-        let preserved = parse_evasion_settings(Some(&json), Some("off")).unwrap();
-        assert_eq!(preserved, auto);
-        assert!(parse_evasion_settings(Some("bogus"), None).is_err());
-    }
-}
-
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_portamobile_Portamobile_nativeSessionDNS(
     mut env: EnvUnowned<'_>,
@@ -1521,6 +1506,12 @@ mod tests {
 
     #[test]
     fn android_evasion_and_ech_parsers_handle_presets_json_and_errors() {
+        let auto = parse_evasion_settings(Some("auto"), Some("require")).unwrap();
+        assert_eq!(auto.tls_ech, porta_wire::evasion::TlsEchMode::Require);
+        let json = serde_json::to_string(&auto).unwrap();
+        let preserved = parse_evasion_settings(Some(&json), Some("off")).unwrap();
+        assert_eq!(preserved, auto);
+
         let cfg = parse_evasion_settings(Some("aggressive"), Some("auto")).unwrap();
         assert_eq!(cfg.preset_label(), "aggressive");
         assert_eq!(cfg.tls_ech, porta_wire::evasion::TlsEchMode::Auto);
