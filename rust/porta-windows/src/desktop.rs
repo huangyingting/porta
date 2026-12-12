@@ -165,6 +165,7 @@ struct DesktopState {
     disconnecting: bool,
     restoring: bool,
     quitting: bool,
+    op_generation: u64,
     recovery: bool,
     startup_blocked: bool,
     status: String,
@@ -271,6 +272,7 @@ impl Controller {
                 disconnecting: false,
                 restoring: false,
                 quitting: false,
+                op_generation: 0,
                 recovery,
                 startup_blocked,
                 status,
@@ -704,9 +706,14 @@ impl Controller {
         let line;
         {
             let mut state = self.lock_state()?;
+            if state.quitting {
+                return Err("Porta is shutting down".to_owned());
+            }
             if state.running || state.restoring {
                 return Err("Porta is already connecting or restoring the network".to_owned());
             }
+            state.op_generation = state.op_generation.wrapping_add(1);
+            state.sign_in_after_stop = None;
             if let Some((_, pause)) = state.sign_in.take() {
                 pause.cancel();
             }
@@ -751,6 +758,8 @@ impl Controller {
             if state.restoring {
                 return Err("network restoration is already in progress".to_owned());
             }
+            state.op_generation = state.op_generation.wrapping_add(1);
+            state.sign_in_after_stop = None;
             if let Some((_, pause)) = state.sign_in.take() {
                 pause.cancel();
                 state.status = "Disconnected".to_owned();
@@ -1059,6 +1068,9 @@ impl Controller {
     ) -> Result<DesktopSnapshot, String> {
         self.ensure_operational()?;
         let mut state = self.lock_state()?;
+        if state.quitting {
+            return Err("Porta is shutting down".to_owned());
+        }
         if state.sign_in.is_some() {
             return Err("protection is already paused for network sign-in".to_owned());
         }
@@ -1072,6 +1084,7 @@ impl Controller {
             let Some(cancellation) = state.cancellation.clone() else {
                 return Err("Porta is busy; try again in a moment".to_owned());
             };
+            state.op_generation = state.op_generation.wrapping_add(1);
             state.sign_in_after_stop = Some(state.active_id.clone());
             state.disconnecting = true;
             state.status = "Pausing protection".to_owned();
@@ -1088,6 +1101,8 @@ impl Controller {
                 "Porta is not connecting, so nothing blocks the network's sign-in page".to_owned(),
             );
         }
+        state.op_generation = state.op_generation.wrapping_add(1);
+        let expected_gen = state.op_generation;
         state.restoring = true;
         state.status = "Pausing protection".to_owned();
         state.detail = "Lifting leak protection for network sign-in...".to_owned();
@@ -1107,6 +1122,7 @@ impl Controller {
             }
             .await;
             let recovery = network_recovery(&controller.network_state).unwrap_or(true);
+            let mut allow_pause = false;
             let line = {
                 let Ok(mut state) = controller.lock_state() else {
                     return;
@@ -1114,7 +1130,12 @@ impl Controller {
                 state.restoring = false;
                 state.recovery = recovery;
                 match result {
-                    Ok(()) if !recovery => None,
+                    Ok(()) if !recovery => {
+                        allow_pause = !state.quitting
+                            && !state.running
+                            && state.op_generation == expected_gen;
+                        None
+                    }
                     Ok(()) => {
                         state.status = "Network recovery failed".to_owned();
                         state.detail = "Network recovery remains pending.".to_owned();
@@ -1129,7 +1150,7 @@ impl Controller {
                     }
                 }
             };
-            if line.is_none() {
+            if allow_pause {
                 controller.start_sign_in(&handle, &selected);
             }
             controller.write_activity(line);
@@ -1155,10 +1176,16 @@ impl Controller {
             }
         };
         let pause = CancellationToken::new();
+        let expected_gen;
         let line = {
             let Ok(mut state) = self.lock_state() else {
                 return;
             };
+            if state.quitting || state.running {
+                return;
+            }
+            state.op_generation = state.op_generation.wrapping_add(1);
+            expected_gen = state.op_generation;
             let until =
                 Utc::now() + chrono::Duration::from_std(captive::SIGN_IN_PAUSE).unwrap_or_default();
             state.sign_in = Some((
@@ -1214,7 +1241,7 @@ impl Controller {
                 let Ok(mut state) = controller.lock_state() else {
                     return;
                 };
-                if pause.is_cancelled() {
+                if pause.is_cancelled() || state.quitting || state.op_generation != expected_gen {
                     return;
                 }
                 state.sign_in = None;
@@ -1313,6 +1340,11 @@ impl Controller {
                 return self.snapshot();
             }
             state.quitting = true;
+            state.op_generation = state.op_generation.wrapping_add(1);
+            state.sign_in_after_stop = None;
+            if let Some((_, pause)) = state.sign_in.take() {
+                pause.cancel();
+            }
             if state.running {
                 state.disconnecting = true;
                 state.status = "Disconnecting".to_owned();
@@ -1672,8 +1704,19 @@ pub unsafe extern "C" fn porta_win_destroy(handle: *mut PortaWinHandle) {
     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         if !handle.is_null() {
             let handle = Box::from_raw(handle);
-            // Allow in-flight tunnel teardown or WFP cleanup initiated by `quit`
-            // a brief window to finish before terminating the Tokio runtime.
+            // Initiate cancellation in case `porta_win_destroy` was called
+            // without a preceding `quit` IPC command.
+            if let Ok(mut state) = handle.controller.state.lock() {
+                state.quitting = true;
+                state.op_generation = state.op_generation.wrapping_add(1);
+                state.sign_in_after_stop = None;
+                if let Some((_, pause)) = state.sign_in.take() {
+                    pause.cancel();
+                }
+                if let Some(cancel) = state.cancellation.clone() {
+                    cancel.cancel();
+                }
+            }
             let deadline = Instant::now() + Duration::from_secs(5);
             while Instant::now() < deadline {
                 let busy = handle

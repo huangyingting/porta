@@ -50,6 +50,29 @@ pub fn package_windows(output: &Path, input_directory: &Path) -> io::Result<()> 
             ));
         }
     }
+    let data_dir = input_directory.join("data");
+    if data_dir.exists() {
+        for rel in ["icudtl.dat", "app.so"] {
+            let asset_path = data_dir.join(rel);
+            let metadata = fs::metadata(&asset_path)
+                .map_err(|error| contextual(error, format!("validate {}", asset_path.display())))?;
+            if !metadata.is_file() || metadata.len() == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("{} must be a non-empty regular file", asset_path.display()),
+                ));
+            }
+        }
+        let flutter_assets = data_dir.join("flutter_assets");
+        let assets_meta = fs::metadata(&flutter_assets)
+            .map_err(|error| contextual(error, format!("validate {}", flutter_assets.display())))?;
+        if !assets_meta.is_dir() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("{} must be a directory", flutter_assets.display()),
+            ));
+        }
+    }
 
     let output_directory = match output.parent() {
         Some(parent) if !parent.as_os_str().is_empty() => parent,
