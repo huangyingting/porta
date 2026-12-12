@@ -244,12 +244,17 @@ if [[ -e $accept_ra_state ]]; then
           ($original_accept_ra != 0 && $original_accept_ra != 1 && $original_accept_ra != 2) ]]; then
       echo "could not validate the IPv6 accept_ra state" >&2
       status=1
-    elif [[ $original_accept_ra != 1 || ! -e /proc/sys/net/ipv6/conf/$ra_interface/accept_ra ]]; then
+    elif [[ $original_accept_ra != 1 ]]; then
       rm -f "$accept_ra_state"
     else
-      # Leave a value something else changed since.
-      current_accept_ra=$(sysctl -n "net/ipv6/conf/$ra_interface/accept_ra" 2>/dev/null) || current_accept_ra=
-      if [[ $current_accept_ra != 0 && $current_accept_ra != 1 && $current_accept_ra != 2 ]]; then
+      # Leave a value something else changed since, or clean up if the interface
+      # or IPv6 sysctl key no longer exists (`sysctl -e` exits 0 with empty output).
+      if ! current_accept_ra=$(sysctl -e -n "net/ipv6/conf/$ra_interface/accept_ra" 2>/dev/null); then
+        echo "could not validate the IPv6 accept_ra state" >&2
+        status=1
+      elif [[ -z $current_accept_ra ]]; then
+        rm -f "$accept_ra_state"
+      elif [[ $current_accept_ra != 0 && $current_accept_ra != 1 && $current_accept_ra != 2 ]]; then
         echo "could not validate the IPv6 accept_ra state" >&2
         status=1
       elif [[ $current_accept_ra == 2 ]] && ! sysctl -w "net/ipv6/conf/$ra_interface/accept_ra=1"; then

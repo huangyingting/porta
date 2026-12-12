@@ -1453,6 +1453,10 @@ pub struct RouterAdapter {
     /// underlying `PoolLease` generation) keep their shared policy, uplink
     /// limiter, peers, and exit rule alive until the final lane closes.
     lane_groups: Arc<Mutex<HashMap<(Ipv4Addr, u64), LeaseLaneGroup>>>,
+    /// Serializes exit-rule assignment + `lane_groups` publication so concurrent
+    /// HTTP/2 lanes for the same lease assign once and wait until the kernel
+    /// `ip rule` is installed before accepting packets.
+    exit_assign_lock: Arc<tokio::sync::Mutex<()>>,
     /// Short-lived reverse UDP pinholes for permitted client-to-client queries.
     peer_udp_pinholes: Arc<Mutex<PeerUdpPinholeTable>>,
     peers: Arc<PeerDirectory>,
@@ -1790,6 +1794,7 @@ impl RouterAdapter {
             uplink: Arc::default(),
             contexts: Arc::default(),
             lane_groups: Arc::default(),
+            exit_assign_lock: Arc::default(),
             peer_udp_pinholes: Arc::default(),
             peers: Arc::new(PeerDirectory {
                 client_to_client: switching.client_to_client,
@@ -2024,6 +2029,7 @@ impl PacketRouter for RouterAdapter {
         let uplink = self.uplink.clone();
         let contexts = self.contexts.clone();
         let lane_groups = self.lane_groups.clone();
+        let exit_assign_lock = self.exit_assign_lock.clone();
         let peers = self.peers.clone();
         let exits = self.switching.exits.clone();
         Box::pin(async move {
@@ -2061,35 +2067,40 @@ impl PacketRouter for RouterAdapter {
                 .map_err(map_route_error)?;
             let cancellation = session.cancellation();
             let address = request.lease.address;
-            let need_exit_assign = {
+            let _exit_guard = if request.network.exit.is_some() {
+                Some(exit_assign_lock.lock().await)
+            } else {
+                None
+            };
+            let (is_first_lane, has_exit) = {
                 let groups = lane_groups.lock();
-                !groups.contains_key(&(address, lease_generation))
+                match groups.get(&(address, lease_generation)) {
+                    Some(group) => (false, group.exit.is_some()),
+                    None => (true, false),
+                }
             };
             // The exit rule is in place before the client can send.
-            let assigned_exit = if need_exit_assign {
-                match (&request.network.exit, exits) {
-                    (None, _) => None,
-                    (Some(exit), Some(exits)) => match exits.assign(address, exit).await {
-                        Ok(generation) => Some((exits, generation)),
-                        Err(error) => {
-                            tracing::warn!(%error, %address, "refusing a tunnel whose exit is unavailable");
-                            session.close();
-                            return Err(RouteError::Unavailable);
-                        }
-                    },
-                    (Some(exit), None) => {
-                        tracing::warn!(exit, %address, "refusing a tunnel for an exit this gateway does not offer");
+            let assigned_exit = match (&request.network.exit, exits) {
+                (None, _) => None,
+                (Some(_), Some(_)) if has_exit => None,
+                (Some(exit), Some(exits)) => match exits.assign(address, exit).await {
+                    Ok(generation) => Some((exits, generation)),
+                    Err(error) => {
+                        tracing::warn!(%error, %address, "refusing a tunnel whose exit is unavailable");
                         session.close();
                         return Err(RouteError::Unavailable);
                     }
+                },
+                (Some(exit), None) => {
+                    tracing::warn!(exit, %address, "refusing a tunnel for an exit this gateway does not offer");
+                    session.close();
+                    return Err(RouteError::Unavailable);
                 }
-            } else {
-                None
             };
             let context = {
                 let mut contexts_guard = contexts.write();
                 if let Some(existing) = contexts_guard.get(&address).filter(|existing| {
-                    !need_exit_assign
+                    !is_first_lane
                         && existing.account_id == request.account_id
                         && existing.device_id == request.device_id
                 }) {
@@ -2115,12 +2126,11 @@ impl PacketRouter for RouterAdapter {
                         exit: None,
                     });
                 group.active_handles += 1;
-                if group.exit.is_none() {
-                    group.exit = assigned_exit;
-                } else if let Some((dup_exits, dup_gen)) = assigned_exit {
-                    dup_exits.release(address, dup_gen);
+                if let Some(assigned) = assigned_exit {
+                    group.exit = Some(assigned);
                 }
             }
+            drop(_exit_guard);
             uplink.write().insert(address, limiter.clone());
             router.set_subnets(address, &context.network.subnets);
             let handle = Arc::new(RouteHandle {
