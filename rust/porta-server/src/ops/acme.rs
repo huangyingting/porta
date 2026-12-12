@@ -17,8 +17,7 @@ use rustls::server::{ClientHello, ResolvesServerCert};
 use rustls::sign::CertifiedKey;
 use rustls::version::{TLS12, TLS13};
 use rustls::ServerConfig;
-use rustls_acme::caches::DirCache;
-use rustls_acme::{AcmeConfig, ResolvesServerCertAcme, UseChallenge};
+use rustls_acme::{AccountCache, AcmeConfig, CertCache, ResolvesServerCertAcme, UseChallenge};
 use sha2::{Digest, Sha256};
 use std::convert::Infallible;
 use std::net::{IpAddr, SocketAddr};
@@ -96,7 +95,7 @@ impl AutomaticCertificateManager {
             UseChallenge::TlsAlpn01
         };
         let mut acme = AcmeConfig::new([domain.as_str()])
-            .cache(DirCache::new(config.cache_directory))
+            .cache(AtomicDirCache::new(config.cache_directory))
             .directory_lets_encrypt(true)
             .challenge_type(challenge);
         let email = config.email.trim();
@@ -300,6 +299,169 @@ async fn import_go_cached_certificate(
     }
 }
 
+type CacheFuture<'a, T> =
+    std::pin::Pin<Box<dyn std::future::Future<Output = std::io::Result<T>> + Send + 'a>>;
+
+struct AtomicDirCache {
+    directory: PathBuf,
+}
+
+impl AtomicDirCache {
+    fn new(directory: PathBuf) -> Self {
+        Self { directory }
+    }
+
+    fn read_file(&self, name: String) -> CacheFuture<'static, Option<Vec<u8>>> {
+        let path = self.directory.join(name);
+        Box::pin(async move {
+            match tokio::task::spawn_blocking(move || std::fs::read(&path)).await {
+                Ok(Ok(bytes)) => Ok(Some(bytes)),
+                Ok(Err(err)) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                Ok(Err(err)) => Err(err),
+                Err(err) => Err(std::io::Error::other(err.to_string())),
+            }
+        })
+    }
+
+    fn write_file(&self, name: String, data: Vec<u8>) -> CacheFuture<'static, ()> {
+        let directory = self.directory.clone();
+        Box::pin(async move {
+            tokio::task::spawn_blocking(move || -> std::io::Result<()> {
+                use std::io::Write as _;
+                use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
+
+                std::fs::DirBuilder::new()
+                    .recursive(true)
+                    .mode(0o700)
+                    .create(&directory)?;
+                let target = directory.join(&name);
+                let mut nonce = [0_u8; 8];
+                let _ = aws_lc_rs::rand::fill(&mut nonce);
+                let temp_name = format!(".{name}.{}.tmp", hex::encode(nonce));
+                let temp = directory.join(temp_name);
+                let result = (|| -> std::io::Result<()> {
+                    let mut file = std::fs::OpenOptions::new()
+                        .create_new(true)
+                        .write(true)
+                        .mode(0o600)
+                        .open(&temp)?;
+                    file.write_all(&data)?;
+                    file.sync_all()?;
+                    drop(file);
+                    std::fs::rename(&temp, &target)?;
+                    std::fs::File::open(&directory)?.sync_all()
+                })();
+                if result.is_err() {
+                    let _ = std::fs::remove_file(&temp);
+                }
+                result
+            })
+            .await
+            .map_err(|err| std::io::Error::other(err.to_string()))?
+        })
+    }
+
+    fn hash_key(items: &[String], directory_url: &str, prefix: &str) -> String {
+        let mut hasher = Sha256::new();
+        for item in items {
+            hasher.update(item.as_bytes());
+            hasher.update([0]);
+        }
+        hasher.update(directory_url.as_bytes());
+        format!("{prefix}_{}", URL_SAFE_NO_PAD.encode(hasher.finalize()))
+    }
+}
+
+impl CertCache for AtomicDirCache {
+    type EC = std::io::Error;
+
+    fn load_cert<'life0, 'life1, 'life2, 'async_trait>(
+        &'life0 self,
+        domains: &'life1 [String],
+        directory_url: &'life2 str,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<Output = std::io::Result<Option<Vec<u8>>>>
+                + Send
+                + 'async_trait,
+        >,
+    >
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        'life2: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.read_file(Self::hash_key(domains, directory_url, "cached_cert"))
+    }
+
+    fn store_cert<'life0, 'life1, 'life2, 'life3, 'async_trait>(
+        &'life0 self,
+        domains: &'life1 [String],
+        directory_url: &'life2 str,
+        cert: &'life3 [u8],
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = std::io::Result<()>> + Send + 'async_trait>,
+    >
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        'life2: 'async_trait,
+        'life3: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.write_file(
+            Self::hash_key(domains, directory_url, "cached_cert"),
+            cert.to_vec(),
+        )
+    }
+}
+
+impl AccountCache for AtomicDirCache {
+    type EA = std::io::Error;
+
+    fn load_account<'life0, 'life1, 'life2, 'async_trait>(
+        &'life0 self,
+        contact: &'life1 [String],
+        directory_url: &'life2 str,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<Output = std::io::Result<Option<Vec<u8>>>>
+                + Send
+                + 'async_trait,
+        >,
+    >
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        'life2: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.read_file(Self::hash_key(contact, directory_url, "cached_account"))
+    }
+
+    fn store_account<'life0, 'life1, 'life2, 'life3, 'async_trait>(
+        &'life0 self,
+        contact: &'life1 [String],
+        directory_url: &'life2 str,
+        account: &'life3 [u8],
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = std::io::Result<()>> + Send + 'async_trait>,
+    >
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        'life2: 'async_trait,
+        'life3: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.write_file(
+            Self::hash_key(contact, directory_url, "cached_account"),
+            account.to_vec(),
+        )
+    }
+}
+
 async fn install_cached_certificate(target: PathBuf, cached: Zeroizing<Vec<u8>>) -> Result<()> {
     tokio::task::spawn_blocking(move || -> Result<()> {
         use std::io::Write;
@@ -319,8 +481,16 @@ async fn install_cached_certificate(target: PathBuf, cached: Zeroizing<Vec<u8>>)
             .with_context(|| format!("write {}", temporary.display()))?;
         file.sync_all()
             .with_context(|| format!("sync {}", temporary.display()))?;
+        drop(file);
         std::fs::rename(&temporary, &target)
             .with_context(|| format!("install {}", target.display()))?;
+        let parent = match target.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p,
+            _ => Path::new("."),
+        };
+        std::fs::File::open(parent)
+            .and_then(|dir| dir.sync_all())
+            .with_context(|| format!("sync {}", parent.display()))?;
         Ok(())
     })
     .await
@@ -798,5 +968,41 @@ mod tests {
                 & 0o777,
             0o700
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn atomic_dir_cache_writes_restricted_files_with_matching_names() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let directory = tempfile::tempdir().unwrap();
+        let cache = AtomicDirCache::new(directory.path().join("acme-cache"));
+        let domains = vec!["vpn.example.com".to_owned()];
+        cache
+            .store_cert(&domains, LETS_ENCRYPT_DIRECTORY, b"cert-pem")
+            .await
+            .unwrap();
+        cache
+            .store_account(
+                &["mailto:ops@example.com".to_owned()],
+                LETS_ENCRYPT_DIRECTORY,
+                b"acct-pem",
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            cache
+                .load_cert(&domains, LETS_ENCRYPT_DIRECTORY)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some(b"cert-pem".as_slice())
+        );
+        let cert_path = directory
+            .path()
+            .join("acme-cache")
+            .join(rustls_acme_certificate_name("vpn.example.com"));
+        let meta = std::fs::metadata(&cert_path).unwrap();
+        assert_eq!(meta.permissions().mode() & 0o777, 0o600);
     }
 }

@@ -1119,9 +1119,18 @@ async fn run() -> Result<Stop> {
     }
     if let Some(http3) = http3_task {
         if !http3_completed {
-            let error = task_error(http3.await);
-            if run_error.is_none() {
-                run_error = error;
+            match tokio::time::timeout(Duration::from_secs(5), http3).await {
+                Ok(joined) => {
+                    let error = task_error(joined);
+                    if run_error.is_none() {
+                        run_error = error;
+                    }
+                }
+                Err(_) => {
+                    tracing::warn!(
+                        "HTTP/3 listener still draining after 5s; proceeding to persist state"
+                    );
+                }
             }
         }
     }
@@ -1325,7 +1334,7 @@ mod upstream {
                 .thumbprint
                 .clone()
                 .or_else(|| default_thumbprint.clone());
-            let upstream = Upstream::open(
+            let upstream = Upstream::open_named_exit(
                 build(
                     Some(exit.url.clone()),
                     std::mem::take(&mut exit.token),

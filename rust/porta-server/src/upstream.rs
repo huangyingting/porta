@@ -616,12 +616,27 @@ pub struct Upstream {
     identity: Arc<Identity>,
     status: Arc<UpstreamStatus>,
     metrics: Arc<Metrics>,
+    track_default_metric: bool,
 }
 
 impl Upstream {
     /// Validates credentials and opens the upstream interface. Call this
     /// before the network helper runs: it installs routes through the device.
     pub fn open(config: UpstreamConfig, metrics: Arc<Metrics>) -> Result<Self> {
+        Self::open_with_role(config, metrics, true)
+    }
+
+    /// Opens a named per-account `--exit` tunnel without overwriting the
+    /// gateway-wide default-upstream connectivity gauge.
+    pub fn open_named_exit(config: UpstreamConfig, metrics: Arc<Metrics>) -> Result<Self> {
+        Self::open_with_role(config, metrics, false)
+    }
+
+    fn open_with_role(
+        config: UpstreamConfig,
+        metrics: Arc<Metrics>,
+        track_default_metric: bool,
+    ) -> Result<Self> {
         let manifest_tls = porta_client::tls::config(config.ca_path.as_deref(), None, false)
             .context("configure next-hop manifest/DoH TLS verification")?;
         let doh_tls = config.ca_path.as_ref().map(|_| manifest_tls.clone());
@@ -724,6 +739,7 @@ impl Upstream {
             identity: Arc::new(identity),
             status: Arc::new(UpstreamStatus::default()),
             metrics,
+            track_default_metric,
         })
     }
 
@@ -911,7 +927,9 @@ impl Upstream {
             );
             self.status
                 .connected_to(target.url.clone(), connection.lease, connection.transport);
-            self.metrics.upstream_state(true);
+            if self.track_default_metric {
+                self.metrics.upstream_state(true);
+            }
             let started = Instant::now();
             let primary_wait = selector
                 .primary_cooldown_remaining(started)
@@ -925,7 +943,9 @@ impl Upstream {
                     &cancellation,
                 )
                 .await;
-            self.metrics.upstream_state(false);
+            if self.track_default_metric {
+                self.metrics.upstream_state(false);
+            }
             if cancellation.is_cancelled() {
                 return Ok(());
             }

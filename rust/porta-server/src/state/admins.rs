@@ -418,8 +418,7 @@ impl AdminStore {
         let mut admins = self.admins.lock();
         let mut candidate = admins.clone();
         let result = change(&mut candidate)?;
-        persist(&self.path, &candidate)?;
-        *admins = candidate;
+        persist_into(&self.path, &mut admins, candidate)?;
         Ok(result)
     }
 }
@@ -501,10 +500,14 @@ fn validate_email(value: &str) -> Result<String, AdminError> {
     Ok(email)
 }
 
-fn persist(path: &Path, admins: &[AdminRecord]) -> Result<(), AdminError> {
+fn persist_into(
+    path: &Path,
+    in_memory: &mut Vec<AdminRecord>,
+    candidate: Vec<AdminRecord>,
+) -> Result<(), AdminError> {
     let data = serde_json::to_vec_pretty(&StoreFile {
         version: STORE_VERSION,
-        admins: admins.to_vec(),
+        admins: candidate.clone(),
     })?;
     let temporary = path.with_extension("json.new");
     {
@@ -518,6 +521,7 @@ fn persist(path: &Path, admins: &[AdminRecord]) -> Result<(), AdminError> {
         file.sync_all()?;
     }
     std::fs::rename(&temporary, path)?;
+    *in_memory = candidate;
     let parent = match path.parent() {
         Some(parent) if !parent.as_os_str().is_empty() => parent,
         _ => Path::new("."),

@@ -578,7 +578,9 @@ impl ClientRegistry {
         }
 
         let bootstrap_token = bootstrap_token.as_ref();
-        let clients = match tokio::fs::read(&path).await {
+        let (clients, persisted_quota_blocked, persisted_quota_used) = match tokio::fs::read(&path)
+            .await
+        {
             Ok(data) => {
                 let file: RegistryFile = serde_json::from_slice(&data)?;
                 if file.version != REGISTRY_VERSION {
@@ -592,7 +594,7 @@ impl ClientRegistry {
                         ))
                     })?;
                 }
-                file.clients
+                (file.clients, file.quota_blocked, file.quota_used_bytes)
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 if bootstrap_token.trim().is_empty() {
@@ -600,28 +602,46 @@ impl ClientRegistry {
                         "client registry does not exist and no bootstrap token was provided".into(),
                     ));
                 }
-                vec![ClientRecord {
-                    id: random_hex(8),
-                    name: "Default client".into(),
-                    token_hash: hash_token(bootstrap_token),
-                    max_devices: 5,
-                    enabled: true,
-                    created_at: OffsetDateTime::now_utc(),
-                    devices: Vec::new(),
-                    limits: AccountLimits::default(),
-                    usage_period: None,
-                    enrollment: EnrollmentPolicy::Open,
-                    enrollment_open_until: None,
-                    access: AccessPolicy::default(),
-                    standard_clients: false,
-                    require_hardware: false,
-                }]
+                (
+                    vec![ClientRecord {
+                        id: random_hex(8),
+                        name: "Default client".into(),
+                        token_hash: hash_token(bootstrap_token),
+                        max_devices: 5,
+                        enabled: true,
+                        created_at: OffsetDateTime::now_utc(),
+                        devices: Vec::new(),
+                        limits: AccountLimits::default(),
+                        usage_period: None,
+                        enrollment: EnrollmentPolicy::Open,
+                        enrollment_open_until: None,
+                        access: AccessPolicy::default(),
+                        standard_clients: false,
+                        require_hardware: false,
+                    }],
+                    Vec::new(),
+                    std::collections::BTreeMap::new(),
+                )
             }
             Err(error) => return Err(error.into()),
         };
 
+        let persisted_months: HashMap<String, String> = clients
+            .iter()
+            .filter_map(|client| {
+                client
+                    .usage_period
+                    .as_ref()
+                    .map(|period| (client.id.clone(), period.month.clone()))
+            })
+            .collect();
+        let blocked_set: HashSet<String> = persisted_quota_blocked.into_iter().collect();
         let mut state = RegistryState {
             clients,
+            quota_blocked: blocked_set.clone(),
+            primary_quota_blocked: blocked_set,
+            federated_quota_used: persisted_quota_used,
+            federated_quota_months: persisted_months,
             ..RegistryState::default()
         };
         rebuild_token_index(&mut state);
@@ -668,19 +688,10 @@ impl ClientRegistry {
                 ..RegistryFile::default()
             })?;
             data.push(b'\n');
-            if let Some(parent) = path.parent() {
-                std::fs::DirBuilder::new()
-                    .recursive(true)
-                    .mode(0o700)
-                    .create(parent)?;
-            }
-            let mut file = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(&path)?;
-            file.write_all(&data)?;
-            file.sync_all()?;
+            let init_path = path.clone();
+            tokio::task::spawn_blocking(move || atomic_write_registry(&init_path, &data))
+                .await
+                .map_err(|error| io::Error::other(error.to_string()))??;
         }
         let registry = Self::open(path, "").await?;
         let has_cached_accounts = !registry.inner.state.lock().clients.is_empty();
@@ -2193,52 +2204,64 @@ impl ClientRegistry {
         self.persist_clients(&candidate).await?;
         {
             let mut state = self.inner.state.lock();
-            let client = state
-                .clients
-                .iter_mut()
-                .find(|client| client.id == account_id)
-                .ok_or(RegistryError::Unauthorized)?;
-            if is_new {
-                let enrolled = candidate
-                    .iter()
-                    .find(|client| client.id == account_id)
-                    .and_then(|client| client.devices.last())
-                    .cloned()
-                    .ok_or(RegistryError::InvalidDeviceProof)?;
-                if enrolled.status.is_approved() && approved_devices(client) >= client.max_devices {
-                    return Err(RegistryError::DeviceLimit);
-                }
-                let status = enrolled.status;
-                client.devices.push(enrolled);
-                if !status.is_approved() {
-                    // The pending enrollment is recorded; the device can
-                    // connect once an administrator approves it.
-                    let key = DeviceKey::new(&account_id, &proof.device_id);
-                    remember_nonce(&mut state, key, proof.nonce.clone(), verified.signed_at);
-                    return Err(RegistryError::DevicePending);
-                }
-                if client.require_hardware {
-                    // Enrolled; it connects once it proves its key.
-                    let key = DeviceKey::new(&account_id, &proof.device_id);
-                    remember_nonce(&mut state, key, proof.nonce.clone(), verified.signed_at);
-                    return Err(RegistryError::HardwareRequired);
-                }
-            } else if let Some(device_index) = existing_index {
-                let persisted = candidate
-                    .iter()
-                    .find(|client| client.id == account_id)
-                    .and_then(|client| client.devices.get(device_index))
-                    .cloned()
-                    .ok_or(RegistryError::InvalidDeviceProof)?;
-                let current = client
-                    .devices
-                    .iter_mut()
-                    .find(|device| device.id == proof.device_id)
-                    .ok_or(RegistryError::Unauthorized)?;
-                current.name = persisted.name;
-                current.last_seen = persisted.last_seen;
-            }
+            self.ensure_open()?;
             let key = DeviceKey::new(&account_id, &proof.device_id);
+            if let Some(client) = state.clients.iter_mut().find(|c| c.id == account_id) {
+                if is_new {
+                    let enrolled = candidate
+                        .iter()
+                        .find(|client| client.id == account_id)
+                        .and_then(|client| client.devices.last())
+                        .cloned()
+                        .ok_or(RegistryError::InvalidDeviceProof)?;
+                    if enrolled.status.is_approved()
+                        && approved_devices(client) >= client.max_devices
+                    {
+                        return Err(RegistryError::DeviceLimit);
+                    }
+                    let status = enrolled.status;
+                    client.devices.push(enrolled);
+                    if !status.is_approved() {
+                        remember_nonce(&mut state, key, proof.nonce.clone(), verified.signed_at);
+                        return Err(RegistryError::DevicePending);
+                    }
+                    if client.require_hardware {
+                        remember_nonce(&mut state, key, proof.nonce.clone(), verified.signed_at);
+                        return Err(RegistryError::HardwareRequired);
+                    }
+                } else if let Some(device_index) = existing_index {
+                    let persisted = candidate
+                        .iter()
+                        .find(|client| client.id == account_id)
+                        .and_then(|client| client.devices.get(device_index))
+                        .cloned()
+                        .ok_or(RegistryError::InvalidDeviceProof)?;
+                    let current = client
+                        .devices
+                        .iter_mut()
+                        .find(|device| device.id == proof.device_id)
+                        .ok_or(RegistryError::Unauthorized)?;
+                    current.name = persisted.name;
+                    current.last_seen = persisted.last_seen;
+                }
+            } else {
+                return Err(RegistryError::Unauthorized);
+            }
+            // Revalidate token, enabled, expiry, quota, and drain epoch after disk persistence.
+            let client_index = self.lookup_client_index(&state, token)?;
+            if state.clients[client_index].id != account_id {
+                return Err(RegistryError::Unauthorized);
+            }
+            if authentication_blocked(&state, &account_id, &key, attempt_epoch) {
+                return Err(RegistryError::Draining);
+            }
+            let device = state.clients[client_index]
+                .devices
+                .iter()
+                .find(|device| device.id == proof.device_id)
+                .ok_or(RegistryError::Unauthorized)?;
+            device_access(device.status)?;
+            hardware_access(&state.clients[client_index], device)?;
             remember_nonce(&mut state, key, proof.nonce.clone(), verified.signed_at);
             let identity = registry_identity(&account_id, &proof.device_id);
             let registration = self.inner.sessions.register(&account_id, &proof.device_id);
@@ -2398,22 +2421,30 @@ impl ClientRegistry {
         self.persist_clients(&candidate).await?;
         {
             let mut state = self.inner.state.lock();
-            let client = state
-                .clients
-                .iter_mut()
-                .find(|client| client.id == account_id)
-                .ok_or(RegistryError::Unauthorized)?;
-            if !client.devices.iter().any(|device| device.id == device_id) {
-                client.devices.push(
-                    candidate
-                        .iter()
-                        .find(|client| client.id == account_id)
-                        .and_then(|client| client.devices.last())
-                        .cloned()
-                        .ok_or(RegistryError::Unauthorized)?,
-                );
+            self.ensure_open()?;
+            if let Some(client) = state.clients.iter_mut().find(|c| c.id == account_id) {
+                if !client.devices.iter().any(|device| device.id == device_id) {
+                    client.devices.push(
+                        candidate
+                            .iter()
+                            .find(|client| client.id == account_id)
+                            .and_then(|client| client.devices.last())
+                            .cloned()
+                            .ok_or(RegistryError::Unauthorized)?,
+                    );
+                }
+            } else {
+                return Err(RegistryError::Unauthorized);
             }
-            let status = client
+            let client_index = self.lookup_client_index(&state, token)?;
+            if state.clients[client_index].id != account_id {
+                return Err(RegistryError::Unauthorized);
+            }
+            let key = DeviceKey::new(&account_id, device_id);
+            if authentication_blocked(&state, &account_id, &key, attempt_epoch) {
+                return Err(RegistryError::Draining);
+            }
+            let status = state.clients[client_index]
                 .devices
                 .iter()
                 .find(|device| device.id == device_id)
@@ -2558,15 +2589,22 @@ impl ClientRegistry {
     }
 
     async fn persist_clients(&self, clients: &[ClientRecord]) -> Result<(), RegistryError> {
-        let sequence = {
+        let (sequence, quota_blocked, quota_used_bytes) = {
             let mut state = self.inner.state.lock();
             state.next_persist_sequence = state.next_persist_sequence.wrapping_add(1);
-            state.next_persist_sequence
+            let mut blocked: Vec<String> = state.quota_blocked.iter().cloned().collect();
+            blocked.sort();
+            (
+                state.next_persist_sequence,
+                blocked,
+                state.federated_quota_used.clone(),
+            )
         };
         let mut data = serde_json::to_vec_pretty(&RegistryFile {
             version: REGISTRY_VERSION,
             clients: clients.to_vec(),
-            ..RegistryFile::default()
+            quota_blocked,
+            quota_used_bytes,
         })?;
         data.push(b'\n');
 
@@ -4923,5 +4961,38 @@ mod tests {
             .await;
         assert_eq!(restarted.replica_usage_bytes(&client_id), 2250);
         restarted.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn replica_persists_quota_blocks_and_totals_across_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let primary_path = dir.path().join("primary.json");
+        let replica_path = dir.path().join("replica.json");
+
+        let primary = ClientRegistry::open(&primary_path, "secret-tok-123456")
+            .await
+            .unwrap();
+        let snapshot = primary.export();
+        let client_id = snapshot.clients[0].id.clone();
+        primary.close().await.unwrap();
+
+        let replica = ClientRegistry::open_replica(&replica_path).await.unwrap();
+        let mut fed = snapshot;
+        fed.quota_blocked = vec![client_id.clone()];
+        fed.quota_used_bytes = std::collections::BTreeMap::from([(client_id.clone(), 987_654)]);
+        replica.replace_from_primary(fed).await.unwrap();
+        replica.close().await.unwrap();
+
+        let reopened = ClientRegistry::open_replica(&replica_path).await.unwrap();
+        assert!(matches!(
+            reopened
+                .authenticate_standard_session("secret-tok-123456")
+                .await,
+            Err(RegistryError::QuotaExceeded)
+        ));
+        let exported = reopened.export();
+        assert_eq!(exported.quota_blocked, vec![client_id.clone()]);
+        assert_eq!(exported.quota_used_bytes.get(&client_id), Some(&987_654));
+        reopened.close().await.unwrap();
     }
 }

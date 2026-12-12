@@ -4,7 +4,7 @@ use std::fs::{self, File, OpenOptions};
 use std::future::pending;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 use thiserror::Error;
@@ -98,9 +98,7 @@ struct StoreInner {
     path: Option<PathBuf>,
     data: RwLock<StoreData>,
     persist: Mutex<()>,
-    monthly_ym: AtomicU32,
-    monthly_bytes: AtomicU64,
-    monthly_rollover: Mutex<()>,
+    monthly: Mutex<(u32, u64)>,
     next_id: AtomicU64,
     change_version: AtomicU64,
     persisted_version: AtomicU64,
@@ -108,10 +106,22 @@ struct StoreInner {
     persistence_delay_ns: AtomicU64,
 }
 
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(default)]
+struct RetiredAccountUsage {
+    account_id: String,
+    connections_total: u64,
+    bytes_uploaded: u64,
+    bytes_downloaded: u64,
+    packets_uploaded: u64,
+    packets_downloaded: u64,
+}
+
 #[derive(Debug, Default)]
 struct StoreData {
     devices: HashMap<String, DeviceSnapshot>,
     sessions: HashMap<String, ActiveSession>,
+    retired_accounts: HashMap<String, RetiredAccountUsage>,
 }
 
 #[derive(Debug)]
@@ -164,6 +174,8 @@ struct PersistentState {
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     monthly_bytes: u64,
     devices: Vec<DeviceSnapshot>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    retired_accounts: Vec<RetiredAccountUsage>,
 }
 
 fn is_zero_u64(value: &u64) -> bool {
@@ -192,25 +204,40 @@ fn parse_ym(value: &str) -> Option<u32> {
 
 impl StoreInner {
     fn ensure_month(&self, target_ym: u32) -> (u32, u64) {
-        let current = self.monthly_ym.load(Ordering::Acquire);
-        if target_ym > current {
-            let _guard = self
-                .monthly_rollover
+        let mut monthly = self
+            .monthly
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if target_ym > monthly.0 {
+            *monthly = (target_ym, 0);
+            drop(monthly);
+            if self.path.is_some() {
+                self.change_version.fetch_add(1, Ordering::AcqRel);
+                self.persist_requested.notify_one();
+            }
+            return (target_ym, 0);
+        }
+        *monthly
+    }
+
+    fn add_monthly_bytes(&self, target_ym: u32, bytes: u64) {
+        let rolled = {
+            let mut monthly = self
+                .monthly
                 .lock()
                 .unwrap_or_else(|error| error.into_inner());
-            let locked_ym = self.monthly_ym.load(Ordering::Relaxed);
-            if target_ym > locked_ym {
-                self.monthly_bytes.store(0, Ordering::Release);
-                self.monthly_ym.store(target_ym, Ordering::Release);
-                if self.path.is_some() {
-                    self.change_version.fetch_add(1, Ordering::AcqRel);
-                    self.persist_requested.notify_one();
-                }
-                return (target_ym, 0);
+            if target_ym > monthly.0 {
+                *monthly = (target_ym, bytes);
+                true
+            } else {
+                monthly.1 = monthly.1.saturating_add(bytes);
+                false
             }
-            return (locked_ym, self.monthly_bytes.load(Ordering::Acquire));
+        };
+        if rolled && self.path.is_some() {
+            self.change_version.fetch_add(1, Ordering::AcqRel);
+            self.persist_requested.notify_one();
         }
-        (current, self.monthly_bytes.load(Ordering::Acquire))
     }
 }
 
@@ -230,9 +257,7 @@ impl Store {
                 path,
                 data: RwLock::new(StoreData::default()),
                 persist: Mutex::new(()),
-                monthly_ym: AtomicU32::new(initial_ym),
-                monthly_bytes: AtomicU64::new(0),
-                monthly_rollover: Mutex::new(()),
+                monthly: Mutex::new((initial_ym, 0)),
                 next_id: AtomicU64::new(0),
                 change_version: AtomicU64::new(0),
                 persisted_version: AtomicU64::new(0),
@@ -274,14 +299,17 @@ impl Store {
             )));
         }
         let current_ym = ym_from_datetime(OffsetDateTime::now_utc());
-        if parse_ym(&state.monthly_period) == Some(current_ym) {
-            self.inner.monthly_ym.store(current_ym, Ordering::Release);
-            self.inner
-                .monthly_bytes
-                .store(state.monthly_bytes, Ordering::Release);
-        } else {
-            self.inner.monthly_ym.store(current_ym, Ordering::Release);
-            self.inner.monthly_bytes.store(0, Ordering::Release);
+        {
+            let mut monthly = self
+                .inner
+                .monthly
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            if parse_ym(&state.monthly_period) == Some(current_ym) {
+                *monthly = (current_ym, state.monthly_bytes);
+            } else {
+                *monthly = (current_ym, 0);
+            }
         }
         let mut data = self
             .inner
@@ -299,6 +327,12 @@ impl Store {
                 device_key(&device.account_id, &device.device_id),
                 device.clone(),
             );
+        }
+        for retired in state.retired_accounts {
+            if !retired.account_id.is_empty() {
+                data.retired_accounts
+                    .insert(retired.account_id.clone(), retired);
+            }
         }
         Ok(())
     }
@@ -420,6 +454,25 @@ impl Store {
         for device in result.devices.values() {
             add_client_usage(&mut result.clients, device);
         }
+        for retired in data.retired_accounts.values() {
+            let client = result
+                .clients
+                .entry(retired.account_id.clone())
+                .or_default();
+            client.connections_total = client
+                .connections_total
+                .saturating_add(retired.connections_total);
+            client.bytes_uploaded = client.bytes_uploaded.saturating_add(retired.bytes_uploaded);
+            client.bytes_downloaded = client
+                .bytes_downloaded
+                .saturating_add(retired.bytes_downloaded);
+            client.packets_uploaded = client
+                .packets_uploaded
+                .saturating_add(retired.packets_uploaded);
+            client.packets_downloaded = client
+                .packets_downloaded
+                .saturating_add(retired.packets_downloaded);
+        }
         result
     }
 
@@ -436,6 +489,7 @@ impl Store {
                 .unwrap_or_else(|error| error.into_inner());
             data.devices
                 .retain(|_, device| device.account_id != account_id);
+            data.retired_accounts.remove(account_id);
             data.sessions.retain(|_, session| {
                 if session.account_id == account_id {
                     session.stop_members();
@@ -456,15 +510,48 @@ impl Store {
                 .data
                 .write()
                 .unwrap_or_else(|error| error.into_inner());
-            data.devices.remove(&device_key(account_id, device_id));
+            let mut retired_connections = 0_u64;
+            let mut retired_up = 0_u64;
+            let mut retired_down = 0_u64;
+            let mut retired_pkts_up = 0_u64;
+            let mut retired_pkts_down = 0_u64;
+            if let Some(removed) = data.devices.remove(&device_key(account_id, device_id)) {
+                retired_connections = retired_connections.saturating_add(removed.connections_total);
+                retired_up = retired_up.saturating_add(removed.bytes_uploaded);
+                retired_down = retired_down.saturating_add(removed.bytes_downloaded);
+                retired_pkts_up = retired_pkts_up.saturating_add(removed.packets_uploaded);
+                retired_pkts_down = retired_pkts_down.saturating_add(removed.packets_downloaded);
+            }
             data.sessions.retain(|_, session| {
                 if session.account_id == account_id && session.device_id == device_id {
                     session.stop_members();
+                    let snap = session.counters();
+                    retired_connections = retired_connections.saturating_add(1);
+                    retired_up = retired_up.saturating_add(snap.uploaded);
+                    retired_down = retired_down.saturating_add(snap.downloaded);
+                    retired_pkts_up = retired_pkts_up.saturating_add(snap.packets_up);
+                    retired_pkts_down = retired_pkts_down.saturating_add(snap.packets_down);
                     false
                 } else {
                     true
                 }
             });
+            if retired_connections > 0 || retired_up > 0 || retired_down > 0 {
+                let entry = data
+                    .retired_accounts
+                    .entry(account_id.to_owned())
+                    .or_insert_with(|| RetiredAccountUsage {
+                        account_id: account_id.to_owned(),
+                        ..RetiredAccountUsage::default()
+                    });
+                entry.connections_total =
+                    entry.connections_total.saturating_add(retired_connections);
+                entry.bytes_uploaded = entry.bytes_uploaded.saturating_add(retired_up);
+                entry.bytes_downloaded = entry.bytes_downloaded.saturating_add(retired_down);
+                entry.packets_uploaded = entry.packets_uploaded.saturating_add(retired_pkts_up);
+                entry.packets_downloaded =
+                    entry.packets_downloaded.saturating_add(retired_pkts_down);
+            }
         }
         self.request_persistence();
         self.flush()
@@ -520,11 +607,13 @@ impl Store {
             add_counters(device, session.counters());
             set_connection_metadata(device, session);
         }
+        let mut retired_accounts: Vec<_> = data.retired_accounts.values().cloned().collect();
         drop(data);
         let mut devices: Vec<_> = checkpoint.into_values().collect();
         devices.sort_by(|left, right| {
             (&left.account_id, &left.device_id).cmp(&(&right.account_id, &right.device_id))
         });
+        retired_accounts.sort_by(|left, right| left.account_id.cmp(&right.account_id));
         let mut encoded = serde_json::to_vec_pretty(&PersistentState {
             version: STATE_VERSION,
             monthly_period: if monthly_bytes > 0 {
@@ -534,6 +623,7 @@ impl Store {
             },
             monthly_bytes,
             devices,
+            retired_accounts,
         })
         .map_err(|source| UsageError::Json {
             context: "encode usage state",
@@ -637,10 +727,8 @@ impl Session {
         self.counters
             .packets_up
             .fetch_add(packets, Ordering::Relaxed);
-        let _ = self
-            .store
-            .ensure_month(ym_from_datetime(OffsetDateTime::now_utc()));
-        self.store.monthly_bytes.fetch_add(bytes, Ordering::Relaxed);
+        self.store
+            .add_monthly_bytes(ym_from_datetime(OffsetDateTime::now_utc()), bytes);
         self.counters.end_update();
     }
 
@@ -652,10 +740,8 @@ impl Session {
         self.counters
             .packets_down
             .fetch_add(packets, Ordering::Relaxed);
-        let _ = self
-            .store
-            .ensure_month(ym_from_datetime(OffsetDateTime::now_utc()));
-        self.store.monthly_bytes.fetch_add(bytes, Ordering::Relaxed);
+        self.store
+            .add_monthly_bytes(ym_from_datetime(OffsetDateTime::now_utc()), bytes);
         self.counters.end_update();
     }
 
@@ -1275,5 +1361,31 @@ mod tests {
         let (next_period, reset_bytes) = reopened.monthly_transfer_at(next_month);
         assert_eq!(reset_bytes, 0);
         assert_ne!(next_period, format_ym(ym_from_datetime(now)));
+    }
+
+    #[test]
+    fn forgetting_a_device_preserves_account_lifetime_and_quota_totals() {
+        let directory = tempdir().unwrap();
+        let path = directory.path().join("usage.json");
+        let store = Store::open(&path).unwrap();
+        let s = store.begin("", "acct-1", "old-phone", "h3", "10.66.0.2", "");
+        s.add_uploaded(300, 3);
+        s.add_downloaded(700, 7);
+        s.close();
+        store.delete_device("acct-1", "old-phone").unwrap();
+
+        let reopened = Store::open(&path).unwrap();
+        let snap = reopened.snapshot();
+        assert_eq!(usage(&snap, "acct-1", "old-phone").bytes_uploaded, 0);
+        let acct = snap
+            .clients
+            .get("acct-1")
+            .expect("retired account usage preserved");
+        assert_eq!(acct.bytes_uploaded, 300);
+        assert_eq!(acct.bytes_downloaded, 700);
+        assert_eq!(acct.connections_total, 1);
+
+        reopened.delete_client("acct-1").unwrap();
+        assert!(!reopened.snapshot().clients.contains_key("acct-1"));
     }
 }

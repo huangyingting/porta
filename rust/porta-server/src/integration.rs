@@ -881,31 +881,10 @@ impl WebRegistry for WebRegistryAdapter {
         let device_id = device_id.to_owned();
         Box::pin(async move {
             join_web_mutation(tokio::spawn(async move {
-                let device_bytes = {
-                    let snapshot = usage.snapshot();
-                    let device = usage::device(&snapshot, &client_id, &device_id);
-                    device.bytes_uploaded + device.bytes_downloaded
-                };
                 let retirement = registry
                     .retire_device(&client_id, &device_id)
                     .await
                     .map_err(web_registry_error)?;
-                // Deleting the device's counters lowers the account's lifetime
-                // total; lower the quota baseline too so period usage is kept.
-                let period = registry
-                    .account_policies()
-                    .into_iter()
-                    .find(|policy| policy.id == client_id)
-                    .and_then(|policy| policy.usage_period);
-                if let Some(period) = period {
-                    let adjusted = UsagePeriod {
-                        baseline_bytes: period.baseline_bytes.saturating_sub(device_bytes),
-                        ..period
-                    };
-                    if let Err(error) = registry.set_usage_period(&client_id, adjusted).await {
-                        tracing::warn!(%error, client_id, "adjust quota baseline failed");
-                    }
-                }
                 let result = usage
                     .delete_device(&client_id, &device_id)
                     .map_err(|error| {
