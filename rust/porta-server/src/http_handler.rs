@@ -432,7 +432,7 @@ fn normalize_address(address: IpAddr) -> IpAddr {
 async fn web_response(response: WebResponse) -> Result<Response<ResponseBody>> {
     let status = StatusCode::from_u16(response.status).context("invalid web response status")?;
     let mut output = Response::builder().status(status);
-    for (name, value) in response.headers {
+    for (name, value) in response.headers.into_iter().chain(response.extra_headers) {
         output = output.header(name, value);
     }
     let body = if let Some(file) = response.file {

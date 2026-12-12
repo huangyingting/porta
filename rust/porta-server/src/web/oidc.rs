@@ -78,9 +78,18 @@ pub enum SignInPurpose {
     User,
 }
 
+/// Output of starting an OIDC sign-in: the authorization URL and a random
+/// browser-binding token stored in an HttpOnly cookie to prevent Login CSRF.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct OidcStart {
+    pub url: String,
+    pub binding_token: String,
+}
+
 struct Pending {
     nonce: String,
     verifier: String,
+    binding_token: String,
     purpose: SignInPurpose,
     created: Instant,
 }
@@ -125,12 +134,13 @@ impl OidcClient {
         })
     }
 
-    /// The identity provider URL that starts a sign-in.
-    pub async fn start(&self, purpose: SignInPurpose) -> Result<String, OidcError> {
+    /// The identity provider URL and browser-binding token that start a sign-in.
+    pub async fn start(&self, purpose: SignInPurpose) -> Result<OidcStart, OidcError> {
         let metadata = self.metadata().await?;
         let state = random_token(16)?;
         let nonce = random_token(16)?;
         let verifier = random_token(32)?;
+        let binding_token = random_token(16)?;
         let challenge =
             URL_SAFE_NO_PAD.encode(digest::digest(&digest::SHA256, verifier.as_bytes()));
         {
@@ -144,6 +154,7 @@ impl OidcClient {
                 Pending {
                     nonce: nonce.clone(),
                     verifier,
+                    binding_token: binding_token.clone(),
                     purpose,
                     created: Instant::now(),
                 },
@@ -160,21 +171,43 @@ impl OidcClient {
             .append_pair("nonce", &nonce)
             .append_pair("code_challenge", &challenge)
             .append_pair("code_challenge_method", "S256");
-        Ok(url.into())
+        Ok(OidcStart {
+            url: url.into(),
+            binding_token,
+        })
     }
 
-    /// Redeems the authorization `code` of the sign-in started with `state`.
+    /// Redeems the authorization `code` of the sign-in started with `state`,
+    /// requiring the matching browser-binding cookie token to prevent Login CSRF.
     pub async fn finish(
         &self,
         code: &str,
         state: &str,
+        binding_token: Option<&str>,
     ) -> Result<(OidcIdentity, SignInPurpose), OidcError> {
-        let pending = self
-            .pending
-            .lock()
-            .remove(state)
-            .filter(|entry| entry.created.elapsed() < PENDING_LIFETIME)
-            .ok_or_else(|| error("the sign-in expired or was already used; start again"))?;
+        use subtle::ConstantTimeEq as _;
+
+        let pending = {
+            let mut pending = self.pending.lock();
+            match pending.get(state) {
+                Some(entry) if entry.created.elapsed() < PENDING_LIFETIME => {
+                    let provided = binding_token.unwrap_or_default().as_bytes();
+                    let expected = entry.binding_token.as_bytes();
+                    if provided.len() != expected.len() || !bool::from(provided.ct_eq(expected)) {
+                        return Err(error(
+                            "the sign-in session did not match this browser; start again",
+                        ));
+                    }
+                    pending.remove(state)
+                }
+                Some(_) => {
+                    pending.remove(state);
+                    None
+                }
+                None => None,
+            }
+        }
+        .ok_or_else(|| error("the sign-in expired or was already used; start again"))?;
         let metadata = self.metadata().await?;
         let mut form = vec![
             ("grant_type", "authorization_code"),
@@ -644,5 +677,109 @@ mod tests {
             verify_id_token(&wrong_alg_token, &[p384_jwk], &config(), "n384", now),
             Err(KeyLookup::Invalid(_))
         ));
+    }
+
+    #[tokio::test]
+    async fn oidc_binding_token_blocks_login_csrf_without_consuming_state() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let rng = aws_lc_rs::rand::SystemRandom::new();
+        let document =
+            EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &rng).unwrap();
+        let key =
+            EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, document.as_ref()).unwrap();
+        let point = key.public_key().as_ref();
+        let jwk = Jwk {
+            kty: "EC".into(),
+            kid: Some("k1".into()),
+            n: None,
+            e: None,
+            crv: Some("P-256".into()),
+            x: Some(URL_SAFE_NO_PAD.encode(&point[1..33])),
+            y: Some(URL_SAFE_NO_PAD.encode(&point[33..65])),
+        };
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let token_addr = listener.local_addr().unwrap();
+
+        let client = OidcClient::new(config()).unwrap();
+        *client.metadata.lock().await = Some(Metadata {
+            issuer: "https://id.example".into(),
+            authorization_endpoint: "https://id.example/authorize".into(),
+            token_endpoint: format!("http://{token_addr}/token"),
+            jwks_uri: "https://id.example/jwks".into(),
+        });
+        *client.keys.lock().await = Some((vec![jwk], Instant::now()));
+
+        let start = client.start(SignInPurpose::Admin).await.unwrap();
+        assert!(!start.binding_token.is_empty());
+        let parsed = reqwest::Url::parse(&start.url).unwrap();
+        let state = parsed
+            .query_pairs()
+            .find_map(|(k, v)| (k == "state").then(|| v.into_owned()))
+            .unwrap();
+        let nonce = parsed
+            .query_pairs()
+            .find_map(|(k, v)| (k == "nonce").then(|| v.into_owned()))
+            .unwrap();
+
+        let now = time::OffsetDateTime::now_utc().unix_timestamp();
+        let id_token = sign(
+            &key,
+            "k1",
+            serde_json::json!({
+                "iss": "https://id.example",
+                "sub": "admin-1",
+                "aud": "porta",
+                "exp": now + 300,
+                "iat": now,
+                "nonce": nonce,
+                "email": "Admin@Example.com",
+                "email_verified": true,
+            }),
+        );
+        let server = tokio::spawn(async move {
+            if let Ok((mut stream, _)) = listener.accept().await {
+                let mut buf = [0_u8; 2048];
+                let _ = stream.read(&mut buf).await;
+                let body = serde_json::json!({ "id_token": id_token }).to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        // Missing or mismatched browser-binding cookie is rejected without burning pending state.
+        let missing = client.finish("code-1", &state, None).await.unwrap_err();
+        assert!(missing.to_string().contains("did not match this browser"));
+        assert!(client.pending.lock().contains_key(&state));
+
+        let mismatched = client
+            .finish("code-1", &state, Some("attacker-cookie"))
+            .await
+            .unwrap_err();
+        assert!(mismatched
+            .to_string()
+            .contains("did not match this browser"));
+        assert!(client.pending.lock().contains_key(&state));
+
+        // Matching cookie redeems and consumes the pending state once.
+        let (identity, purpose) = client
+            .finish("code-1", &state, Some(&start.binding_token))
+            .await
+            .unwrap();
+        assert_eq!(purpose, SignInPurpose::Admin);
+        assert_eq!(identity.email, "admin@example.com");
+        assert!(!client.pending.lock().contains_key(&state));
+        let _ = server.await;
+
+        // Replay with the same state fails.
+        let replay = client
+            .finish("code-1", &state, Some(&start.binding_token))
+            .await
+            .unwrap_err();
+        assert!(replay.to_string().contains("expired or was already used"));
     }
 }

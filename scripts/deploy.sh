@@ -849,6 +849,8 @@ fi
 if [[ -n $camouflage_upstream ]]; then
   [[ $camouflage_upstream =~ ^https?://[][A-Za-z0-9.:-]+(/[A-Za-z0-9._~/-]*)?$ ]] ||
     die "--camouflage-upstream must be an HTTP or HTTPS URL without credentials"
+  $disable_public_portal ||
+    die "--camouflage-upstream requires --disable-public-portal to prevent same-origin session exposure"
   camouflage_upstream=${camouflage_upstream%/}
 fi
 if [[ -n $download_base_url ]]; then

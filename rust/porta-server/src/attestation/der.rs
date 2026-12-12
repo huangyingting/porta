@@ -117,6 +117,13 @@ impl<'a> Tlv<'a> {
         )
     }
 
+    /// A DER BOOLEAN value. Strictly DER encodes `true` as `0xFF`, though some
+    /// hardware TEEs emit `0x01`; any single non-zero octet is accepted as `true`.
+    pub fn boolean(&self) -> Option<bool> {
+        (self.is(UNIVERSAL, BOOLEAN) && !self.constructed && self.value.len() == 1)
+            .then(|| self.value[0] != 0)
+    }
+
     /// The children of a constructed TLV.
     pub fn children(&self) -> Option<Vec<Tlv<'a>>> {
         self.constructed.then(|| read_all(self.value)).flatten()

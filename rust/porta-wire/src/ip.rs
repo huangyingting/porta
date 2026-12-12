@@ -184,6 +184,17 @@ pub struct PacketMetadata {
     pub hash: u32,
 }
 
+/// Maximum number of IPv6 extension headers walked before marking the
+/// transport header obscured for fail-closed policy enforcement.
+const MAX_IPV6_EXTENSION_HEADERS: usize = 16;
+
+fn is_ipv6_extension_header(protocol: u8) -> bool {
+    matches!(
+        protocol,
+        0 | 43 | PROTOCOL_FRAGMENT | 51 | 60 | 135 | 139 | 140
+    )
+}
+
 /// The transport-layer fields access rules match on.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct Transport {
@@ -197,6 +208,10 @@ pub struct Transport {
     pub icmp_type: Option<u8>,
     /// A fragment after the first, which carries no transport header.
     pub later_fragment: bool,
+    /// Set when the transport header could not be completely inspected (e.g.
+    /// malformed IP header, excessive/truncated IPv6 extension-header chain, or
+    /// truncated TCP/UDP/ICMP header in a non-later fragment).
+    pub obscured: bool,
 }
 
 impl Transport {
@@ -222,67 +237,145 @@ impl Transport {
 }
 
 /// The transport header fields of an IPv4 or IPv6 packet; malformed or
-/// truncated headers leave fields unset.
+/// truncated headers leave fields unset and mark `obscured`.
 pub fn transport(packet: &[u8]) -> Transport {
-    let Some((protocol, offset, fragmented, first_fragment)) = transport_header(packet) else {
-        return Transport::default();
+    let Some((protocol, offset, fragmented, first_fragment, mut obscured)) =
+        transport_header(packet)
+    else {
+        return Transport {
+            obscured: true,
+            ..Transport::default()
+        };
     };
     let mut transport = Transport {
         protocol,
         later_fragment: fragmented && !first_fragment,
+        obscured,
         ..Transport::default()
     };
-    if transport.later_fragment {
+    if transport.later_fragment || transport.obscured {
         return transport;
     }
     let header = packet.get(offset..).unwrap_or_default();
     match protocol {
-        6 | 17 if header.len() >= 4 => {
-            transport.ports = Some((
-                u16::from_be_bytes([header[0], header[1]]),
-                u16::from_be_bytes([header[2], header[3]]),
-            ));
-            if protocol == 6 && header.len() >= 20 {
+        6 => {
+            if header.len() >= 4 {
+                transport.ports = Some((
+                    u16::from_be_bytes([header[0], header[1]]),
+                    u16::from_be_bytes([header[2], header[3]]),
+                ));
+            }
+            if header.len() >= 20 {
                 transport.tcp_flags = Some(header[13]);
+            } else {
+                obscured = true;
             }
         }
-        1 | PROTOCOL_ICMPV6 => transport.icmp_type = header.first().copied(),
+        17 => {
+            if header.len() >= 4 {
+                transport.ports = Some((
+                    u16::from_be_bytes([header[0], header[1]]),
+                    u16::from_be_bytes([header[2], header[3]]),
+                ));
+            } else {
+                obscured = true;
+            }
+        }
+        1 | PROTOCOL_ICMPV6 => {
+            if let Some(&kind) = header.first() {
+                transport.icmp_type = Some(kind);
+            } else {
+                obscured = true;
+            }
+        }
         _ => {}
     }
+    transport.obscured = obscured;
     transport
 }
 
 /// The protocol and offset of a packet's transport header, whether it is
-/// fragmented, and whether this is the first fragment.
-fn transport_header(packet: &[u8]) -> Option<(u8, usize, bool, bool)> {
+/// fragmented, whether this is the first fragment, and whether the transport
+/// header was obscured by excessive or truncated extension headers.
+fn transport_header(packet: &[u8]) -> Option<(u8, usize, bool, bool, bool)> {
     match ip_version(packet)? {
         4 => {
             let info = parse_ipv4(packet).ok()?;
             let flags_and_offset = u16::from_be_bytes([packet[6], packet[7]]);
             let fragmented = flags_and_offset & 0x3fff != 0;
             let first = flags_and_offset & 0x1fff == 0;
-            Some((packet[9], info.header_length, fragmented, first))
+            Some((packet[9], info.header_length, fragmented, first, false))
         }
         _ => {
             parse_ipv6(packet).ok()?;
             let mut next = packet[6];
             let mut offset = IPV6_HEADER_LENGTH;
-            for _ in 0..4 {
+            let mut fragmented = false;
+            let mut obscured = false;
+            for _ in 0..MAX_IPV6_EXTENSION_HEADERS {
                 match next {
-                    0 | 43 | 60 if packet.len() >= offset + 8 => {
+                    // Hop-by-Hop (0), Routing (43), Destination Options (60),
+                    // Mobility (135), HIP (139), Shim6 (140): length = (Hdr Ext Len + 1) * 8.
+                    0 | 43 | 60 | 135 | 139 | 140 => {
+                        let Some(&hdr_ext_len) = packet.get(offset + 1) else {
+                            obscured = true;
+                            break;
+                        };
+                        let len = (usize::from(hdr_ext_len) + 1) * 8;
+                        let Some(next_offset) = offset.checked_add(len) else {
+                            obscured = true;
+                            break;
+                        };
+                        if next_offset > packet.len() {
+                            obscured = true;
+                            break;
+                        }
                         next = packet[offset];
-                        offset += (usize::from(packet[offset + 1]) + 1) * 8;
+                        offset = next_offset;
                     }
-                    PROTOCOL_FRAGMENT if packet.len() >= offset + 8 => {
+                    // Authentication Header (51, RFC 4302): length = (Payload Len + 2) * 4.
+                    51 => {
+                        let Some(&payload_len) = packet.get(offset + 1) else {
+                            obscured = true;
+                            break;
+                        };
+                        let len = (usize::from(payload_len) + 2) * 4;
+                        let Some(next_offset) = offset.checked_add(len) else {
+                            obscured = true;
+                            break;
+                        };
+                        if next_offset > packet.len() {
+                            obscured = true;
+                            break;
+                        }
+                        next = packet[offset];
+                        offset = next_offset;
+                    }
+                    // Fragment Header (44): fixed 8 bytes. Non-zero offset
+                    // carries no transport header; offset 0 (first or atomic
+                    // fragment) continues walking so following headers are inspected.
+                    PROTOCOL_FRAGMENT => {
+                        if packet.len() < offset + 8 {
+                            obscured = true;
+                            break;
+                        }
                         let first = u16::from_be_bytes([packet[offset + 2], packet[offset + 3]])
                             & 0xfff8
                             == 0;
-                        return Some((packet[offset], offset + 8, true, first));
+                        next = packet[offset];
+                        offset += 8;
+                        fragmented = true;
+                        if !first {
+                            return Some((next, offset, true, false, false));
+                        }
                     }
                     _ => break,
                 }
             }
-            Some((next, offset, false, true))
+            if is_ipv6_extension_header(next) {
+                obscured = true;
+            }
+            Some((next, offset, fragmented, true, obscured))
         }
     }
 }
@@ -326,13 +419,30 @@ fn classify_ipv6(packet: &[u8]) -> PacketMetadata {
     metadata.flow.destination.copy_from_slice(&packet[24..40]);
     let mut next = packet[6];
     let mut offset = IPV6_HEADER_LENGTH;
-    // A few extension headers precede most transport headers; longer
-    // chains are classified as plain datagrams.
-    for _ in 0..4 {
+    // Walk the same bounded extension-header set as `transport_header`.
+    for _ in 0..MAX_IPV6_EXTENSION_HEADERS {
         match next {
-            0 | 43 | 60 if packet.len() >= offset + 8 => {
+            0 | 43 | 60 | 135 | 139 | 140 if packet.len() >= offset + 8 => {
+                let len = (usize::from(packet[offset + 1]) + 1) * 8;
+                let Some(next_offset) = offset.checked_add(len) else {
+                    break;
+                };
+                if next_offset > packet.len() {
+                    break;
+                }
                 next = packet[offset];
-                offset += (usize::from(packet[offset + 1]) + 1) * 8;
+                offset = next_offset;
+            }
+            51 if packet.len() >= offset + 8 => {
+                let len = (usize::from(packet[offset + 1]) + 2) * 4;
+                let Some(next_offset) = offset.checked_add(len) else {
+                    break;
+                };
+                if next_offset > packet.len() {
+                    break;
+                }
+                next = packet[offset];
+                offset = next_offset;
             }
             PROTOCOL_FRAGMENT if packet.len() >= offset + 8 => {
                 let identification = u32::from_be_bytes([
@@ -343,9 +453,13 @@ fn classify_ipv6(packet: &[u8]) -> PacketMetadata {
                 ]);
                 metadata.flow.fragmented = true;
                 metadata.flow.fragment_id = (identification ^ (identification >> 16)) as u16;
+                let first =
+                    u16::from_be_bytes([packet[offset + 2], packet[offset + 3]]) & 0xfff8 == 0;
                 next = packet[offset];
                 offset += 8;
-                break;
+                if !first {
+                    break;
+                }
             }
             _ => break,
         }
@@ -533,8 +647,8 @@ fn locate_oversized_tcp_mss(packet: &[u8], mtu: usize) -> Option<(usize, usize, 
         _ => return None,
     }
 
-    let (protocol, tcp_offset, fragmented, _) = transport_header(packet)?;
-    if protocol != 6 || fragmented {
+    let (protocol, tcp_offset, fragmented, _, obscured) = transport_header(packet)?;
+    if protocol != 6 || fragmented || obscured {
         return None;
     }
     let tcp = packet.get(tcp_offset..)?;
@@ -657,7 +771,13 @@ pub(crate) mod tests {
         assert!(transport(&icmp).is_icmp_error());
         icmp[20] = 8;
         assert!(!transport(&icmp).is_icmp_error());
-        assert_eq!(transport(&[0x45, 0, 0]), Transport::default());
+        assert_eq!(
+            transport(&[0x45, 0, 0]),
+            Transport {
+                obscured: true,
+                ..Transport::default()
+            }
+        );
     }
 
     #[test]
@@ -987,5 +1107,76 @@ pub(crate) mod tests {
         let clamped6 = clamped_tcp_mss(&pkt6, 1280).expect("1440 > 1212 should clamp");
         assert_eq!(u16::from_be_bytes([clamped6[70], clamped6[71]]), 1212);
         assert_eq!(tcp_checksum_ipv6(src6, dst6, &clamped6[48..]), 0);
+    }
+
+    #[test]
+    fn ipv6_obscured_extension_headers_and_truncation_are_flagged() {
+        let src: Ipv6Addr = "fd66::2".parse().unwrap();
+        let dst: Ipv6Addr = "2001:db8::1".parse().unwrap();
+
+        let mut tcp = vec![0_u8; 24];
+        tcp[0..4].copy_from_slice(&[0xc0, 0x02, 0x01, 0xbb]); // 49154 -> 443
+        tcp[12] = 6 << 4;
+        tcp[13] = Transport::TCP_SYN;
+        tcp[20..24].copy_from_slice(&[2, 4, 0x05, 0xa0]); // MSS 1440
+
+        // 1) Fragment header with offset 0 followed by Destination Options and
+        // full TCP walks through to recover protocol/ports (preventing bypass),
+        // while skipping MSS clamping on fragmented packets.
+        let mut frag_then_dest = vec![60, 0, 0, 0, 0, 0, 0, 1]; // Fragment (offset 0, next = DestOpts)
+        frag_then_dest.extend_from_slice(&[6, 0, 0, 0, 0, 0, 0, 0]); // DestOpts (next = TCP)
+        frag_then_dest.extend_from_slice(&tcp);
+        let frag_pkt = ipv6_packet(src, dst, 44, &frag_then_dest);
+        let frag_transport = transport(&frag_pkt);
+        assert!(!frag_transport.obscured);
+        assert!(!frag_transport.later_fragment);
+        assert_eq!(frag_transport.protocol, 6);
+        assert_eq!(frag_transport.ports, Some((0xc002, 443)));
+        assert!(clamped_tcp_mss(&frag_pkt, 1280).is_none());
+
+        // 2) Fragment header with offset 0 and truncated TCP header is obscured.
+        let mut frag_trunc_tcp = vec![6, 0, 0, 0, 0, 0, 0, 1];
+        frag_trunc_tcp.extend_from_slice(&[0xc0, 0x02]);
+        let frag_trunc_pkt = ipv6_packet(src, dst, 44, &frag_trunc_tcp);
+        assert!(transport(&frag_trunc_pkt).obscured);
+
+        // 3) Valid Authentication Header (51) walks through to TCP; truncated
+        // Authentication Header sets obscured.
+        let mut ah_payload = vec![6, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        ah_payload.extend_from_slice(&tcp);
+        let ah_pkt = ipv6_packet(src, dst, 51, &ah_payload);
+        let ah_transport = transport(&ah_pkt);
+        assert!(!ah_transport.obscured);
+        assert_eq!(ah_transport.protocol, 6);
+        assert_eq!(ah_transport.ports, Some((0xc002, 443)));
+
+        let trunc_ah_pkt = ipv6_packet(src, dst, 51, &[6, 4, 0, 0, 0, 0, 0, 0]);
+        assert!(transport(&trunc_ah_pkt).obscured);
+
+        // 4) Deep chain of >16 Hop-by-Hop headers sets obscured and suppresses MSS clamping.
+        let mut deep_chain = Vec::new();
+        for i in 0..17 {
+            let next = if i == 16 { 6 } else { 0 };
+            deep_chain.extend_from_slice(&[next, 0, 0, 0, 0, 0, 0, 0]);
+        }
+        deep_chain.extend_from_slice(&tcp);
+        let deep_pkt = ipv6_packet(src, dst, 0, &deep_chain);
+        assert!(transport(&deep_pkt).obscured);
+        assert!(clamped_tcp_mss(&deep_pkt, 1280).is_none());
+
+        // 5) Truncated TCP/UDP transport headers are flagged obscured.
+        let trunc_tcp = ipv6_packet(src, dst, 6, &[0xc0, 0x02]);
+        assert!(transport(&trunc_tcp).obscured);
+        let trunc_udp = ipv6_packet(src, dst, 17, &[0xc0, 0x02]);
+        assert!(transport(&trunc_udp).obscured);
+
+        // 6) Single valid Hop-by-Hop + TCP is NOT obscured.
+        let mut valid_ext = vec![6, 0, 0, 0, 0, 0, 0, 0];
+        valid_ext.extend_from_slice(&tcp);
+        let valid_pkt = ipv6_packet(src, dst, 0, &valid_ext);
+        let valid_transport = transport(&valid_pkt);
+        assert!(!valid_transport.obscured);
+        assert_eq!(valid_transport.protocol, 6);
+        assert_eq!(valid_transport.ports, Some((0xc002, 443)));
     }
 }

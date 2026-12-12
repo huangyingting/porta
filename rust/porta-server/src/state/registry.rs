@@ -1309,7 +1309,7 @@ impl ClientRegistry {
                 let device = client
                     .devices
                     .iter_mut()
-                    .find(|device| device.id == device_id && !is_logical_device(&device.id))
+                    .find(|device| device.id == device_id)
                     .ok_or(RegistryError::NotFound)?;
                 device.status = DeviceStatus::Denied;
                 Ok(())
@@ -2135,6 +2135,7 @@ impl ClientRegistry {
                 .iter_mut()
                 .find(|device| device.id == device_id)
             {
+                device_access(device.status)?;
                 if elapsed_at_least(device.last_seen, now, LAST_SEEN_INTERVAL) {
                     device.last_seen = now;
                     state.metadata_dirty = true;
@@ -2176,10 +2177,10 @@ impl ClientRegistry {
                 .iter()
                 .find(|device| device.id == device_id)
             {
+                device_access(device.status)?;
                 let identity = registry_identity(&account_id, device_id);
                 let registration = self.inner.sessions.register(&account_id, device_id);
                 let (cancellation, guard) = registration.into_parts();
-                let _ = device;
                 return Ok(AuthenticatedSession {
                     identity,
                     device_id: device_id.into(),
@@ -2187,8 +2188,13 @@ impl ClientRegistry {
                     guard,
                 });
             }
-            if approved_devices(&state.clients[client_index])
-                >= state.clients[client_index].max_devices
+            if self.is_replica() {
+                return Err(RegistryError::EnrollOnPrimary);
+            }
+            let status = enrollment_decision(&state.clients[client_index], now)?;
+            if status.is_approved()
+                && approved_devices(&state.clients[client_index])
+                    >= state.clients[client_index].max_devices
             {
                 return Err(RegistryError::DeviceLimit);
             }
@@ -2199,7 +2205,7 @@ impl ClientRegistry {
                 public_key: String::new(),
                 first_seen: now,
                 last_seen: now,
-                status: DeviceStatus::Approved,
+                status,
                 subnets: Vec::new(),
                 hardware: None,
             });
@@ -2223,6 +2229,13 @@ impl ClientRegistry {
                         .ok_or(RegistryError::Unauthorized)?,
                 );
             }
+            let status = client
+                .devices
+                .iter()
+                .find(|device| device.id == device_id)
+                .map(|device| device.status)
+                .ok_or(RegistryError::Unauthorized)?;
+            device_access(status)?;
             let identity = registry_identity(&account_id, device_id);
             let registration = self.inner.sessions.register(&account_id, device_id);
             let (cancellation, guard) = registration.into_parts();
@@ -4545,5 +4558,61 @@ mod tests {
         let reopened = ClientRegistry::open(&path, "").await.unwrap();
         assert_eq!(reopened.list()[0].devices[0].last_seen, expected);
         reopened.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn logical_devices_obey_enrollment_policy_and_revocation() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("clients.json");
+        let registry = ClientRegistry::open(&path, BOOTSTRAP_TOKEN).await.unwrap();
+        let client_id = registry.list()[0].id.clone();
+
+        registry
+            .set_enrollment(&client_id, EnrollmentPolicy::Approval, None)
+            .await
+            .unwrap();
+        assert!(matches!(
+            registry.authenticate_proxy_session(BOOTSTRAP_TOKEN).await,
+            Err(RegistryError::DevicePending)
+        ));
+        assert_eq!(registry.list()[0].devices.len(), 1);
+        assert_eq!(registry.list()[0].devices[0].id, FORWARD_PROXY_DEVICE_ID);
+        assert_eq!(registry.list()[0].devices[0].status, "pending");
+
+        registry
+            .approve_device(&client_id, FORWARD_PROXY_DEVICE_ID)
+            .await
+            .unwrap();
+        let session = registry
+            .authenticate_proxy_session(BOOTSTRAP_TOKEN)
+            .await
+            .unwrap();
+        drop(session);
+
+        registry
+            .deny_device(&client_id, FORWARD_PROXY_DEVICE_ID)
+            .await
+            .unwrap();
+        assert!(matches!(
+            registry.authenticate_proxy_session(BOOTSTRAP_TOKEN).await,
+            Err(RegistryError::DeviceDenied)
+        ));
+
+        registry
+            .set_enrollment(&client_id, EnrollmentPolicy::Closed, None)
+            .await
+            .unwrap();
+        registry
+            .set_standard_clients(&client_id, true)
+            .await
+            .unwrap();
+        assert!(matches!(
+            registry
+                .authenticate_standard_session(BOOTSTRAP_TOKEN)
+                .await,
+            Err(RegistryError::EnrollmentClosed)
+        ));
+
+        registry.close().await.unwrap();
     }
 }

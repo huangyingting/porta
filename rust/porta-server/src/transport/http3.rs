@@ -479,8 +479,13 @@ where
 {
     let mut h3_response = http::Response::new(());
     *h3_response.status_mut() = http::StatusCode::from_u16(response.status)?;
-    for (name, value) in &response.headers {
-        h3_response.headers_mut().insert(
+    for (name, value) in response.headers.iter().chain(
+        response
+            .extra_headers
+            .iter()
+            .map(|(name, value)| (name, value)),
+    ) {
+        h3_response.headers_mut().append(
             http::HeaderName::try_from(name)?,
             http::HeaderValue::try_from(value)?,
         );

@@ -306,7 +306,9 @@ mod tests {
             Arc::new(AndroidVerifier::with_policy(
                 vec![root],
                 vec![crate::attestation::android::PACKAGE.to_owned()],
+                vec![crate::attestation::android::test_support::TEST_SIGNATURE_DIGEST.to_vec()],
                 porta_wire::attestation::ANDROID_ATTESTATION_CHALLENGE.to_vec(),
+                true,
             )),
         );
         let body = |chain: &[Vec<u8>]| {

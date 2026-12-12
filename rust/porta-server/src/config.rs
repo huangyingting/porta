@@ -1378,6 +1378,11 @@ impl Config {
                         }
                     }
                 }
+                if !self.disable_public_portal {
+                    bail!(
+                        "--camouflage-upstream requires --disable-public-portal to prevent decoy content from sharing an origin with authenticated portal and admin endpoints"
+                    );
+                }
                 self.camouflage_upstream = Some(trimmed);
             }
         }
@@ -3497,5 +3502,34 @@ mod tests {
         .unwrap();
         assert!(cfg.ipv6_routed);
         assert_eq!(cfg.ipv6_pool, Some("fd00:1::/64".parse().unwrap()));
+    }
+
+    #[test]
+    fn camouflage_upstream_requires_disable_public_portal() {
+        let error = Config::try_parse_and_validate_from([
+            "porta-server",
+            "--behind-proxy",
+            "--listen=127.0.0.1:8443",
+            "--admin-listen=",
+            "--camouflage-upstream=https://decoy.example.org",
+        ])
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("--disable-public-portal"));
+
+        let cfg = Config::try_parse_and_validate_from([
+            "porta-server",
+            "--behind-proxy",
+            "--listen=127.0.0.1:8443",
+            "--admin-listen=",
+            "--disable-public-portal",
+            "--camouflage-upstream=https://decoy.example.org",
+        ])
+        .unwrap();
+        assert!(cfg.disable_public_portal);
+        assert_eq!(
+            cfg.camouflage_upstream.as_deref(),
+            Some("https://decoy.example.org")
+        );
     }
 }

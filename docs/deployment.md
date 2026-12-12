@@ -586,9 +586,13 @@ sudo --preserve-env=PORTA_MANIFEST_SECRET ./scripts/deploy.sh \
     micro-caching public decoy responses for 30s, bounding concurrent upstream
     probes to 16, and withholding bundled assets—to
     a live benign website without leaking protocol banners, `X-Porta-*` headers,
-    or `Bearer` challenges; `--disable-public-portal`
-    (`PORTA_DISABLE_PUBLIC_PORTAL`) hides public landing/portal/admin HTML on
-    port 443 while keeping management on loopback `--admin-port`; static X.509
+    or `Bearer` challenges (every decoy response also sets
+    `Content-Security-Policy: sandbox`, `X-Content-Type-Options: nosniff`,
+    `X-Frame-Options: DENY`, and `Referrer-Policy: no-referrer`);
+    `--camouflage-upstream` requires `--disable-public-portal`
+    (`PORTA_DISABLE_PUBLIC_PORTAL`) so decoy content cannot share an origin with
+    authenticated portal/admin routes on port 443 while management remains
+    available on loopback `--admin-port`; static X.509
     certificates automatically reject mismatched TLS/QUIC SNI probes unless
     opted out via `--allow-any-sni` (`PORTA_ALLOW_ANY_SNI`) for SNI-cloaked
     or SNI-omitted (`--tls-sni-mode omit`) thumbprint-pinned relays; Porta's
@@ -752,7 +756,7 @@ separated by commas in the admin page:
 | `10.1.2.3 tcp/443` | TCP connections to port 443 |
 | `10.1.2.0/24 tcp/8000-8100` | TCP connections to a port range |
 | `10.1.2.0/24 tcp` | TCP connections to any port |
-| `192.0.2.53 udp/53` | UDP with port 53 at either end |
+| `192.0.2.53 udp/53` | UDP to destination port 53 |
 | `10.1.2.0/24 icmp` | ICMP and ICMPv6 |
 
 The gateway filters each packet without tracking connections, so port rules
@@ -760,8 +764,8 @@ decide which connections a device may open:
 - A TCP rule matches packets that open a connection (SYN without ACK).
   Later packets of any connection, including replies to connections other
   devices opened to this one, need only the address to be allowed.
-- A UDP rule matches packets with one of its ports at either end, so replies
-  from the service match.
+- A UDP rule matches outbound packets sent to one of its destination ports
+  (client-controlled source ports are not matched).
 - ICMP errors and later fragments need only the address, so path MTU
   discovery keeps working.
 
@@ -1156,9 +1160,10 @@ redirect URL `https://DOMAIN[:PORT]/auth/oidc/callback`, then deploy with
 `--oidc-client-id`, `--oidc-redirect-url`, `--oidc-ca` for a private issuer).
 Give an administrator a **Single sign-on email**; a user whose verified email
 matches signs in with **Sign in with single sign-on**. Porta uses the
-authorization code flow with PKCE and a nonce, and checks the ID token's
-RS256 or ES256 signature against the issuer's keys, its issuer, audience and
-expiry. Users without a matching administrator are refused.
+authorization code flow with PKCE, a nonce, and an `HttpOnly` browser-binding
+state cookie (`porta_oidc_state`) to prevent Login CSRF, and checks the ID
+token's RS256, RS384, ES256, or ES384 signature against the issuer's keys, its
+issuer, audience and expiry. Users without a matching administrator are refused.
 
 ### Letting users sign in with single sign-on
 
@@ -1218,9 +1223,10 @@ enroll directly whatever the policy, which suits setting up a new phone or
 laptop. Already enrolled devices are unaffected by the policy. Denied devices
 stay refused until approved or forgotten. At most 16 pending or denied devices
 are kept per account; beyond that, new devices are refused. Clients explain
-these refusals in their own language. The forward proxy has no device identity
-and is not subject to enrollment policy; disable it with
-`--disable-forward-proxy` if token-only proxy access is unwanted.
+these refusals in their own language. Shared logical devices (forward proxy
+and standard MASQUE clients) obey the same enrollment policies, device limits,
+revocation (`Deny`), and primary-enrollment isolation; disable the forward
+proxy with `--disable-forward-proxy` if token-only proxy access is unwanted.
 
 **Allow standard MASQUE clients** in the same dialog lets third-party RFC 9484
 CONNECT-IP clients, which know nothing of Porta's device keys, connect with
@@ -1241,8 +1247,9 @@ that have:
 - **Android**: the app's key is generated in the phone's TEE or StrongBox
   with key attestation. The gateway verifies the attestation certificate
   chain against Google's attestation roots, checks Google's revocation list
-  (fetched at startup and daily), and requires that the key was generated in
-  that hardware, for the Porta app.
+  (fetched at startup and daily), requires a hardware-enforced locked
+  bootloader in Verified Boot state, and verifies that the key was generated
+  in that hardware for the Porta app signed by the pinned release certificate.
 - **Windows**: new installs keep their key in the computer's TPM 2.0. The
   gateway checks the TPM's endorsement key certificate against the TPM
   vendors' CAs, then encrypts a secret to the endorsement key that only that

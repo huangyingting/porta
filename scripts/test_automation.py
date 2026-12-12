@@ -2962,6 +2962,7 @@ mkdir porta
             ("--max-egress-mbps", "0"),
             ("--public-origin", "http://insecure.example.com"),
             ("--camouflage-upstream", "ftp://bad.example.com"),
+            ("--camouflage-upstream", "https://decoy.example.org"),
             ("--dns-china-upstreams", "auto"),
             ("--upstream-tls-sni", "cdn.example.com"),
             ("--exclude-routes", "0.0.0.0/0"),

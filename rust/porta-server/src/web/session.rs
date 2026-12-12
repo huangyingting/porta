@@ -12,6 +12,8 @@ use zeroize::{Zeroize, ZeroizeOnDrop};
 
 pub const PORTAL_COOKIE_NAME: &str = "porta_session";
 pub const PORTAL_SESSION_TTL_SECS: u64 = 8 * 60 * 60;
+pub const OIDC_BINDING_COOKIE_NAME: &str = "porta_oidc_state";
+pub const OIDC_BINDING_TTL_SECS: u64 = 10 * 60;
 pub const MAX_PORTAL_SESSIONS: usize = 4096;
 pub const MAX_PORTAL_SESSIONS_PER_LOGIN: usize = 8;
 
@@ -107,6 +109,7 @@ pub struct FileResponse {
 pub struct Response {
     pub status: u16,
     pub headers: BTreeMap<String, String>,
+    pub extra_headers: Vec<(String, String)>,
     pub body: Vec<u8>,
     pub file: Option<FileResponse>,
 }
@@ -116,6 +119,7 @@ impl Response {
         Self {
             status,
             headers: BTreeMap::new(),
+            extra_headers: Vec::new(),
             body: Vec::new(),
             file: None,
         }
@@ -157,10 +161,36 @@ impl Response {
         self.headers.insert(name.into(), value.into());
     }
 
+    /// Appends a response header without overwriting an existing header of the
+    /// same name (used when emitting multiple `Set-Cookie` headers).
+    pub fn add_header(&mut self, name: impl Into<String>, value: impl Into<String>) {
+        let name = name.into();
+        let value = value.into();
+        if self.header(&name).is_some() {
+            self.extra_headers.push((name, value));
+        } else {
+            self.headers.insert(name, value);
+        }
+    }
+
     pub fn header(&self, name: &str) -> Option<&str> {
         self.headers
             .iter()
             .find_map(|(key, value)| key.eq_ignore_ascii_case(name).then_some(value.as_str()))
+    }
+
+    pub fn header_values(&self, name: &str) -> Vec<&str> {
+        self.headers
+            .iter()
+            .filter(|(key, _)| key.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value.as_str())
+            .chain(
+                self.extra_headers
+                    .iter()
+                    .filter(|(key, _)| key.eq_ignore_ascii_case(name))
+                    .map(|(_, value)| value.as_str()),
+            )
+            .collect()
     }
 
     pub fn without_body_for_head(mut self, request: &RequestContext) -> Self {
@@ -363,6 +393,18 @@ pub fn session_cookie(id: &str) -> String {
 
 pub fn expired_session_cookie() -> String {
     format!("{PORTAL_COOKIE_NAME}=; Path=/; Max-Age=-1; Secure; HttpOnly; SameSite=Strict")
+}
+
+pub fn oidc_binding_cookie(token: &str) -> String {
+    format!(
+        "{OIDC_BINDING_COOKIE_NAME}={token}; Path=/auth/oidc/callback; Max-Age={OIDC_BINDING_TTL_SECS}; Secure; HttpOnly; SameSite=Lax"
+    )
+}
+
+pub fn expired_oidc_binding_cookie() -> String {
+    format!(
+        "{OIDC_BINDING_COOKIE_NAME}=; Path=/auth/oidc/callback; Max-Age=0; Secure; HttpOnly; SameSite=Lax"
+    )
 }
 
 pub fn unix_time_now() -> u64 {

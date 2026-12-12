@@ -2090,6 +2090,27 @@ mod tests {
             )
             .await
             .unwrap();
+        // Unenrolled logical devices must enroll on the primary, not on a replica.
+        assert!(matches!(
+            replica_registry
+                .authenticate_proxy_session(&client_token)
+                .await,
+            Err(crate::state::registry::RegistryError::EnrollOnPrimary)
+        ));
+
+        // Enroll the logical proxy device on the primary, then replicate.
+        primary_registry
+            .authenticate_proxy_session(&client_token)
+            .await
+            .unwrap();
+        replica_registry
+            .replace_from_primary_with_usage(
+                primary_registry.export(),
+                Some(&local_map),
+                Some(&local_map),
+            )
+            .await
+            .unwrap();
 
         // Initial connect status reflects the primary's 750B global total.
         assert_eq!(
