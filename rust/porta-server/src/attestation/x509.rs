@@ -117,6 +117,16 @@ pub fn verify_chain(
     let anchored_by_last = anchors
         .iter()
         .any(|anchor| anchor.as_slice() == last.public_key().raw);
+    if anchored_by_last && chain.len() == 1 {
+        return Err(AttestationError::invalid(
+            "the certificate chain has no leaf certificate",
+        ));
+    }
+    if !valid_at(&chain[0], now) {
+        return Err(AttestationError::invalid(
+            "the attestation certificate is expired or not yet valid",
+        ));
+    }
     let issuers = if anchored_by_last {
         &chain[1..chain.len() - 1]
     } else {
@@ -157,4 +167,38 @@ pub fn anchors_from_pem(pem: &str) -> Vec<Vec<u8>> {
                 .map(|certificate| certificate.public_key().raw.to_vec())
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rcgen::{
+        BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair, PublicKeyData,
+        PKCS_ECDSA_P256_SHA256,
+    };
+
+    #[test]
+    fn verify_chain_rejects_root_only_single_cert_and_expired_leaf() {
+        let root_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
+        let mut root_params = CertificateParams::new(Vec::<String>::new()).unwrap();
+        root_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        let root_cert = root_params.self_signed(&root_key).unwrap();
+        let root_der = root_cert.der().to_vec();
+        let anchor = root_key.subject_public_key_info();
+        let now = OffsetDateTime::now_utc();
+
+        let parsed_root = parse(&root_der).unwrap();
+        assert!(verify_chain(&[parsed_root], std::slice::from_ref(&anchor), now).is_err());
+
+        let leaf_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
+        let mut leaf_params = CertificateParams::new(Vec::<String>::new()).unwrap();
+        leaf_params.not_before = now - time::Duration::days(10);
+        leaf_params.not_after = now - time::Duration::days(1);
+        let expired_leaf = leaf_params
+            .signed_by(&leaf_key, &Issuer::from_params(&root_params, &root_key))
+            .unwrap();
+        let expired_der = expired_leaf.der().to_vec();
+        let chain = [parse(&expired_der).unwrap(), parse(&root_der).unwrap()];
+        assert!(verify_chain(&chain, &[anchor], now).is_err());
+    }
 }

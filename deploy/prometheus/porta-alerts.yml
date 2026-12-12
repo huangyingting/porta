@@ -88,8 +88,9 @@ groups:
 
       - alert: PortaDnsUpstreamFailing
         expr: |
-          rate(porta_dns_answers_total{outcome="failed"}[5m])
-            / (rate(porta_dns_answers_total{outcome="failed"}[5m]) + rate(porta_dns_answers_total{outcome="forwarded"}[5m]))
+          sum by (instance) (rate(porta_dns_answers_total{outcome="failed"}[5m]))
+            / (sum by (instance) (rate(porta_dns_answers_total{outcome="failed"}[5m]))
+               + sum by (instance) (rate(porta_dns_answers_total{outcome="forwarded"}[5m])))
             > 0.1
         for: 10m
         labels:

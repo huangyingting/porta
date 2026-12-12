@@ -459,13 +459,27 @@ public final class TunnelSession {
     }
 
     private init(handle: OpaquePointer, identity: DeviceIdentity) throws {
-        let length = porta_session_info(handle, nil, 0)
-        guard length > 0 else {
+        var needed = porta_session_info(handle, nil, 0)
+        guard needed > 0 else {
             throw PortaError.permanent("the tunnel has no network settings")
         }
-        var buffer = [CChar](repeating: 0, count: Int(length) + 1)
-        _ = porta_session_info(handle, &buffer, buffer.count)
-        let json = buffer.withUnsafeBufferPointer { String(cString: $0.baseAddress!) }
+        var jsonString: String?
+        for _ in 0 ..< 3 {
+            let capacity = Int(needed) + 64
+            var buffer = [CChar](repeating: 0, count: capacity)
+            let actual = porta_session_info(handle, &buffer, buffer.count)
+            guard actual > 0 else {
+                throw PortaError.permanent("the tunnel has no network settings")
+            }
+            if Int(actual) < capacity {
+                jsonString = buffer.withUnsafeBufferPointer { String(cString: $0.baseAddress!) }
+                break
+            }
+            needed = actual
+        }
+        guard let json = jsonString else {
+            throw PortaError.permanent("could not read tunnel network settings")
+        }
         self.info = try JSONDecoder().decode(SessionInfo.self, from: Data(json.utf8))
         self.handle = handle
         self.identity = identity

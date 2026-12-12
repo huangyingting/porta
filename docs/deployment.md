@@ -440,10 +440,12 @@ single client profile valid across every region.
 Use the same secret of at least 32 characters on all of them:
 
 ```sh
+read -rsp "Federation token (>=32 chars): " PORTA_FEDERATION_TOKEN && echo
+export PORTA_FEDERATION_TOKEN
 # On the primary:
-sudo PORTA_FEDERATION_TOKEN=... ./scripts/deploy.sh --domain eu.example.com
+sudo --preserve-env=PORTA_FEDERATION_TOKEN ./scripts/deploy.sh --domain eu.example.com
 # On each replica:
-sudo PORTA_FEDERATION_TOKEN=... ./scripts/deploy.sh --domain us.example.com \
+sudo --preserve-env=PORTA_FEDERATION_TOKEN ./scripts/deploy.sh --domain us.example.com \
   --federation-primary https://eu.example.com
 ```
 
@@ -497,17 +499,17 @@ into the single `porta://profile` URI on `/portal/downloads` (`deploy.sh
 key and the AES-256-GCM manifest secret automatically on first deployment):
 
 ```sh
-porta-keygen --manifest-signing-key ./manifest.key --manifest-public-key ./manifest.pub
+porta-keygen --manifest-signing-key /etc/porta/manifest.key --manifest-public-key ./manifest.pub
 read -rsp "Manifest secret (optional): " PORTA_MANIFEST_SECRET && echo
 export PORTA_MANIFEST_SECRET
 sudo --preserve-env=PORTA_MANIFEST_SECRET ./scripts/deploy.sh \
   --domain hk.example.com \
   --max-tunnels 200 \
-  --manifest-signing-key ./manifest.key \
+  --manifest-signing-key /etc/porta/manifest.key \
   --manifest-gateways "https://hk.example.com+region=hk+weight=100+transport=prefer-h2,https://jp.example.com+region=jp+weight=100+transport=prefer-h2,https://cdn-rescue.example.com+region=us+weight=25+transport=ws" \
   --manifest-bootstrap-urls "https://manifest.example.com/manifest.json,dns:_porta.example.com" \
   --manifest-doh-urls "https://1.1.1.1/dns-query,https://9.9.9.9/dns-query" \
-  --profile-transport prefer-h2 \
+  --profile-transport prefer_h2 \
   --profile-doh auto
 ```
 
@@ -659,7 +661,10 @@ Name each additional next hop with `--exits`, and offer this host's own
 egress with `--local-exit` on a relay:
 
 ```sh
-sudo PORTA_UPSTREAM_TOKEN=... PORTA_EXIT_TOKEN_US=... ./scripts/deploy.sh \
+read -rsp "Upstream token: " PORTA_UPSTREAM_TOKEN && echo
+read -rsp "US exit token: " PORTA_EXIT_TOKEN_US && echo
+export PORTA_UPSTREAM_TOKEN PORTA_EXIT_TOKEN_US
+sudo --preserve-env=PORTA_UPSTREAM_TOKEN,PORTA_EXIT_TOKEN_US ./scripts/deploy.sh \
   --upstream https://eu.example.com --exits us=https://us.example.com --local-exit
 ```
 

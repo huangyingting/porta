@@ -384,7 +384,7 @@ if [[ -e $deploy_config || -L $deploy_config ]]; then
   while IFS= read -r line || [[ -n $line ]]; do
     line_number=$((line_number + 1))
     [[ -z $line || $line == \#* ]] && continue
-    [[ $line =~ ^([a-z][a-z0-9_]*)=([][A-Za-z0-9_./:@+,=*-]*)$ ]] ||
+    [[ $line =~ ^([a-z][a-z0-9_]*)=([][A-Za-z0-9_./:@+,=*~?&%-]*)$ ]] ||
       die "invalid line $line_number in $deploy_config"
     key=${BASH_REMATCH[1]}
     value=${BASH_REMATCH[2]}
@@ -1160,7 +1160,8 @@ if ! $has_upstream; then
   [[ -z $upstream_dial ]] || die "--upstream-dial requires --upstream"
   [[ -z $upstream_tls_sni ]] || die "--upstream-tls-sni requires --upstream"
   [[ -z $upstream_ws_path ]] || die "--upstream-ws-path requires --upstream"
-  [[ -z $upstream_ca || ${#exit_names[@]} -gt 0 ]] || die "--upstream-ca requires --upstream, --upstream-manifest, or --exits"
+  [[ -z $upstream_ca || ${#exit_names[@]} -gt 0 || -n $federation_primary ]] ||
+    die "--upstream-ca requires --upstream, --upstream-manifest, --exits, or --federation-primary"
   [[ -z $upstream_transport || ${#exit_names[@]} -gt 0 ]] || die "--upstream-transport requires --upstream, --upstream-manifest, or --exits"
   [[ -z $upstream_thumbprint || ${#exit_names[@]} -gt 0 ]] || die "--upstream-thumbprint requires --upstream, --upstream-manifest, or --exits"
   if [[ -n $upstream_ca ]]; then
@@ -1352,7 +1353,7 @@ if [[ -n $manifest_signing_key ]]; then
   if [[ -n $manifest_bootstrap_urls ]]; then
     IFS=, read -ra bootstrap_list <<<"$manifest_bootstrap_urls"
     for bootstrap_source in "${bootstrap_list[@]}"; do
-      [[ $bootstrap_source =~ ^https://[A-Za-z0-9.-]+(:[0-9]{1,5})?(/[A-Za-z0-9._~:/?#@!$&()*+=-]*)?$ ||
+      [[ $bootstrap_source =~ ^https://[A-Za-z0-9.-]+(:[0-9]{1,5})?(/[A-Za-z0-9._~:/?@&%+=-]*)?$ ||
          $bootstrap_source =~ ^dns:[A-Za-z0-9_.-]+$ ]] ||
         die "invalid --manifest-bootstrap-urls entry: $bootstrap_source"
       distribution_arguments+=" --manifest-bootstrap-url $bootstrap_source"
@@ -1423,6 +1424,9 @@ if [[ -n $profile_backup_servers ]]; then
   profile_backup_servers=$normalized_backups
 fi
 if [[ -n $profile_transport ]]; then
+  case "$profile_transport" in
+    prefer-h2) profile_transport=prefer_h2 ;;
+  esac
   case "$profile_transport" in
     auto|prefer_h2|h3|h2|ws) distribution_arguments+=" --profile-transport $profile_transport" ;;
     *) die "--profile-transport must be auto, prefer_h2, h3, h2, or ws" ;;
@@ -2112,7 +2116,7 @@ fi
 # running gateway in place (systemctl reload): it keeps its sockets and
 # interfaces, and clients resume within about a second.
 in_place=false
-if $had_active_service && ! $options_changed && ! $reset_leases &&
+if $had_active_service && ! $options_changed && ! $reset_leases && ! $disable_federation &&
    grep -q '^ExecReload=' /etc/systemd/system/porta.service 2>/dev/null; then
   in_place=true
   for helper in server-up.sh server-down.sh; do
@@ -2120,6 +2124,7 @@ if $had_active_service && ! $options_changed && ! $reset_leases &&
   done
 fi
 previous_unit=$(cat /etc/systemd/system/porta.service 2>/dev/null || true)
+previous_env_sorted=$(LC_ALL=C sort /etc/porta/porta.env 2>/dev/null || true)
 
 services_paused=true
 # Quiesce writers and run the old unit's cleanup with its original helpers.
@@ -2211,8 +2216,8 @@ if ! $build_local; then
 fi
 
 environment_file=/etc/porta/porta.env
+umask 077
 if [[ ! -f $environment_file ]]; then
-  umask 077
   {
     printf 'PORTA_TOKEN=%s\n' "$(openssl rand -hex 32)"
     printf 'PORTA_ADMIN_TOKEN=%s\n' "$(openssl rand -hex 32)"
@@ -2259,7 +2264,7 @@ done
 chmod 0600 "$environment_file.new"
 mv "$environment_file.new" "$environment_file"
 unset exit_tokens
-if [[ $has_upstream == true || ${#exit_names[@]} -gt 0 ]]; then
+if [[ $has_upstream == true || ${#exit_names[@]} -gt 0 || -n $federation_primary ]]; then
   if [[ -n $upstream_ca ]]; then
     if [[ $(realpath "$upstream_ca") != "$(realpath -m /etc/porta/upstream-ca.pem)" ]]; then
       install -m 0644 "$upstream_ca" /etc/porta/upstream-ca.pem
@@ -2332,6 +2337,9 @@ if [[ -n $manifest_export_path ]]; then
     chown "$service_user:$service_user" "$manifest_export_dir"
   elif [[ $manifest_export_dir == /var/lib/porta/* ]]; then
     chown "$service_user:$service_user" "$manifest_export_dir"
+  elif (( EUID == 0 )) && command -v runuser >/dev/null 2>&1 && id "$service_user" >/dev/null 2>&1; then
+    runuser -u "$service_user" -- test -w "$manifest_export_dir" ||
+      die "--manifest-export-path directory $manifest_export_dir is not writable by user '$service_user'"
   fi
   if [[ $manifest_export_dir != /var/lib/porta && $manifest_export_dir != /var/lib/porta/* &&
         $manifest_export_dir != /run/porta && $manifest_export_dir != /run/porta/* ]]; then
@@ -2533,7 +2541,9 @@ if [[ $tls_mode == static ]]; then
   systemctl enable porta-cert-sync.timer >/dev/null
   systemctl start porta-cert-sync.service
 fi
-if $in_place && [[ $(cat /etc/systemd/system/porta.service) == "$previous_unit" ]]; then
+current_env_sorted=$(LC_ALL=C sort /etc/porta/porta.env 2>/dev/null || true)
+if $in_place && [[ $(cat /etc/systemd/system/porta.service) == "$previous_unit" ]] &&
+   [[ $current_env_sorted == "$previous_env_sorted" ]]; then
   echo "deploy: restarting the running gateway in place"
   systemctl reload porta.service
 else

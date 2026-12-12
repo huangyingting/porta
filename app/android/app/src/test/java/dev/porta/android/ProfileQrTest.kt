@@ -283,6 +283,16 @@ class ProfileQrTest {
         val evasionOff = ProfileQr.parse(uri() + "&evasion=off&ech_config=${encode(validEch)}")!!.newProfile()
         assertEquals("off", evasionOff.evasion)
         assertEquals("off", evasionOff.tlsEch)
+        val canonicalAuto = ProfileQr.parse(uri() + "&tls_fragment=auto&quic_evasion=auto&tls_ech=auto")!!.newProfile()
+        assertEquals("auto", canonicalAuto.evasion)
+        assertEquals("auto", canonicalAuto.tlsEch)
+        val canonicalCustom = ProfileQr.parse(
+            uri() + "&tls_fragment=sni&tls_sni_mode=hex_punycode&tls_padding=256&quic_evasion=ack_prefix",
+        )!!.newProfile()
+        assertTrue(canonicalCustom.evasion.startsWith("{"))
+        assertEquals(canonicalCustom.evasion, normalizeProfileEvasion(canonicalCustom.evasion))
+        assertNull(ProfileQr.parse(uri() + "&tls_padding=9999"))
+        assertNull(ProfileQr.parse(uri() + "&tls_sni_mode=bogus"))
         assertNull(ProfileQr.parse(uri() + "&evasion=turbo"))
         assertNull(ProfileQr.parse(uri() + "&tls_ech=strict"))
         assertNull(ProfileQr.parse(uri() + "&tls_ech=auto&ech=off"))

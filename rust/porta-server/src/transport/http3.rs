@@ -232,12 +232,14 @@ async fn serve_established_connection(
                         });
                     }
                     Ok(None) => {
+                        drop(datagram_rx);
                         requests.close();
                         requests.wait().await;
                         return Ok(());
                     }
                     Err(error) => {
                         drop(h3);
+                        drop(datagram_rx);
                         requests.close();
                         requests.wait().await;
                         return Err(error.into());
@@ -246,6 +248,7 @@ async fn serve_established_connection(
             }
             resolved = resolved_rx.recv() => {
                 let Some(resolved) = resolved else {
+                    drop(datagram_rx);
                     requests.close();
                     requests.wait().await;
                     return Ok(());
@@ -254,6 +257,7 @@ async fn serve_established_connection(
                     Ok(resolved) => resolved,
                     Err(error @ h3::error::StreamError::ConnectionError(_)) => {
                         drop(h3);
+                        drop(datagram_rx);
                         requests.close();
                         requests.wait().await;
                         return Err(error.into());
@@ -704,17 +708,23 @@ where
         session.close_with_reason("connection_closed");
         return Ok(());
     }
-    let Some((datagram_sender, datagram_reader, _tunnel_slot)) = grant_rx.await.ok().flatten()
-    else {
-        session.close_with_reason("duplicate_tunnel");
-        send_error(
-            &mut stream,
-            http::StatusCode::CONFLICT,
-            "one CONNECT-IP tunnel is allowed per HTTP/3 connection\n",
-            false,
-        )
-        .await?;
-        return Ok(());
+    let (datagram_sender, datagram_reader, _tunnel_slot) = match grant_rx.await {
+        Ok(Some(granted)) => granted,
+        Ok(None) => {
+            session.close_with_reason("duplicate_tunnel");
+            send_error(
+                &mut stream,
+                http::StatusCode::CONFLICT,
+                "one CONNECT-IP tunnel is allowed per HTTP/3 connection\n",
+                false,
+            )
+            .await?;
+            return Ok(());
+        }
+        Err(_) => {
+            session.close_with_reason("connection_closed");
+            return Ok(());
+        }
     };
     let span = tracing::info_span!(
         "http3_tunnel",

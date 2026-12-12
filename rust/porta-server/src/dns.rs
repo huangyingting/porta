@@ -219,9 +219,11 @@ impl Resolver {
                 accepted = tcp.accept() => {
                     let Ok((stream, peer)) = accepted else { continue };
                     let Some(querier) = self.querier(peer) else { continue };
+                    let Ok(conn_permit) = self.queries.clone().try_acquire_owned() else { continue };
                     let resolver = self.clone();
                     let cancellation = cancellation.clone();
                     tokio::spawn(async move {
+                        let _conn_permit = conn_permit;
                         tokio::select! {
                             _ = cancellation.cancelled() => {}
                             _ = resolver.serve_tcp(querier, stream) => {}
@@ -247,7 +249,11 @@ impl Resolver {
             if !matches!(read, Ok(Ok(_))) {
                 return;
             }
-            let mut query = vec![0_u8; usize::from(u16::from_be_bytes(length))];
+            let msg_len = usize::from(u16::from_be_bytes(length));
+            if msg_len > 4096 {
+                return;
+            }
+            let mut query = vec![0_u8; msg_len];
             if !matches!(
                 tokio::time::timeout(TCP_IDLE_TIMEOUT, stream.read_exact(&mut query)).await,
                 Ok(Ok(_))
@@ -260,9 +266,12 @@ impl Resolver {
             let Ok(length) = u16::try_from(reply.len()) else {
                 return;
             };
-            if stream.write_all(&length.to_be_bytes()).await.is_err()
-                || stream.write_all(&reply).await.is_err()
-            {
+            let wrote = tokio::time::timeout(TCP_IDLE_TIMEOUT, async {
+                stream.write_all(&length.to_be_bytes()).await?;
+                stream.write_all(&reply).await
+            })
+            .await;
+            if !matches!(wrote, Ok(Ok(()))) {
                 return;
             }
         }
@@ -538,8 +547,19 @@ impl Resolver {
         tcp: bool,
     ) -> Option<ForwardResult> {
         let name = question.name.as_str();
-        let id = [query[0], query[1]];
-        let valid = |response: &Vec<u8>| response.len() >= 12 && response[..2] == id;
+        let client_id = [query[0], query[1]];
+        let expected_question_slice = &query[12..question.end];
+        let valid_upstream_response = |response: &[u8], expected_id: [u8; 2]| -> bool {
+            if response.len() < question.end || response[..2] != expected_id {
+                return false;
+            }
+            // Require QR = 1 (response), OPCODE = 0 (standard query), QDCOUNT = 1,
+            // and a case-insensitive match of the echoed DNS question section.
+            if (response[2] & 0xf8) != 0x80 || u16::from_be_bytes([response[4], response[5]]) != 1 {
+                return false;
+            }
+            response[12..question.end].eq_ignore_ascii_case(expected_question_slice)
+        };
         // The most specific conditional forward wins over the upstreams.
         let conditional = self
             .config
@@ -604,25 +624,32 @@ impl Resolver {
         let mut fallback_error_response: Option<Vec<u8>> = None;
 
         for upstream in ordered_upstreams {
-            let (wire_query, added_fresh_opt) = match &ecs_augmented {
-                Some((augmented, fresh_opt)) => (augmented.as_slice(), *fresh_opt),
-                None => (query, false),
+            let mut upstream_id = [0_u8; 2];
+            rand::Rng::fill_bytes(&mut rand::rng(), &mut upstream_id);
+            let mut wire_query = match &ecs_augmented {
+                Some((augmented, _)) => augmented.clone(),
+                None => query.to_vec(),
             };
-            let mut used_fresh_opt = added_fresh_opt;
+            wire_query[0..2].copy_from_slice(&upstream_id);
+            let mut used_fresh_opt = ecs_augmented.as_ref().is_some_and(|(_, fresh)| *fresh);
             let mut response =
-                match tokio::time::timeout(UPSTREAM_TIMEOUT, forward_udp(upstream, wire_query))
+                match tokio::time::timeout(UPSTREAM_TIMEOUT, forward_udp(upstream, &wire_query))
                     .await
                 {
-                    Ok(Ok(resp)) if valid(&resp) => {
+                    Ok(Ok(resp)) if valid_upstream_response(&resp, upstream_id) => {
                         if ecs_augmented.is_some() && (resp[3] & 0x0f) == RCODE_FORMERR {
                             used_fresh_opt = false;
+                            let mut plain_query = query.to_vec();
+                            plain_query[0..2].copy_from_slice(&upstream_id);
                             match tokio::time::timeout(
                                 UPSTREAM_TIMEOUT,
-                                forward_udp(upstream, query),
+                                forward_udp(upstream, &plain_query),
                             )
                             .await
                             {
-                                Ok(Ok(plain)) if valid(&plain) => plain,
+                                Ok(Ok(plain)) if valid_upstream_response(&plain, upstream_id) => {
+                                    plain
+                                }
                                 _ => {
                                     self.mark_upstream_failed(upstream);
                                     continue;
@@ -652,6 +679,7 @@ impl Resolver {
                     if used_fresh_opt {
                         strip_trailing_opt(&mut response, question.end);
                     }
+                    response[0..2].copy_from_slice(&client_id);
                     fallback_error_response = Some(response);
                 }
                 continue;
@@ -659,19 +687,23 @@ impl Resolver {
             self.mark_upstream_healthy(upstream);
             let truncated = response[2] & 0x02 != 0;
             if truncated {
-                let tcp_wire = if used_fresh_opt || ecs_augmented.is_some() {
-                    wire_query
+                let mut tcp_wire = if used_fresh_opt || ecs_augmented.is_some() {
+                    wire_query.clone()
                 } else {
-                    query
+                    query.to_vec()
                 };
+                tcp_wire[0..2].copy_from_slice(&upstream_id);
                 if let Ok(Ok(full)) =
-                    tokio::time::timeout(UPSTREAM_TIMEOUT, forward_tcp(upstream, tcp_wire)).await
+                    tokio::time::timeout(UPSTREAM_TIMEOUT, forward_tcp(upstream, &tcp_wire)).await
                 {
-                    if valid(&full) && !is_upstream_failure_rcode(full[3] & 0x0f) {
+                    if valid_upstream_response(&full, upstream_id)
+                        && !is_upstream_failure_rcode(full[3] & 0x0f)
+                    {
                         response = full;
                     }
                 }
             }
+            response[0..2].copy_from_slice(&client_id);
             if used_fresh_opt {
                 strip_trailing_opt(&mut response, question.end);
             }

@@ -42,7 +42,7 @@ umask 077
 # (downloads, deploy rollback leftovers) is reproducible.
 state_entries() {
   local entry path
-  for entry in clients.json leases.json usage.json federation-usage.json replica.id \
+  for entry in clients.json leases.json usage.json federation-usage.json mirrored-manifest.json replica.id \
     admins.json sso-users.json audit.log audit.log.* \
     upstream-identity.json client-identity.json acme; do
     compgen -G "$state_directory/$entry" >/dev/null || continue
@@ -78,7 +78,11 @@ create() {
   [[ -d $config_directory ]] || die "missing $config_directory"
   [[ -d $state_directory ]] || die "missing $state_directory"
   install -d -m 0700 "$backup_directory"
-  local stamp staging archive
+  if command -v flock >/dev/null 2>&1; then
+    exec 9<"$backup_directory"
+    flock -x 9
+  fi
+  local stamp staging archive partial
   stamp=$(date -u +%Y%m%dT%H%M%SZ)
   staging=$(mktemp -d "$backup_directory/.staging.XXXXXX")
   cleanup+=("$staging")
@@ -110,8 +114,10 @@ create() {
   (cd "$staging" && find "${hash_paths[@]}" -type f -print0 | sort -z | xargs -0 sha256sum) \
     >"$staging/SHA256SUMS"
   archive="$backup_directory/porta-$stamp.tar.gz"
-  tar -C "$staging" -czpf "$archive.partial" "${entries[@]}"
-  mv "$archive.partial" "$archive"
+  partial=$(mktemp "$backup_directory/.porta-$stamp.XXXXXX.partial")
+  cleanup+=("$partial")
+  tar -C "$staging" -czpf "$partial" "${entries[@]}"
+  mv "$partial" "$archive"
   chmod 0600 "$archive"
   echo "$archive"
   # Keep the newest archives.

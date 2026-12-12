@@ -131,6 +131,7 @@ mkdir -p "$state_directory"
   exit 1
 }
 chmod 0700 "$state_directory"
+export XTABLES_LOCKFILE="$state_directory/xtables.lock"
 ip_forward_state="$state_directory/ip-forward-$tun_interface"
 ip6_forward_state="$state_directory/ip6-forward-$tun_interface"
 accept_ra_state="$state_directory/accept-ra-$tun_interface"

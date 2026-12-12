@@ -7,7 +7,7 @@
 ## 受保护的安全属性
 
 1. **传输机密性与完整性：**
-   - 客户端与网关之间的全部隧道流量与控制面请求均强制运行在 TLS 1.3（HTTP/3 QUIC、HTTP/2、WebSocket）之上；客户端默认严格校验系统信任链与域名，启用 `--thumbprint` 时额外强校验叶证书 SPKI SHA-256 指纹。
+   - 客户端与网关之间的全部隧道流量与控制面请求均强制运行在 TLS 1.3（HTTP/3 QUIC、HTTP/2、WebSocket）之上；客户端默认严格校验系统信任链与域名，启用 `--thumbprint` 时按完整 DER 叶证书 SHA-256 指纹锁定网关（未同时指定 `--ca` 时以证书指纹锁定替代系统 CA 链校验，适用于自签或裸 IP 网关；若同时指定 `--ca` 则双重校验）。
    - 节点清单经离线 ECDSA P-256 私钥签名并支持可选 AES-256-GCM 密文加密；清单私钥绝不部署在在线网关上，即便单台边缘 VPS 被完全攻陷，攻击者也无法伪造全局清单劫持其他节点用户。
 2. **默认防泄漏（Fail-Closed）：**
    - 全隧道模式下，Linux（`nftables` 原子规则表）、Windows（独立 WFP 子层）、Android（`VpnService` 路由锁定）与 Apple（`includeAllNetworks` + IPv4-only 时的 IPv6 黑洞盾牌）均阻止物理网卡明文外泄与明文 DNS 泄漏。

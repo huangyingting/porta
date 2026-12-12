@@ -39,6 +39,7 @@ pub const IPTABLES_IN_CHAIN: &str = "PORTA_EVASION_IN";
 
 const IPPROTO_TCP: u8 = 6;
 const TCP_FLAG_FIN: u8 = 0x01;
+const TCP_FLAG_SYN: u8 = 0x02;
 const TCP_FLAG_RST: u8 = 0x04;
 const TCP_FLAG_PSH: u8 = 0x08;
 
@@ -524,7 +525,12 @@ pub fn decide_packet_action(packet: &[u8], config: &TcpEvasionConfig) -> PacketD
     }
 
     // Outbound TLS ClientHello to a protected gateway target -> decoy + mid-SNI split.
-    if config.targets.contains(&dst_addr) && view.payload_len() > 0 {
+    // Skip SYN-bearing packets (such as TCP Fast Open) so segmentation never emits
+    // duplicate SYNs with mismatched initial sequence numbers.
+    if config.targets.contains(&dst_addr)
+        && (view.flags & TCP_FLAG_SYN) == 0
+        && view.payload_len() > 0
+    {
         let payload = &packet[view.payload_offset()..view.total_len];
         if is_tls_client_hello(payload) {
             let mut out = Vec::with_capacity(3);
@@ -2078,5 +2084,24 @@ mod tests {
         assert!(script.contains(
             "ip6 saddr 2001:db8::5 tcp sport 8443 tcp flags & rst == rst queue num 17910 bypass"
         ));
+    }
+
+    #[test]
+    fn syn_with_client_hello_payload_is_not_segmented_into_duplicate_syns() {
+        let dst: SocketAddr = "203.0.113.10:443".parse().unwrap();
+        let cfg = TcpEvasionConfig::new(DEFAULT_QUEUE_NUM, vec![dst]);
+        let ch = sample_tls_client_hello("porta-edge.example.com");
+        let mut syn_pkt = build_ipv4_tcp_packet(
+            Ipv4Addr::new(192, 0, 2, 5),
+            50000,
+            Ipv4Addr::new(203, 0, 113, 10),
+            443,
+            1000,
+            TCP_FLAG_SYN,
+            &ch,
+        );
+        let view = parse_ip_tcp(&syn_pkt).unwrap();
+        recompute_checksums(&mut syn_pkt, &view);
+        assert_eq!(decide_packet_action(&syn_pkt, &cfg), PacketDecision::Accept);
     }
 }

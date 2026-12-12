@@ -753,7 +753,8 @@ pub async fn resolve_ips_with_protector(
                 let mut any_valid_response = false;
                 let mut err_out: Option<ClientError> = None;
                 match res_a {
-                    Ok(bytes) => match decode_dns_ips_with_ttl(&bytes, QTYPE_A) {
+                    Ok(bytes) => match decode_dns_ips_for_host_with_ttl(&bytes, &host_ref, QTYPE_A)
+                    {
                         Ok((found, ttl)) => {
                             any_valid_response = true;
                             if let Some(t) = ttl {
@@ -767,16 +768,18 @@ pub async fn resolve_ips_with_protector(
                     Err(error) => err_out = Some(error),
                 }
                 match res_aaaa {
-                    Ok(bytes) => match decode_dns_ips_with_ttl(&bytes, QTYPE_AAAA) {
-                        Ok((found, ttl)) => {
-                            any_valid_response = true;
-                            if let Some(t) = ttl {
-                                min_ttl = Some(min_ttl.map_or(t, |cur| cur.min(t)));
+                    Ok(bytes) => {
+                        match decode_dns_ips_for_host_with_ttl(&bytes, &host_ref, QTYPE_AAAA) {
+                            Ok((found, ttl)) => {
+                                any_valid_response = true;
+                                if let Some(t) = ttl {
+                                    min_ttl = Some(min_ttl.map_or(t, |cur| cur.min(t)));
+                                }
+                                raw_ips.extend(found);
                             }
-                            raw_ips.extend(found);
+                            Err(error) => err_out = Some(error),
                         }
-                        Err(error) => err_out = Some(error),
-                    },
+                    }
                     Err(ClientError::Closed) => return (resolver, DohAttemptOutcome::Cancelled),
                     Err(error) => err_out = Some(error),
                 }
@@ -1503,7 +1506,7 @@ pub async fn resolve_txt_with_protector(
                 )
                 .await
                 {
-                    Ok(bytes) => match decode_dns_txt(&bytes) {
+                    Ok(bytes) => match decode_dns_txt_for_domain(&bytes, Some(&domain_ref)) {
                         Ok(records) if !records.is_empty() => {
                             (resolver, DohAttemptOutcome::Winner(records))
                         }
@@ -1603,19 +1606,24 @@ pub async fn resolve_ech_config_with_protector(
                 )
                 .await
                 {
-                    Ok(bytes) => match decode_dns_https_ech_with_ttl(&bytes) {
-                        Ok((configs, ttl)) if !configs.is_empty() => (
-                            resolver,
-                            DohAttemptOutcome::Winner((Some(configs[0].clone()), ttl)),
-                        ),
-                        Ok((_, ttl)) => {
-                            let msg = format!(
-                                "DoH resolver {resolver} returned no HTTPS ECH config for {domain_ref} (ttl={ttl:?})"
-                            );
-                            (resolver, DohAttemptOutcome::EmptyClean(ClientError::unavailable(msg)))
+                    Ok(bytes) => {
+                        match decode_dns_https_ech_for_domain_with_ttl(&bytes, Some(&domain_ref)) {
+                            Ok((configs, ttl)) if !configs.is_empty() => (
+                                resolver,
+                                DohAttemptOutcome::Winner((Some(configs[0].clone()), ttl)),
+                            ),
+                            Ok((_, ttl)) => {
+                                let msg = format!(
+                                    "DoH resolver {resolver} returned no HTTPS ECH config for {domain_ref} (ttl={ttl:?})"
+                                );
+                                (
+                                    resolver,
+                                    DohAttemptOutcome::EmptyClean(ClientError::unavailable(msg)),
+                                )
+                            }
+                            Err(error) => (resolver, DohAttemptOutcome::Failed(error)),
                         }
-                        Err(error) => (resolver, DohAttemptOutcome::Failed(error)),
-                    },
+                    }
                     Err(ClientError::Closed) => (resolver, DohAttemptOutcome::Cancelled),
                     Err(error) => (resolver, DohAttemptOutcome::Failed(error)),
                 }
@@ -2137,7 +2145,67 @@ where
     if !status_ok {
         return Err(ClientError::unavailable("DoH HTTP/1.1 returned non-200"));
     }
-    Ok(Bytes::copy_from_slice(&raw[split + 4..]))
+    let body_raw = &raw[split + 4..];
+    let is_chunked = head.lines().skip(1).any(|line| {
+        line.split_once(':').is_some_and(|(k, v)| {
+            k.trim().eq_ignore_ascii_case("transfer-encoding")
+                && v.split(',')
+                    .any(|enc| enc.trim().eq_ignore_ascii_case("chunked"))
+        })
+    });
+    if is_chunked {
+        return decode_http1_chunked_body(body_raw).map(Bytes::from);
+    }
+    if let Some(content_length) = head.lines().skip(1).find_map(|line| {
+        let (k, v) = line.split_once(':')?;
+        k.trim()
+            .eq_ignore_ascii_case("content-length")
+            .then(|| v.trim().parse::<usize>().ok())
+            .flatten()
+    }) {
+        if body_raw.len() < content_length || content_length > MAX_DNS_MESSAGE {
+            return Err(ClientError::unavailable(
+                "DoH HTTP/1.1 body length does not match Content-Length",
+            ));
+        }
+        return Ok(Bytes::copy_from_slice(&body_raw[..content_length]));
+    }
+    Ok(Bytes::copy_from_slice(body_raw))
+}
+
+fn decode_http1_chunked_body(input: &[u8]) -> Result<Vec<u8>, ClientError> {
+    let mut out = Vec::with_capacity(input.len());
+    let mut pos = 0;
+    loop {
+        let Some(rel_end) = input[pos..].windows(2).position(|w| w == b"\r\n") else {
+            return Err(ClientError::unavailable(
+                "truncated DoH HTTP/1.1 chunk size line",
+            ));
+        };
+        let size_line = std::str::from_utf8(&input[pos..pos + rel_end])
+            .map_err(|_| ClientError::unavailable("invalid DoH HTTP/1.1 chunk size"))?;
+        let hex_part = size_line.split(';').next().unwrap_or("").trim();
+        let chunk_len = usize::from_str_radix(hex_part, 16)
+            .map_err(|_| ClientError::unavailable("malformed DoH HTTP/1.1 chunk size"))?;
+        pos += rel_end + 2;
+        if chunk_len == 0 {
+            return Ok(out);
+        }
+        if out.len().saturating_add(chunk_len) > MAX_DNS_MESSAGE {
+            return Err(ClientError::unavailable(
+                "DoH HTTP/1.1 chunked response too large",
+            ));
+        }
+        if pos + chunk_len + 2 > input.len()
+            || &input[pos + chunk_len..pos + chunk_len + 2] != b"\r\n"
+        {
+            return Err(ClientError::unavailable(
+                "truncated DoH HTTP/1.1 chunk payload",
+            ));
+        }
+        out.extend_from_slice(&input[pos..pos + chunk_len]);
+        pos += chunk_len + 2;
+    }
 }
 
 pub(crate) fn encode_dns_query(name: &str, qtype: u16) -> Result<Vec<u8>, ClientError> {
@@ -2176,11 +2244,28 @@ pub(crate) fn decode_dns_ips(
     decode_dns_ips_with_ttl(message, expected_qtype).map(|(ips, _)| ips)
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn decode_dns_ips_with_ttl(
     message: &[u8],
     expected_qtype: u16,
 ) -> Result<(Vec<IpAddr>, Option<u32>), ClientError> {
-    let records = parse_dns_answers(message)?;
+    decode_dns_ips_inner(message, None, expected_qtype)
+}
+
+pub(crate) fn decode_dns_ips_for_host_with_ttl(
+    message: &[u8],
+    expected_host: &str,
+    expected_qtype: u16,
+) -> Result<(Vec<IpAddr>, Option<u32>), ClientError> {
+    decode_dns_ips_inner(message, Some(expected_host), expected_qtype)
+}
+
+fn decode_dns_ips_inner(
+    message: &[u8],
+    expected_host: Option<&str>,
+    expected_qtype: u16,
+) -> Result<(Vec<IpAddr>, Option<u32>), ClientError> {
+    let records = parse_dns_answers(message, expected_host, expected_qtype)?;
     let mut ips = Vec::new();
     let mut min_ttl: Option<u32> = None;
     for (rtype, rclass, ttl, rdata) in records {
@@ -2207,8 +2292,16 @@ pub(crate) fn decode_dns_ips_with_ttl(
     Ok((ips, min_ttl))
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn decode_dns_txt(message: &[u8]) -> Result<Vec<String>, ClientError> {
-    let records = parse_dns_answers(message)?;
+    decode_dns_txt_for_domain(message, None)
+}
+
+pub(crate) fn decode_dns_txt_for_domain(
+    message: &[u8],
+    expected_domain: Option<&str>,
+) -> Result<Vec<String>, ClientError> {
+    let records = parse_dns_answers(message, expected_domain, QTYPE_TXT)?;
     let mut out = Vec::new();
     for (rtype, rclass, _ttl, rdata) in records {
         if rclass != QCLASS_IN || rtype != QTYPE_TXT || rdata.is_empty() {
@@ -2239,10 +2332,18 @@ pub(crate) fn decode_dns_txt(message: &[u8]) -> Result<Vec<String>, ClientError>
 /// Decodes RFC 9460 `HTTPS` (`QTYPE=65`) ServiceMode answers (`SvcPriority > 0`)
 /// and extracts every structurally valid `ECHConfigList` (`SvcParamKey = 5`)
 /// along with the minimum observed RR TTL.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn decode_dns_https_ech_with_ttl(
     message: &[u8],
 ) -> Result<(Vec<Vec<u8>>, Option<u32>), ClientError> {
-    let records = parse_dns_answers(message)?;
+    decode_dns_https_ech_for_domain_with_ttl(message, None)
+}
+
+pub(crate) fn decode_dns_https_ech_for_domain_with_ttl(
+    message: &[u8],
+    expected_domain: Option<&str>,
+) -> Result<(Vec<Vec<u8>>, Option<u32>), ClientError> {
+    let records = parse_dns_answers(message, expected_domain, QTYPE_HTTPS)?;
     let mut configs = Vec::new();
     let mut min_ttl: Option<u32> = None;
     for (rtype, rclass, ttl, rdata) in records {
@@ -2303,7 +2404,11 @@ pub(crate) fn decode_dns_https_ech_with_ttl(
 
 type DnsAnswer<'a> = (u16, u16, u32, &'a [u8]);
 
-fn parse_dns_answers(message: &[u8]) -> Result<Vec<DnsAnswer<'_>>, ClientError> {
+fn parse_dns_answers<'a>(
+    message: &'a [u8],
+    expected_name: Option<&str>,
+    expected_qtype: u16,
+) -> Result<Vec<DnsAnswer<'a>>, ClientError> {
     if message.len() < 12 || message.len() > MAX_DNS_MESSAGE {
         return Err(ClientError::unavailable("DNS message header is truncated"));
     }
@@ -2321,19 +2426,38 @@ fn parse_dns_answers(message: &[u8]) -> Result<Vec<DnsAnswer<'_>>, ClientError> 
     }
     let qdcount = usize::from(u16::from_be_bytes([message[4], message[5]]));
     let ancount = usize::from(u16::from_be_bytes([message[6], message[7]]));
-
-    let mut offset = 12;
-    for _ in 0..qdcount {
-        offset = skip_dns_name(message, offset)?;
-        if offset + 4 > message.len() {
-            return Err(ClientError::unavailable("DNS question truncated"));
-        }
-        offset += 4;
+    if qdcount != 1 {
+        return Err(ClientError::unavailable(
+            "DNS response must echo exactly one question",
+        ));
     }
 
-    let mut answers = Vec::with_capacity(ancount.min(64));
+    let (qname, mut offset) = decode_dns_name_lowercase(message, 12)?;
+    if offset + 4 > message.len() {
+        return Err(ClientError::unavailable("DNS question truncated"));
+    }
+    let qtype = u16::from_be_bytes([message[offset], message[offset + 1]]);
+    let qclass = u16::from_be_bytes([message[offset + 2], message[offset + 3]]);
+    offset += 4;
+    if qclass != QCLASS_IN || qtype != expected_qtype {
+        return Err(ClientError::unavailable(
+            "DNS response question type or class mismatch",
+        ));
+    }
+    if let Some(expected) = expected_name {
+        let normalized_expected = expected.trim().trim_end_matches('.').to_ascii_lowercase();
+        if qname != normalized_expected {
+            return Err(ClientError::unavailable(
+                "DNS response question name does not match query",
+            ));
+        }
+    }
+
+    let mut raw_answers: Vec<(String, u16, u16, u32, usize, usize)> =
+        Vec::with_capacity(ancount.min(64));
     for _ in 0..ancount {
-        offset = skip_dns_name(message, offset)?;
+        let (owner, next_offset) = decode_dns_name_lowercase(message, offset)?;
+        offset = next_offset;
         if offset + 10 > message.len() {
             return Err(ClientError::unavailable("DNS answer RR header truncated"));
         }
@@ -2353,10 +2477,103 @@ fn parse_dns_answers(message: &[u8]) -> Result<Vec<DnsAnswer<'_>>, ClientError> 
         if offset + rdlength > message.len() {
             return Err(ClientError::unavailable("DNS answer RDATA truncated"));
         }
-        answers.push((rtype, rclass, ttl, &message[offset..offset + rdlength]));
+        raw_answers.push((owner, rtype, rclass, ttl, offset, rdlength));
         offset += rdlength;
     }
+
+    let mut valid_owners: std::collections::HashSet<String> = std::collections::HashSet::new();
+    valid_owners.insert(qname);
+    for _ in 0..8 {
+        let mut progressed = false;
+        for (owner, rtype, rclass, _ttl, rdata_offset, rdlength) in &raw_answers {
+            if *rclass == QCLASS_IN
+                && *rtype == QTYPE_CNAME
+                && *rdlength > 0
+                && valid_owners.contains(owner)
+            {
+                let (cname_target, target_end) = decode_dns_name_lowercase(message, *rdata_offset)?;
+                if target_end == rdata_offset + rdlength && valid_owners.insert(cname_target) {
+                    progressed = true;
+                }
+            }
+        }
+        if !progressed {
+            break;
+        }
+    }
+
+    let mut answers = Vec::with_capacity(raw_answers.len());
+    for (owner, rtype, rclass, ttl, rdata_offset, rdlength) in raw_answers {
+        if valid_owners.contains(&owner) {
+            answers.push((
+                rtype,
+                rclass,
+                ttl,
+                &message[rdata_offset..rdata_offset + rdlength],
+            ));
+        }
+    }
     Ok(answers)
+}
+
+fn decode_dns_name_lowercase(
+    message: &[u8],
+    start_offset: usize,
+) -> Result<(String, usize), ClientError> {
+    let end_offset = skip_dns_name(message, start_offset)?;
+    let mut labels: Vec<&str> = Vec::new();
+    let mut cursor = start_offset;
+    let mut hops = 0_usize;
+    let mut total_bytes = 0_usize;
+    loop {
+        if cursor >= message.len() || hops > 64 {
+            return Err(ClientError::unavailable("invalid or looping DNS name"));
+        }
+        let len_byte = message[cursor];
+        if len_byte == 0 {
+            break;
+        }
+        if (len_byte & 0b1100_0000) == 0b1100_0000 {
+            if cursor + 1 >= message.len() {
+                return Err(ClientError::unavailable(
+                    "truncated DNS compression pointer",
+                ));
+            }
+            cursor = usize::from(u16::from_be_bytes([
+                len_byte & 0b0011_1111,
+                message[cursor + 1],
+            ]));
+            hops += 1;
+            continue;
+        }
+        if (len_byte & 0b1100_0000) != 0 {
+            return Err(ClientError::unavailable("unsupported DNS label type"));
+        }
+        let label_len = usize::from(len_byte);
+        cursor += 1;
+        if cursor + label_len > message.len() {
+            return Err(ClientError::unavailable("DNS label exceeds message bounds"));
+        }
+        let label = std::str::from_utf8(&message[cursor..cursor + label_len])
+            .map_err(|_| ClientError::unavailable("non-UTF-8 DNS label"))?;
+        total_bytes = total_bytes.saturating_add(label_len + usize::from(!labels.is_empty()));
+        if total_bytes > 253 {
+            return Err(ClientError::unavailable("DNS name exceeds maximum length"));
+        }
+        labels.push(label);
+        cursor += label_len;
+        hops += 1;
+    }
+    let mut out = String::with_capacity(total_bytes);
+    for (idx, label) in labels.iter().enumerate() {
+        if idx > 0 {
+            out.push('.');
+        }
+        for b in label.bytes() {
+            out.push((b.to_ascii_lowercase()) as char);
+        }
+    }
+    Ok((out, end_offset))
 }
 
 fn skip_dns_name(message: &[u8], mut offset: usize) -> Result<usize, ClientError> {
@@ -3189,5 +3406,53 @@ mod tests {
                     .unwrap();
             assert_eq!(res, None, "expected no ECH DoH lookup for {host}");
         }
+    }
+
+    #[test]
+    fn decodes_http1_chunked_doh_body_and_enforces_dns_question_and_cname_owners() {
+        let query = encode_dns_query("gw.example.com", QTYPE_A).unwrap();
+        let mut resp = query.clone();
+        resp[2] = 0x81;
+        resp[3] = 0x80;
+        resp[6] = 0;
+        resp[7] = 2; // 2 answers: 1 unrelated owner + 1 matching owner
+
+        // Answer 1: unrelated owner "evil.example" -> must be ignored!
+        let evil_name = b"\x04evil\x07example\x00";
+        resp.extend_from_slice(evil_name);
+        resp.extend_from_slice(&QTYPE_A.to_be_bytes());
+        resp.extend_from_slice(&QCLASS_IN.to_be_bytes());
+        resp.extend_from_slice(&60u32.to_be_bytes());
+        resp.extend_from_slice(&4u16.to_be_bytes());
+        resp.extend_from_slice(&[203, 0, 113, 99]);
+
+        // Answer 2: matching owner pointer 0xc00c -> 198.51.100.77
+        resp.extend_from_slice(&[0xc0, 0x0c]);
+        resp.extend_from_slice(&QTYPE_A.to_be_bytes());
+        resp.extend_from_slice(&QCLASS_IN.to_be_bytes());
+        resp.extend_from_slice(&60u32.to_be_bytes());
+        resp.extend_from_slice(&4u16.to_be_bytes());
+        resp.extend_from_slice(&[198, 51, 100, 77]);
+
+        // Frame `resp` across two HTTP/1.1 chunks with a chunk extension.
+        let split = resp.len() / 2;
+        let mut chunked = Vec::new();
+        chunked.extend_from_slice(format!("{:x};ext=1\r\n", split).as_bytes());
+        chunked.extend_from_slice(&resp[..split]);
+        chunked.extend_from_slice(b"\r\n");
+        chunked.extend_from_slice(format!("{:x}\r\n", resp.len() - split).as_bytes());
+        chunked.extend_from_slice(&resp[split..]);
+        chunked.extend_from_slice(b"\r\n0\r\n\r\n");
+        let unchunked = decode_http1_chunked_body(&chunked).unwrap();
+        assert_eq!(unchunked, resp);
+
+        let (ips, _) =
+            decode_dns_ips_for_host_with_ttl(&unchunked, "gw.example.com", QTYPE_A).unwrap();
+        assert_eq!(ips, vec![IpAddr::V4(Ipv4Addr::new(198, 51, 100, 77))]);
+
+        // Mismatched expected hostname is rejected.
+        assert!(
+            decode_dns_ips_for_host_with_ttl(&unchunked, "other.example.com", QTYPE_A).is_err()
+        );
     }
 }

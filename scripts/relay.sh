@@ -29,9 +29,17 @@ shift
 [[ $EUID -eq 0 ]] || die "run with sudo"
 command -v nft >/dev/null || die "nft (nftables) is required"
 
+state_dir=${PORTA_RELAY_STATE_DIR:-/run/porta-relay}
+
 case $action in
   down)
     nft delete table inet "$table" 2>/dev/null || true
+    if [[ -f $state_dir/sysctl.prev ]]; then
+      while IFS='=' read -r key val; do
+        [[ -n $key && -n $val ]] && sysctl -qw "$key=$val" 2>/dev/null || true
+      done <"$state_dir/sysctl.prev"
+      rm -rf "$state_dir"
+    fi
     if [[ -f $unit ]]; then
       systemctl disable --now porta-relay.service >/dev/null 2>&1 || true
       rm -f "$unit" "$rules" "$sysctl_file"
@@ -121,17 +129,47 @@ EOF
 
 nft delete table inet "$table" 2>/dev/null || true
 nft -f - <<<"$ruleset"
+umask 077
+mkdir -p "$state_dir"
+extra_sysctl_line=
+extra_exec_start=
 if [[ $family == ip ]]; then
   forwarding=net.ipv4.ip_forward
+  if [[ ! -f $state_dir/sysctl.prev ]]; then
+    prev_fwd=$(sysctl -n "$forwarding" 2>/dev/null || echo 0)
+    printf '%s=%s\n' "$forwarding" "$prev_fwd" >"$state_dir/sysctl.prev"
+  fi
 else
   forwarding=net.ipv6.conf.all.forwarding
+  egress_if=$(ip -6 route show default 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="dev"){print $(i+1); exit}}' || true)
+  if [[ ! -f $state_dir/sysctl.prev ]]; then
+    prev_fwd=$(sysctl -n "$forwarding" 2>/dev/null || echo 0)
+    printf '%s=%s\n' "$forwarding" "$prev_fwd" >"$state_dir/sysctl.prev"
+    if [[ -n $egress_if && $egress_if =~ ^[A-Za-z0-9_.:-]{1,15}$ ]]; then
+      ra_key="net.ipv6.conf.$egress_if.accept_ra"
+      prev_ra=$(sysctl -n "$ra_key" 2>/dev/null || echo 1)
+      printf '%s=%s\n' "$ra_key" "$prev_ra" >>"$state_dir/sysctl.prev"
+    fi
+  fi
+  if [[ -n $egress_if && $egress_if =~ ^[A-Za-z0-9_.:-]{1,15}$ ]]; then
+    ra_key="net.ipv6.conf.$egress_if.accept_ra"
+    cur_ra=$(sysctl -n "$ra_key" 2>/dev/null || echo 1)
+    if [[ $cur_ra == 1 ]]; then
+      sysctl -qw "$ra_key=2"
+      extra_sysctl_line="$ra_key = 2"
+      extra_exec_start="ExecStart=/usr/sbin/sysctl -qw $ra_key=2"
+    fi
+  fi
 fi
 sysctl -qw "$forwarding=1"
 
 if [[ $persist == true ]]; then
   command -v systemctl >/dev/null || die "--persist needs systemd"
   printf '%s\n' "$ruleset" >"$rules"
-  printf '%s = 1\n' "$forwarding" >"$sysctl_file"
+  {
+    [[ -n $extra_sysctl_line ]] && printf '%s\n' "$extra_sysctl_line"
+    printf '%s = 1\n' "$forwarding"
+  } >"$sysctl_file"
   cat >"$unit" <<EOF
 [Unit]
 Description=Porta transport relay to $destination
@@ -141,7 +179,8 @@ Wants=network-pre.target
 [Service]
 Type=oneshot
 RemainAfterExit=yes
-ExecStart=/usr/sbin/sysctl -qw $forwarding=1
+${extra_exec_start:+$extra_exec_start
+}ExecStart=/usr/sbin/sysctl -qw $forwarding=1
 ExecStart=/usr/sbin/nft -f $rules
 ExecStop=/usr/sbin/nft delete table inet $table
 

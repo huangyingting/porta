@@ -912,6 +912,7 @@ where
     let mut input = BytesMut::with_capacity(usize::from(mtu) * 2 + 256);
     let mut read_buffer = vec![0_u8; usize::from(mtu) * 2 + 256];
     let mut out_buffer = Vec::with_capacity(BATCH_BYTES + 512);
+    let mut fragment_accumulator: Option<Vec<u8>> = None;
     let mut icmp_after = Instant::now();
     let idle_timeout = keepalive_interval.saturating_mul(3);
     let mut idle_deadline = tokio::time::Instant::now() + idle_timeout;
@@ -953,11 +954,47 @@ where
                                 input.advance(consumed);
                                 match frame.opcode {
                                     Opcode::Binary => {
-                                        if frame.payload.is_empty() {
-                                            session.services().metrics.dropped_from_client();
-                                            continue;
+                                        if fragment_accumulator.is_some() {
+                                            anyhow::bail!(
+                                                "received new WebSocket binary frame before FIN"
+                                            );
                                         }
-                                        inject_packet(&session, Bytes::from(frame.payload), mtu).await?;
+                                        if frame.fin {
+                                            if frame.payload.is_empty() {
+                                                session.services().metrics.dropped_from_client();
+                                                continue;
+                                            }
+                                            inject_packet(&session, Bytes::from(frame.payload), mtu)
+                                                .await?;
+                                        } else {
+                                            fragment_accumulator = Some(frame.payload);
+                                        }
+                                    }
+                                    Opcode::Continuation => {
+                                        let Some(acc) = fragment_accumulator.as_mut() else {
+                                            anyhow::bail!(
+                                                "unexpected unstarted WebSocket continuation frame"
+                                            );
+                                        };
+                                        if acc.len().saturating_add(frame.payload.len())
+                                            > MAX_WS_FRAME_PAYLOAD
+                                        {
+                                            anyhow::bail!(
+                                                "fragmented WebSocket message exceeded limit"
+                                            );
+                                        }
+                                        acc.extend_from_slice(&frame.payload);
+                                        if frame.fin {
+                                            let completed = fragment_accumulator
+                                                .take()
+                                                .unwrap_or_default();
+                                            if completed.is_empty() {
+                                                session.services().metrics.dropped_from_client();
+                                                continue;
+                                            }
+                                            inject_packet(&session, Bytes::from(completed), mtu)
+                                                .await?;
+                                        }
                                     }
                                     Opcode::Ping => {
                                         out_buffer.clear();
@@ -987,7 +1024,7 @@ where
                                             .await;
                                         return Ok(());
                                     }
-                                    Opcode::Continuation | Opcode::Text => {
+                                    Opcode::Text => {
                                         anyhow::bail!("unexpected non-binary WebSocket frame");
                                     }
                                 }

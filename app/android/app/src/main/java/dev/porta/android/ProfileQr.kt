@@ -58,7 +58,8 @@ internal class ProfileQr private constructor(
         private val SINGLE_KEYS = setOf(
             "v", "server", "token", "name", "manifest_secret", "transport",
             "ws_path", "sni", "thumbprint", "bypass_china",
-            "evasion", "tls_ech", "ech", "ech_config",
+            "evasion", "tls_fragment", "tls_sni_mode", "tls_padding", "quic_evasion",
+            "tls_ech", "ech", "ech_config",
         )
         private val REPEATABLE_KEYS = setOf("backup", "manifest", "manifest_key", "doh", "relay", "exclude")
 
@@ -199,9 +200,9 @@ internal class ProfileQr private constructor(
                 "1", "true" -> true
                 else -> return null
             }
-            val evasion = if ("evasion" in parameters) {
+            val basePreset = if ("evasion" in parameters) {
                 val raw = parameters.getValue("evasion")
-                normalizeProfileEvasion(raw).takeIf { it.isNotEmpty() } ?: return null
+                normalizeProfileEvasionPreset(raw).takeIf { it.isNotEmpty() } ?: return null
             } else {
                 ""
             }
@@ -212,8 +213,31 @@ internal class ProfileQr private constructor(
                 ""
             }
             val rawTlsEch = parameters["tls_ech"] ?: parameters["ech"]
-            val tlsEch = if (rawTlsEch != null) {
+            val explicitTlsEch = if (rawTlsEch != null) {
                 normalizeProfileTlsEch(rawTlsEch).takeIf { it.isNotEmpty() } ?: return null
+            } else {
+                ""
+            }
+            val hasFineGrainedEvasion =
+                "tls_fragment" in parameters ||
+                    "tls_sni_mode" in parameters ||
+                    "tls_padding" in parameters ||
+                    "quic_evasion" in parameters
+            val evasion = if (hasFineGrainedEvasion) {
+                resolveFineGrainedEvasion(
+                    basePreset = basePreset,
+                    rawTlsFragment = parameters["tls_fragment"],
+                    rawTlsSniMode = parameters["tls_sni_mode"],
+                    rawTlsPadding = parameters["tls_padding"],
+                    rawQuicEvasion = parameters["quic_evasion"],
+                    explicitTlsEch = explicitTlsEch,
+                    hasEchConfig = echConfig.isNotEmpty(),
+                ) ?: return null
+            } else {
+                basePreset
+            }
+            val tlsEch = if (explicitTlsEch.isNotEmpty()) {
+                explicitTlsEch
             } else if (evasion == "off") {
                 "off"
             } else if (echConfig.isNotEmpty()) {

@@ -384,10 +384,18 @@ impl Peers {
                 datagram = link.read_datagram() => datagram,
             };
             let Ok(packet) = datagram else { break };
-            if self.accepts(&peer, &packet)
-                && self.inbound.send(Inbound::Packet(packet)).await.is_err()
-            {
-                break;
+            if self.accepts(&peer, &packet) {
+                tokio::select! {
+                    _ = token.cancelled() => {
+                        link.close(0_u32.into(), b"peer removed");
+                        break;
+                    }
+                    sent = self.inbound.send(Inbound::Packet(packet)) => {
+                        if sent.is_err() {
+                            break;
+                        }
+                    }
+                }
             }
         }
         self.detach(&peer, &link);

@@ -15,6 +15,7 @@ use time::OffsetDateTime;
 use super::android::AndroidVerifier;
 use super::tpm::TpmVerifier;
 use super::AttestationError;
+use crate::ops::abuse::{AbuseGuard, Surface};
 use crate::state::registry::{ClientRegistry, HardwareAttestation, RegistryError};
 use crate::web::session::{RequestContext, Response};
 
@@ -23,6 +24,7 @@ pub struct AttestationService {
     android: Arc<AndroidVerifier>,
     tpm: Option<Arc<TpmVerifier>>,
     federation_proxy: Option<crate::ops::federation::FederationClient>,
+    abuse: Option<Arc<AbuseGuard>>,
     camouflage: bool,
 }
 
@@ -33,6 +35,7 @@ impl AttestationService {
             android,
             tpm: None,
             federation_proxy: None,
+            abuse: None,
             camouflage: false,
         }
     }
@@ -40,6 +43,12 @@ impl AttestationService {
     /// Verifies TPM keys against these vendor CAs.
     pub fn with_tpm(mut self, tpm: Arc<TpmVerifier>) -> Self {
         self.tpm = Some(tpm);
+        self
+    }
+
+    /// Throttles failed or unauthenticated attestation probes per source IP / `/64`.
+    pub fn with_abuse_guard(mut self, abuse: Option<Arc<AbuseGuard>>) -> Self {
+        self.abuse = abuse;
         self
     }
 
@@ -76,19 +85,42 @@ impl AttestationService {
         if self.camouflage && proof(request).is_none() {
             return None;
         }
+        let reservation = match (&self.abuse, request.client_ip.or(request.peer_ip)) {
+            (Some(abuse), Some(address)) => match abuse.reserve(Surface::Native, address) {
+                Some(res) => Some(res),
+                None => {
+                    if self.camouflage {
+                        return None;
+                    }
+                    let mut response = error(429, "too many attestation attempts");
+                    response.set_header("Retry-After", "5");
+                    return Some(response);
+                }
+            },
+            _ => None,
+        };
         if let Some(proxy) = &self.federation_proxy {
             if self.registry.is_replica() {
                 let upstream_resp = proxy.proxy_attestation(request).await;
+                if (200..300).contains(&upstream_resp.status) || upstream_resp.status >= 500 {
+                    if let Some(res) = reservation {
+                        res.refund();
+                    }
+                }
                 if self.camouflage && upstream_resp.status == 401 {
                     return None;
                 }
                 return Some(upstream_resp);
             }
         }
-        self.respond(request).await
+        self.respond(request, reservation).await
     }
 
-    async fn respond(&self, request: &RequestContext) -> Option<Response> {
+    async fn respond<'a>(
+        &'a self,
+        request: &RequestContext,
+        reservation: Option<crate::ops::abuse::Reservation<'a>>,
+    ) -> Option<Response> {
         let token = request
             .header("authorization")
             .and_then(|value| value.strip_prefix("Bearer "))
@@ -104,7 +136,12 @@ impl AttestationService {
             .authenticate_attestation(token, &proof, "POST", &request.path)
             .await
         {
-            Ok(identity) => identity,
+            Ok(identity) => {
+                if let Some(res) = reservation {
+                    res.refund();
+                }
+                identity
+            }
             Err(RegistryError::DeviceDenied) => {
                 let mut response = error(403, "the administrator has not allowed this device");
                 response.set_header("X-Porta-Reason", "device-denied");

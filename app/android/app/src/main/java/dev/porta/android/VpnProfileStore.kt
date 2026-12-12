@@ -386,11 +386,124 @@ internal fun normalizeProfileTransport(value: String?): String = when (value?.tr
     else -> "auto"
 }
 
-internal fun normalizeProfileEvasion(value: String?): String = when (value?.trim()?.lowercase()) {
+internal fun normalizeProfileEvasionPreset(value: String?): String = when (value?.trim()?.lowercase()) {
     "off" -> "off"
     "auto" -> "auto"
     "aggressive" -> "aggressive"
     else -> ""
+}
+
+internal fun normalizeProfileTlsFragment(value: String?): String? = when (value?.trim()?.lowercase()) {
+    "", "off", "none" -> "off"
+    "auto", "adaptive" -> "auto"
+    "sni" -> "sni"
+    "header", "hdr" -> "header"
+    "version_split", "version-split", "version" -> "version_split"
+    else -> null
+}
+
+internal fun normalizeProfileTlsSniMode(value: String?): String? = when (value?.trim()?.lowercase()) {
+    "", "normal", "default" -> "normal"
+    "omit", "none", "strip" -> "omit"
+    "trailing_dot", "trailing-dot", "dot" -> "trailing_dot"
+    "hex_punycode", "hex-punycode", "punycode" -> "hex_punycode"
+    else -> null
+}
+
+internal fun normalizeProfileQuicEvasion(value: String?): String? = when (value?.trim()?.lowercase()) {
+    "", "off", "none" -> "off"
+    "auto", "adaptive" -> "auto"
+    "decoy_crypto", "decoy-crypto", "decoy" -> "decoy_crypto"
+    "ack_prefix", "ack-prefix", "ack" -> "ack_prefix"
+    "decoy_and_ack", "decoy-and-ack", "both" -> "decoy_and_ack"
+    else -> null
+}
+
+internal fun resolveFineGrainedEvasion(
+    basePreset: String,
+    rawTlsFragment: String?,
+    rawTlsSniMode: String?,
+    rawTlsPadding: String?,
+    rawQuicEvasion: String?,
+    explicitTlsEch: String,
+    hasEchConfig: Boolean,
+): String? {
+    var tlsFragment = when (basePreset) {
+        "auto" -> "auto"
+        "aggressive" -> "header"
+        else -> "off"
+    }
+    var tlsSniMode = if (basePreset == "aggressive") "trailing_dot" else "normal"
+    var tlsPadding = 0
+    var quicEvasion = when (basePreset) {
+        "auto" -> "auto"
+        "aggressive" -> "decoy_crypto"
+        else -> "off"
+    }
+    var tlsEch = when {
+        explicitTlsEch.isNotEmpty() -> explicitTlsEch
+        basePreset == "auto" || basePreset == "aggressive" -> "auto"
+        hasEchConfig && basePreset != "off" -> "auto"
+        else -> "off"
+    }
+    if (rawTlsFragment != null) {
+        tlsFragment = normalizeProfileTlsFragment(rawTlsFragment) ?: return null
+    }
+    if (rawTlsSniMode != null) {
+        tlsSniMode = normalizeProfileTlsSniMode(rawTlsSniMode) ?: return null
+    }
+    if (rawTlsPadding != null) {
+        val parsed = rawTlsPadding.trim().toIntOrNull() ?: return null
+        if (parsed !in 0..4096) return null
+        tlsPadding = parsed
+    }
+    if (rawQuicEvasion != null) {
+        quicEvasion = normalizeProfileQuicEvasion(rawQuicEvasion) ?: return null
+    }
+    if (tlsFragment == "auto" && tlsSniMode == "normal" && tlsPadding == 0 && quicEvasion == "auto") {
+        return "auto"
+    }
+    if (tlsFragment == "header" && tlsSniMode == "trailing_dot" && tlsPadding == 0 && quicEvasion == "decoy_crypto") {
+        return "aggressive"
+    }
+    if (tlsFragment == "off" && tlsSniMode == "normal" && tlsPadding == 0 && quicEvasion == "off") {
+        return if (basePreset == "off") "off" else ""
+    }
+    return JSONObject()
+        .put("tls_fragment", tlsFragment)
+        .put("tls_sni_mode", tlsSniMode)
+        .put("tls_padding", tlsPadding)
+        .put("quic_evasion", quicEvasion)
+        .put("tls_ech", tlsEch)
+        .toString()
+}
+
+internal fun normalizeProfileEvasion(value: String?): String {
+    val trimmed = value?.trim().orEmpty()
+    val preset = normalizeProfileEvasionPreset(trimmed)
+    if (preset.isNotEmpty()) return preset
+    if (trimmed.startsWith("{") && trimmed.endsWith("}")) {
+        return try {
+            val obj = JSONObject(trimmed)
+            val frag = normalizeProfileTlsFragment(obj.optString("tls_fragment", "off")) ?: return ""
+            val sni = normalizeProfileTlsSniMode(obj.optString("tls_sni_mode", "normal")) ?: return ""
+            val pad = obj.optInt("tls_padding", 0)
+            if (pad !in 0..4096) return ""
+            val quic = normalizeProfileQuicEvasion(obj.optString("quic_evasion", "off")) ?: return ""
+            val echRaw = obj.optString("tls_ech", "off")
+            val ech = if (echRaw.isEmpty()) "off" else normalizeProfileTlsEch(echRaw).ifEmpty { return "" }
+            JSONObject()
+                .put("tls_fragment", frag)
+                .put("tls_sni_mode", sni)
+                .put("tls_padding", pad)
+                .put("quic_evasion", quic)
+                .put("tls_ech", ech)
+                .toString()
+        } catch (_: JSONException) {
+            ""
+        }
+    }
+    return ""
 }
 
 internal fun normalizeProfileTlsEch(value: String?): String = when (value?.trim()?.lowercase()) {

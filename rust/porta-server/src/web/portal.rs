@@ -150,7 +150,7 @@ pub type PeerNodeLoadProvider =
     Arc<dyn Fn() -> std::collections::HashMap<String, LocalNodeLoad> + Send + Sync>;
 
 pub fn scale_gateway_weight(base_weight: u16, load: LocalNodeLoad) -> u16 {
-    if !load.healthy {
+    if !load.healthy || base_weight == 0 {
         return 0;
     }
     let tunnel_weight = match load.max_tunnels.filter(|&m| m > 0) {
@@ -340,6 +340,7 @@ pub struct ManifestPublisher {
     local_load: Option<LocalNodeLoadProvider>,
     peer_loads: Option<PeerNodeLoadProvider>,
     export_path: Option<std::path::PathBuf>,
+    render_lock: parking_lot::Mutex<()>,
     snapshot_cache: parking_lot::Mutex<Option<CachedManifestSnapshot>>,
 }
 
@@ -371,6 +372,7 @@ impl ManifestPublisher {
             local_load: None,
             peer_loads: None,
             export_path: None,
+            render_lock: parking_lot::Mutex::new(()),
             snapshot_cache: parking_lot::Mutex::new(None),
         })
     }
@@ -515,6 +517,19 @@ impl ManifestPublisher {
             }
         }
         let max_snapshot_age = MANIFEST_SNAPSHOT_TTL_SECS.min(self.ttl_seconds / 2).max(1);
+        {
+            let guard = self.snapshot_cache.lock();
+            if let Some(snap) = guard.as_ref() {
+                if snap.fallback_origin == fallback_norm
+                    && snap.gateways == gateways
+                    && now_unix >= snap.rendered_at_unix
+                    && now_unix.saturating_sub(snap.rendered_at_unix) < max_snapshot_age
+                {
+                    return Ok((snap.document.clone(), snap.etag.clone()));
+                }
+            }
+        }
+        let _render_guard = self.render_lock.lock();
         {
             let guard = self.snapshot_cache.lock();
             if let Some(snap) = guard.as_ref() {
@@ -805,6 +820,25 @@ impl Portal {
     /// portal `porta://profile` URIs.
     pub fn set_profile_options(&mut self, options: PortalProfileOptions) {
         self.profile_options = options;
+    }
+
+    /// Constant-time check whether an HTTP `Authorization` header presents the
+    /// configured federation bearer token, used to admit larger authenticated
+    /// `/federation/v1/*` request bodies before full buffering.
+    pub fn is_federation_authorized(&self, authorization: Option<&str>) -> bool {
+        let expected_token = if let Some(hub) = &self.federation_hub {
+            hub.token().as_bytes()
+        } else if let Some(federation) = &self.federation {
+            federation.token.as_bytes()
+        } else {
+            return false;
+        };
+        authorization
+            .map(str::trim)
+            .and_then(|value| value.strip_prefix("Bearer "))
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .is_some_and(|presented| constant_time_eq(presented.as_bytes(), expected_token))
     }
 
     async fn serve_federation(&self, request: &RequestContext) -> Option<Response> {
@@ -1273,6 +1307,20 @@ impl Portal {
         let Some(oidc) = &self.oidc else {
             return Response::not_found();
         };
+        let _reservation = match self.reserve_authentication(request, Surface::Portal) {
+            Ok(reservation) => reservation,
+            Err(_) => {
+                let mut response = admin_sign_in_page(
+                    request,
+                    true,
+                    "",
+                    "Too many attempts. Wait a moment and try again.",
+                    429,
+                );
+                response.set_header("Retry-After", "5");
+                return response;
+            }
+        };
         match oidc.start(SignInPurpose::Admin).await {
             Ok(start) => {
                 let mut response = Response::redirect(&start.url);
@@ -1296,6 +1344,18 @@ impl Portal {
     async fn user_sso_start(&self, request: &RequestContext) -> Response {
         let Some(oidc) = self.oidc.as_ref().filter(|_| self.user_sign_in.is_some()) else {
             return Response::not_found();
+        };
+        let _reservation = match self.reserve_authentication(request, Surface::Portal) {
+            Ok(reservation) => reservation,
+            Err(_) => {
+                let mut response = self.access_page(
+                    request,
+                    "Too many attempts. Wait a moment and try again.",
+                    429,
+                );
+                response.set_header("Retry-After", "5");
+                return response;
+            }
         };
         match oidc.start(SignInPurpose::User).await {
             Ok(start) => {
@@ -4623,5 +4683,17 @@ mod tests {
             .unwrap();
         assert_eq!(mismatch_encoding.status, 200);
         assert!(mismatch_encoding.header("Content-Encoding").is_none());
+    }
+
+    #[test]
+    fn zero_base_weight_stays_zero_under_high_tunnel_and_bandwidth_load() {
+        let load = LocalNodeLoad {
+            active_tunnels: 85,
+            max_tunnels: Some(100),
+            monthly_bytes: 900,
+            max_monthly_bytes: Some(1_000),
+            healthy: true,
+        };
+        assert_eq!(scale_gateway_weight(0, load), 0);
     }
 }

@@ -153,8 +153,9 @@ impl ConnectionAdmission {
             self.reject(transport, Rejection::Unverified);
             return Err(Rejection::Unverified);
         }
-        let source = normalize_address(source);
-        let exempt_source = self.inner.trusted_proxies.contains(source);
+        let exact_source = normalize_mapped_address(source);
+        let exempt_source = self.inner.trusted_proxies.contains(exact_source);
+        let source = canonical_source_bucket(exact_source);
         if verified && !exempt_source && self.inner.max_per_source > 0 {
             let shards = match transport {
                 Transport::Tcp => &self.inner.tcp_sources,
@@ -222,8 +223,9 @@ impl AdmissionPermit {
         if self.transport != Transport::Quic || self.verified {
             return Ok(());
         }
-        let source = normalize_address(remote.ip());
-        let exempt_source = self.inner.trusted_proxies.contains(source);
+        let exact_source = normalize_mapped_address(remote.ip());
+        let exempt_source = self.inner.trusted_proxies.contains(exact_source);
+        let source = canonical_source_bucket(exact_source);
         if !exempt_source && self.inner.max_per_source > 0 {
             let mut shard = self.inner.quic_sources[address_shard(source, SOURCE_SHARDS)].lock();
             let count = shard.entry(source).or_default();
@@ -293,13 +295,14 @@ impl RetryController {
             }
             allowed
         };
-        let normalized_source = normalize_address(remote.ip());
-        if self.admission.trusted_proxies.contains(normalized_source) {
+        let exact_source = normalize_mapped_address(remote.ip());
+        if self.admission.trusted_proxies.contains(exact_source) {
             if !global_allowed {
                 self.metrics.quic_retry();
             }
             return !global_allowed;
         }
+        let normalized_source = canonical_source_bucket(exact_source);
         let bucket_index = address_shard(normalized_source, RETRY_BUCKETS);
         let shard_index = bucket_index / RETRY_BUCKETS_PER_SHARD;
         let local_index = bucket_index % RETRY_BUCKETS_PER_SHARD;
@@ -309,6 +312,7 @@ impl RetryController {
                 tokens: self.source_burst,
                 updated: now,
             });
+            refill_retry(bucket, 1.0, self.source_burst, now);
             let allowed = bucket.tokens >= 1.0;
             if allowed {
                 bucket.tokens -= 1.0;
@@ -329,12 +333,31 @@ fn refill_retry(bucket: &mut RetryBucket, rate: f64, burst: f64, now: Instant) {
     bucket.updated = now;
 }
 
-fn normalize_address(address: IpAddr) -> IpAddr {
+fn normalize_mapped_address(address: IpAddr) -> IpAddr {
     match address {
         IpAddr::V6(address) => address
             .to_ipv4_mapped()
             .map(IpAddr::V4)
             .unwrap_or(IpAddr::V6(address)),
+        address => address,
+    }
+}
+
+fn canonical_source_bucket(address: IpAddr) -> IpAddr {
+    match address {
+        IpAddr::V6(address) => {
+            if let Some(mapped) = address.to_ipv4_mapped() {
+                IpAddr::V4(mapped)
+            } else if address.is_loopback() || address.is_unspecified() {
+                IpAddr::V6(address)
+            } else {
+                // Bucket non-exempt IPv6 sources by `/64` prefix so rotating `2^64`
+                // interface IDs within one `/64` allocation cannot exhaust global
+                // connection slots or bypass per-source QUIC Retry rate limits.
+                let s = address.segments();
+                IpAddr::V6(std::net::Ipv6Addr::new(s[0], s[1], s[2], s[3], 0, 0, 0, 0))
+            }
+        }
         address => address,
     }
 }
@@ -423,5 +446,47 @@ mod tests {
         ));
         drop((p1, p2, p3));
         assert!(admission.admit_tcp(direct_peer).is_ok());
+    }
+
+    #[test]
+    fn ipv6_sources_share_per_64_cap_and_source_retry_buckets_refill() {
+        let metrics = Arc::new(Metrics::default());
+        let mut proxies = crate::config::TrustedProxies::default();
+        proxies.add_spec("2001:db8:1234:5678::1/128").unwrap();
+        let admission = ConnectionAdmission::with_limits(16, 1, 16, 16, metrics.clone())
+            .with_trusted_proxies(proxies);
+
+        // Two distinct interface IDs inside the same /64 share max_per_source=1.
+        let v6_a: SocketAddr = "[2001:db8:abcd:0001::10]:443".parse().unwrap();
+        let v6_b: SocketAddr = "[2001:db8:abcd:0001::9999]:443".parse().unwrap();
+        let p_a = admission.admit_tcp(v6_a).unwrap();
+        assert!(matches!(admission.admit_tcp(v6_b), Err(Rejection::Source)));
+
+        // Exact /128 trusted proxy in another /64 is exempt without exempting siblings in its /64.
+        let proxy_v6: SocketAddr = "[2001:db8:1234:5678::1]:443".parse().unwrap();
+        let sibling_v6: SocketAddr = "[2001:db8:1234:5678::2]:443".parse().unwrap();
+        let _p_proxy1 = admission.admit_tcp(proxy_v6).unwrap();
+        let _p_proxy2 = admission.admit_tcp(proxy_v6).unwrap();
+        let _p_sib1 = admission.admit_tcp(sibling_v6).unwrap();
+        assert!(matches!(
+            admission.admit_tcp(sibling_v6),
+            Err(Rejection::Source)
+        ));
+        drop(p_a);
+
+        // Exhaust per-source retry burst (8), verify retry triggers, then advance bucket timestamp
+        // and confirm tokens refill instead of permanently forcing Retry.
+        let retry = RetryController::new(&admission, metrics);
+        for _ in 0..8 {
+            assert!(!retry.should_retry(v6_a));
+        }
+        assert!(retry.should_retry(v6_b));
+        let bucket_index = address_shard(canonical_source_bucket(v6_a.ip()), RETRY_BUCKETS);
+        retry.sources[bucket_index / RETRY_BUCKETS_PER_SHARD].lock()
+            [bucket_index % RETRY_BUCKETS_PER_SHARD]
+            .as_mut()
+            .unwrap()
+            .updated -= std::time::Duration::from_secs(2);
+        assert!(!retry.should_retry(v6_b));
     }
 }

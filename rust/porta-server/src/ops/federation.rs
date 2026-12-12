@@ -96,6 +96,12 @@ pub struct ReplicaUsageReport {
     pub replica_id: String,
     pub accounts: HashMap<String, u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub boot_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub boot_accounts: Option<HashMap<String, u64>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub month: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub node: Option<ReplicaNodeTelemetry>,
 }
 
@@ -197,6 +203,8 @@ struct FederationClientInner {
     endpoints: Vec<String>,
     preferred: AtomicUsize,
     replica_id: String,
+    boot_id: String,
+    boot_baseline: HashMap<String, u64>,
     token: Zeroizing<String>,
     http: reqwest::Client,
     registry: Arc<ClientRegistry>,
@@ -205,6 +213,7 @@ struct FederationClientInner {
     mirrored_manifest: MirroredManifest,
     mirrored_manifest_cache_path: Option<PathBuf>,
     manifest_export_path: Option<PathBuf>,
+    sync_lock: tokio::sync::Mutex<()>,
     last_registry_sync: Mutex<Option<(String, usize)>>,
 }
 
@@ -261,6 +270,19 @@ impl FederationClient {
             }
         }
         let replica_id = load_or_create_replica_id(registry.path());
+        let mut boot_nonce = [0_u8; 8];
+        rand::rng().fill_bytes(&mut boot_nonce);
+        let boot_id = hex::encode(boot_nonce);
+        let boot_baseline = usage
+            .as_ref()
+            .map(|u| {
+                u.snapshot()
+                    .clients
+                    .iter()
+                    .map(|(id, c)| (id.clone(), c.bytes_uploaded + c.bytes_downloaded))
+                    .collect::<HashMap<_, _>>()
+            })
+            .unwrap_or_default();
         let mirrored_manifest_cache_path = registry
             .path()
             .parent()
@@ -283,6 +305,8 @@ impl FederationClient {
                 endpoints,
                 preferred: AtomicUsize::new(0),
                 replica_id,
+                boot_id,
+                boot_baseline,
                 token,
                 http: builder.build()?,
                 registry,
@@ -291,6 +315,7 @@ impl FederationClient {
                 mirrored_manifest,
                 mirrored_manifest_cache_path,
                 manifest_export_path,
+                sync_lock: tokio::sync::Mutex::new(()),
                 last_registry_sync: Mutex::new(None),
             }),
         })
@@ -416,6 +441,7 @@ impl FederationClient {
     }
 
     pub async fn sync(&self) -> Result<usize, String> {
+        let _sync_guard = self.inner.sync_lock.lock().await;
         let pushed_accounts = match self.push_usage_snapshot(false).await {
             Ok(pushed) => pushed,
             Err(error) => {
@@ -587,11 +613,23 @@ impl FederationClient {
         if self.inner.usage.is_none() && node.is_none() {
             return Ok(None);
         }
+        let now_utc = OffsetDateTime::now_utc();
+        let current_month = format!("{:04}-{:02}", now_utc.year(), u8::from(now_utc.month()));
         let accounts = self.local_account_totals().unwrap_or_default();
+        let boot_accounts: HashMap<String, u64> = accounts
+            .iter()
+            .map(|(id, &total)| {
+                let base = self.inner.boot_baseline.get(id).copied().unwrap_or(0);
+                (id.clone(), total.saturating_sub(base))
+            })
+            .collect();
         let pushed_snapshot = self.inner.usage.is_some().then(|| accounts.clone());
         let report = ReplicaUsageReport {
             replica_id: self.inner.replica_id.clone(),
             accounts,
+            boot_id: Some(self.inner.boot_id.clone()),
+            boot_accounts: Some(boot_accounts),
+            month: Some(current_month),
             node,
         };
         let body =
@@ -621,6 +659,7 @@ impl FederationClient {
         method: &str,
         path: &str,
     ) -> Result<(), RegistryError> {
+        let _sync_guard = self.inner.sync_lock.lock().await;
         let payload = FederationEnrollRequest {
             token: token.to_owned(),
             device_id: proof.device_id.clone(),
@@ -722,6 +761,7 @@ impl FederationClient {
             );
         };
         if let Some(file) = parsed.registry {
+            let _sync_guard = self.inner.sync_lock.lock().await;
             *self.inner.last_registry_sync.lock() = None;
             let current_local = self.local_account_totals();
             let _ = self
@@ -755,6 +795,7 @@ pub struct FederationHub {
     attestation: Option<Arc<AttestationService>>,
     manifest: Mutex<Option<Arc<crate::web::portal::ManifestPublisher>>>,
     usage_path: Option<PathBuf>,
+    usage_persist_lock: Mutex<()>,
     replicas: Mutex<HashMap<String, RecordedReplicaNode>>,
 }
 
@@ -780,6 +821,7 @@ impl FederationHub {
             attestation: None,
             manifest: Mutex::new(None),
             usage_path,
+            usage_persist_lock: Mutex::new(()),
             replicas: Mutex::new(HashMap::new()),
         }
     }
@@ -1015,14 +1057,38 @@ impl FederationHub {
                     );
                 };
                 self.registry
-                    .record_replica_usage(&report.replica_id, report.accounts);
+                    .record_replica_usage_report(
+                        &report.replica_id,
+                        report.accounts,
+                        report.boot_id.as_deref(),
+                        report.boot_accounts,
+                        report.month.as_deref(),
+                    )
+                    .await;
                 if let Some(node) = report.node {
                     self.record_replica_node(&report.replica_id, node, Instant::now());
                 }
                 if let Some(path) = &self.usage_path {
+                    let _persist_guard = self.usage_persist_lock.lock();
                     let snapshot = self.registry.replica_usage_snapshot();
-                    if let Ok(encoded) = serde_json::to_vec(&snapshot) {
-                        let _ = write_atomic_private(path, &encoded);
+                    match serde_json::to_vec(&snapshot) {
+                        Ok(encoded) => {
+                            if let Err(error) = write_atomic_private(path, &encoded) {
+                                tracing::warn!(
+                                    path = %path.display(),
+                                    %error,
+                                    "could not persist federation-usage.json"
+                                );
+                                return Response::text(
+                                    503,
+                                    "text/plain; charset=utf-8",
+                                    b"replica usage persistence failed\n".to_vec(),
+                                );
+                            }
+                        }
+                        Err(error) => {
+                            tracing::warn!(%error, "could not encode federation-usage.json");
+                        }
                     }
                 }
                 if let Some(enforcer) = &self.enforcer {

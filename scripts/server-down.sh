@@ -26,6 +26,9 @@ state_directory=${PORTA_RUNTIME_DIRECTORY:-/run/porta}
   echo "invalid Porta runtime directory" >&2
   exit 2
 }
+if [[ -d $state_directory && ! -L $state_directory ]]; then
+  export XTABLES_LOCKFILE="$state_directory/xtables.lock"
+fi
 ip_forward_state="$state_directory/ip-forward-$tun_interface"
 ip6_forward_state="$state_directory/ip6-forward-$tun_interface"
 accept_ra_state="$state_directory/accept-ra-$tun_interface"

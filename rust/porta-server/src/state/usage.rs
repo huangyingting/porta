@@ -191,22 +191,26 @@ fn parse_ym(value: &str) -> Option<u32> {
 }
 
 impl StoreInner {
-    fn ensure_month(&self, target_ym: u32) -> u32 {
-        if self.monthly_ym.load(Ordering::Acquire) != target_ym {
+    fn ensure_month(&self, target_ym: u32) -> (u32, u64) {
+        let current = self.monthly_ym.load(Ordering::Acquire);
+        if target_ym > current {
             let _guard = self
                 .monthly_rollover
                 .lock()
                 .unwrap_or_else(|error| error.into_inner());
-            if self.monthly_ym.load(Ordering::Relaxed) != target_ym {
+            let locked_ym = self.monthly_ym.load(Ordering::Relaxed);
+            if target_ym > locked_ym {
                 self.monthly_bytes.store(0, Ordering::Release);
                 self.monthly_ym.store(target_ym, Ordering::Release);
                 if self.path.is_some() {
                     self.change_version.fetch_add(1, Ordering::AcqRel);
                     self.persist_requested.notify_one();
                 }
+                return (target_ym, 0);
             }
+            return (locked_ym, self.monthly_bytes.load(Ordering::Acquire));
         }
-        target_ym
+        (current, self.monthly_bytes.load(Ordering::Acquire))
     }
 }
 
@@ -310,11 +314,8 @@ impl Store {
     }
 
     pub fn monthly_transfer_at(&self, now: OffsetDateTime) -> (String, u64) {
-        let ym = self.inner.ensure_month(ym_from_datetime(now));
-        (
-            format_ym(ym),
-            self.inner.monthly_bytes.load(Ordering::Acquire),
-        )
+        let (ym, bytes) = self.inner.ensure_month(ym_from_datetime(now));
+        (format_ym(ym), bytes)
     }
 
     pub fn begin(
@@ -501,10 +502,9 @@ impl Store {
         let Some(path) = &self.inner.path else {
             return Ok(());
         };
-        let ym = self
+        let (ym, monthly_bytes) = self
             .inner
             .ensure_month(ym_from_datetime(OffsetDateTime::now_utc()));
-        let monthly_bytes = self.inner.monthly_bytes.load(Ordering::Acquire);
         let data = self
             .inner
             .data
