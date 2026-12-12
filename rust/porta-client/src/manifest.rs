@@ -555,15 +555,36 @@ pub struct ManifestCache {
     path: PathBuf,
 }
 
+static MANIFEST_SAVE_LOCK: std::sync::LazyLock<std::sync::Mutex<()>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(()));
+static MANIFEST_SEQUENCE_FLOORS: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<PathBuf, u64>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+fn canonical_manifest_key_id(public_key_b64: &str) -> String {
+    let mut parts: Vec<&str> = public_key_b64
+        .split([',', ' ', '\t', '\r', '\n'])
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+        .collect();
+    if parts.len() <= 1 {
+        return parts.first().copied().unwrap_or_default().to_owned();
+    }
+    parts.sort_unstable();
+    parts.dedup();
+    parts.join(",")
+}
+
 impl ManifestCache {
     pub fn new(path: PathBuf) -> Self {
         Self { path }
     }
 
     /// Derives a deterministic cache file path beside `anchor_path` (such as
-    /// `network-state.json`) scoped to the manifest verifying key.
+    /// `network-state.json`) scoped to the canonicalized manifest verifying key(s).
     pub fn beside(anchor_path: &Path, public_key_b64: &str) -> Self {
-        let digest = Sha256::digest(public_key_b64.trim().as_bytes());
+        let canonical = canonical_manifest_key_id(public_key_b64);
+        let digest = Sha256::digest(canonical.as_bytes());
         let suffix = hex::encode(&digest[..8]);
         let dir = anchor_path
             .parent()
@@ -574,10 +595,56 @@ impl ManifestCache {
         }
     }
 
-    pub fn highest_sequence(&self) -> Option<u64> {
+    fn record_memory_floor(&self, sequence: u64) {
+        if let Ok(mut floors) = MANIFEST_SEQUENCE_FLOORS.lock() {
+            floors
+                .entry(self.path.clone())
+                .and_modify(|cur| *cur = (*cur).max(sequence))
+                .or_insert(sequence);
+        }
+    }
+
+    fn memory_floor(&self) -> Option<u64> {
+        MANIFEST_SEQUENCE_FLOORS
+            .lock()
+            .ok()
+            .and_then(|floors| floors.get(&self.path).copied())
+    }
+
+    fn disk_highest_sequence(&self) -> Option<u64> {
         let bytes = fs::read(&self.path).ok()?;
         let parsed: CachedManifestState = serde_json::from_slice(&bytes).ok()?;
         Some(parsed.highest_sequence)
+    }
+
+    pub fn highest_sequence(&self) -> Option<u64> {
+        match (self.memory_floor(), self.disk_highest_sequence()) {
+            (Some(mem), Some(disk)) => Some(mem.max(disk)),
+            (Some(mem), None) => Some(mem),
+            (None, Some(disk)) => Some(disk),
+            (None, None) => None,
+        }
+    }
+
+    /// Returns the highest sequence observed either in `self` or in any
+    /// per-key sibling cache when rotating from a single key (`K1`) to a
+    /// multi-key set (`K1,K2`).
+    pub fn highest_sequence_for_keys(&self, trusted_public_key_b64: &str) -> Option<u64> {
+        let mut best = self.highest_sequence();
+        let keys: Vec<&str> = trusted_public_key_b64
+            .split([',', ' ', '\t', '\r', '\n'])
+            .map(str::trim)
+            .filter(|k| !k.is_empty())
+            .collect();
+        if keys.len() > 1 {
+            for key in keys {
+                let single = Self::beside(&self.path, key);
+                if let Some(seq) = single.highest_sequence() {
+                    best = Some(best.map_or(seq, |cur| cur.max(seq)));
+                }
+            }
+        }
+        best
     }
 
     pub fn load_verified(
@@ -704,9 +771,13 @@ impl ManifestCache {
         raw_document: &str,
         etag_and_source: Option<(&str, &str)>,
     ) -> Result<(), ManifestClientError> {
+        let _guard = MANIFEST_SAVE_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let highest_sequence = self
             .highest_sequence()
             .map_or(sequence, |prev| prev.max(sequence));
+        self.record_memory_floor(highest_sequence);
         let (etag, etag_source) = match etag_and_source {
             Some((tag, src)) if !tag.trim().is_empty() && !src.trim().is_empty() => {
                 (Some(tag.trim().to_owned()), Some(src.trim().to_owned()))
@@ -829,7 +900,7 @@ pub async fn resolve_manifest_with_protector_and_evasion(
         .duration_since(UNIX_EPOCH)
         .map_err(|_| ManifestClientError::Fetch("system clock is before 1970".to_owned()))?
         .as_secs() as i64;
-    let mut min_sequence = cache.and_then(ManifestCache::highest_sequence);
+    let mut min_sequence = cache.and_then(|c| c.highest_sequence_for_keys(trusted_public_key_b64));
     let mut effective_sources: Vec<String> = sources
         .iter()
         .map(|s| s.trim())
@@ -880,12 +951,18 @@ pub async fn resolve_manifest_with_protector_and_evasion(
     if effective_sources.is_empty() {
         if let Some(cache) = cache {
             if let Ok(cached) = cache.load_verified(trusted_public_key_b64, secret, now_unix) {
-                return Ok(cached);
+                if min_sequence.is_none_or(|floor| cached.sequence >= floor) {
+                    return Ok(cached);
+                }
             }
         }
         if let Ok(Some((seed_manifest, seed_raw))) = inline_seed {
             if let Some(cache) = cache {
-                if cache.highest_sequence().is_none() {
+                cache.record_memory_floor(seed_manifest.sequence);
+                if cache
+                    .highest_sequence_for_keys(trusted_public_key_b64)
+                    .is_none_or(|prev| seed_manifest.sequence >= prev)
+                {
                     let _ = cache.save_with_etag(seed_manifest.sequence, &seed_raw, None);
                 }
             }
@@ -898,7 +975,9 @@ pub async fn resolve_manifest_with_protector_and_evasion(
                 now_unix,
                 MAX_STALE_MANIFEST_AGE_SECS,
             ) {
-                return Ok(stale);
+                if min_sequence.is_none_or(|floor| stale.sequence >= floor) {
+                    return Ok(stale);
+                }
             }
         }
         if let Err(err) = inline_seed {
@@ -1100,6 +1179,7 @@ pub async fn resolve_manifest_with_protector_and_evasion(
                         race_cancel.cancel();
                         tasks.abort_all();
                         if let Some(cache) = cache {
+                            cache.record_memory_floor(manifest.sequence);
                             let meta_ref = etag_meta
                                 .as_ref()
                                 .map(|(tag, src)| (tag.as_str(), src.as_str()));

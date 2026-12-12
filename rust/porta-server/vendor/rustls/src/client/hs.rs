@@ -456,6 +456,13 @@ fn emit_client_hello_for_retry(
         );
         customizer.customize(&mut parts);
         extra_key_shares = parts.apply(&mut chp_payload);
+        if cx.data.ech_status == EchStatus::NotOffered
+            && chp_payload
+                .sent_extensions()
+                .contains(&ExtensionType::EncryptedClientHello)
+        {
+            cx.data.ech_status = EchStatus::Grease;
+        }
     }
 
     // Note what extensions we sent.

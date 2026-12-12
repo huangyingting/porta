@@ -1298,6 +1298,11 @@ impl Daemon {
         let daemon = Arc::clone(self);
         tokio::spawn(async move {
             let tls_sni = (!profile.tls_sni.is_empty()).then_some(profile.tls_sni.as_str());
+            let decoded_ech = (!profile.ech_config.trim().is_empty())
+                .then(|| {
+                    porta_wire::evasion::decode_ech_config_base64(profile.ech_config.trim()).ok()
+                })
+                .flatten();
             let (targets, doh_urls) = captive::build_sign_in_targets(&captive::SignInProfile {
                 server_url: &profile.server_url,
                 backup_servers: &profile.backup_servers,
@@ -1306,6 +1311,8 @@ impl Daemon {
                 default_tls: &tls,
                 ca_path: daemon.config.ca_path.as_deref(),
                 tls_sni,
+                evasion: profile.evasion,
+                ech_config: decoded_ech.as_deref(),
                 doh_urls: &profile.doh_urls,
                 manifest_sources: &profile.manifest_sources,
                 manifest_key: &profile.manifest_key,

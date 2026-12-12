@@ -454,6 +454,26 @@ fn u16_values(body: &[u8], prefix: usize) -> impl Iterator<Item = u16> + '_ {
         .map(|pair| u16::from_be_bytes(*pair))
 }
 
+/// Returns `true` when `body` (`KeyShareClientHello`) already carries a share
+/// for `target_group`.
+fn key_share_has_group(body: &[u8], target_group: u16) -> bool {
+    let Some(mut rest) = body.get(2..) else {
+        return false;
+    };
+    while rest.len() >= 4 {
+        let group = u16::from_be_bytes([rest[0], rest[1]]);
+        let len = usize::from(u16::from_be_bytes([rest[2], rest[3]]));
+        if group == target_group {
+            return true;
+        }
+        let Some(next) = rest.get(4 + len..) else {
+            break;
+        };
+        rest = next;
+    }
+    false
+}
+
 /// Adds `share` to a key share list before or after rustls' shares.
 fn add_key_share(body: &[u8], group: u16, share: &[u8], first: bool) -> Vec<u8> {
     let shares = body.get(2..).unwrap_or_default();

@@ -266,9 +266,11 @@ fn store_cached_ech(
     min_ttl_secs: Option<u32>,
 ) {
     let ttl = if ech_config_list.is_some() {
-        min_ttl_secs
-            .map(|secs| Duration::from_secs(u64::from(secs)).clamp(MIN_CACHE_TTL, MAX_CACHE_TTL))
-            .unwrap_or(DEFAULT_CACHE_TTL)
+        match min_ttl_secs {
+            Some(0) => return,
+            Some(secs) => Duration::from_secs(u64::from(secs)).min(MAX_CACHE_TTL),
+            None => DEFAULT_CACHE_TTL,
+        }
     } else {
         // Negative ECH cache stays brief so newly published HTTPS records are
         // picked up quickly without hammering resolvers on every reconnect.
@@ -345,9 +347,11 @@ fn store_cached_ips(doh_urls: &[Url], host: &str, ips: &[IpAddr], min_ttl_secs: 
     if ips.is_empty() {
         return;
     }
-    let ttl = min_ttl_secs
-        .map(|secs| Duration::from_secs(u64::from(secs)).clamp(MIN_CACHE_TTL, MAX_CACHE_TTL))
-        .unwrap_or(DEFAULT_CACHE_TTL);
+    let ttl = match min_ttl_secs {
+        Some(0) => Duration::ZERO,
+        Some(secs) => Duration::from_secs(u64::from(secs)).min(MAX_CACHE_TTL),
+        None => DEFAULT_CACHE_TTL,
+    };
     let now = Instant::now();
     let Some(expires_at) = now.checked_add(ttl) else {
         return;
@@ -704,6 +708,30 @@ pub async fn resolve_ips_with_protector(
     protector: Option<&Arc<dyn SocketProtector>>,
     cancellation: &CancellationToken,
 ) -> Result<Vec<SocketAddr>, ClientError> {
+    resolve_ips_with_protector_inner(
+        doh_urls,
+        host,
+        port,
+        tls,
+        browser,
+        protector,
+        true,
+        cancellation,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn resolve_ips_with_protector_inner(
+    doh_urls: &[Url],
+    host: &str,
+    port: u16,
+    tls: &Arc<rustls::ClientConfig>,
+    browser: Browser,
+    protector: Option<&Arc<dyn SocketProtector>>,
+    allow_stale: bool,
+    cancellation: &CancellationToken,
+) -> Result<Vec<SocketAddr>, ClientError> {
     let host = host.trim().trim_end_matches('.').trim_matches(['[', ']']);
     if let Ok(ip) = host.parse::<IpAddr>() {
         return Ok(vec![SocketAddr::new(ip, port)]);
@@ -724,6 +752,10 @@ pub async fn resolve_ips_with_protector(
         .cloned()
         .collect::<Vec<_>>();
     let host_owned = host.to_owned();
+    let saw_clean_empty = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let saw_failure = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let saw_clean_empty_ref = Arc::clone(&saw_clean_empty);
+    let saw_failure_ref = Arc::clone(&saw_failure);
 
     let raced = race_doh_resolvers(
         ordered,
@@ -734,6 +766,8 @@ pub async fn resolve_ips_with_protector(
             let tls = Arc::clone(tls);
             let protector = protector.cloned();
             let host_ref = host_owned.clone();
+            let clean_flag = Arc::clone(&saw_clean_empty_ref);
+            let fail_flag = Arc::clone(&saw_failure_ref);
             async move {
                 if attempt_cancel.is_cancelled() {
                     return (resolver, DohAttemptOutcome::Cancelled);
@@ -784,6 +818,7 @@ pub async fn resolve_ips_with_protector(
                     Err(error) => err_out = Some(error),
                 }
                 if !any_valid_response {
+                    fail_flag.store(true, std::sync::atomic::Ordering::Relaxed);
                     return (
                         resolver.clone(),
                         DohAttemptOutcome::Failed(err_out.unwrap_or_else(|| {
@@ -816,6 +851,7 @@ pub async fn resolve_ips_with_protector(
                     return (resolver, DohAttemptOutcome::Winner((addrs, min_ttl)));
                 }
                 if had_raw {
+                    fail_flag.store(true, std::sync::atomic::Ordering::Relaxed);
                     (
                         resolver.clone(),
                         DohAttemptOutcome::Failed(ClientError::unavailable(format!(
@@ -823,6 +859,7 @@ pub async fn resolve_ips_with_protector(
                         ))),
                     )
                 } else {
+                    clean_flag.store(true, std::sync::atomic::Ordering::Relaxed);
                     (
                         resolver.clone(),
                         DohAttemptOutcome::EmptyClean(ClientError::unavailable(format!(
@@ -836,6 +873,14 @@ pub async fn resolve_ips_with_protector(
     )
     .await;
 
+    let clean_negative = saw_clean_empty.load(std::sync::atomic::Ordering::Relaxed)
+        && !saw_failure.load(std::sync::atomic::Ordering::Relaxed);
+    if clean_negative {
+        if let Ok(mut guard) = dns_ip_cache().lock() {
+            guard.remove(&(cache_resolver_key(doh_urls), host.to_ascii_lowercase()));
+        }
+    }
+
     match raced {
         Ok((addrs, min_ttl)) => {
             let ordered_ips = addrs.iter().map(SocketAddr::ip).collect::<Vec<_>>();
@@ -844,11 +889,13 @@ pub async fn resolve_ips_with_protector(
         }
         Err(ClientError::Closed) => Err(ClientError::Closed),
         Err(last_error) => {
-            if let Some(stale_ips) = lookup_stale_cached_ips(doh_urls, host) {
-                return Ok(stale_ips
-                    .into_iter()
-                    .map(|ip| SocketAddr::new(ip, port))
-                    .collect());
+            if allow_stale && !clean_negative {
+                if let Some(stale_ips) = lookup_stale_cached_ips(doh_urls, host) {
+                    return Ok(stale_ips
+                        .into_iter()
+                        .map(|ip| SocketAddr::new(ip, port))
+                        .collect());
+                }
             }
             Err(last_error)
         }
@@ -906,13 +953,14 @@ pub async fn resolve_host_resilient_with_protector(
                 &fallback_tls
             }
         };
-        match resolve_ips_with_protector(
+        match resolve_ips_with_protector_inner(
             doh_urls,
             host,
             port,
             tls,
             browser,
             protector,
+            false,
             cancellation,
         )
         .await
@@ -926,7 +974,10 @@ pub async fn resolve_host_resilient_with_protector(
 
     let system_lookup = tokio::select! {
         _ = cancellation.cancelled() => return Err(ClientError::Closed),
-        res = tokio::net::lookup_host((host, port)) => res,
+        res = timeout(Duration::from_secs(3), tokio::net::lookup_host((host, port))) => {
+            res.map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "system DNS lookup timed out"))
+                .and_then(|inner| inner)
+        }
     };
     match system_lookup {
         Ok(iter) => {
@@ -972,13 +1023,14 @@ pub async fn resolve_host_resilient_with_protector(
     if doh_urls.is_empty() && !is_local_or_reserved_domain(host) {
         if let Ok(platform_tls) = default_doh_tls() {
             let builtin = builtin_doh_urls();
-            match resolve_ips_with_protector(
+            match resolve_ips_with_protector_inner(
                 &builtin,
                 host,
                 port,
                 &platform_tls,
                 browser,
                 protector,
+                false,
                 cancellation,
             )
             .await
@@ -1836,6 +1888,12 @@ async fn send_doh_h2_stream(
             response.status()
         )));
     }
+    let age_secs = response
+        .headers()
+        .get(http::header::AGE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<u32>().ok())
+        .unwrap_or(0);
     let mut body = response.into_body();
     let mut received = BytesMut::new();
     while let Some(chunk) = body.data().await {
@@ -1845,6 +1903,9 @@ async fn send_doh_h2_stream(
             return Err(ClientError::unavailable("DoH answer exceeds size limit"));
         }
         received.extend_from_slice(&chunk);
+    }
+    if age_secs > 0 {
+        adjust_dns_wire_ttls_for_age(&mut received, age_secs);
     }
     Ok(received.freeze())
 }
@@ -2134,8 +2195,17 @@ async fn query_doh(
 
     tokio::select! {
         _ = cancellation.cancelled() => Err(ClientError::Closed),
-        result = timeout(DOH_TIMEOUT, exchange) => result
-            .unwrap_or_else(|_| Err(ClientError::unavailable(format!("DoH resolver {resolver} timed out")))),
+        result = timeout(DOH_TIMEOUT, exchange) => match result {
+            Ok(out) => out,
+            Err(_) => {
+                if let Some(ref key) = pool_key {
+                    evict_pooled_doh_h2(key);
+                }
+                Err(ClientError::unavailable(format!(
+                    "DoH resolver {resolver} timed out"
+                )))
+            }
+        },
     }
 }
 
@@ -2203,6 +2273,17 @@ where
     if !status_ok {
         return Err(ClientError::unavailable("DoH HTTP/1.1 returned non-200"));
     }
+    let age_secs = head
+        .lines()
+        .skip(1)
+        .find_map(|line| {
+            let (k, v) = line.split_once(':')?;
+            k.trim()
+                .eq_ignore_ascii_case("age")
+                .then(|| v.trim().parse::<u32>().ok())
+                .flatten()
+        })
+        .unwrap_or(0);
     let body_raw = &raw[split + 4..];
     let is_chunked = head.lines().skip(1).any(|line| {
         line.split_once(':').is_some_and(|(k, v)| {
@@ -2211,10 +2292,9 @@ where
                     .any(|enc| enc.trim().eq_ignore_ascii_case("chunked"))
         })
     });
-    if is_chunked {
-        return decode_http1_chunked_body(body_raw).map(Bytes::from);
-    }
-    if let Some(content_length) = head.lines().skip(1).find_map(|line| {
+    let mut decoded = if is_chunked {
+        decode_http1_chunked_body(body_raw)?
+    } else if let Some(content_length) = head.lines().skip(1).find_map(|line| {
         let (k, v) = line.split_once(':')?;
         k.trim()
             .eq_ignore_ascii_case("content-length")
@@ -2226,9 +2306,14 @@ where
                 "DoH HTTP/1.1 body length does not match Content-Length",
             ));
         }
-        return Ok(Bytes::copy_from_slice(&body_raw[..content_length]));
+        body_raw[..content_length].to_vec()
+    } else {
+        body_raw.to_vec()
+    };
+    if age_secs > 0 {
+        adjust_dns_wire_ttls_for_age(&mut decoded, age_secs);
     }
-    Ok(Bytes::copy_from_slice(body_raw))
+    Ok(Bytes::from(decoded))
 }
 
 fn decode_http1_chunked_body(input: &[u8]) -> Result<Vec<u8>, ClientError> {
@@ -2343,7 +2428,9 @@ fn decode_dns_ips_inner(
                 octets.copy_from_slice(rdata);
                 ips.push(IpAddr::V6(Ipv6Addr::from(octets)));
             }
-            (_, QTYPE_CNAME) => {}
+            (_, QTYPE_CNAME) => {
+                min_ttl = Some(min_ttl.map_or(ttl, |cur| cur.min(ttl)));
+            }
             _ => {}
         }
     }
@@ -2437,24 +2524,34 @@ pub(crate) fn decode_dns_https_ech_for_domain_with_ttl(
             continue;
         }
         // Parse ordered SvcParams: (key: u16, value_len: u16, value: [u8; value_len]).
+        // RFC 9460 §2.2 requires rejecting malformed RRs rather than accepting partial params.
         let mut prev_key: Option<u16> = None;
-        while cursor + 4 <= rdata.len() {
+        let mut record_ech: Option<Vec<u8>> = None;
+        let mut params_valid = true;
+        while cursor < rdata.len() {
+            if cursor + 4 > rdata.len() {
+                params_valid = false;
+                break;
+            }
             let key = u16::from_be_bytes([rdata[cursor], rdata[cursor + 1]]);
             let val_len = usize::from(u16::from_be_bytes([rdata[cursor + 2], rdata[cursor + 3]]));
             cursor += 4;
-            if cursor + val_len > rdata.len() {
-                break;
-            }
-            if prev_key.is_some_and(|prev| key <= prev) {
+            if cursor + val_len > rdata.len() || prev_key.is_some_and(|prev| key <= prev) {
+                params_valid = false;
                 break;
             }
             prev_key = Some(key);
             let value = &rdata[cursor..cursor + val_len];
             if key == SVC_PARAM_KEY_ECH && porta_wire::evasion::valid_ech_config_list_bytes(value) {
-                min_ttl = Some(min_ttl.map_or(ttl, |cur| cur.min(ttl)));
-                configs.push(value.to_vec());
+                record_ech = Some(value.to_vec());
             }
             cursor += val_len;
+        }
+        if params_valid {
+            if let Some(ech_bytes) = record_ech {
+                min_ttl = Some(min_ttl.map_or(ttl, |cur| cur.min(ttl)));
+                configs.push(ech_bytes);
+            }
         }
     }
     Ok((configs, min_ttl))
@@ -2634,10 +2731,49 @@ fn decode_dns_name_lowercase(
     Ok((out, end_offset))
 }
 
+fn adjust_dns_wire_ttls_for_age(message: &mut [u8], age_secs: u32) {
+    if age_secs == 0 || message.len() < 12 {
+        return;
+    }
+    let qdcount = usize::from(u16::from_be_bytes([message[4], message[5]]));
+    let ancount = usize::from(u16::from_be_bytes([message[6], message[7]]));
+    let mut offset = 12;
+    for _ in 0..qdcount {
+        let Ok(next) = skip_dns_name(message, offset) else {
+            return;
+        };
+        if next + 4 > message.len() {
+            return;
+        }
+        offset = next + 4;
+    }
+    for _ in 0..ancount {
+        let Ok(next) = skip_dns_name(message, offset) else {
+            return;
+        };
+        if next + 10 > message.len() {
+            return;
+        }
+        let ttl = u32::from_be_bytes([
+            message[next + 4],
+            message[next + 5],
+            message[next + 6],
+            message[next + 7],
+        ]);
+        let adjusted = ttl.saturating_sub(age_secs);
+        message[next + 4..next + 8].copy_from_slice(&adjusted.to_be_bytes());
+        let rdlength = usize::from(u16::from_be_bytes([message[next + 8], message[next + 9]]));
+        if next + 10 + rdlength > message.len() {
+            return;
+        }
+        offset = next + 10 + rdlength;
+    }
+}
+
 fn skip_dns_name(message: &[u8], mut offset: usize) -> Result<usize, ClientError> {
-    let mut jumps = 0_usize;
+    let mut wire_bytes = 0_usize;
     loop {
-        if offset >= message.len() || jumps > 32 {
+        if offset >= message.len() || wire_bytes > 255 {
             return Err(ClientError::unavailable("invalid or looping DNS name"));
         }
         let length = message[offset];
@@ -2654,8 +2790,7 @@ fn skip_dns_name(message: &[u8], mut offset: usize) -> Result<usize, ClientError
                 length & 0b0011_1111,
                 message[offset + 1],
             ]));
-            // Validate pointer target is inside message to catch forward/looping pointers.
-            validate_pointer_chain(message, target, jumps + 1)?;
+            validate_pointer_chain(message, target, 1, wire_bytes)?;
             return Ok(offset + 2);
         }
         if (length & 0b1100_0000) != 0 {
@@ -2666,17 +2801,18 @@ fn skip_dns_name(message: &[u8], mut offset: usize) -> Result<usize, ClientError
             return Err(ClientError::unavailable("DNS label exceeds message bounds"));
         }
         offset += step;
-        jumps += 1;
+        wire_bytes += step;
     }
 }
 
 fn validate_pointer_chain(
     message: &[u8],
     mut offset: usize,
-    mut depth: usize,
+    mut jumps: usize,
+    mut wire_bytes: usize,
 ) -> Result<(), ClientError> {
     loop {
-        if offset >= message.len() || depth > 32 {
+        if offset >= message.len() || jumps > 16 || wire_bytes > 255 {
             return Err(ClientError::unavailable("DNS compression pointer loop"));
         }
         let length = message[offset];
@@ -2693,7 +2829,7 @@ fn validate_pointer_chain(
                 length & 0b0011_1111,
                 message[offset + 1],
             ]));
-            depth += 1;
+            jumps += 1;
             continue;
         }
         if (length & 0b1100_0000) != 0 {
@@ -2704,7 +2840,7 @@ fn validate_pointer_chain(
             return Err(ClientError::unavailable("DNS label exceeds message bounds"));
         }
         offset += step;
-        depth += 1;
+        wire_bytes += step;
     }
 }
 
@@ -3512,5 +3648,59 @@ mod tests {
         assert!(
             decode_dns_ips_for_host_with_ttl(&unchunked, "other.example.com", QTYPE_A).is_err()
         );
+    }
+
+    #[test]
+    fn supports_33_label_names_cname_age_ttl_bounds_and_rejects_malformed_https_params() {
+        // 33 single-char labels (valid 67-byte DNS wire name) must parse cleanly.
+        let deep_host = (0..33).map(|_| "a").collect::<Vec<_>>().join(".");
+        let mut msg = encode_dns_query(&deep_host, QTYPE_A).unwrap();
+        msg[2] = 0x81;
+        msg[3] = 0x80;
+        msg[6] = 0;
+        msg[7] = 2;
+        // CNAME (TTL = 10s) -> "t.io"
+        let target_wire = b"\x01t\x02io\x00";
+        msg.extend_from_slice(&[0xc0, 0x0c]);
+        msg.extend_from_slice(&QTYPE_CNAME.to_be_bytes());
+        msg.extend_from_slice(&QCLASS_IN.to_be_bytes());
+        msg.extend_from_slice(&10u32.to_be_bytes());
+        msg.extend_from_slice(&(target_wire.len() as u16).to_be_bytes());
+        msg.extend_from_slice(target_wire);
+        // A for "t.io" (TTL = 300s) -> min_ttl must honor CNAME's 10s, minus HTTP Age 4s = 6s!
+        msg.extend_from_slice(target_wire);
+        msg.extend_from_slice(&QTYPE_A.to_be_bytes());
+        msg.extend_from_slice(&QCLASS_IN.to_be_bytes());
+        msg.extend_from_slice(&300u32.to_be_bytes());
+        msg.extend_from_slice(&4u16.to_be_bytes());
+        msg.extend_from_slice(&[198, 51, 100, 42]);
+
+        adjust_dns_wire_ttls_for_age(&mut msg, 4);
+        let (ips, min_ttl) = decode_dns_ips_for_host_with_ttl(&msg, &deep_host, QTYPE_A).unwrap();
+        assert_eq!(ips, vec![IpAddr::V4(Ipv4Addr::new(198, 51, 100, 42))]);
+        assert_eq!(min_ttl, Some(6));
+
+        // HTTPS RR with valid ECH followed by truncated trailing bytes must reject the RR.
+        let mut bad_https = encode_dns_query("edge.example.com", QTYPE_HTTPS).unwrap();
+        bad_https[2] = 0x81;
+        bad_https[3] = 0x80;
+        bad_https[6] = 0;
+        bad_https[7] = 1;
+        let ech_payload: Vec<u8> = vec![0x00, 0x08, 0xfe, 0x0d, 0x00, 0x04, 1, 2, 3, 4];
+        let mut rdata = Vec::new();
+        rdata.extend_from_slice(&1u16.to_be_bytes());
+        rdata.push(0x00);
+        rdata.extend_from_slice(&SVC_PARAM_KEY_ECH.to_be_bytes());
+        rdata.extend_from_slice(&(ech_payload.len() as u16).to_be_bytes());
+        rdata.extend_from_slice(&ech_payload);
+        rdata.extend_from_slice(&[0x00, 0x06]); // truncated 2-byte trailing SvcParam header!
+        bad_https.extend_from_slice(&[0xc0, 0x0c]);
+        bad_https.extend_from_slice(&QTYPE_HTTPS.to_be_bytes());
+        bad_https.extend_from_slice(&QCLASS_IN.to_be_bytes());
+        bad_https.extend_from_slice(&60u32.to_be_bytes());
+        bad_https.extend_from_slice(&(rdata.len() as u16).to_be_bytes());
+        bad_https.extend_from_slice(&rdata);
+        let (configs, _) = decode_dns_https_ech_with_ttl(&bad_https).unwrap();
+        assert!(configs.is_empty());
     }
 }
