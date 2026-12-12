@@ -211,7 +211,10 @@ class StatusHeroCard extends StatelessWidget {
             : strings.connect;
 
     return FilledButton(
-      onPressed: (busy || snapshot.startupBlocked || snapshot.restoring)
+      onPressed: (busy ||
+              snapshot.disconnecting ||
+              snapshot.startupBlocked ||
+              snapshot.restoring)
           ? null
           : onToggleConnect,
       style: FilledButton.styleFrom(

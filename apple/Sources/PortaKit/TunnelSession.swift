@@ -462,6 +462,15 @@ public final class TunnelSession {
         var needed = porta_session_info(handle, nil, 0)
         guard needed > 0 else {
             throw PortaError.permanent("the tunnel has no network settings")
+        self.info = try Self.readSessionInfo(handle: handle)
+        self.handle = handle
+        self.identity = identity
+    }
+
+    private static func readSessionInfo(handle: OpaquePointer) throws -> SessionInfo {
+        var needed = porta_session_info(handle, nil, 0)
+        guard needed > 0 else {
+            throw PortaError.permanent("the tunnel has no network settings")
         }
         var jsonString: String?
         for _ in 0 ..< 3 {
@@ -480,9 +489,23 @@ public final class TunnelSession {
         guard let json = jsonString else {
             throw PortaError.permanent("could not read tunnel network settings")
         }
-        self.info = try JSONDecoder().decode(SessionInfo.self, from: Data(json.utf8))
-        self.handle = handle
-        self.identity = identity
+        return try JSONDecoder().decode(SessionInfo.self, from: Data(json.utf8))
+    }
+
+    /// Reads refreshed session info (including live account quota usage and
+    /// DPI evasion telemetry counters) from the native Rust session.
+    public func currentInfo() -> SessionInfo {
+        (try? Self.readSessionInfo(handle: handle)) ?? info
+    }
+
+    /// Cancels all in-flight candidate resolution and connection attempts.
+    public static func cancelPending() {
+        porta_cancel_pending()
+    }
+
+    /// Resets pending-operation cancellation before starting a tunnel.
+    public static func resetPendingCancellation() {
+        porta_reset_pending_cancellation()
     }
 
     deinit {

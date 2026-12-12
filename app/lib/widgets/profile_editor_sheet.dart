@@ -155,21 +155,40 @@ class _ProfileEditorSheetState extends State<ProfileEditorSheet> {
         .where((s) => s.isNotEmpty)
         .toList(growable: false);
 
-    final draft = ProfileDraft(
-      id: widget.existing?.id ?? '',
-      name: _nameCtrl.text.trim(),
-      serverUrl: _serverCtrl.text.trim(),
+    final name = _nameCtrl.text.trim();
+    final token = _tokenCtrl.text.trim();
+    final relay = _relayCtrl.text.trim();
+    final echConfig = _echConfigCtrl.text.trim();
+    final serverUrl = ParsedProfileUri.syncFormOverrides(
+      _serverCtrl.text.trim(),
+      name: name,
       backupServers: backups,
       transport: _transport,
-      token: _tokenCtrl.text.trim(),
+      token: token,
       allowLan: _allowLan,
-      connectAtLogin: _connectAtLogin,
       bypassChina: _bypassChina,
-      relay: _relayCtrl.text.trim(),
+      relay: relay,
       browser: _browser,
       evasion: _evasion,
       tlsEch: _tlsEch,
-      echConfig: _echConfigCtrl.text.trim(),
+      echConfig: echConfig,
+    );
+
+    final draft = ProfileDraft(
+      id: widget.existing?.id ?? '',
+      name: name,
+      serverUrl: serverUrl,
+      backupServers: backups,
+      transport: _transport,
+      token: token,
+      allowLan: _allowLan,
+      connectAtLogin: _connectAtLogin,
+      bypassChina: _bypassChina,
+      relay: relay,
+      browser: _browser,
+      evasion: _evasion,
+      tlsEch: _tlsEch,
+      echConfig: echConfig,
     );
 
     final ok = await widget.onSave(draft);

@@ -23,6 +23,7 @@ open class PortaPacketTunnelProvider: NEPacketTunnelProvider {
     private static let stableSessionInterval: TimeInterval = 60
 
     private let lock = NSLock()
+    private let backoffCondition = NSCondition()
     private var session: TunnelSession?
     private var manifestRefreshTask: Task<Void, Never>?
     private var pathObservation: NSKeyValueObservation?
@@ -31,6 +32,7 @@ open class PortaPacketTunnelProvider: NEPacketTunnelProvider {
     private var running = false
     private var stopped = false
     private var reconnecting = false
+    private var consecutiveShortFailures = 0
     private var connectedAt: Date?
     private var bytesSent: UInt64 = 0
     private var bytesReceived: UInt64 = 0
@@ -39,9 +41,11 @@ open class PortaPacketTunnelProvider: NEPacketTunnelProvider {
 
     open override func startTunnel(options: [String: NSObject]?, completionHandler: @escaping (Error?) -> Void) {
         let initialPath = defaultPath
+        TunnelSession.resetPendingCancellation()
         lock.withLock {
             stopped = false
             reconnecting = false
+            consecutiveShortFailures = 0
             lastNetworkPath = initialPath
             lastNetworkSignature = Self.networkSignature(initialPath)
         }
@@ -114,6 +118,10 @@ open class PortaPacketTunnelProvider: NEPacketTunnelProvider {
         observation?.invalidate()
         refresher?.cancel()
         session?.cancel()
+        TunnelSession.cancelPending()
+        backoffCondition.lock()
+        backoffCondition.broadcast()
+        backoffCondition.unlock()
         connectQueue.async {
             let lateSession = self.lock.withLock { () -> TunnelSession? in
                 let active = self.session
@@ -174,7 +182,7 @@ open class PortaPacketTunnelProvider: NEPacketTunnelProvider {
         }
         let report = lock.withLock {
             TunnelReport(
-                info: connectedAt == nil ? nil : session?.info,
+                info: connectedAt == nil ? nil : session?.currentInfo(),
                 connectedAt: connectedAt,
                 bytesSent: bytesSent,
                 bytesReceived: bytesReceived,
@@ -421,6 +429,9 @@ open class PortaPacketTunnelProvider: NEPacketTunnelProvider {
         )
         var lastError: Error = PortaError.retryable("no gateway answered")
         for candidate in candidates {
+            if lock.withLock({ stopped }) {
+                throw PortaError.retryable("tunnel was stopped")
+            }
             let candidateTransport = candidate.transport.isEmpty
                 ? transport
                 : TunnelTransport.from(code: candidate.transport)
@@ -554,29 +565,33 @@ open class PortaPacketTunnelProvider: NEPacketTunnelProvider {
     }
 
     private func reconnect() {
-        let (shouldStart, oldSession, oldRefresher, wasStable) = lock.withLock {
-            () -> (Bool, TunnelSession?, Task<Void, Never>?, Bool) in
+        let (shouldStart, oldSession, oldRefresher, initialBackoff) = lock.withLock {
+            () -> (Bool, TunnelSession?, Task<Void, Never>?, TimeInterval) in
             guard running, !stopped, !reconnecting else {
-                return (false, nil, nil, false)
+                return (false, nil, nil, 0.25)
             }
             reconnecting = true
             let stable = connectedAt.map { Date().timeIntervalSince($0) >= Self.stableSessionInterval } ?? false
+            if stable {
+                consecutiveShortFailures = 0
+            } else {
+                consecutiveShortFailures += 1
+            }
+            let exp = max(0, min(consecutiveShortFailures - 1, 7))
+            let startDelay = min(0.25 * pow(2.0, Double(exp)), 30.0)
             connectedAt = nil
             let previousSession = session
             session = nil
             let previousRefresher = manifestRefreshTask
             manifestRefreshTask = nil
-            return (true, previousSession, previousRefresher, stable)
+            return (true, previousSession, previousRefresher, startDelay)
         }
         guard shouldStart else { return }
         oldRefresher?.cancel()
         oldSession?.cancel()
         reasserting = true
         connectQueue.async {
-            var baseDelay: TimeInterval = 0.25
-            if wasStable {
-                baseDelay = 0.25
-            }
+            var baseDelay: TimeInterval = initialBackoff
             while self.lock.withLock({ self.running && !self.stopped }) {
                 do {
                     let connected = try self.connect()
@@ -617,9 +632,19 @@ open class PortaPacketTunnelProvider: NEPacketTunnelProvider {
                     }
                     return
                 } catch PortaError.retryable {
+                    if self.lock.withLock({ !self.running || self.stopped }) {
+                        break
+                    }
                     let jitteredDelay = baseDelay * Double.random(in: 0.85 ... 1.25)
                     self.record("Reconnecting in \(max(1, Int(jitteredDelay.rounded(.up)))) s")
-                    Thread.sleep(forTimeInterval: jitteredDelay)
+                    let deadline = Date().addingTimeInterval(jitteredDelay)
+                    self.backoffCondition.lock()
+                    while Date() < deadline && !self.lock.withLock({ !self.running || self.stopped }) {
+                        if !self.backoffCondition.wait(until: deadline) {
+                            break
+                        }
+                    }
+                    self.backoffCondition.unlock()
                     baseDelay = min(baseDelay * 2, 30)
                 } catch {
                     self.lock.withLock { self.reconnecting = false }

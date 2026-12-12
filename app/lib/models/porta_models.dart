@@ -630,6 +630,142 @@ class ParsedProfileUri {
       echConfig: echConfig,
     );
   }
+
+  /// Synchronizes user-edited form fields into a `porta://profile?...` URI while
+  /// preserving non-form fields (`manifest_key`, `manifest_secret`, `doh`, `sni`,
+  /// `thumbprint`, `ws_path`, `exclude_route`, and `origin=IP:PORT` relay maps).
+  static String syncFormOverrides(
+    String rawServerUrl, {
+    required String name,
+    required List<String> backupServers,
+    required String transport,
+    required String token,
+    required bool allowLan,
+    required bool bypassChina,
+    required String relay,
+    required String browser,
+    required String evasion,
+    required String tlsEch,
+    required String echConfig,
+  }) {
+    final trimmed = rawServerUrl.trim();
+    if (!trimmed.toLowerCase().startsWith('porta://')) return trimmed;
+    final uri = Uri.tryParse(trimmed);
+    if (uri == null || uri.host.toLowerCase() != 'profile') return trimmed;
+
+    final Map<String, List<String>> existing;
+    try {
+      existing = uri.queryParametersAll;
+    } on FormatException {
+      return trimmed;
+    }
+
+    const replacedKeys = <String>{
+      'name',
+      'token',
+      't',
+      'backup',
+      'backups',
+      'transport',
+      'allow_lan',
+      'allowLan',
+      'bypass_china',
+      'bypassChina',
+      'browser',
+      'evasion',
+      'tls_ech',
+      'ech',
+      'tlsEch',
+      'ech_config',
+      'echConfig',
+    };
+
+    final out = <String, List<String>>{};
+    String originalEvasionJson = '';
+    for (final entry in existing.entries) {
+      if (entry.key == 'evasion') {
+        for (final v in entry.value) {
+          final t = v.trim();
+          if (t.startsWith('{') && t.endsWith('}')) {
+            originalEvasionJson = t;
+          }
+        }
+      }
+      if (entry.key == 'relay') {
+        final mappedRelays =
+            entry.value.where((v) => v.contains('=')).toList(growable: false);
+        if (mappedRelays.isNotEmpty) {
+          out['relay'] = <String>[...mappedRelays];
+        }
+        continue;
+      }
+      if (!replacedKeys.contains(entry.key)) {
+        out[entry.key] = List<String>.from(entry.value);
+      }
+    }
+
+    if (name.trim().isNotEmpty) {
+      out['name'] = <String>[name.trim()];
+    }
+    if (token.trim().isNotEmpty) {
+      out['token'] = <String>[token.trim()];
+    }
+    if (backupServers.isNotEmpty) {
+      out['backup'] = backupServers;
+    }
+    if (relay.trim().isNotEmpty) {
+      out['relay'] = <String>[...(out['relay'] ?? const <String>[]), relay.trim()];
+    }
+    final normTransport = normalizeTransport(transport);
+    if (normTransport != 'auto' || existing.containsKey('transport')) {
+      out['transport'] = <String>[normTransport];
+    }
+    if (allowLan || existing.containsKey('allow_lan') || existing.containsKey('allowLan')) {
+      out['allow_lan'] = <String>[allowLan ? '1' : '0'];
+    }
+    if (bypassChina || existing.containsKey('bypass_china') || existing.containsKey('bypassChina')) {
+      out['bypass_china'] = <String>[bypassChina ? '1' : '0'];
+    }
+    final normBrowser = normalizeBrowser(browser);
+    if (normBrowser != 'auto' || existing.containsKey('browser')) {
+      out['browser'] = <String>[normBrowser];
+    }
+    final normEch = normalizeTlsEch(tlsEch);
+    final normEvasion = normalizeEvasion(evasion);
+    if (normEvasion == 'custom' && originalEvasionJson.isNotEmpty) {
+      var updatedJson = originalEvasionJson;
+      try {
+        final decoded = jsonDecode(originalEvasionJson);
+        if (decoded is Map<String, dynamic>) {
+          decoded['tls_ech'] = normEch;
+          updatedJson = jsonEncode(decoded);
+        }
+      } on FormatException {
+        // Keep original custom JSON string if malformed.
+      }
+      out['evasion'] = <String>[updatedJson];
+    } else if (normEvasion != 'auto' || existing.containsKey('evasion')) {
+      out['evasion'] = <String>[normEvasion];
+    }
+    if (normEch != 'auto' ||
+        existing.containsKey('tls_ech') ||
+        existing.containsKey('ech') ||
+        existing.containsKey('tlsEch')) {
+      out['tls_ech'] = <String>[normEch];
+    }
+    if (echConfig.trim().isNotEmpty) {
+      out['ech_config'] = <String>[echConfig.trim()];
+    }
+
+    final parts = <String>[];
+    for (final entry in out.entries) {
+      final encKey = Uri.encodeQueryComponent(entry.key);
+      for (final val in entry.value) {
+        parts.add('$encKey=${Uri.encodeQueryComponent(val)}');
+      }
+    }
+    return parts.isEmpty ? 'porta://profile' : 'porta://profile?${parts.join('&')}';
+  }
 }
 
 String formatBytes(int bytes) {

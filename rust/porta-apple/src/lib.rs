@@ -43,6 +43,33 @@ pub const PORTA_TRANSPORT_HTTP3: u32 = 3;
 pub const PORTA_TRANSPORT_PREFER_HTTP2: u32 = 4;
 pub const PORTA_TRANSPORT_WEBSOCKET: u32 = 5;
 
+static PENDING_CANCELLATION: std::sync::LazyLock<std::sync::Mutex<CancellationToken>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(CancellationToken::new()));
+
+fn pending_child_token() -> CancellationToken {
+    PENDING_CANCELLATION
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .child_token()
+}
+
+/// Cancels any in-flight `porta_resolve_candidates` or `porta_connect` operations.
+#[unsafe(no_mangle)]
+pub extern "C" fn porta_cancel_pending() {
+    PENDING_CANCELLATION
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .cancel();
+}
+
+/// Resets the shared pending cancellation token prior to starting a tunnel.
+#[unsafe(no_mangle)]
+pub extern "C" fn porta_reset_pending_cancellation() {
+    *PENDING_CANCELLATION
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = CancellationToken::new();
+}
+
 const MAX_SIGNATURE: usize = 128;
 
 /// Signs `message` with the device's P-256 key (ECDSA over SHA-256) and
@@ -476,7 +503,7 @@ unsafe fn connect(
         false,
     )
     .map_err(|error| permanent(error.to_string()))?;
-    let cancellation = CancellationToken::new();
+    let cancellation = pending_child_token();
     let client = ClientConfig {
         url: server,
         token: token.clone(),
@@ -847,7 +874,7 @@ pub unsafe extern "C" fn porta_resolve_candidates(
             skip_probes: parsed.skip_probes,
         };
         let rt = runtime().map_err(|msg| (PORTA_PERMANENT, msg))?;
-        let cancellation = CancellationToken::new();
+        let cancellation = pending_child_token();
         let resolved = rt
             .block_on(porta_client::failover::resolve_profile_candidates(
                 &input,
@@ -1126,5 +1153,18 @@ mod tests {
 
         assert!(parse_evasion_settings(Some("bogus"), None).is_err());
         assert!(parse_evasion_settings(Some("auto"), Some("bogus")).is_err());
+    }
+
+    #[test]
+    fn pending_cancellation_cancels_and_resets_cleanly() {
+        porta_reset_pending_cancellation();
+        let first = pending_child_token();
+        assert!(!first.is_cancelled());
+        porta_cancel_pending();
+        assert!(first.is_cancelled());
+
+        porta_reset_pending_cancellation();
+        let second = pending_child_token();
+        assert!(!second.is_cancelled());
     }
 }

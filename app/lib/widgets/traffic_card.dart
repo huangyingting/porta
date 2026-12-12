@@ -35,21 +35,29 @@ class TrafficCard extends StatelessWidget {
         children: <Widget>[
           Row(
             children: <Widget>[
-              Text(
-                strings.liveTraffic,
-                style: TextStyle(
-                  fontSize: 14,
-                  fontWeight: FontWeight.w600,
-                  color: palette.textPrimary,
+              Expanded(
+                child: Text(
+                  strings.liveTraffic,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    fontSize: 14,
+                    fontWeight: FontWeight.w600,
+                    color: palette.textPrimary,
+                  ),
                 ),
               ),
-              const Spacer(),
-              Text(
-                '${strings.peak} ${formatRate(peakRate)}',
-                style: TextStyle(
-                  fontSize: 11.5,
-                  color: palette.textMuted,
-                  fontFeatures: const <FontFeature>[FontFeature.tabularFigures()],
+              const SizedBox(width: 8),
+              Flexible(
+                child: Text(
+                  '${strings.peak} ${formatRate(peakRate)}',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    fontSize: 11.5,
+                    color: palette.textMuted,
+                    fontFeatures: const <FontFeature>[FontFeature.tabularFigures()],
+                  ),
                 ),
               ),
             ],
@@ -132,21 +140,29 @@ class _MetricTile extends StatelessWidget {
             children: <Widget>[
               Icon(icon, size: 14, color: color),
               const SizedBox(width: 4),
-              Text(
-                label,
-                style: TextStyle(
-                  fontSize: 11.5,
-                  fontWeight: FontWeight.w500,
-                  color: palette.textMuted,
+              Expanded(
+                child: Text(
+                  label,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    fontSize: 11.5,
+                    fontWeight: FontWeight.w500,
+                    color: palette.textMuted,
+                  ),
                 ),
               ),
-              const Spacer(),
-              Text(
-                total,
-                style: TextStyle(
-                  fontSize: 11,
-                  color: palette.textMuted,
-                  fontFeatures: const <FontFeature>[FontFeature.tabularFigures()],
+              const SizedBox(width: 6),
+              Flexible(
+                child: Text(
+                  total,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    fontSize: 11,
+                    color: palette.textMuted,
+                    fontFeatures: const <FontFeature>[FontFeature.tabularFigures()],
+                  ),
                 ),
               ),
             ],
