@@ -51,7 +51,6 @@ pub fn translate(
     let fragment = u16::from_be_bytes([packet[6], packet[7]]);
     let fragment_offset_bytes = usize::from(fragment & 0x1fff) * 8;
     let first_fragment = fragment_offset_bytes == 0;
-    let unfragmented = first_fragment && fragment & 0x2000 == 0;
     let protocol = packet[9];
     packet[outer..outer + 4].copy_from_slice(&to.octets());
     set_ipv4_header_checksum(packet).map_err(|_| TranslateError::Invalid)?;
@@ -65,7 +64,7 @@ pub fn translate(
             }
         }
         PROTOCOL_UDP if first_fragment => adjust_checksum_at(transport, 6, from, to, true),
-        PROTOCOL_ICMP if unfragmented => translate_icmp_error(transport, direction, from, to),
+        PROTOCOL_ICMP if first_fragment => translate_icmp_error(transport, direction, from, to),
         _ => {}
     }
     Ok(())
@@ -74,9 +73,12 @@ pub fn translate(
 fn translate_icmp_error(icmp: &mut [u8], direction: Direction, from: Ipv4Addr, to: Ipv4Addr) {
     // Destination unreachable, source quench, redirect, time exceeded and
     // parameter problem quote the offending packet after an 8-byte header.
+    // Incremental RFC 1624 updates on `icmp[2..4]` preserve the end-to-end
+    // ICMPv4 checksum even when the ICMP error itself is IPv4-fragmented.
     if icmp.len() < 8 + 20 || !matches!(icmp[0], 3 | 4 | 5 | 11 | 12) {
         return;
     }
+    let mut icmp_check = u16::from_be_bytes([icmp[2], icmp[3]]);
     let quoted = &mut icmp[8..];
     let header_length = usize::from(quoted[0] & 0x0f) * 4;
     if quoted[0] >> 4 != 4 || header_length < 20 || header_length > quoted.len() {
@@ -89,22 +91,39 @@ fn translate_icmp_error(icmp: &mut [u8], direction: Direction, from: Ipv4Addr, t
     if quoted[field..field + 4] != from.octets() {
         return;
     }
-    quoted[field..field + 4].copy_from_slice(&to.octets());
+    let old_addr_hi = u16::from_be_bytes([quoted[field], quoted[field + 1]]);
+    let old_addr_lo = u16::from_be_bytes([quoted[field + 2], quoted[field + 3]]);
+    let to_octets = to.octets();
+    let new_addr_hi = u16::from_be_bytes([to_octets[0], to_octets[1]]);
+    let new_addr_lo = u16::from_be_bytes([to_octets[2], to_octets[3]]);
+    quoted[field..field + 4].copy_from_slice(&to_octets);
+    icmp_check = crate::ip::rfc1624_update(icmp_check, old_addr_hi, new_addr_hi);
+    icmp_check = crate::ip::rfc1624_update(icmp_check, old_addr_lo, new_addr_lo);
+
+    let old_qcheck = u16::from_be_bytes([quoted[10], quoted[11]]);
     quoted[10..12].fill(0);
-    let checksum = crate::ip::internet_checksum(&quoted[..header_length]);
-    quoted[10..12].copy_from_slice(&checksum.to_be_bytes());
+    let new_qcheck = crate::ip::internet_checksum(&quoted[..header_length]);
+    quoted[10..12].copy_from_slice(&new_qcheck.to_be_bytes());
+    icmp_check = crate::ip::rfc1624_update(icmp_check, old_qcheck, new_qcheck);
+
     if u16::from_be_bytes([quoted[6], quoted[7]]) & 0x1fff == 0 {
         let protocol = quoted[9];
         let transport = &mut quoted[header_length..];
-        match protocol {
-            PROTOCOL_TCP => adjust_checksum_at(transport, 16, from, to, false),
-            PROTOCOL_UDP => adjust_checksum_at(transport, 6, from, to, true),
-            _ => {}
+        let check_spec = match protocol {
+            PROTOCOL_TCP => Some((16, false)),
+            PROTOCOL_UDP => Some((6, true)),
+            _ => None,
+        };
+        if let Some((offset, zero_means_absent)) = check_spec {
+            if let Some(word) = transport.get(offset..offset + 2) {
+                let old_l4 = u16::from_be_bytes([word[0], word[1]]);
+                adjust_checksum_at(transport, offset, from, to, zero_means_absent);
+                let new_l4 = u16::from_be_bytes([transport[offset], transport[offset + 1]]);
+                icmp_check = crate::ip::rfc1624_update(icmp_check, old_l4, new_l4);
+            }
         }
     }
-    icmp[2..4].fill(0);
-    let checksum = crate::ip::internet_checksum(icmp);
-    icmp[2..4].copy_from_slice(&checksum.to_be_bytes());
+    icmp[2..4].copy_from_slice(&icmp_check.to_be_bytes());
 }
 
 /// Incrementally updates a transport checksum covering a pseudo-header
@@ -325,6 +344,56 @@ mod tests {
         set_ipv4_header_checksum(&mut reassembled).unwrap();
         reassembled[20..36].copy_from_slice(&frag0[20..]);
         reassembled[36..].copy_from_slice(&frag1[20..]);
+        assert_valid(&reassembled);
+    }
+
+    #[test]
+    fn rewrites_quoted_headers_and_preserves_checksum_on_fragmented_icmp_errors() {
+        let mut udp_payload = vec![0x12_u8; 540];
+        udp_payload[4..6].copy_from_slice(&540_u16.to_be_bytes());
+        udp_payload[6..8].fill(0);
+        let original = packet(PROTOCOL_UDP, LEASE, REMOTE, &udp_payload);
+        let mut icmp = vec![3, 4, 0, 0, 0, 0, 0x05, 0x00];
+        icmp.extend_from_slice(&original);
+        let checksum = internet_checksum(&icmp);
+        icmp[2..4].copy_from_slice(&checksum.to_be_bytes());
+        let full = packet(PROTOCOL_ICMP, Ipv4Addr::new(10, 66, 0, 1), LEASE, &icmp);
+
+        // Split the ICMP payload across two IPv4 fragments at 320 bytes (40 * 8).
+        let split = 320;
+        let mut frag0 = Vec::with_capacity(20 + split);
+        frag0.extend_from_slice(&full[..20]);
+        frag0[2..4].copy_from_slice(&((20 + split) as u16).to_be_bytes());
+        frag0[6..8].copy_from_slice(&0x2000_u16.to_be_bytes());
+        frag0.extend_from_slice(&icmp[..split]);
+        set_ipv4_header_checksum(&mut frag0).unwrap();
+
+        let tail = &icmp[split..];
+        let mut frag1 = Vec::with_capacity(20 + tail.len());
+        frag1.extend_from_slice(&full[..20]);
+        frag1[2..4].copy_from_slice(&((20 + tail.len()) as u16).to_be_bytes());
+        frag1[6..8].copy_from_slice(&((split / 8) as u16).to_be_bytes());
+        frag1.extend_from_slice(tail);
+        set_ipv4_header_checksum(&mut frag1).unwrap();
+
+        translate(&mut frag0, Direction::Inbound, LEASE, LOCAL).unwrap();
+        translate(&mut frag1, Direction::Inbound, LEASE, LOCAL).unwrap();
+        assert_eq!(internet_checksum(&frag0[..20]), 0);
+        assert_eq!(internet_checksum(&frag1[..20]), 0);
+
+        let mut reassembled = Vec::with_capacity(20 + icmp.len());
+        reassembled.extend_from_slice(&frag0[..20]);
+        reassembled[2..4].copy_from_slice(&((20 + icmp.len()) as u16).to_be_bytes());
+        reassembled[6..8].fill(0);
+        set_ipv4_header_checksum(&mut reassembled).unwrap();
+        reassembled.extend_from_slice(&frag0[20..]);
+        reassembled.extend_from_slice(&frag1[20..]);
+
+        assert_eq!(&reassembled[16..20], &LOCAL.octets());
+        let quoted = &reassembled[28..];
+        assert_eq!(&quoted[12..16], &LOCAL.octets());
+        assert_eq!(internet_checksum(&quoted[..20]), 0);
+        assert_eq!(transport_checksum(quoted), 0);
         assert_valid(&reassembled);
     }
 }

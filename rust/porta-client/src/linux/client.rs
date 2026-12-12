@@ -678,7 +678,7 @@ pub async fn run(
             runtime.network_started = true;
             match relay {
                 Some(relay) => vec![relay],
-                None => restored_candidates(&gateways, recovered)?,
+                None => restored_candidates(&gateways, &mapped_relays, recovered)?,
             }
         }
     } else {
@@ -1049,10 +1049,13 @@ async fn run_loop(
     let mut failures = 0_u32;
     // Rotates through gateways and their endpoints on every failed attempt.
     let mut attempts = 0_usize;
-    // A TPM key is proven to the gateway once per run.
-    let mut attested = false;
+    // A TPM key is proven to the gateway once per run; only marked true after verification.
+    let attested = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut opportunistic_attest_attempted = false;
     let mut retry_error: Option<ClientError> = None;
     let hot_pool: Arc<std::sync::Mutex<Option<RefreshedManifestPool>>> =
+        Arc::new(std::sync::Mutex::new(None));
+    let mut static_candidates_refresh: Arc<std::sync::Mutex<Option<Vec<Candidate>>>> =
         Arc::new(std::sync::Mutex::new(None));
     let mut fast_manifest_refresh = !manifest_bootstrapped && !config.manifest_sources.is_empty();
     let mut active_tcp_evasion: Option<(Vec<SocketAddr>, crate::tcp_evasion::TcpEvasionGuard)> =
@@ -1108,7 +1111,26 @@ async fn run_loop(
             fast_manifest_refresh = false;
         }
 
+        if let Some(updated_static) = static_candidates_refresh
+            .lock()
+            .ok()
+            .and_then(|mut guard| guard.take())
+        {
+            if relay.is_none() && runtime.network.is_some() && !updated_static.is_empty() {
+                *candidates = updated_static;
+                attempts = 0;
+            }
+        }
+
         let (gateway, dial_address) = if runtime.network.is_some() {
+            if !runtime.network_started
+                && relay.is_none()
+                && !candidates.is_empty()
+                && attempts > 0
+                && attempts.is_multiple_of(candidates.len().saturating_mul(2).max(1))
+            {
+                candidates.clear();
+            }
             if candidates.is_empty() {
                 match gateway_candidates(
                     gateways,
@@ -1230,12 +1252,21 @@ async fn run_loop(
         };
 
         if runtime.network_started {
-            runtime
+            if let Err(err) = runtime
                 .network
                 .as_mut()
                 .expect("network-started state has a manager")
                 .prepare(dial_address.expect("automatic networking pins an endpoint"))
-                .await?;
+                .await
+            {
+                if err.is_transient_underlay_loss() {
+                    retry_error = Some(ClientError::unavailable(format!(
+                        "waiting for physical network route: {err}"
+                    )));
+                    continue;
+                }
+                return Err(RunError::Network(err));
+            }
         }
 
         let mut tunnel_config = base_tunnel_config.clone();
@@ -1306,10 +1337,10 @@ async fn run_loop(
                     connection
                 }
                 Err(error) => {
-                    let key = identity.tpm_key().filter(|_| !attested);
+                    let already_attested = attested.load(Ordering::Acquire);
+                    let key = identity.tpm_key().filter(|_| !already_attested);
                     if let (Some(crate::tunnel::AccountDenial::HardwareRequired), Some(key)) = (error.denial(), key) {
                         // Prove the key, then connect again at once.
-                        attested = true;
                         observer(runtime.event(
                             State::Connecting,
                             "proving to the gateway that the device key is in the TPM",
@@ -1320,7 +1351,12 @@ async fn run_loop(
                         };
                         match verdict {
                             Ok(result) => {
+                                attested.store(true, Ordering::Release);
                                 observer(runtime.event(State::Connecting, hardware_summary(&result)));
+                                continue;
+                            }
+                            Err(reason) if reason.is_retryable() => {
+                                retry_error = Some(reason);
                                 continue;
                             }
                             Err(reason) => {
@@ -1432,14 +1468,20 @@ async fn run_loop(
         runtime.connected_at.get_or_insert_with(SystemTime::now);
         observer(runtime.event(State::Connected, "Connected"));
         let active_gateway = gateways[gateway].clone();
-        if let Some(key) = identity.tpm_key().filter(|_| !attested) {
+        if let Some(key) = identity
+            .tpm_key()
+            .filter(|_| !attested.load(Ordering::Acquire) && !opportunistic_attest_attempted)
+        {
             // Let the gateway record the key as hardware-protected; the
-            // tunnel does not wait for it.
-            attested = true;
+            // tunnel does not wait for it, and only a successful proof marks
+            // `attested` so a later `HardwareRequired` response can still retry.
+            opportunistic_attest_attempted = true;
             let key = Arc::clone(key);
+            let attested_flag = Arc::clone(&attested);
             tokio::spawn(async move {
-                // A gateway that does not verify TPM keys refuses; that is fine.
-                let _ = crate::tpm::attest(&attestation_config, key).await;
+                if crate::tpm::attest(&attestation_config, key).await.is_ok() {
+                    attested_flag.store(true, Ordering::Release);
+                }
             });
         }
 
@@ -1456,6 +1498,41 @@ async fn run_loop(
                 fast_manifest_refresh,
                 token.clone(),
             ));
+            Some((token, handle))
+        } else if relay.is_none() && runtime.network.is_some() {
+            let token = cancellation.child_token();
+            let gateways_snapshot = gateways.clone();
+            let mapped_snapshot = mapped_relays.clone();
+            let doh_snapshot = doh_urls.clone();
+            let tls_snapshot = Arc::clone(bootstrap_tls);
+            let browser = base_tunnel_config.browser;
+            static_candidates_refresh = Arc::new(std::sync::Mutex::new(None));
+            let target_slot = Arc::clone(&static_candidates_refresh);
+            let token_inner = token.clone();
+            let handle = tokio::spawn(async move {
+                loop {
+                    tokio::select! {
+                        _ = token_inner.cancelled() => return,
+                        _ = tokio::time::sleep(Duration::from_secs(15 * 60)) => {}
+                    }
+                    if let Ok(resolved) = gateway_candidates(
+                        &gateways_snapshot,
+                        &mapped_snapshot,
+                        &doh_snapshot,
+                        &tls_snapshot,
+                        browser,
+                        &token_inner,
+                    )
+                    .await
+                    {
+                        if !resolved.is_empty() {
+                            if let Ok(mut slot) = target_slot.lock() {
+                                *slot = Some(resolved);
+                            }
+                        }
+                    }
+                }
+            });
             Some((token, handle))
         } else {
             None
@@ -1814,11 +1891,19 @@ async fn gateway_candidates(
 /// can belong to; protection blocks DNS until a tunnel is up again.
 fn restored_candidates(
     gateways: &[Url],
+    mapped_relays: &[Vec<SocketAddr>],
     saved: Vec<SocketAddr>,
 ) -> Result<Vec<Candidate>, RunError> {
     let mut candidates = Vec::new();
     let mut last_error = None;
     for (index, gateway) in gateways.iter().enumerate() {
+        if let Some(relays) = mapped_relays.get(index).filter(|list| !list.is_empty()) {
+            candidates.extend(relays.iter().copied().map(|address| Candidate {
+                gateway: index,
+                address,
+            }));
+            continue;
+        }
         match restored_endpoints(gateway, saved.clone()) {
             Ok(addresses) => candidates.extend(addresses.into_iter().map(|address| Candidate {
                 gateway: index,
@@ -2020,5 +2105,18 @@ mod tests {
             ["198.51.100.10:443".parse().unwrap()]
         );
         assert!(restored_endpoints(&named, vec!["127.0.0.1:443".parse().unwrap()]).is_err());
+
+        // Per-gateway mapped relays (including non-443 ports and numeric gateways)
+        // take precedence over saved journal endpoints during crash recovery.
+        let custom_relay: SocketAddr = "198.51.100.10:9443".parse().unwrap();
+        let recovered = restored_candidates(
+            &[named.clone(), ipv4.clone()],
+            &[vec![custom_relay], vec![custom_relay]],
+            vec!["203.0.113.5:443".parse().unwrap()],
+        )
+        .unwrap();
+        assert_eq!(recovered.len(), 2);
+        assert_eq!(recovered[0].address, custom_relay);
+        assert_eq!(recovered[1].address, custom_relay);
     }
 }

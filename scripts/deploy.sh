@@ -2551,6 +2551,16 @@ if $in_place && [[ $(cat /etc/systemd/system/porta.service) == "$previous_unit" 
    [[ $current_env_sorted == "$previous_env_sorted" ]]; then
   echo "deploy: restarting the running gateway in place"
   systemctl reload porta.service
+  for _ in $(seq 1 15); do
+    reload_pid=$(systemctl show --property=MainPID --value porta.service 2>/dev/null || true)
+    if [[ -z $reload_pid || $reload_pid == "0" || ! -e /proc/$reload_pid/exe ]]; then
+      break
+    fi
+    if [[ $(readlink "/proc/$reload_pid/exe" 2>/dev/null || true) != *" (deleted)" ]]; then
+      break
+    fi
+    sleep 1
+  done
 else
   systemctl restart porta.service
 fi

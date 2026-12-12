@@ -2164,6 +2164,15 @@ impl Connection {
 
         let end = crypto.offset + crypto.data.len() as u64;
         if space < expected && end > self.spaces[space].crypto_stream.bytes_read() {
+            // Ignore reordered first-flight CircumVolve decoy CRYPTO frames
+            // arriving after a retransmitted Initial already completed ClientHello.
+            if self.side.is_server()
+                && space == SpaceId::Initial
+                && crypto.offset > self.spaces[space].crypto_stream.bytes_read()
+                && end <= 12_288
+            {
+                return Ok(());
+            }
             warn!(
                 "received new {:?} CRYPTO data when expecting {:?}",
                 space, expected

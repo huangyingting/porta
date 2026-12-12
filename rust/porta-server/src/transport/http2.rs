@@ -740,8 +740,10 @@ where
         downlink_ready = true;
     }
     loop {
+        if session.cancellation.is_cancelled() {
+            return Ok(());
+        }
         tokio::select! {
-            biased;
             _ = session.cancellation.cancelled() => return Ok(()),
             size = reader.read(&mut read_buffer) => {
                 let size = size?;
@@ -1125,8 +1127,10 @@ where
     let mut next_keepalive = tokio::time::Instant::now()
         + porta_client::tunnel::ws::jitter_keepalive(config.keepalive_interval);
     loop {
+        if session.cancellation.is_cancelled() {
+            return Ok(());
+        }
         tokio::select! {
-            biased;
             _ = session.cancellation.cancelled() => return Ok(()),
             frame = body.frame() => {
                 let Some(frame) = frame else {

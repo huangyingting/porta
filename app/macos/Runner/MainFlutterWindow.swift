@@ -28,30 +28,14 @@ private enum PortaMacKeychain {
   static let tokenService = "dev.porta.token"
   static let manifestSecretService = "dev.porta.manifest-secret"
 
-  static func save(
+  static func saveStaged(
     token: String,
     profileID: String,
     accessGroup: String?,
     service: String = tokenService
-  ) throws -> Data {
-    let matchQuery = query(profileID: profileID, accessGroup: accessGroup, service: service)
-    let updateAttributes: [String: Any] = [
-      kSecValueData as String: Data(token.utf8),
-      kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
-    ]
-    let updateStatus = SecItemUpdate(matchQuery as CFDictionary, updateAttributes as CFDictionary)
-    if updateStatus == errSecSuccess {
-      var copyQuery = matchQuery
-      copyQuery[kSecReturnPersistentRef as String] = true
-      var existingRef: CFTypeRef?
-      let copyStatus = SecItemCopyMatching(copyQuery as CFDictionary, &existingRef)
-      if copyStatus == errSecSuccess, let data = existingRef as? Data {
-        return data
-      }
-    } else if updateStatus != errSecItemNotFound {
-      delete(profileID: profileID, accessGroup: accessGroup, service: service)
-    }
-    var attributes = matchQuery
+  ) throws -> (ref: Data, account: String) {
+    let account = "\(profileID)#\(UUID().uuidString)"
+    var attributes = query(account: account, accessGroup: accessGroup, service: service)
     attributes[kSecValueData as String] = Data(token.utf8)
     attributes[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
     attributes[kSecReturnPersistentRef as String] = true
@@ -62,18 +46,20 @@ private enum PortaMacKeychain {
         NSLocalizedDescriptionKey: "Could not store secret in Keychain (\(status))."
       ])
     }
-    return data
+    return (data, account)
   }
 
-  static func delete(profileID: String, accessGroup: String?, service: String = tokenService) {
-    SecItemDelete(query(profileID: profileID, accessGroup: accessGroup, service: service) as CFDictionary)
+  @discardableResult
+  static func delete(account: String, accessGroup: String?, service: String = tokenService) -> OSStatus {
+    let status = SecItemDelete(query(account: account, accessGroup: accessGroup, service: service) as CFDictionary)
+    return (status == errSecItemNotFound) ? errSecSuccess : status
   }
 
-  private static func query(profileID: String, accessGroup: String?, service: String) -> [String: Any] {
+  private static func query(account: String, accessGroup: String?, service: String) -> [String: Any] {
     var q: [String: Any] = [
       kSecClass as String: kSecClassGenericPassword,
       kSecAttrService as String: service,
-      kSecAttrAccount as String: profileID,
+      kSecAttrAccount as String: account,
       kSecUseDataProtectionKeychain as String: true,
     ]
     if let accessGroup { q[kSecAttrAccessGroup as String] = accessGroup }
@@ -205,8 +191,18 @@ private final class PortaMacBridge: NSObject, FlutterStreamHandler {
   private var eventSink: FlutterEventSink?
   private var managers: [String: NETunnelProviderManager] = [:]
   private var selectedProfileID: String = ""
+  private var connectGeneration: UInt64 = 0
   private var activity: [String] = []
+  private var extensionLogs: [String] = []
   private var latestReportInfo: [String: Any]?
+  private var latestBytesUploaded: UInt64 = 0
+  private var latestBytesDownloaded: UInt64 = 0
+  private var latestUploadRate: UInt64 = 0
+  private var latestDownloadRate: UInt64 = 0
+  private var lastTrafficSample: (time: Date, up: UInt64, down: UInt64)?
+  private var lastDisconnectDetail: String = ""
+  private var lastAccountDenial: String = ""
+  private var reportTimer: Timer?
   private var observer: NSObjectProtocol?
   private let logTimeFormatter: DateFormatter = {
     let f = DateFormatter()
@@ -237,12 +233,25 @@ private final class PortaMacBridge: NSObject, FlutterStreamHandler {
       forName: .NEVPNStatusDidChange,
       object: nil,
       queue: .main
-    ) { [weak self] _ in
-      self?.emitSnapshot()
+    ) { [weak self] note in
+      guard let self else { return }
+      if let conn = note.object as? NEVPNConnection, conn.status == .disconnected {
+        if #available(macOS 13.0, *) {
+          conn.fetchLastDisconnectError { [weak self] error in
+            DispatchQueue.main.async {
+              self?.recordDisconnectError(error)
+              self?.emitSnapshot()
+            }
+          }
+          return
+        }
+      }
+      self.emitSnapshot()
     }
   }
 
   deinit {
+    reportTimer?.invalidate()
     if let observer { NotificationCenter.default.removeObserver(observer) }
   }
 
@@ -263,6 +272,8 @@ private final class PortaMacBridge: NSObject, FlutterStreamHandler {
 
   func onCancel(withArguments arguments: Any?) -> FlutterError? {
     self.eventSink = nil
+    reportTimer?.invalidate()
+    reportTimer = nil
     return nil
   }
 
@@ -313,6 +324,7 @@ private final class PortaMacBridge: NSObject, FlutterStreamHandler {
         }
       }
     case "disconnect", "restoreNetwork", "signInNetwork":
+      connectGeneration &+= 1
       for manager in managers.values {
         manager.connection.stopVPNTunnel()
       }
@@ -321,6 +333,7 @@ private final class PortaMacBridge: NSObject, FlutterStreamHandler {
       result(snapshotJSONString())
     case "clearActivity":
       activity.removeAll()
+      extensionLogs.removeAll()
       emitSnapshot()
       result(snapshotJSONString())
     case "exportActivityLog":
@@ -473,6 +486,17 @@ private final class PortaMacBridge: NSObject, FlutterStreamHandler {
     } else {
       tlsEch = normalizedArgTlsEch
     }
+    var resolvedEvasion = evasion
+    if resolvedEvasion.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("{"),
+       args["tlsEch"] != nil,
+       let data = resolvedEvasion.data(using: .utf8),
+       var obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] {
+      obj["tls_ech"] = tlsEch
+      if let updated = try? JSONSerialization.data(withJSONObject: obj),
+         let updatedText = String(data: updated, encoding: .utf8) {
+        resolvedEvasion = updatedText
+      }
+    }
     let echConfig = !rawEchConfig.isEmpty ? rawEchConfig : (parsedLink?.echConfig ?? "")
     let bypassChina: Bool
     if previous == nil, let linkBypass = parsedLink?.bypassChina {
@@ -529,21 +553,46 @@ private final class PortaMacBridge: NSObject, FlutterStreamHandler {
     proto.serverAddress = serverOrigin.isEmpty ? "porta" : serverOrigin
 
     var manifestSecretRef = prevOpts["manifestSecretReference"] as? Data
+    let prevTokenAccount = prevOpts["tokenAccount"] as? String
+    let prevSecretAccount = prevOpts["manifestSecretAccount"] as? String
+    var nextTokenAccount = prevTokenAccount
+    var nextSecretAccount = prevSecretAccount
+    var stagedToRollback: [(account: String, service: String)] = []
+    var obsoleteAfterCommit: [(account: String, service: String)] = []
     do {
       if token.isEmpty, let prevRef = previous?.passwordReference {
         proto.passwordReference = prevRef
       } else if !token.isEmpty {
-        proto.passwordReference = try PortaMacKeychain.save(token: token, profileID: id, accessGroup: keychainGroup)
+        let staged = try PortaMacKeychain.saveStaged(token: token, profileID: id, accessGroup: keychainGroup)
+        proto.passwordReference = staged.ref
+        nextTokenAccount = staged.account
+        stagedToRollback.append((staged.account, PortaMacKeychain.tokenService))
+        if let prevTokenAccount {
+          obsoleteAfterCommit.append((prevTokenAccount, PortaMacKeychain.tokenService))
+        } else if previous?.passwordReference != nil {
+          obsoleteAfterCommit.append((id, PortaMacKeychain.tokenService))
+        }
       }
       if let secret = parsedLink?.manifestSecret, !secret.isEmpty {
-        manifestSecretRef = try PortaMacKeychain.save(
+        let staged = try PortaMacKeychain.saveStaged(
           token: secret,
           profileID: id,
           accessGroup: keychainGroup,
           service: PortaMacKeychain.manifestSecretService
         )
+        manifestSecretRef = staged.ref
+        nextSecretAccount = staged.account
+        stagedToRollback.append((staged.account, PortaMacKeychain.manifestSecretService))
+        if let prevSecretAccount {
+          obsoleteAfterCommit.append((prevSecretAccount, PortaMacKeychain.manifestSecretService))
+        } else if prevOpts["manifestSecretReference"] != nil {
+          obsoleteAfterCommit.append((id, PortaMacKeychain.manifestSecretService))
+        }
       }
     } catch {
+      for item in stagedToRollback {
+        PortaMacKeychain.delete(account: item.account, accessGroup: keychainGroup, service: item.service)
+      }
       completion(error)
       return
     }
@@ -561,7 +610,7 @@ private final class PortaMacBridge: NSObject, FlutterStreamHandler {
       "serverOrigin": serverOrigin,
       "backupServers": backups,
       "transport": transport,
-      "evasion": evasion,
+      "evasion": resolvedEvasion,
       "tlsEch": tlsEch,
       "identityTag": "dev.porta.device-key",
       "connectAutomatically": connectAtLogin,
@@ -569,6 +618,8 @@ private final class PortaMacBridge: NSObject, FlutterStreamHandler {
       "bypassChina": bypassChina,
     ]
     if let group = keychainGroup { options["accessGroup"] = group }
+    if let nextTokenAccount { options["tokenAccount"] = nextTokenAccount }
+    if let nextSecretAccount { options["manifestSecretAccount"] = nextSecretAccount }
     if !echConfig.isEmpty { options["echConfig"] = echConfig }
     if !relay.isEmpty { options["relayAddress"] = relay }
     if !relays.isEmpty { options["relays"] = relays }
@@ -588,6 +639,12 @@ private final class PortaMacBridge: NSObject, FlutterStreamHandler {
     }
     proto.excludeLocalNetworks = allowLan
 
+    let prevProto = manager.protocolConfiguration
+    let prevDesc = manager.localizedDescription
+    let prevRules = manager.onDemandRules
+    let prevEnabled = manager.isEnabled
+    let prevOnDemand = manager.isOnDemandEnabled
+
     manager.protocolConfiguration = proto
     manager.localizedDescription = name
     let rule = NEOnDemandRuleConnect()
@@ -599,8 +656,19 @@ private final class PortaMacBridge: NSObject, FlutterStreamHandler {
     manager.saveToPreferences { [weak self] error in
       DispatchQueue.main.async {
         if let error {
+          manager.protocolConfiguration = prevProto
+          manager.localizedDescription = prevDesc
+          manager.onDemandRules = prevRules
+          manager.isEnabled = prevEnabled
+          manager.isOnDemandEnabled = prevOnDemand
+          for item in stagedToRollback {
+            PortaMacKeychain.delete(account: item.account, accessGroup: self?.keychainGroup, service: item.service)
+          }
           completion(error)
           return
+        }
+        for item in obsoleteAfterCommit {
+          PortaMacKeychain.delete(account: item.account, accessGroup: self?.keychainGroup, service: item.service)
         }
         self?.selectedProfileID = id
         self?.appendLog("Saved profile \(name)")
@@ -610,23 +678,50 @@ private final class PortaMacBridge: NSObject, FlutterStreamHandler {
   }
 
   private func deleteProfile(id: String, completion: @escaping (Error?) -> Void) {
-    guard let manager = managers[id] else {
-      completion(nil)
+    connectGeneration &+= 1
+    let existingManager = managers[id]
+    let opts = (existingManager?.protocolConfiguration as? NETunnelProviderProtocol)?.providerConfiguration ?? [:]
+    let tokenAcc = (opts["tokenAccount"] as? String) ?? id
+    let secretAcc = (opts["manifestSecretAccount"] as? String) ?? id
+    let deleteKeychainSecrets = { [weak self] () -> Error? in
+      let group = self?.keychainGroup
+      let s1 = PortaMacKeychain.delete(account: tokenAcc, accessGroup: group, service: PortaMacKeychain.tokenService)
+      if tokenAcc != id {
+        PortaMacKeychain.delete(account: id, accessGroup: group, service: PortaMacKeychain.tokenService)
+      }
+      let s2 = PortaMacKeychain.delete(account: secretAcc, accessGroup: group, service: PortaMacKeychain.manifestSecretService)
+      if secretAcc != id {
+        PortaMacKeychain.delete(account: id, accessGroup: group, service: PortaMacKeychain.manifestSecretService)
+      }
+      if s1 != errSecSuccess {
+        return NSError(domain: "dev.porta.keychain", code: Int(s1), userInfo: [
+          NSLocalizedDescriptionKey: "Could not remove token from Keychain (\(s1))."
+        ])
+      }
+      if s2 != errSecSuccess {
+        return NSError(domain: "dev.porta.keychain", code: Int(s2), userInfo: [
+          NSLocalizedDescriptionKey: "Could not remove manifest secret from Keychain (\(s2))."
+        ])
+      }
+      return nil
+    }
+    guard let manager = existingManager else {
+      completion(deleteKeychainSecrets())
       return
     }
     manager.connection.stopVPNTunnel()
     manager.removeFromPreferences { [weak self] error in
       DispatchQueue.main.async {
-        if error == nil {
-          PortaMacKeychain.delete(profileID: id, accessGroup: self?.keychainGroup)
-          PortaMacKeychain.delete(
-            profileID: id,
-            accessGroup: self?.keychainGroup,
-            service: PortaMacKeychain.manifestSecretService
-          )
-          self?.appendLog("Deleted profile")
+        if let error {
+          completion(error)
+          return
         }
-        completion(error)
+        if let kcErr = deleteKeychainSecrets() {
+          completion(kcErr)
+          return
+        }
+        self?.appendLog("Deleted profile")
+        completion(nil)
       }
     }
   }
@@ -638,6 +733,10 @@ private final class PortaMacBridge: NSObject, FlutterStreamHandler {
       ]))
       return
     }
+    connectGeneration &+= 1
+    let expectedGen = connectGeneration
+    lastDisconnectDetail = ""
+    lastAccountDenial = ""
     for (otherID, otherManager) in managers where otherID != id {
       if [.connecting, .connected, .reasserting].contains(otherManager.connection.status) {
         otherManager.connection.stopVPNTunnel()
@@ -647,13 +746,18 @@ private final class PortaMacBridge: NSObject, FlutterStreamHandler {
     manager.isEnabled = true
     manager.saveToPreferences { [weak self] error in
       DispatchQueue.main.async {
+        guard let self else { return }
         if let error {
           completion(error)
           return
         }
+        guard self.connectGeneration == expectedGen, self.managers[id] === manager else {
+          completion(nil)
+          return
+        }
         do {
           try manager.connection.startVPNTunnel()
-          self?.appendLog("Connecting \(manager.localizedDescription ?? "Porta")")
+          self.appendLog("Connecting \(manager.localizedDescription ?? "Porta")")
           completion(nil)
         } catch {
           completion(error)
@@ -667,21 +771,121 @@ private final class PortaMacBridge: NSObject, FlutterStreamHandler {
     if activity.count > 200 { activity.removeFirst(activity.count - 200) }
   }
 
+  private func recordDisconnectError(_ error: Error?) {
+    guard let error else { return }
+    let text = error.localizedDescription
+    if let range = text.range(of: "account-denied:") {
+      let rest = text[range.upperBound...]
+      let parts = rest.split(separator: ":", maxSplits: 1)
+      if let code = parts.first {
+        lastAccountDenial = String(code)
+      }
+      lastDisconnectDetail = parts.count > 1 ? String(parts[1]).trimmingCharacters(in: .whitespaces) : text
+    } else if !text.isEmpty {
+      lastDisconnectDetail = text
+    }
+  }
+
+  private func syncReportTimer(connected: Bool) {
+    if connected && eventSink != nil {
+      if reportTimer == nil {
+        reportTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
+          self?.refreshActiveReport { self?.sendSnapshotNow() }
+        }
+      }
+    } else {
+      reportTimer?.invalidate()
+      reportTimer = nil
+      lastTrafficSample = nil
+      latestUploadRate = 0
+      latestDownloadRate = 0
+    }
+  }
+
+  private func reconcileSplitTunnelFlag(manager: NETunnelProviderManager, info: [String: Any]) {
+    guard let proto = manager.protocolConfiguration as? NETunnelProviderProtocol,
+          let isFull = info["fullTunnel"] as? Bool
+    else { return }
+    var opts = proto.providerConfiguration ?? [:]
+    let savedFull = opts["fullTunnel"] as? Bool ?? true
+    let bypassChina = opts["bypassChina"] as? Bool ?? false
+    let advExcludes = (info["excludeRoutes"] as? [String] ?? []) + (info["excludeRoutes6"] as? [String] ?? [])
+    let expectedIncludeAll = isFull && !bypassChina && advExcludes.isEmpty
+    if savedFull != isFull || proto.includeAllNetworks != expectedIncludeAll {
+      opts["fullTunnel"] = isFull
+      proto.providerConfiguration = opts
+      proto.includeAllNetworks = expectedIncludeAll
+      if #available(macOS 11.0, *) {
+        proto.enforceRoutes = !expectedIncludeAll
+      }
+      manager.protocolConfiguration = proto
+      manager.saveToPreferences { _ in }
+    }
+  }
+
   private func refreshActiveReport(completion: (() -> Void)? = nil) {
     guard let manager = managers.values.first(where: { $0.connection.status == .connected }),
           let session = manager.connection as? NETunnelProviderSession
     else {
       latestReportInfo = nil
+      syncReportTimer(connected: false)
       completion?()
       return
     }
+    syncReportTimer(connected: true)
     do {
       try session.sendProviderMessage(Data("report".utf8)) { [weak self] data in
         DispatchQueue.main.async {
+          guard let self, manager.connection.status == .connected else {
+            completion?()
+            return
+          }
           if let data,
-             let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-             let info = json["info"] as? [String: Any] {
-            self?.latestReportInfo = info
+             let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+            if let info = json["info"] as? [String: Any] {
+              self.latestReportInfo = info
+              self.reconcileSplitTunnelFlag(manager: manager, info: info)
+            }
+            let sent = (json["bytesSent"] as? NSNumber)?.uint64Value ?? 0
+            let recv = (json["bytesReceived"] as? NSNumber)?.uint64Value ?? 0
+            let now = Date()
+            if let prev = self.lastTrafficSample {
+              let dt = now.timeIntervalSince(prev.time)
+              if dt >= 0.2 {
+                self.latestUploadRate = sent >= prev.up ? UInt64(Double(sent - prev.up) / dt) : 0
+                self.latestDownloadRate = recv >= prev.down ? UInt64(Double(recv - prev.down) / dt) : 0
+                self.lastTrafficSample = (now, sent, recv)
+              }
+            } else {
+              self.lastTrafficSample = (now, sent, recv)
+            }
+            self.latestBytesUploaded = sent
+            self.latestBytesDownloaded = recv
+            if let sink = self.eventSink {
+              let trafficPayload: [String: Any] = [
+                "event": "traffic",
+                "payload": [
+                  "bytesUploaded": sent,
+                  "bytesDownloaded": recv,
+                  "uploadRate": self.latestUploadRate,
+                  "downloadRate": self.latestDownloadRate,
+                ],
+              ]
+              if let tData = try? JSONSerialization.data(withJSONObject: trafficPayload),
+                 let tText = String(data: tData, encoding: .utf8) {
+                sink(tText)
+              }
+            }
+            if let entries = json["log"] as? [[String: Any]] {
+              self.extensionLogs = entries.compactMap { entry in
+                guard let msg = entry["message"] as? String else { return nil }
+                if let ms = (entry["time"] as? NSNumber)?.doubleValue {
+                  let ts = self.logTimeFormatter.string(from: Date(timeIntervalSince1970: ms / 1000.0))
+                  return "\(ts) \(msg)"
+                }
+                return msg
+              }
+            }
           }
           completion?()
         }
@@ -696,6 +900,7 @@ private final class PortaMacBridge: NSObject, FlutterStreamHandler {
       refreshActiveReport { [weak self] in self?.sendSnapshotNow() }
     } else {
       latestReportInfo = nil
+      syncReportTimer(connected: false)
       sendSnapshotNow()
     }
   }
@@ -762,10 +967,18 @@ private final class PortaMacBridge: NSObject, FlutterStreamHandler {
     let connected = activeStatus == .connected
     let running = [.connecting, .connected, .reasserting].contains(activeStatus)
     let disconnecting = activeStatus == .disconnecting
-    let tone = connected ? "connected" : (running || disconnecting ? "working" : "offline")
-    let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.1.61"
+    let hasError = !connected && !running && !disconnecting && (!lastDisconnectDetail.isEmpty || !lastAccountDenial.isEmpty)
+    let tone = connected ? "connected" : (hasError ? "danger" : (running || disconnecting ? "working" : "offline"))
+    let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.1.62"
     let connectedAt = (connected ? activeConnectedDate : nil).map { isoFormatter.string(from: $0) } ?? ""
     let reportInfo = connected ? latestReportInfo : nil
+    let accountInfo = reportInfo?["account"] as? [String: Any]
+    let isFull = (reportInfo?["fullTunnel"] as? Bool) ?? true
+    let splitRoutes: [String] = isFull
+      ? []
+      : ((reportInfo?["routes"] as? [String] ?? []) + (reportInfo?["routes6"] as? [String] ?? []))
+    let splitDnsDomains: [String] = isFull ? [] : (reportInfo?["dnsDomains"] as? [String] ?? [])
+    let combinedActivity = Array((extensionLogs + activity).suffix(200))
 
     var snapshot: [String: Any] = [
       "platform": "macos",
@@ -773,8 +986,8 @@ private final class PortaMacBridge: NSObject, FlutterStreamHandler {
       "profiles": profiles,
       "selectedProfileId": selectedProfileID,
       "activeProfileId": activeID,
-      "status": statusString(activeStatus),
-      "detail": profiles.isEmpty ? "Add a profile to connect securely." : "",
+      "status": hasError ? "Connection error" : statusString(activeStatus),
+      "detail": hasError ? lastDisconnectDetail : (profiles.isEmpty ? "Add a profile to connect securely." : ""),
       "tone": tone,
       "running": running,
       "connected": connected,
@@ -786,21 +999,24 @@ private final class PortaMacBridge: NSObject, FlutterStreamHandler {
       "transport": (reportInfo?["transport"] as? String) ?? "",
       "mtu": (reportInfo?["mtu"] as? Int) ?? 0,
       "connectedAt": connectedAt,
-      "bytesUploaded": 0,
-      "bytesDownloaded": 0,
-      "uploadRate": 0,
-      "downloadRate": 0,
-      "accountExpiresAt": 0,
-      "quotaBytes": 0,
-      "rateLimitKbps": 0,
-      "accountDenial": "",
-      "splitRoutes": [],
-      "splitDnsDomains": [],
+      "bytesUploaded": connected ? latestBytesUploaded : 0,
+      "bytesDownloaded": connected ? latestBytesDownloaded : 0,
+      "uploadRate": connected ? latestUploadRate : 0,
+      "downloadRate": connected ? latestDownloadRate : 0,
+      "accountExpiresAt": (accountInfo?["expiresAt"] as? NSNumber)?.int64Value ?? 0,
+      "quotaBytes": (accountInfo?["quotaBytes"] as? NSNumber)?.uint64Value ?? 0,
+      "rateLimitKbps": (accountInfo?["rateLimitKbps"] as? NSNumber)?.uint32Value ?? 0,
+      "accountDenial": lastAccountDenial,
+      "splitRoutes": splitRoutes,
+      "splitDnsDomains": splitDnsDomains,
       "directPeers": [],
       "signInUntil": "",
       "signInSuggested": false,
-      "activity": activity,
+      "activity": combinedActivity,
     ]
+    if let quotaUsed = (accountInfo?["quotaUsedBytes"] as? NSNumber)?.uint64Value {
+      snapshot["quotaUsedBytes"] = quotaUsed
+    }
     if let telemetry = reportInfo?["evasionTelemetry"] as? [String: Any] {
       snapshot["evasionTelemetry"] = telemetry
     }

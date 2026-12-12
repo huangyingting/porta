@@ -16,7 +16,6 @@ const CAMOUFLAGE_SEMAPHORE_TIMEOUT: Duration = Duration::from_millis(750);
 const MAX_CAMOUFLAGE_CACHE_ENTRIES: usize = 32;
 const MAX_CAMOUFLAGE_CACHEABLE_BODY_BYTES: usize = 64 << 10;
 const CAMOUFLAGE_CACHE_TTL: Duration = Duration::from_secs(30);
-const CDN_LOOP_TOKEN: &str = "porta";
 pub const WEB_FONT_PATH: &str = "/assets/mona-sans.woff2";
 pub const PORTA_MARK_PATH: &str = "/assets/porta-mark.svg";
 pub const FAVICON_PATH: &str = "/favicon.ico";
@@ -110,6 +109,7 @@ impl CachedCamouflageEntry {
 pub struct CamouflageProxy {
     base_origin: String,
     upstream_bare_host: String,
+    loop_token: String,
     client: reqwest::Client,
     concurrency: Arc<Semaphore>,
     cache: Arc<Mutex<VecDeque<CachedCamouflageEntry>>>,
@@ -188,15 +188,24 @@ impl CamouflageProxy {
             .pool_max_idle_per_host(8)
             .build()
             .map_err(|err| format!("build camouflage HTTP client: {err}"))?;
+        let mut token_bytes = [0_u8; 16];
+        let _ = aws_lc_rs::rand::fill(&mut token_bytes);
+        let loop_token = format!("edge-{}", hex::encode(token_bytes));
         Ok(Self {
             base_origin: trimmed,
             upstream_bare_host,
+            loop_token,
             client,
             concurrency: Arc::new(Semaphore::new(MAX_CAMOUFLAGE_CONCURRENCY)),
             cache: Arc::new(Mutex::new(VecDeque::with_capacity(
                 MAX_CAMOUFLAGE_CACHE_ENTRIES,
             ))),
         })
+    }
+
+    #[cfg(test)]
+    fn loop_token(&self) -> &str {
+        &self.loop_token
     }
 
     #[cfg(test)]
@@ -232,10 +241,10 @@ impl CamouflageProxy {
     }
 
     async fn forward(&self, request: &RequestContext) -> Option<Response> {
-        if has_cdn_loop_token(request.header("cdn-loop"), CDN_LOOP_TOKEN) {
+        if has_cdn_loop_token(request.header("cdn-loop"), &self.loop_token) {
             tracing::warn!(
                 upstream = %self.base_origin,
-                "detected CDN-Loop recursion on --camouflage-upstream; falling back to local template"
+                "detected CDN-Loop recursion on --camouflage-upstream"
             );
             return None;
         }
@@ -289,9 +298,9 @@ impl CamouflageProxy {
         let target = format!("{}{}", self.base_origin, cache_key);
         let outbound_cdn_loop = match request.header("cdn-loop") {
             Some(existing) if !existing.trim().is_empty() => {
-                format!("{}, {CDN_LOOP_TOKEN}", existing.trim())
+                format!("{}, {}", existing.trim(), self.loop_token)
             }
-            _ => CDN_LOOP_TOKEN.to_owned(),
+            _ => self.loop_token.clone(),
         };
         let mut builder = self.client.request(method, &target);
         builder = builder
@@ -575,6 +584,17 @@ impl LandingSite {
             if let Some(proxy) = &self.camouflage {
                 if let Some(response) = proxy.forward(request).await {
                     return Some(response);
+                }
+                if self.public_portal_disabled
+                    && matches!(
+                        request.method.as_str(),
+                        "GET" | "HEAD" | "OPTIONS" | "POST" | "PUT" | "DELETE" | "PATCH"
+                    )
+                {
+                    return Some(
+                        Response::text(502, "text/plain; charset=utf-8", b"Bad Gateway\n".to_vec())
+                            .without_body_for_head(request),
+                    );
                 }
             }
         }
@@ -974,7 +994,7 @@ mod tests {
                     let mut buf = [0_u8; 2048];
                     let n = stream.read(&mut buf).await.unwrap_or(0);
                     let req = String::from_utf8_lossy(&buf[..n]).to_string();
-                    if req.to_ascii_lowercase().contains("cdn-loop: porta") {
+                    if req.to_ascii_lowercase().contains("cdn-loop: edge-") {
                         saw_loop.store(true, Ordering::SeqCst);
                     }
                     if req.starts_with("GET /slow ") {
@@ -994,6 +1014,7 @@ mod tests {
         let proxy = CamouflageProxy::new(format!("http://{decoy_addr}"))
             .unwrap()
             .with_concurrency_limit(1);
+        let loop_token = proxy.loop_token().to_owned();
         let site = Arc::new(LandingSite::new(true).with_camouflage(Some(proxy)));
 
         // 1) First GET populates the 30s micro-cache and injects CDN-Loop: porta upstream.
@@ -1020,11 +1041,19 @@ mod tests {
         assert_eq!(head.header("Content-Length"), Some("18"));
         assert_eq!(upstream_hits.load(Ordering::SeqCst), 1);
 
-        // 3) CDN-Loop: porta on an incoming request prevents self-recursion and serves local template!
+        // 3) Guessing `CDN-Loop: porta` does NOT bypass camouflage; only the per-instance
+        // unguessable loop token triggers self-recursion protection!
+        let mut scanner_probe = RequestContext::new("GET", "/scanner-check");
+        scanner_probe
+            .headers
+            .insert("cdn-loop".to_owned(), "cloudflare, porta".to_owned());
+        let scanner_res = site.handle_async(&scanner_probe).await.unwrap();
+        assert_eq!(scanner_res.body, b"public-decoy-hit-2");
+
         let mut looped = RequestContext::new("GET", "/about");
         looped
             .headers
-            .insert("cdn-loop".to_owned(), "cloudflare, porta".to_owned());
+            .insert("cdn-loop".to_owned(), format!("cloudflare, {loop_token}"));
         let loop_res = site.handle_async(&looped).await.unwrap();
         assert!(String::from_utf8_lossy(&loop_res.body).contains("<title>Porta"));
 

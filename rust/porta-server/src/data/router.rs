@@ -266,24 +266,23 @@ struct RouterInner {
     ipv6: Option<Ipv6Pool>,
 }
 
-#[derive(Clone)]
-pub struct Router {
-    inner: Arc<RouterInner>,
-}
-
-impl Drop for Router {
+impl Drop for RouterInner {
     fn drop(&mut self) {
-        if Arc::strong_count(&self.inner) != 1 {
-            return;
-        }
-        let groups = {
-            let mut sessions = self.inner.sessions.write();
-            sessions.drain().map(|(_, group)| group).collect::<Vec<_>>()
-        };
+        let groups: Vec<_> = self
+            .sessions
+            .get_mut()
+            .drain()
+            .map(|(_, group)| group)
+            .collect();
         for group in groups {
             close_group(Some(group));
         }
     }
+}
+
+#[derive(Clone)]
+pub struct Router {
+    inner: Arc<RouterInner>,
 }
 
 pub struct GroupRegistration {
@@ -1144,5 +1143,17 @@ mod tests {
         assert!(runner.await.unwrap().is_ok());
         assert_eq!(metrics.invalid.load(Ordering::Relaxed), 1);
         assert_eq!(metrics.no_session.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn dropping_last_router_clones_closes_registered_sessions() {
+        let device = Arc::new(FakeDevice::default());
+        let router = Router::new(device, None);
+        let parent = CancellationToken::new();
+        let session = router.register(&parent, "10.66.0.2".parse().unwrap());
+        let clone = router.clone();
+        drop(router);
+        drop(clone);
+        assert!(session.recv().await.is_none());
     }
 }

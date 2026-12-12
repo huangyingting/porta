@@ -170,6 +170,17 @@ void porta_string_free(char *value);
  */
 void porta_notify_network_change(void);
 
+/*
+ * Cancels all in-flight porta_resolve_candidates() and porta_connect() calls so
+ * NEPacketTunnelProvider.stopTunnel completes without waiting for timeouts.
+ */
+void porta_cancel_pending(void);
+
+/*
+ * Resets the pending-operation cancellation token before starting a new tunnel.
+ */
+void porta_reset_pending_cancellation(void);
+
 #ifdef __cplusplus
 }
 #endif

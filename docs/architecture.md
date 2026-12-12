@@ -270,10 +270,11 @@ against both passive fingerprinting and active probing:
     (`porta-client` <-> `OpenGFW` NFQUEUE router <-> `porta-server`) to verify
     that baseline handshakes are actively blocked and each evasion tier bypasses
     TLS and QUIC SNI rules end to end.
-  - Raw-socket / RFC-violating tricks (such as TTL-limited bad-checksum fake
-    packets or TCB desynchronization) are intentionally excluded so Porta
-    remains portable across unprivileged mobile/desktop sandboxes and compliant
-    with enterprise firewalls and CDN edges.
+  - Portable cross-platform presets (`auto`, `aggressive`) avoid raw-socket /
+    RFC-violating tricks so unprivileged mobile and desktop sandboxes remain
+    compliant with enterprise firewalls and CDN edges, while Linux optionally
+    supports privileged NFQUEUE TCP segment splitting, out-of-order delivery,
+    and bad-checksum decoys via `--tcp-evasion`.
 
 ### Stable per-connection MTU selection
 

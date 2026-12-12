@@ -614,7 +614,7 @@ pub fn decrement_hop_limit(packet: &mut [u8]) -> bool {
     }
 }
 
-fn rfc1624_update(old_check: u16, old_word: u16, new_word: u16) -> u16 {
+pub(crate) fn rfc1624_update(old_check: u16, old_word: u16, new_word: u16) -> u16 {
     let mut sum = u32::from(!old_check) + u32::from(!old_word) + u32::from(new_word);
     while (sum >> 16) != 0 {
         sum = (sum & 0xffff) + (sum >> 16);
@@ -703,6 +703,7 @@ fn locate_oversized_tcp_mss(packet: &[u8], mtu: usize) -> Option<(usize, usize, 
     let max_mss = u16::try_from(mtu - overhead).unwrap_or(u16::MAX);
     let opts_end = tcp_offset + tcp_hdr_len;
     let mut idx = overhead;
+    let mut candidate = None;
     while idx < opts_end {
         match packet[idx] {
             0 => break,
@@ -711,25 +712,29 @@ fn locate_oversized_tcp_mss(packet: &[u8], mtu: usize) -> Option<(usize, usize, 
                 if idx + 4 > opts_end || packet[idx + 1] != 4 {
                     return None;
                 }
-                let current_mss = u16::from_be_bytes([packet[idx + 2], packet[idx + 3]]);
-                if current_mss > max_mss {
-                    return Some((idx + 2, tcp_offset, current_mss, max_mss));
+                if candidate.is_none() {
+                    let current_mss = u16::from_be_bytes([packet[idx + 2], packet[idx + 3]]);
+                    if current_mss > max_mss {
+                        candidate = Some((idx + 2, tcp_offset, current_mss, max_mss));
+                    }
                 }
-                return None;
+                idx += 4;
             }
-            _ => {
+            // TCP MD5 Signature (RFC 2385, kind 19) and TCP-AO (RFC 5925, kind 29)
+            // authenticate TCP header + options; mutating MSS would break the MAC.
+            kind => {
                 if idx + 2 > opts_end {
                     return None;
                 }
                 let opt_len = usize::from(packet[idx + 1]);
-                if opt_len < 2 || idx + opt_len > opts_end {
+                if opt_len < 2 || idx + opt_len > opts_end || matches!(kind, 19 | 29) {
                     return None;
                 }
                 idx += opt_len;
             }
         }
     }
-    None
+    candidate
 }
 
 /// Clamps the TCP Maximum Segment Size (MSS) option in-place on IPv4 and IPv6
@@ -1144,6 +1149,19 @@ pub(crate) mod tests {
         let clamped6 = clamped_tcp_mss(&pkt6, 1280).expect("1440 > 1212 should clamp");
         assert_eq!(u16::from_be_bytes([clamped6[70], clamped6[71]]), 1212);
         assert_eq!(tcp_checksum_ipv6(src6, dst6, &clamped6[48..]), 0);
+
+        // TCP-AO (option kind 29) following MSS must suppress MSS clamping per RFC 5925 §5.1.
+        let mut syn_ao = ipv4_packet(src4, dst4, 40);
+        syn_ao[9] = 6;
+        syn_ao[20..24].copy_from_slice(&[0xc0, 0x01, 0x01, 0xbb]);
+        syn_ao[32] = 10 << 4;
+        syn_ao[33] = Transport::TCP_SYN;
+        syn_ao[40..44].copy_from_slice(&[2, 4, 0x05, 0xb4]); // MSS 1460
+        syn_ao[44..60].copy_from_slice(&[29, 16, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        set_ipv4_header_checksum(&mut syn_ao).unwrap();
+        let csum_ao = tcp_checksum_ipv4(src4, dst4, &syn_ao[20..]);
+        syn_ao[36..38].copy_from_slice(&csum_ao.to_be_bytes());
+        assert!(clamped_tcp_mss(&syn_ao, 1280).is_none());
     }
 
     #[test]

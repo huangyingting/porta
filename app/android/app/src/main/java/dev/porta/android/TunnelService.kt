@@ -16,7 +16,10 @@ import android.net.NetworkRequest
 import android.net.VpnService
 import android.os.Build
 import android.os.ParcelFileDescriptor
+import android.system.ErrnoException
+import android.system.Os
 import android.system.OsConstants
+import android.system.StructPollfd
 import android.util.Log
 import portamobile.Portamobile
 import portamobile.Dialer
@@ -26,9 +29,8 @@ import portamobile.ProofProvider
 import portamobile.ResolvedEndpoint
 import portamobile.Session
 import portamobile.nativeFailureKind
-import java.io.FileInputStream
-import java.io.FileOutputStream
 import java.io.EOFException
+import java.io.FileDescriptor
 import java.io.IOException
 import java.net.URI
 import java.net.UnknownHostException
@@ -65,8 +67,6 @@ class TunnelService : VpnService() {
     )
     private val nativeSession = AtomicReference<Session?>()
     private val nativeDialer = AtomicReference<Dialer?>()
-    private var input: FileInputStream? = null
-    private var output: FileOutputStream? = null
     private var worker: Thread? = null
     private var statsWorker: Thread? = null
     private var vpnReader: Thread? = null
@@ -841,7 +841,7 @@ class TunnelService : VpnService() {
             if (!publishConnectionDetails(attemptToken, details.toConnectionDetails())) {
                 throw InterruptedException("Native tunnel was replaced")
             }
-            val tunnelOutput = output ?: throw IOException("VPN output is unavailable")
+            val tunnelFd = descriptor.get()?.fileDescriptor ?: throw IOException("VPN output is unavailable")
             onConnected()
             formatConnectedEvents(details).forEach(::logEvent)
             updateConnectionStatus("Connected over $transport", runGeneration)
@@ -867,10 +867,10 @@ class TunnelService : VpnService() {
                         if (!isRunActive(runGeneration) || !attemptActive.get()) break
                         val refreshDialer = Portamobile.newDialer()
                         val migrate = try {
-                            // Use a no-op Protector so sockets are NOT exempted via
-                            // VpnService.protect(fd) and therefore route inside the
-                            // active encrypted VPN tunnel.
-                            val refreshed = refreshDialer.resolveCandidates(effectiveRefreshJson, Protector { "" })
+                            // Porta's UID is excluded from the VPN so X.509/OCSP checks do not
+                            // loop; bind refresh sockets to the verified physical `network` via
+                            // `protector` (which includes active-gateway `/v1/manifest` gossip).
+                            val refreshed = refreshDialer.resolveCandidates(effectiveRefreshJson, protector)
                             shouldMigrateDrainingGateway(activeServer, refreshed)
                         } catch (_: Exception) {
                             false
@@ -923,7 +923,7 @@ class TunnelService : VpnService() {
                         throw classifyNativeSessionFailure(error, "Native tunnel receive stopped")
                     }
                     if (!isRunActive(runGeneration) || !attemptActive.get()) break
-                    tunnelOutput.write(packet)
+                    writeTunPacket(tunnelFd, packet)
                     if (isRunActive(runGeneration)) {
                         downloadedBytes.addAndGet(packet.size.toLong())
                     }
@@ -1045,7 +1045,7 @@ class TunnelService : VpnService() {
             .setSession(currentProfileName ?: "Porta")
             .setMtu(configuration.mtu)
             .addAddress(configuration.address, configuration.prefix)
-            .setBlocking(true)
+            .setBlocking(false)
         if (sourceAddress6 != null) builder.addAddress(configuration.address6, 128)
         if (configuration.routing.isFullTunnel && (configuration.localAccess || configuration.routing.excludedRoutes.isNotEmpty())) {
             // Local network access and full-tunnel excluded routes (such as
@@ -1103,10 +1103,6 @@ class TunnelService : VpnService() {
         val previousReader = vpnReader
         vpnReader = null
         val previousVpn = descriptor.getAndSet(vpn)
-        val nextInput = FileInputStream(vpn.fileDescriptor)
-        val nextOutput = FileOutputStream(vpn.fileDescriptor)
-        input = nextInput
-        output = nextOutput
         vpnConfiguration = configuration
         vpnReaderFailure.set(null)
         failClosed.set(false)
@@ -1123,53 +1119,92 @@ class TunnelService : VpnService() {
 
     private fun startVpnReader(sourceAddress: ByteArray, sourceAddress6: ByteArray?) {
         val readerDescriptor = descriptor.get() ?: return
-        val readerInput = input ?: return
         vpnReader = Thread({
             try {
-                while (running.get() && descriptor.get() === readerDescriptor) {
-                    val buffer = uplinkPacketPool.acquire()
-                    val count = try {
-                        readerInput.read(buffer)
-                    } catch (error: Exception) {
-                        uplinkPacketPool.recycle(buffer)
-                        throw error
+                val pollFd = StructPollfd().apply {
+                    fd = readerDescriptor.fileDescriptor
+                    events = OsConstants.POLLIN.toShort()
+                }
+                val pollFds = arrayOf(pollFd)
+                while (running.get() && descriptor.get() === readerDescriptor && !Thread.currentThread().isInterrupted) {
+                    pollFd.revents = 0
+                    val ready = try {
+                        Os.poll(pollFds, 200)
+                    } catch (err: ErrnoException) {
+                        if (err.errno == OsConstants.EINTR) continue
+                        throw IOException("VPN poll failed", err)
                     }
-                    if (count < 0) {
-                        uplinkPacketPool.recycle(buffer)
-                        throw EOFException("VPN packet reader reached EOF")
-                    }
-                    if (count == 0) {
-                        uplinkPacketPool.recycle(buffer)
-                        continue
-                    }
-                    if (descriptor.get() !== readerDescriptor) {
-                        uplinkPacketPool.recycle(buffer)
+                    if (!running.get() || descriptor.get() !== readerDescriptor || Thread.currentThread().isInterrupted) {
                         break
                     }
-                    if (failClosed.get()) {
-                        uplinkPacketPool.recycle(buffer)
-                        continue
+                    if (ready == 0) continue
+                    val revents = pollFd.revents.toInt()
+                    if ((revents and (OsConstants.POLLERR or OsConstants.POLLHUP or OsConstants.POLLNVAL)) != 0) {
+                        throw EOFException("VPN packet reader descriptor closed")
                     }
-                    if (!isAssignedIPv4Packet(buffer, count, sourceAddress) &&
-                        (sourceAddress6 == null || !isAssignedIPv6Packet(buffer, count, sourceAddress6))
-                    ) {
-                        uplinkPacketPool.recycle(buffer)
-                        continue
+                    while (running.get() && descriptor.get() === readerDescriptor) {
+                        val buffer = uplinkPacketPool.acquire()
+                        val count = try {
+                            Os.read(readerDescriptor.fileDescriptor, buffer, 0, buffer.size)
+                        } catch (err: ErrnoException) {
+                            uplinkPacketPool.recycle(buffer)
+                            if (err.errno == OsConstants.EAGAIN ||
+                                err.errno == OsConstants.EINTR
+                            ) {
+                                break
+                            }
+                            throw IOException("VPN packet read failed", err)
+                        } catch (error: Exception) {
+                            uplinkPacketPool.recycle(buffer)
+                            throw error
+                        }
+                        if (count < 0) {
+                            uplinkPacketPool.recycle(buffer)
+                            throw EOFException("VPN packet reader reached EOF")
+                        }
+                        if (count == 0) {
+                            uplinkPacketPool.recycle(buffer)
+                            break
+                        }
+                        if (descriptor.get() !== readerDescriptor) {
+                            uplinkPacketPool.recycle(buffer)
+                            break
+                        }
+                        if (failClosed.get()) {
+                            uplinkPacketPool.recycle(buffer)
+                            continue
+                        }
+                        if (!isAssignedIPv4Packet(buffer, count, sourceAddress) &&
+                            (sourceAddress6 == null || !isAssignedIPv6Packet(buffer, count, sourceAddress6))
+                        ) {
+                            uplinkPacketPool.recycle(buffer)
+                            continue
+                        }
+                        val packet = PacketBuffer.pooled(buffer, count, uplinkPacketPool)
+                        if (!outboundPackets.offer(packet)) packet.release()
                     }
-                    val packet = PacketBuffer.pooled(buffer, count, uplinkPacketPool)
-                    if (!outboundPackets.offer(packet)) packet.release()
                 }
             } catch (error: Exception) {
                 if (!running.get() || descriptor.get() !== readerDescriptor) return@Thread
-                synchronized(this) {
-                    if (!running.get() || descriptor.get() !== readerDescriptor) return@Thread
-                    vpnReaderFailure.set(error)
-                    Log.w(TAG, "VPN packet reader stopped")
-                    closeNativeDialer()
-                    closeNativeSession()
-                }
+                vpnReaderFailure.set(error)
+                Log.w(TAG, "VPN packet reader stopped")
+                closeNativeDialer()
+                closeNativeSession()
             }
         }, "porta-vpn-reader").also { it.start() }
+    }
+
+    private fun writeTunPacket(fd: FileDescriptor, packet: ByteArray) {
+        try {
+            Os.write(fd, packet, 0, packet.size)
+        } catch (err: ErrnoException) {
+            if (err.errno == OsConstants.EAGAIN ||
+                err.errno == OsConstants.EINTR
+            ) {
+                return
+            }
+            throw IOException("VPN packet write failed", err)
+        }
     }
 
     @Suppress("DEPRECATION")
@@ -1382,8 +1417,6 @@ class TunnelService : VpnService() {
         vpnReader = null
         val vpn = descriptor.getAndSet(null)
         retireVpn(vpn, reader)
-        input = null
-        output = null
         vpnConfiguration = null
         vpnReaderFailure.set(null)
         failClosed.set(false)

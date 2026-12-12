@@ -6,9 +6,9 @@
 //! only to open its NAT for the first, and accepts. Packets fall back to
 //! the gateway whenever no direct path is up or a packet does not fit.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -82,10 +82,32 @@ impl Identity {
     }
 }
 
+#[derive(Clone)]
+struct PeerLink {
+    connection: quinn::Connection,
+    peer_mtu: Option<u16>,
+}
+
+struct AdmitGuard<'a> {
+    admitting: &'a Mutex<HashSet<Ipv4Addr>>,
+    address: Ipv4Addr,
+}
+
+impl Drop for AdmitGuard<'_> {
+    fn drop(&mut self) {
+        self.admitting
+            .lock()
+            .expect("peer admit lock poisoned")
+            .remove(&self.address);
+    }
+}
+
 /// The tunnel's direct paths.
 pub(super) struct Peers {
     /// Live paths by the peer's tunnel addresses.
-    links: RwLock<HashMap<IpAddr, quinn::Connection>>,
+    links: RwLock<HashMap<IpAddr, PeerLink>>,
+    /// Incoming handshakes currently in progress, bounded to one per peer.
+    admitting: Mutex<HashSet<Ipv4Addr>>,
     /// Devices the gateway listed, by tunnel address, with the token that
     /// ends their path.
     known: RwLock<HashMap<Ipv4Addr, (Peer, CancellationToken)>>,
@@ -144,6 +166,7 @@ impl Peers {
         let fingerprint = identity.fingerprint;
         let peers = Arc::new(Self {
             links: RwLock::default(),
+            admitting: Mutex::default(),
             known: RwLock::default(),
             updates: watch::channel(Vec::new()).0,
             status: watch::channel(Vec::new()).0,
@@ -173,15 +196,28 @@ impl Peers {
     }
 
     /// Sends `packet` directly when a path to `destination` is up and the
-    /// packet fits it.
+    /// packet fits both local/peer tunnel MTUs and the QUIC datagram budget.
     pub(super) fn send(&self, destination: IpAddr, packet: &[u8]) -> bool {
+        if packet.len() > usize::from(self.lease.mtu) {
+            return false;
+        }
         let links = self.links.read().expect("peer links lock poisoned");
         let Some(link) = links.get(&destination) else {
             return false;
         };
-        link.max_datagram_size()
+        if link
+            .peer_mtu
+            .is_some_and(|mtu| packet.len() > usize::from(mtu))
+        {
+            return false;
+        }
+        link.connection
+            .max_datagram_size()
             .is_some_and(|maximum| packet.len() <= maximum)
-            && link.send_datagram(Bytes::copy_from_slice(packet)).is_ok()
+            && link
+                .connection
+                .send_datagram(Bytes::copy_from_slice(packet))
+                .is_ok()
     }
 
     pub(super) fn status(&self) -> watch::Receiver<Vec<DirectPeer>> {
@@ -277,7 +313,7 @@ impl Peers {
             }
             // Like a browser dialing an address, send no server name.
             let attempt = self
-                .client_config(peer.fingerprint, legacy)
+                .client_config(peer.fingerprint, legacy, peer.endpoint.is_ipv6())
                 .and_then(|config| {
                     endpoint
                         .connect_with(config, peer.endpoint, &peer.endpoint.ip().to_string())
@@ -286,8 +322,8 @@ impl Peers {
             match attempt {
                 Ok(connecting) if self.dials(&peer) => {
                     // The handshake completes for this side before the peer
-                    // has checked this side's certificate; the peer confirms
-                    // by opening a stream.
+                    // has checked this side's certificate; both sides exchange
+                    // their receive MTU on a unidirectional confirmation stream.
                     let connected = tokio::select! {
                         _ = token.cancelled() => break,
                         result = tokio::time::timeout(CONNECT_TIMEOUT, async {
@@ -298,13 +334,14 @@ impl Peers {
                                     return None;
                                 }
                             };
-                            link.accept_uni().await.ok()?;
-                            Some(link)
+                            send_local_mtu(&link, self.lease.mtu).await?;
+                            let peer_mtu = read_peer_mtu(&link).await?;
+                            Some((link, peer_mtu))
                         }) => result,
                     };
-                    if let Ok(Some(link)) = connected {
+                    if let Ok(Some((link, peer_mtu))) = connected {
                         let started = tokio::time::Instant::now();
-                        self.carry(peer, link, &token).await;
+                        self.carry(peer, link, peer_mtu, &token).await;
                         // Paths that fail right after connecting back off
                         // like failed attempts instead of redialling at once.
                         if started.elapsed() >= STABLE_LINK {
@@ -350,31 +387,69 @@ impl Peers {
             incoming.ignore();
             return;
         };
+        {
+            let mut admitting = self.admitting.lock().expect("peer admit lock poisoned");
+            if !admitting.insert(peer.address) {
+                incoming.ignore();
+                return;
+            }
+        }
         let Ok(config) = self.server_config(Some(peer.fingerprint)) else {
+            self.admitting
+                .lock()
+                .expect("peer admit lock poisoned")
+                .remove(&peer.address);
             incoming.ignore();
             return;
         };
         let Ok(connecting) = incoming.accept_with(Arc::new(config)) else {
+            self.admitting
+                .lock()
+                .expect("peer admit lock poisoned")
+                .remove(&peer.address);
             return;
         };
         tasks.spawn(async move {
-            let connected = tokio::select! {
-                _ = token.cancelled() => return,
-                result = tokio::time::timeout(CONNECT_TIMEOUT, async {
-                    let link = connecting.await.ok()?;
-                    link.open_uni().await.ok()?.finish().ok()?;
-                    Some(link)
-                }) => result,
+            let connected = {
+                let _admit_guard = AdmitGuard {
+                    admitting: &self.admitting,
+                    address: peer.address,
+                };
+                tokio::select! {
+                    _ = token.cancelled() => return,
+                    result = tokio::time::timeout(CONNECT_TIMEOUT, async {
+                        let link = connecting.await.ok()?;
+                        send_local_mtu(&link, self.lease.mtu).await?;
+                        let peer_mtu = match tokio::time::timeout(
+                            Duration::from_millis(250),
+                            read_peer_mtu(&link),
+                        )
+                        .await
+                        {
+                            Ok(Some(peer_mtu)) => peer_mtu,
+                            Ok(None) => return None,
+                            Err(_) if link.close_reason().is_some() => return None,
+                            Err(_) => None,
+                        };
+                        Some((link, peer_mtu))
+                    }) => result,
+                }
             };
-            if let Ok(Some(link)) = connected {
-                self.carry(peer, link, &token).await;
+            if let Ok(Some((link, peer_mtu))) = connected {
+                self.carry(peer, link, peer_mtu, &token).await;
             }
         });
     }
 
     /// Carries packets from `link` until it or `token` ends.
-    async fn carry(&self, peer: Peer, link: quinn::Connection, token: &CancellationToken) {
-        self.attach(&peer, &link);
+    async fn carry(
+        &self,
+        peer: Peer,
+        link: quinn::Connection,
+        peer_mtu: Option<u16>,
+        token: &CancellationToken,
+    ) {
+        self.attach(&peer, &link, peer_mtu);
         loop {
             let datagram = tokio::select! {
                 _ = token.cancelled() => {
@@ -420,16 +495,26 @@ impl Peers {
             .read()
             .expect("peer links lock poisoned")
             .get(&IpAddr::V4(peer.address))
-            .cloned()
+            .map(|entry| entry.connection.clone())
     }
 
-    fn attach(&self, peer: &Peer, link: &quinn::Connection) {
-        let mut links = self.links.write().expect("peer links lock poisoned");
-        links.insert(IpAddr::V4(peer.address), link.clone());
-        if let Some(address) = peer.address6.filter(|_| self.lease.ipv6().is_some()) {
-            links.insert(IpAddr::V6(address), link.clone());
+    fn attach(&self, peer: &Peer, link: &quinn::Connection, peer_mtu: Option<u16>) {
+        let entry = PeerLink {
+            connection: link.clone(),
+            peer_mtu,
+        };
+        let replaced = {
+            let mut links = self.links.write().expect("peer links lock poisoned");
+            let prev = links.insert(IpAddr::V4(peer.address), entry.clone());
+            if let Some(address) = peer.address6.filter(|_| self.lease.ipv6().is_some()) {
+                links.insert(IpAddr::V6(address), entry);
+            }
+            self.publish(&links);
+            prev.filter(|old| old.connection.stable_id() != link.stable_id())
+        };
+        if let Some(old) = replaced {
+            old.connection.close(0_u32.into(), b"peer replaced");
         }
-        self.publish(&links);
     }
 
     fn detach(&self, peer: &Peer, link: &quinn::Connection) {
@@ -439,18 +524,18 @@ impl Peers {
                 IpAddr::V4(address) => *address == peer.address,
                 IpAddr::V6(address) => Some(*address) == peer.address6,
             };
-            !(address && current.stable_id() == link.stable_id())
+            !(address && current.connection.stable_id() == link.stable_id())
         });
         self.publish(&links);
     }
 
-    fn publish(&self, links: &HashMap<IpAddr, quinn::Connection>) {
+    fn publish(&self, links: &HashMap<IpAddr, PeerLink>) {
         let mut direct = links
             .iter()
             .filter_map(|(address, link)| match address {
                 IpAddr::V4(address) => Some(DirectPeer {
                     address: *address,
-                    endpoint: canonical(link.remote_address()),
+                    endpoint: canonical(link.connection.remote_address()),
                 }),
                 IpAddr::V6(_) => None,
             })
@@ -471,6 +556,7 @@ impl Peers {
         &self,
         fingerprint: Fingerprint,
         legacy: bool,
+        ipv6: bool,
     ) -> Result<quinn::ClientConfig, ClientError> {
         let mut tls = rustls::ClientConfig::builder_with_provider(self.provider.clone())
             .with_protocol_versions(&[&rustls::version::TLS13])
@@ -503,6 +589,11 @@ impl Peers {
                 .try_into()
                 .expect("the peer idle timeout is a valid QUIC timeout"),
         );
+        if ipv6 {
+            // IPv6 minimum link MTU (1280) carries at most 1232 bytes of UDP payload.
+            transport.min_mtu(1200);
+            transport.initial_mtu(1232);
+        }
         transport
             .keep_alive_interval(Some(KEEP_ALIVE))
             .datagram_receive_buffer_size(Some(1 << 20))
@@ -582,6 +673,29 @@ fn rejects_alpn(error: &quinn::ConnectionError) -> bool {
 
 fn canonical(address: SocketAddr) -> SocketAddr {
     SocketAddr::new(address.ip().to_canonical(), address.port())
+}
+
+async fn send_local_mtu(link: &quinn::Connection, mtu: u16) -> Option<()> {
+    let mut stream = link.open_uni().await.ok()?;
+    stream.write_all(&mtu.to_be_bytes()).await.ok()?;
+    stream.finish().ok()?;
+    Some(())
+}
+
+async fn read_peer_mtu(link: &quinn::Connection) -> Option<Option<u16>> {
+    let mut stream = link.accept_uni().await.ok()?;
+    let bytes = stream.read_to_end(16).await.ok()?;
+    if bytes.is_empty() {
+        return Some(None);
+    }
+    if bytes.len() < 2 {
+        return None;
+    }
+    let mtu = u16::from_be_bytes([bytes[0], bytes[1]]);
+    if mtu < 576 {
+        return None;
+    }
+    Some(Some(mtu))
 }
 
 /// Accepts exactly the certificate the gateway vouched for.
@@ -707,10 +821,24 @@ mod tests {
 
     /// A device sharing its endpoint with a tunnel shaped as `browser`.
     fn device(address: &str, browser: Browser) -> Device {
-        device_accepting(address, browser, vec![b"h3".to_vec(), PEER_ALPN.to_vec()])
+        device_with_mtu(
+            address,
+            1280,
+            browser,
+            vec![b"h3".to_vec(), PEER_ALPN.to_vec()],
+        )
     }
 
     fn device_accepting(address: &str, browser: Browser, server_alpn: Vec<Vec<u8>>) -> Device {
+        device_with_mtu(address, 1280, browser, server_alpn)
+    }
+
+    fn device_with_mtu(
+        address: &str,
+        mtu: u16,
+        browser: Browser,
+        server_alpn: Vec<Vec<u8>>,
+    ) -> Device {
         let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
         let endpoint = Endpoint::new(
             browser.quic_endpoint(),
@@ -729,7 +857,7 @@ mod tests {
                 address: format!("{address}/32").parse().unwrap(),
                 gateway: None,
                 dns: None,
-                mtu: 1280,
+                mtu,
                 address6: None,
             },
             Routing {
@@ -812,9 +940,10 @@ mod tests {
         let mut accepted = 0;
         for device in [&low, &high] {
             for link in device.peers.links.read().unwrap().values() {
-                if link.side() == quinn::Side::Server {
+                if link.connection.side() == quinn::Side::Server {
                     accepted += 1;
                     let handshake = link
+                        .connection
                         .handshake_data()
                         .unwrap()
                         .downcast::<quinn::crypto::rustls::HandshakeData>()
@@ -892,7 +1021,7 @@ mod tests {
             let address = listener.local_addr().unwrap();
             let _connecting = endpoint
                 .connect_with(
-                    device.peers.client_config([7; 32], false).unwrap(),
+                    device.peers.client_config([7; 32], false, false).unwrap(),
                     address,
                     &address.ip().to_string(),
                 )
@@ -957,5 +1086,80 @@ mod tests {
         assert!(!check("10.1.2.3:4000", false));
         assert!(!check("198.51.100.7:4000", true));
         assert!(check("[2001:db8::7]:4000", true));
+    }
+
+    #[tokio::test]
+    async fn asymmetric_peer_mtu_falls_back_to_gateway_above_remote_mtu() {
+        let mut low = device_with_mtu(
+            "10.66.0.2",
+            1100,
+            Browser::Firefox,
+            vec![b"h3".to_vec(), PEER_ALPN.to_vec()],
+        );
+        let high = device_with_mtu(
+            "10.66.0.3",
+            1200,
+            Browser::Chrome,
+            vec![b"h3".to_vec(), PEER_ALPN.to_vec()],
+        );
+        low.peers.update(vec![listing(&high, "10.66.0.3")]);
+        high.peers.update(vec![listing(&low, "10.66.0.2")]);
+        direct(&low).await;
+        direct(&high).await;
+
+        let mut oversized_for_low = vec![0_u8; 1152];
+        oversized_for_low[0] = 0x45;
+        oversized_for_low[2..4].copy_from_slice(&1152_u16.to_be_bytes());
+        oversized_for_low[8] = 64;
+        oversized_for_low[9] = 253;
+        oversized_for_low[12..16].copy_from_slice(&Ipv4Addr::new(10, 66, 0, 3).octets());
+        oversized_for_low[16..20].copy_from_slice(&Ipv4Addr::new(10, 66, 0, 2).octets());
+        porta_wire::ip::set_ipv4_header_checksum(&mut oversized_for_low).unwrap();
+
+        // 1152 fits high's local MTU (1200) and QUIC datagram budget, but exceeds
+        // low's advertised MTU (1100), so `send` must return `false` for gateway PMTU.
+        assert!(!high
+            .peers
+            .send("10.66.0.2".parse().unwrap(), &oversized_for_low));
+
+        let mut fits_low = oversized_for_low[..1100].to_vec();
+        fits_low[2..4].copy_from_slice(&1100_u16.to_be_bytes());
+        porta_wire::ip::set_ipv4_header_checksum(&mut fits_low).unwrap();
+        assert!(high.peers.send("10.66.0.2".parse().unwrap(), &fits_low));
+        assert_eq!(next_packet(&mut low).await.unwrap(), fits_low);
+    }
+
+    #[tokio::test]
+    async fn ipv6_peer_initials_fit_minimum_1280_mtu() {
+        for browser in Browser::ALL {
+            let device = device("10.66.0.2", browser);
+            let Ok(listener) = tokio::net::UdpSocket::bind("[::1]:0").await else {
+                return;
+            };
+            let Ok(socket) = std::net::UdpSocket::bind("[::1]:0") else {
+                return;
+            };
+            let endpoint = Endpoint::new(
+                browser.quic_endpoint(),
+                None,
+                socket,
+                Arc::new(quinn::TokioRuntime),
+            )
+            .unwrap();
+            let address = listener.local_addr().unwrap();
+            let _connecting = endpoint
+                .connect_with(
+                    device.peers.client_config([7; 32], false, true).unwrap(),
+                    address,
+                    &address.ip().to_string(),
+                )
+                .unwrap();
+            let mut buffer = [0; 2048];
+            let len = listener.recv(&mut buffer).await.unwrap();
+            assert!(
+                len <= 1232,
+                "{browser} IPv6 Initial UDP payload {len} exceeds 1232 bytes"
+            );
+        }
     }
 }

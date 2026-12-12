@@ -14,7 +14,7 @@ use porta_wire::manifest::{
 use rand::RngExt as _;
 use rcgen::{
     CertificateParams, DistinguishedName, DnType, ExtendedKeyUsagePurpose, KeyPair,
-    KeyUsagePurpose, SerialNumber, PKCS_ECDSA_P256_SHA256, PKCS_ED25519,
+    KeyUsagePurpose, SerialNumber, PKCS_ECDSA_P256_SHA256,
 };
 use serde::Deserialize;
 use thiserror::Error;
@@ -123,7 +123,9 @@ pub fn generate(
     serial[0] &= 0x7f;
     params.serial_number = Some(SerialNumber::from_slice(&serial));
 
-    let key = KeyPair::generate_for(&PKCS_ED25519).map_err(GenerateError::GenerateKey)?;
+    // Generate ECDSA P-256 so self-signed gateway certificates are compatible
+    // with all browser TLS/QUIC signature_algorithms lists (Chrome, Edge, Firefox).
+    let key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).map_err(GenerateError::GenerateKey)?;
     let certificate = params
         .self_signed(&key)
         .map_err(GenerateError::CreateCertificate)?;
@@ -517,7 +519,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn generates_self_signed_ed25519_certificate_and_private_key() {
+    fn generates_self_signed_p256_certificate_and_private_key() {
         let directory = tempfile::tempdir().unwrap();
         let certificate_path = directory.path().join("server.crt");
         let key_path = directory.path().join("server.key");

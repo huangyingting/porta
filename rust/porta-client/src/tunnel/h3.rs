@@ -51,6 +51,104 @@ const DATAGRAM_RACE_RETRIES: usize = 2;
 const REQUEST_ID: u64 = 1;
 const REQUEST_ID6: u64 = 2;
 
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn measure_verified_quic(
+    url: &Url,
+    address: SocketAddr,
+    tls: &Arc<rustls::ClientConfig>,
+    tls_sni: Option<&str>,
+    evasion: porta_wire::evasion::EvasionConfig,
+    ech_config: Option<&[u8]>,
+    doh_urls: &[Url],
+    browser: crate::fingerprint::Browser,
+    protector: Option<&Arc<dyn super::SocketProtector>>,
+    probe_timeout: Duration,
+    cancellation: &CancellationToken,
+) -> Option<Duration> {
+    let raw_host = url.host_str()?;
+    let host = raw_host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(raw_host);
+    let started = Instant::now();
+    let deadline = started + probe_timeout;
+    let resolved_ech = tokio::select! {
+        _ = cancellation.cancelled() => return None,
+        result = timeout_at(
+            deadline,
+            super::resolve_ech_config_bytes(
+                evasion,
+                ech_config,
+                host,
+                doh_urls,
+                None,
+                browser,
+                protector,
+                cancellation,
+            ),
+        ) => result.ok()?.ok()?,
+    };
+    let bind_address = match address {
+        SocketAddr::V4(_) => SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
+        SocketAddr::V6(_) => SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0),
+    };
+    let socket = std::net::UdpSocket::bind(bind_address).ok()?;
+    socket.set_nonblocking(true).ok()?;
+    if let Some(protector) = protector {
+        protector.prepare(socket_descriptor(&socket)).ok()?;
+    }
+    let mut endpoint = Endpoint::new(
+        browser.quic_endpoint(),
+        None,
+        socket,
+        Arc::new(quinn::TokioRuntime),
+    )
+    .ok()?;
+    let (tls, wire_sni) = super::prepare_tls_and_sni_with_ech(
+        tls,
+        browser,
+        true,
+        false,
+        host,
+        tls_sni,
+        evasion,
+        resolved_ech.as_deref(),
+    )
+    .ok()?;
+    let escalation = crate::failover::quic_evasion_escalation_level(address);
+    let flags = crate::evasion::effective_quic_evasion_flags(evasion.quic_evasion, escalation);
+    let crypto = QuicClientConfig::try_from(tls).ok()?;
+    let mut quinn_config = QuinnClientConfig::new(Arc::new(crypto));
+    let mut transport = quinn::TransportConfig::default();
+    if let Ok(idle_timeout) = quinn::IdleTimeout::try_from(Duration::from_secs(10)) {
+        browser.quic_client_with_idle_and_evasion(
+            &mut quinn_config,
+            &mut transport,
+            idle_timeout,
+            flags.decoy_crypto,
+            flags.ack_prefix,
+        );
+    } else {
+        browser.quic_client(&mut quinn_config, &mut transport);
+    }
+    if address.is_ipv6() {
+        transport.min_mtu(1200);
+        transport.initial_mtu(1232);
+    }
+    quinn_config.transport_config(Arc::new(transport));
+    endpoint.set_default_client_config(quinn_config);
+
+    let handshake_started = Instant::now();
+    let connecting = endpoint.connect(address, &wire_sni).ok()?;
+    let quic = tokio::select! {
+        _ = cancellation.cancelled() => return None,
+        result = timeout_at(deadline, connecting) => result.ok()?.ok()?,
+    };
+    let rtt = handshake_started.elapsed();
+    quic.close(0u32.into(), b"probe");
+    Some(rtt)
+}
+
 pub(super) fn interleave_quic_candidates(addresses: &[SocketAddr]) -> Vec<SocketAddr> {
     let mut v6 = VecDeque::new();
     let mut v4 = VecDeque::new();
@@ -270,17 +368,22 @@ async fn connect_address(
 ) -> Result<Connection, ClientError> {
     let cancellation = config.cancellation.child_token();
     let mut setup_guard = CancellationGuard::new(cancellation.clone());
-    let resolved_ech = super::resolve_ech_config_bytes(
-        config.evasion,
-        config.ech_config.as_deref(),
-        host,
-        &config.doh_urls,
-        None,
-        config.browser,
-        config.socket_protector.as_ref(),
-        &cancellation,
-    )
-    .await?;
+    let resolved_ech = tokio::select! {
+        _ = cancellation.cancelled() => return Err(ClientError::Closed),
+        result = timeout_at(
+            deadline,
+            super::resolve_ech_config_bytes(
+                config.evasion,
+                config.ech_config.as_deref(),
+                host,
+                &config.doh_urls,
+                None,
+                config.browser,
+                config.socket_protector.as_ref(),
+                &cancellation,
+            ),
+        ) => result.map_err(|_| ClientError::unavailable("HTTP/3 ECH discovery timed out"))??,
+    };
     let escalation_level = crate::failover::quic_evasion_escalation_level(remote_address);
     let initial_flags =
         crate::evasion::effective_quic_evasion_flags(config.evasion.quic_evasion, escalation_level);

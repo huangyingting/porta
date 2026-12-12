@@ -517,10 +517,24 @@ async fn run() -> Result<Stop> {
         rate_limits,
     ));
     let android_attestation = Arc::new(AndroidVerifier::new());
+    android_attestation.require_revocation_list();
+    let crl_cache_path = registry
+        .path()
+        .parent()
+        .map(|parent| parent.join("android-revocations.json"));
+    if let Some(path) = &crl_cache_path {
+        if android_attestation.load_cached_revocations(path) {
+            tracing::info!(
+                path = %path.display(),
+                "restored cached Android attestation revocation list"
+            );
+        }
+    }
     {
-        // Google's revocation list changes rarely; refresh it daily and keep
-        // the last good copy when a fetch fails.
+        // Google's revocation list changes rarely; refresh it daily (or retry
+        // every 30s on cold boot until loaded) and keep the last good copy.
         let verifier = android_attestation.clone();
+        let crl_cache_path = crl_cache_path.clone();
         let shutdown = drain.cancellation();
         tokio::spawn(async move {
             let Ok(http) = reqwest::Client::builder()
@@ -531,17 +545,27 @@ async fn run() -> Result<Stop> {
             };
             loop {
                 match verifier.refresh_revocations(&http).await {
-                    Ok(count) => tracing::info!(
-                        revoked = count,
-                        "loaded the Android attestation revocation list"
-                    ),
+                    Ok(count) => {
+                        if let Some(path) = &crl_cache_path {
+                            let _ = verifier.save_cached_revocations(path);
+                        }
+                        tracing::info!(
+                            revoked = count,
+                            "loaded the Android attestation revocation list"
+                        );
+                    }
                     Err(error) => {
                         tracing::warn!(%error, "could not load the Android attestation revocation list")
                     }
                 }
+                let wait = if verifier.has_loaded_revocations() {
+                    Duration::from_secs(24 * 60 * 60)
+                } else {
+                    Duration::from_secs(30)
+                };
                 tokio::select! {
                     _ = shutdown.cancelled() => return,
-                    _ = tokio::time::sleep(Duration::from_secs(24 * 60 * 60)) => {}
+                    _ = tokio::time::sleep(wait) => {}
                 }
             }
         });
@@ -1119,9 +1143,18 @@ async fn run() -> Result<Stop> {
     }
     if let Some(http3) = http3_task {
         if !http3_completed {
-            let error = task_error(http3.await);
-            if run_error.is_none() {
-                run_error = error;
+            match tokio::time::timeout(Duration::from_secs(5), http3).await {
+                Ok(joined) => {
+                    let error = task_error(joined);
+                    if run_error.is_none() {
+                        run_error = error;
+                    }
+                }
+                Err(_) => {
+                    tracing::warn!(
+                        "HTTP/3 listener still draining after 5s; proceeding to persist state"
+                    );
+                }
             }
         }
     }
@@ -1325,7 +1358,7 @@ mod upstream {
                 .thumbprint
                 .clone()
                 .or_else(|| default_thumbprint.clone());
-            let upstream = Upstream::open(
+            let upstream = Upstream::open_named_exit(
                 build(
                     Some(exit.url.clone()),
                     std::mem::take(&mut exit.token),

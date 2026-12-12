@@ -42,7 +42,9 @@ umask 077
 # (downloads, deploy rollback leftovers) is reproducible.
 state_entries() {
   local entry path
-  for entry in clients.json leases.json usage.json federation-usage.json mirrored-manifest.json replica.id \
+  for entry in clients.json clients.json.replica-quota.json leases.json usage.json \
+    federation-usage.json federation-usage.json.replica-ack.json \
+    mirrored-manifest.json replica.id *.seq \
     admins.json sso-users.json audit.log audit.log.* \
     upstream-identity.json client-identity.json acme; do
     compgen -G "$state_directory/$entry" >/dev/null || continue
@@ -100,6 +102,13 @@ create() {
   if [[ -f $systemd_unit_path ]]; then
     mkdir -p "$staging/systemd"
     cp -pL "$systemd_unit_path" "$staging/systemd/$service"
+    local unit_dir aux_unit
+    unit_dir=$(dirname "$systemd_unit_path")
+    for aux_unit in porta-cert-sync.service porta-cert-sync.timer; do
+      if [[ -f $unit_dir/$aux_unit ]]; then
+        cp -pL "$unit_dir/$aux_unit" "$staging/systemd/$aux_unit"
+      fi
+    done
     entries+=(systemd)
     hash_paths+=(systemd)
   fi
@@ -194,11 +203,19 @@ verify() {
 restore() {
   [[ $# -eq 1 ]] || usage 2
   require systemctl curl
-  local directory stamp aside
+  if [[ -d $backup_directory ]] && command -v flock >/dev/null 2>&1; then
+    exec 9<"$backup_directory"
+    flock -x 9
+  fi
+  local directory stamp aside unit_dir aux_unit
   directory=$(unpack "$1")
   cleanup+=("$directory")
   stamp=$(date -u +%Y%m%dT%H%M%SZ)
   aside="$state_directory/restore-replaced-$stamp"
+  unit_dir=$(dirname "$systemd_unit_path")
+  if [[ -f $unit_dir/porta-cert-sync.timer || -f $directory/systemd/porta-cert-sync.timer ]]; then
+    systemctl stop porta-cert-sync.timer porta-cert-sync.service 2>/dev/null || true
+  fi
   echo "stopping $service"
   systemctl stop "$service"
   # What the restore replaces is kept, so a mistaken restore is undoable.
@@ -241,12 +258,29 @@ restore() {
       mkdir -p "$aside/systemd"
       cp -pL "$systemd_unit_path" "$aside/systemd/$service"
     fi
-    install -d -m 0755 "$(dirname "$systemd_unit_path")"
+    for aux_unit in porta-cert-sync.service porta-cert-sync.timer; do
+      if [[ -f $unit_dir/$aux_unit ]]; then
+        mkdir -p "$aside/systemd"
+        mv "$unit_dir/$aux_unit" "$aside/systemd/$aux_unit"
+      fi
+    done
+    install -d -m 0755 "$unit_dir"
     cp -p "$directory/systemd/$service" "$systemd_unit_path"
     if [[ $EUID -eq 0 ]]; then
       chown root:root "$systemd_unit_path"
     fi
+    for aux_unit in porta-cert-sync.service porta-cert-sync.timer; do
+      if [[ -f $directory/systemd/$aux_unit ]]; then
+        cp -p "$directory/systemd/$aux_unit" "$unit_dir/$aux_unit"
+        if [[ $EUID -eq 0 ]]; then
+          chown root:root "$unit_dir/$aux_unit"
+        fi
+      fi
+    done
     systemctl daemon-reload
+    if [[ -f $unit_dir/porta-cert-sync.timer ]]; then
+      systemctl enable --now porta-cert-sync.timer >/dev/null 2>&1 || true
+    fi
   fi
   echo "starting $service"
   systemctl start "$service"

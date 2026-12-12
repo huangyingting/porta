@@ -65,6 +65,7 @@ pub enum TunError {
 pub struct Tun {
     name: String,
     session: Arc<wintun::Session>,
+    stopped: Arc<std::sync::atomic::AtomicBool>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -132,6 +133,7 @@ impl Tun {
         Ok(Self {
             name: actual_name,
             session,
+            stopped: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         })
     }
 
@@ -139,8 +141,18 @@ impl Tun {
         &self.name
     }
 
+    pub fn is_stopped(&self) -> bool {
+        self.stopped.load(std::sync::atomic::Ordering::Acquire)
+    }
+
     pub fn read_packet(&self) -> Result<Vec<u8>, TunError> {
+        if self.is_stopped() {
+            return Err(TunError::Read(wintun::Error::ShuttingDown));
+        }
         let packet = self.session.receive_blocking().map_err(TunError::Read)?;
+        if self.is_stopped() {
+            return Err(TunError::Read(wintun::Error::ShuttingDown));
+        }
         Ok(packet.bytes().to_vec())
     }
 
@@ -157,6 +169,9 @@ impl Tun {
     }
 
     pub fn shutdown(&self) -> Result<(), TunError> {
+        if self.stopped.swap(true, std::sync::atomic::Ordering::AcqRel) {
+            return Ok(());
+        }
         self.session.shutdown().map_err(TunError::Shutdown)
     }
 }

@@ -421,7 +421,7 @@ pub async fn run(
             .await?
         } else {
             observer.event(Event::RecoveringNetwork);
-            restored_candidates(&servers, saved)?
+            restored_candidates(&servers, &relay_mappings, saved)?
         }
     } else {
         ordered_candidates(
@@ -440,14 +440,36 @@ pub async fn run(
         .await?
     };
 
+    struct TunAbortGuard(Option<Tun>);
+    impl TunAbortGuard {
+        fn as_ref(&self) -> Option<&Tun> {
+            self.0.as_ref()
+        }
+        fn is_none(&self) -> bool {
+            self.0.is_none()
+        }
+        fn set(&mut self, value: Tun) {
+            self.0 = Some(value);
+        }
+    }
+    impl Drop for TunAbortGuard {
+        fn drop(&mut self) {
+            if let Some(tun) = self.0.take() {
+                let _ = tun.shutdown();
+            }
+        }
+    }
+
     let mut attempt = 0_u64;
     let mut failures = 0_u32;
     let mut endpoint_index = 0_usize;
-    let mut tun = None;
+    let mut tun = TunAbortGuard(None);
     let mut reader = None;
     let (packet_tx, mut packet_rx) = mpsc::channel(PACKET_QUEUE);
     let (device_error_tx, mut device_error_rx) = mpsc::channel(1);
     let hot_pool: Arc<std::sync::Mutex<Option<RefreshedWindowsPool>>> =
+        Arc::new(std::sync::Mutex::new(None));
+    let mut static_endpoints_refresh: Arc<std::sync::Mutex<Option<Vec<Candidate>>>> =
         Arc::new(std::sync::Mutex::new(None));
     let mut fast_manifest_refresh = !manifest_bootstrapped && !config.manifest_sources.is_empty();
 
@@ -461,6 +483,17 @@ pub async fn run(
                 &observer,
             )
             .await;
+        }
+
+        if let Some(updated_static) = static_endpoints_refresh
+            .lock()
+            .ok()
+            .and_then(|mut g| g.take())
+        {
+            if relay.is_none() && !updated_static.is_empty() {
+                endpoints = updated_static;
+                endpoint_index = 0;
+            }
         }
 
         if let Some(refreshed) = hot_pool.lock().ok().and_then(|mut g| g.take()) {
@@ -495,6 +528,26 @@ pub async fn run(
                 .prepare(&config.interface_name, &remote_address)
                 .await
             {
+                if config.reconnect && source.is_transient_underlay_loss() {
+                    let delay = reconnect_delay(failures, config.reconnect_max_delay);
+                    failures = failures.saturating_add(1);
+                    observer.event(Event::Reconnecting {
+                        reason: source.to_string(),
+                        delay,
+                        sign_in_required: false,
+                    });
+                    if wait_or_cancel(delay, &cancellation).await {
+                        continue;
+                    }
+                    return stop(
+                        &config,
+                        &mut network,
+                        tun.as_ref(),
+                        reader.take(),
+                        &observer,
+                    )
+                    .await;
+                }
                 return Err(fail_after_device(
                     &config,
                     &network,
@@ -708,9 +761,20 @@ pub async fn run(
             let reader_packets = packet_tx.clone();
             let reader_errors = device_error_tx.clone();
             reader = Some(tokio::task::spawn_blocking(move || loop {
+                if reader_tun.is_stopped() || reader_packets.is_closed() {
+                    break;
+                }
                 match reader_tun.read_packet() {
                     Ok(packet) => {
-                        let _ = reader_packets.try_send(packet);
+                        if reader_tun.is_stopped() {
+                            break;
+                        }
+                        if matches!(
+                            reader_packets.try_send(packet),
+                            Err(tokio::sync::mpsc::error::TrySendError::Closed(_))
+                        ) {
+                            break;
+                        }
                     }
                     Err(TunError::Read(wintun::Error::ShuttingDown)) => break,
                     Err(error) => {
@@ -719,7 +783,7 @@ pub async fn run(
                     }
                 }
             }));
-            tun = Some(opened);
+            tun.set(opened);
         }
         let device = tun.as_ref().expect("TUN initialized after successful dial");
 
@@ -778,6 +842,50 @@ pub async fn run(
                 fast_manifest_refresh,
                 token.clone(),
             ));
+            Some((token, handle))
+        } else if relay.is_none() && !config.manual_network {
+            let token = cancellation.child_token();
+            let servers_snap = servers.clone();
+            let tls_snap = gateway_tls.clone();
+            let sni_snap = gateway_snis.clone();
+            let ev_snap = gateway_evasions.clone();
+            let ech_snap = gateway_ech_configs.clone();
+            let weight_snap = gateway_weights.clone();
+            let relay_snap = relay_mappings.clone();
+            let doh_snap = doh_urls.clone();
+            let cfg_snap = config.clone();
+            static_endpoints_refresh = Arc::new(std::sync::Mutex::new(None));
+            let target_slot = Arc::clone(&static_endpoints_refresh);
+            let token_inner = token.clone();
+            let handle = tokio::spawn(async move {
+                loop {
+                    tokio::select! {
+                        _ = token_inner.cancelled() => return,
+                        _ = tokio::time::sleep(Duration::from_secs(15 * 60)) => {}
+                    }
+                    if let Ok(resolved) = ordered_candidates(
+                        &servers_snap,
+                        &tls_snap,
+                        &sni_snap,
+                        &ev_snap,
+                        &ech_snap,
+                        &weight_snap,
+                        &relay_snap,
+                        &doh_snap,
+                        &cfg_snap,
+                        false,
+                        &token_inner,
+                    )
+                    .await
+                    {
+                        if !resolved.is_empty() {
+                            if let Ok(mut slot) = target_slot.lock() {
+                                *slot = Some(resolved);
+                            }
+                        }
+                    }
+                }
+            });
             Some((token, handle))
         } else {
             None
@@ -1392,11 +1500,20 @@ async fn ordered_candidates(
 
 fn restored_candidates(
     gateways: &[Url],
+    relay_mappings: &[String],
     saved: Vec<SocketAddr>,
 ) -> Result<Vec<Candidate>, RunError> {
+    let mapped = failover::relay_map(gateways, relay_mappings).map_err(RunError::Invalid)?;
     let mut candidates = Vec::new();
     let mut last_error = None;
     for (index, gateway) in gateways.iter().enumerate() {
+        if let Some(relays) = mapped.get(index).filter(|list| !list.is_empty()) {
+            candidates.extend(relays.iter().copied().map(|address| Candidate {
+                gateway: index,
+                address,
+            }));
+            continue;
+        }
         match restored_endpoints(gateway, saved.clone()) {
             Ok(addresses) => candidates.extend(addresses.into_iter().map(|address| Candidate {
                 gateway: index,

@@ -62,7 +62,9 @@ internal data class AndroidDeviceIdentity(
     }
 }
 
-internal fun androidDeviceIdentity(context: Context): AndroidDeviceIdentity {
+private val DEVICE_IDENTITY_LOCK = Any()
+
+internal fun androidDeviceIdentity(context: Context): AndroidDeviceIdentity = synchronized(DEVICE_IDENTITY_LOCK) {
     try {
         val (alias, privateKey) = loadOrCreateSigningKey(context)
         val store = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
@@ -116,19 +118,22 @@ private fun loadOrCreateSigningKey(context: Context): Pair<String, PrivateKey> {
 
 /**
  * Replaces a key from an older install with an attested one. The device then
- * enrolls again, as a new device, with a key it can prove.
+ * enrolls again, as a new device, with a key it can prove. The legacy alias is
+ * retained behind [ATTESTED_KEY_ALIAS] so any concurrent in-flight proof
+ * callback finishes cleanly without invalidating its KeyStore handle.
  */
-internal fun upgradeToAttestedKey(context: Context): AndroidDeviceIdentity = try {
-    val store = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
-    if (!store.containsAlias(ATTESTED_KEY_ALIAS)) createAttestedKey(context)
-    if (store.containsAlias(KEY_ALIAS)) store.deleteEntry(KEY_ALIAS)
-    androidDeviceIdentity(context)
-} catch (error: DeviceIdentityUnavailableException) {
-    throw error
-} catch (error: Exception) {
-    throw DeviceIdentityUnavailableException(
-        error.message?.takeIf { it.isNotBlank() } ?: "Hardware security key is unavailable",
-    )
+internal fun upgradeToAttestedKey(context: Context): AndroidDeviceIdentity = synchronized(DEVICE_IDENTITY_LOCK) {
+    try {
+        val store = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
+        if (!store.containsAlias(ATTESTED_KEY_ALIAS)) createAttestedKey(context)
+        androidDeviceIdentity(context)
+    } catch (error: DeviceIdentityUnavailableException) {
+        throw error
+    } catch (error: Exception) {
+        throw DeviceIdentityUnavailableException(
+            error.message?.takeIf { it.isNotBlank() } ?: "Hardware security key is unavailable",
+        )
+    }
 }
 
 private fun createAttestedKey(context: Context) {

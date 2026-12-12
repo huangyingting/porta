@@ -299,9 +299,14 @@ pub(super) fn customize_quic(hello: &mut ClientHelloParts, rng: &mut StdRng) {
 }
 
 /// Firefox's third key share, a P-256 key exchange that rustls completes if
-/// the server picks it; a retry sends only the share the server asked for.
+/// the server picks it; a retry or resumed-group prediction that already
+/// placed P-256 in `KEY_SHARE` must not emit a duplicate P-256 entry.
 fn p256_share(hello: &mut ClientHelloParts) -> Option<Vec<u8>> {
-    if hello.is_retry() {
+    if hello.is_retry()
+        || hello
+            .extension(KEY_SHARE)
+            .is_some_and(|body| super::key_share_has_group(body, SECP256R1))
+    {
         return None;
     }
     hello

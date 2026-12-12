@@ -17,7 +17,7 @@ class _FakeBackend extends PortaBackend {
 
   PortaSnapshot state = const PortaSnapshot(
     platform: 'linux',
-    version: '0.1.61',
+    version: '0.1.62',
     selectedProfileId: 'p1',
     status: 'Disconnected',
     detail: 'Choose a profile to connect securely.',
@@ -538,6 +538,119 @@ void main() {
 
     controller.dispose();
   });
+
+  test('ParsedProfileUri.syncFormOverrides updates edited fields while preserving fleet secrets', () {
+    const imported =
+        'porta://profile?server=https://gw.example.com:443'
+        '&manifest=https://cdn.example.com/m'
+        '&manifest_key=pub123&manifest_secret=sec456'
+        '&doh=https://dns.example.com/dns-query'
+        '&relay=https://gw.example.com:443=198.51.100.2:443'
+        '&token=oldtok&name=OldName&transport=h3&bypass_china=0';
+    final synced = ParsedProfileUri.syncFormOverrides(
+      imported,
+      name: 'Edited Name',
+      backupServers: const <String>['https://bk1.example.com'],
+      transport: 'ws',
+      token: 'newtok',
+      allowLan: true,
+      bypassChina: true,
+      relay: '',
+      browser: 'firefox',
+      evasion: 'aggressive',
+      tlsEch: 'require',
+      echConfig: 'QUFBQQ==',
+    );
+    final uri = Uri.parse(synced);
+    expect(uri.queryParameters['manifest_key'], 'pub123');
+    expect(uri.queryParameters['manifest_secret'], 'sec456');
+    expect(uri.queryParameters['doh'], 'https://dns.example.com/dns-query');
+    expect(
+      uri.queryParametersAll['relay'],
+      <String>['https://gw.example.com:443=198.51.100.2:443'],
+    );
+    expect(uri.queryParameters['name'], 'Edited Name');
+    expect(uri.queryParameters['token'], 'newtok');
+    expect(uri.queryParameters['backup'], 'https://bk1.example.com');
+    expect(uri.queryParameters['transport'], 'ws');
+    expect(uri.queryParameters['allow_lan'], '1');
+    expect(uri.queryParameters['bypass_china'], '1');
+    expect(uri.queryParameters['browser'], 'firefox');
+    expect(uri.queryParameters['evasion'], 'aggressive');
+    expect(uri.queryParameters['tls_ech'], 'require');
+    expect(uri.queryParameters['ech_config'], 'QUFBQQ==');
+
+    // Empty token/name arguments must preserve embedded credentials in the URI.
+    final preservedCreds = ParsedProfileUri.syncFormOverrides(
+      imported,
+      name: '',
+      backupServers: const <String>[],
+      transport: 'auto',
+      token: '',
+      allowLan: false,
+      bypassChina: false,
+      relay: '',
+      browser: 'auto',
+      evasion: 'auto',
+      tlsEch: 'auto',
+      echConfig: '',
+    );
+    final preservedUri = Uri.parse(preservedCreds);
+    expect(preservedUri.queryParameters['token'], 'oldtok');
+    expect(preservedUri.queryParameters['name'], 'OldName');
+  });
+
+  test('PortaController ignores stale refresh snapshots and guards disconnecting state', () async {
+    final slowFetch = Completer<PortaSnapshot>();
+    var fetchCount = 0;
+    final backend = _StaleRefreshBackend(
+      onFetch: (fallback) {
+        fetchCount++;
+        if (fetchCount == 2) {
+          return slowFetch.future;
+        }
+        return Future<PortaSnapshot>.value(fallback);
+      },
+    );
+    final controller = PortaController(backend: backend);
+    await controller.start();
+
+    final staleSnapshot = backend.state;
+    final refreshFuture = controller.refresh();
+    await controller.connectProfile('p1');
+    expect(controller.snapshot.connected, isTrue);
+
+    slowFetch.complete(staleSnapshot);
+    await refreshFuture;
+    expect(controller.snapshot.connected, isTrue);
+
+    // While disconnecting=true, togglePrimaryConnection must be a no-op.
+    backend.state = PortaSnapshot(
+      platform: 'macos',
+      version: backend.state.version,
+      profiles: backend.state.profiles,
+      selectedProfileId: 'p1',
+      status: 'Disconnecting',
+      tone: PortaTone.working,
+      disconnecting: true,
+    );
+    await controller.refresh();
+    expect(controller.snapshot.disconnecting, isTrue);
+    await controller.togglePrimaryConnection();
+    expect(controller.snapshot.connected, isFalse);
+    expect(controller.snapshot.disconnecting, isTrue);
+
+    controller.dispose();
+  });
+}
+
+class _StaleRefreshBackend extends _FakeBackend {
+  _StaleRefreshBackend({required this.onFetch});
+
+  final Future<PortaSnapshot> Function(PortaSnapshot current) onFetch;
+
+  @override
+  Future<PortaSnapshot> fetchSnapshot() => onFetch(state);
 }
 
 class _FlakyInitBackend extends _FakeBackend {

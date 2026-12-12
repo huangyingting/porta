@@ -27,6 +27,7 @@ class PortaController extends ChangeNotifier {
   bool _loading = true;
   bool _initialized = false;
   int _busyCount = 0;
+  int _mutationEpoch = 0;
   bool _disposed = false;
   bool _serviceUnavailable = false;
   String? _errorMessage;
@@ -206,7 +207,7 @@ class PortaController extends ChangeNotifier {
       await start();
       return;
     }
-    await _run(() => backend.fetchSnapshot(), showBusy: false);
+    await _run(() => backend.fetchSnapshot(), showBusy: false, mutatesState: false);
   }
 
   Future<void> selectProfile(String id) async {
@@ -222,6 +223,9 @@ class PortaController extends ChangeNotifier {
   }
 
   Future<void> togglePrimaryConnection() async {
+    if (_snapshot.disconnecting) {
+      return;
+    }
     if (_snapshot.running || _snapshot.connected) {
       await _run(() => backend.disconnect());
       return;
@@ -322,8 +326,10 @@ class PortaController extends ChangeNotifier {
   Future<bool> _run(
     Future<PortaSnapshot> Function() action, {
     bool showBusy = true,
+    bool mutatesState = true,
   }) async {
     if (_disposed) return false;
+    final epochAtStart = mutatesState ? ++_mutationEpoch : _mutationEpoch;
     if (showBusy) {
       _busyCount++;
       _notify();
@@ -332,7 +338,9 @@ class PortaController extends ChangeNotifier {
       final next = await action();
       if (_disposed) return false;
       _errorMessage = null;
-      _applySnapshot(next);
+      if (mutatesState || epochAtStart == _mutationEpoch) {
+        _applySnapshot(next);
+      }
       return true;
     } on PortaBackendException catch (e) {
       _serviceUnavailable = e.isServiceUnavailable;

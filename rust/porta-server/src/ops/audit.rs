@@ -114,8 +114,11 @@ impl AuditLog {
 
     fn append(&self, file: &mut Option<File>, line: &[u8]) -> std::io::Result<()> {
         let size = std::fs::metadata(&self.path).map_or(0, |metadata| metadata.len());
+        let mut rotated_any = false;
         if size + line.len() as u64 > MAX_BYTES {
-            *file = None;
+            if let Some(existing) = file.take() {
+                let _ = existing.sync_all();
+            }
             for index in (1..KEEP_ROTATED).rev() {
                 let from = rotated(&self.path, index);
                 if from.exists() {
@@ -123,13 +126,24 @@ impl AuditLog {
                 }
             }
             std::fs::rename(&self.path, rotated(&self.path, 1))?;
+            rotated_any = true;
         }
         if file.is_none() {
             *file = Some(open_append(&self.path)?);
+            if rotated_any {
+                let parent = match self.path.parent() {
+                    Some(p) if !p.as_os_str().is_empty() => p,
+                    _ => Path::new("."),
+                };
+                if let Ok(dir) = File::open(parent) {
+                    let _ = dir.sync_all();
+                }
+            }
         }
         let current = file.as_mut().expect("audit log is open");
         current.write_all(line)?;
-        current.flush()
+        current.flush()?;
+        current.sync_data()
     }
 
     /// The newest `limit` events, newest first.

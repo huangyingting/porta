@@ -46,8 +46,8 @@ groups:
           summary: "TLS certificate chain of {{ $labels.instance }} includes an ECDSA P-256 CA certificate that Chrome will distrust starting March 15, 2027"
 
       - alert: PortaUpstreamDisconnected
-        # Only relays have ever connected upstream.
-        expr: porta_upstream_connected == 0 and porta_upstream_connections_total > 0
+        # Fires once a relay has connected at least once or is dropping relayed traffic.
+        expr: porta_upstream_connected == 0 and (porta_upstream_connections_total > 0 or porta_upstream_packets_total{direction="dropped"} > 0)
         for: 5m
         labels:
           severity: critical
@@ -99,7 +99,7 @@ groups:
           summary: "{{ $labels.instance }}'s DNS upstreams fail {{ $value | humanizePercentage }} of forwarded queries"
 
       - alert: PortaTunnelCapacityHigh
-        expr: porta_max_tunnels > 0 and (porta_active_tunnels / porta_max_tunnels) > 0.85
+        expr: (porta_active_tunnels / porta_max_tunnels) > 0.85 and porta_max_tunnels > 0
         for: 5m
         labels:
           severity: warning
@@ -115,7 +115,7 @@ groups:
           summary: "{{ $labels.instance }} sheds {{ $value | humanize }} tunnel sessions per second at --max-tunnels"
 
       - alert: PortaMonthlyBandwidthHigh
-        expr: porta_node_monthly_limit_bytes > 0 and (porta_node_monthly_transfer_bytes / porta_node_monthly_limit_bytes) > 0.85
+        expr: (porta_node_monthly_transfer_bytes / porta_node_monthly_limit_bytes) > 0.85 and porta_node_monthly_limit_bytes > 0
         for: 10m
         labels:
           severity: warning
@@ -123,7 +123,7 @@ groups:
           summary: "{{ $labels.instance }} has used {{ $value | humanizePercentage }} of its --max-monthly-bytes transfer cap; manifest weight is draining"
 
       - alert: PortaMonthlyBandwidthExhausted
-        expr: porta_node_monthly_limit_bytes > 0 and porta_node_monthly_transfer_bytes >= porta_node_monthly_limit_bytes
+        expr: porta_node_monthly_transfer_bytes >= porta_node_monthly_limit_bytes and porta_node_monthly_limit_bytes > 0
         for: 2m
         labels:
           severity: critical
@@ -139,7 +139,7 @@ groups:
           summary: "Primary {{ $labels.instance }} has {{ $value }} stale federated replica(s) missing live load telemetry"
 
       - alert: PortaNodeEgressShapingActive
-        expr: porta_node_egress_limit_bps > 0 and rate(porta_node_egress_shaped_packets_total[5m]) > 25
+        expr: rate(porta_node_egress_shaped_packets_total[5m]) > 25 and porta_node_egress_limit_bps > 0
         for: 10m
         labels:
           severity: warning

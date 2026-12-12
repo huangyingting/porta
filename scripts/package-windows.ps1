@@ -57,6 +57,13 @@ try {
     Remove-Item -LiteralPath $wintunDir -Recurse -Force -ErrorAction SilentlyContinue
 }
 
+foreach ($requiredData in @("data\icudtl.dat", "data\app.so", "data\flutter_assets")) {
+    $fullDataPath = Join-Path $PackageDir $requiredData
+    if (-not (Test-Path -LiteralPath $fullDataPath)) {
+        throw "Flutter Windows release bundle is missing required asset: $requiredData"
+    }
+}
+
 cargo run --manifest-path rust/Cargo.toml --locked --release `
     --package porta-windows-package -- $OutputZip $PackageDir
 if ($LASTEXITCODE -ne 0) { throw "Windows packaging failed" }

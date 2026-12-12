@@ -49,6 +49,7 @@ class _ProfileEditorSheetState extends State<ProfileEditorSheet> {
   bool _obscureToken = true;
   bool _showAdvanced = false;
   bool _saving = false;
+  bool _quickUriSynced = false;
   String? _quickFeedback;
   String? _saveError;
 
@@ -119,6 +120,7 @@ class _ProfileEditorSheetState extends State<ProfileEditorSheet> {
       _evasion = parsed.evasion.isEmpty ? 'auto' : normalizeEvasion(parsed.evasion);
       _tlsEch = parsed.tlsEch.isEmpty ? 'auto' : normalizeTlsEch(parsed.tlsEch);
       _echConfigCtrl.text = parsed.echConfig;
+      _quickUriSynced = true;
       _saveError = null;
       _quickFeedback = widget.strings.t(
         'Profile link parsed — tap Save Profile to finish.',
@@ -155,21 +157,43 @@ class _ProfileEditorSheetState extends State<ProfileEditorSheet> {
         .where((s) => s.isNotEmpty)
         .toList(growable: false);
 
+    final name = _nameCtrl.text.trim();
+    final token = _tokenCtrl.text.trim();
+    final relay = _relayCtrl.text.trim();
+    final echConfig = _echConfigCtrl.text.trim();
+    final rawServer = _serverCtrl.text.trim();
+    final serverUrl = (_quickUriSynced || _isEdit)
+        ? ParsedProfileUri.syncFormOverrides(
+            rawServer,
+            name: name,
+            backupServers: backups,
+            transport: _transport,
+            token: token,
+            allowLan: _allowLan,
+            bypassChina: _bypassChina,
+            relay: relay,
+            browser: _browser,
+            evasion: _evasion,
+            tlsEch: _tlsEch,
+            echConfig: echConfig,
+          )
+        : rawServer;
+
     final draft = ProfileDraft(
       id: widget.existing?.id ?? '',
-      name: _nameCtrl.text.trim(),
-      serverUrl: _serverCtrl.text.trim(),
+      name: name,
+      serverUrl: serverUrl,
       backupServers: backups,
       transport: _transport,
-      token: _tokenCtrl.text.trim(),
+      token: token,
       allowLan: _allowLan,
       connectAtLogin: _connectAtLogin,
       bypassChina: _bypassChina,
-      relay: _relayCtrl.text.trim(),
+      relay: relay,
       browser: _browser,
       evasion: _evasion,
       tlsEch: _tlsEch,
-      echConfig: _echConfigCtrl.text.trim(),
+      echConfig: echConfig,
     );
 
     final ok = await widget.onSave(draft);

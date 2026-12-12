@@ -425,12 +425,14 @@ pub(crate) fn client_address(
     if !trusted_proxies.contains(peer) {
         return peer;
     }
-    if let Some(cf_ip) = headers
-        .get("cf-connecting-ip")
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.trim().parse::<IpAddr>().ok())
-    {
-        return normalize_address(cf_ip);
+    if trusted_proxies.is_cloudflare(peer) {
+        if let Some(cf_ip) = headers
+            .get("cf-connecting-ip")
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.trim().parse::<IpAddr>().ok())
+        {
+            return normalize_address(cf_ip);
+        }
     }
     if let Some(forwarded) = headers
         .get("x-forwarded-for")
@@ -1132,9 +1134,15 @@ mod tests {
             "203.0.113.42".parse::<IpAddr>().unwrap()
         );
 
-        // Multi-tier proxy (Cloudflare -> local Caddy on 127.0.0.1) without CF-Connecting-IP
-        // walks X-Forwarded-For right-to-left past trusted Cloudflare hop `172.68.10.5`
-        // and stops at the real client `203.0.113.42`, ignoring spoofed `198.51.100.1`.
+        // Multi-tier proxy (Cloudflare -> local Caddy on 127.0.0.1): a spoofed
+        // CF-Connecting-IP passed through non-Cloudflare loopback Caddy is ignored,
+        // and X-Forwarded-For walks right-to-left past trusted Cloudflare `172.68.10.5`
+        // to the real client `203.0.113.42`.
+        headers.insert("cf-connecting-ip", "198.51.100.77".parse().unwrap());
+        assert_eq!(
+            client_address("127.0.0.1".parse().unwrap(), &headers, &trusted),
+            "203.0.113.42".parse::<IpAddr>().unwrap()
+        );
         headers.remove("cf-connecting-ip");
         assert_eq!(
             client_address("127.0.0.1".parse().unwrap(), &headers, &trusted),

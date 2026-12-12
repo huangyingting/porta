@@ -73,6 +73,18 @@ pub enum NetworkError {
     Decode(#[from] serde_json::Error),
 }
 
+impl NetworkError {
+    /// Returns `true` when `prepare()` failed because the physical underlay
+    /// temporarily lacks a default/escape route during Wi-Fi/cellular handover.
+    pub fn is_transient_underlay_loss(&self) -> bool {
+        matches!(
+            self,
+            Self::Command { detail, .. }
+                if detail.contains("No physical route to the pinned transport endpoint")
+        )
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 struct EndpointState {
     ip: IpAddr,
@@ -1237,6 +1249,46 @@ fn guard_filters(spec: &GuardSpec) -> Vec<Filter> {
                             });
                         }
                     }
+                }
+            }
+            // Permit physical DHCPv4 (UDP 68 <-> 67) and link-local/multicast DHCPv6
+            // (UDP 546 <-> 547) even when `allow_lan = false` so Wi-Fi lease renewals
+            // and network handovers succeed without losing physical connectivity.
+            if family == 4 {
+                let dhcp_bcast = Condition::Address(
+                    "255.255.255.255/32"
+                        .parse()
+                        .expect("static IPv4 broadcast prefix"),
+                );
+                if kind == "packet" {
+                    filters.push(Filter {
+                        layer,
+                        permit: true,
+                        conditions: vec![dhcp_bcast],
+                    });
+                } else {
+                    filters.push(Filter {
+                        layer,
+                        permit: true,
+                        conditions: vec![
+                            Condition::Protocol(17),
+                            Condition::LocalPort(68),
+                            Condition::RemotePort(67),
+                        ],
+                    });
+                }
+            } else if spec.endpoint.ip.is_ipv6() && kind != "packet" {
+                for prefix in ["fe80::/10", "ff02::/16"] {
+                    filters.push(Filter {
+                        layer,
+                        permit: true,
+                        conditions: vec![
+                            Condition::Address(prefix.parse().expect("static IPv6 prefix")),
+                            Condition::Protocol(17),
+                            Condition::LocalPort(546),
+                            Condition::RemotePort(547),
+                        ],
+                    });
                 }
             }
             if !spec.local_networks.is_empty() {

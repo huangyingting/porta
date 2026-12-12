@@ -252,8 +252,17 @@ $index = [int]$tun[0].InterfaceIndex
 if ($state.interface_guid -and $state.interface_guid -ne ([guid]$tun[0].InterfaceGuid).ToString("B")) {
     throw "Tunnel adapter identity changed without a guarded retirement."
 }
-if ($state.interface_index -and $state.interface_index -ne $index -and (@($state.addresses).Count -gt 0 -or $state.dns)) {
-    throw "Tunnel interface identity changed; explicit Disconnect is required to restore journaled state."
+if ($state.interface_index -and $state.interface_index -ne $index) {
+    if (-not $state.interface_guid -and (@($state.addresses).Count -gt 0 -or $state.dns)) {
+        throw "Tunnel interface identity changed; explicit Disconnect is required to restore journaled state."
+    }
+    $oldIndex = [int]$state.interface_index
+    if ($state.dns -and [int]$state.dns.interface_index -eq $oldIndex) {
+        $state.dns.interface_index = $index
+    }
+    foreach ($ownedRoute in @($state.routes | Where-Object { $_ -and [int]$_.interface_index -eq $oldIndex -and $_.kind -ne "escape" })) {
+        $ownedRoute.interface_index = $index
+    }
 }
 Set-StateField "interface_index" $index
 Set-StateField "interface_guid" (([guid]$tun[0].InterfaceGuid).ToString("B"))

@@ -529,9 +529,11 @@ sudo --preserve-env=PORTA_MANIFEST_SECRET ./scripts/deploy.sh \
   ./manifest-next.key` on `porta-server`, `deploy.sh`, or `porta-keygen
   --sign-manifest` to dual-sign manifests with both the retiring and incoming
   P-256 keys while portal `porta://profile` links embed comma-separated
-  `manifest_key=K_new,K_old` SPKI pins. Once clients have refreshed, promote the
-  new key to `--manifest-signing-key` and clear `--manifest-extra-signing-key=`
-  without re-importing profiles.
+  `manifest_key=K_new,K_old` SPKI pins. Distribute and import the dual-pinned
+  profile (`manifest_key=K_new,K_old`) on clients that previously pinned only
+  `K_old`, then promote `K_new` to `--manifest-signing-key` and clear
+  `--manifest-extra-signing-key=` without any further profile change or tunnel
+  downtime.
 - Offline manifest signing and DNS TXT publishing require no running origin at
   all: edit an unsigned `GatewayManifest` JSON file (including per-gateway
   `dial` IPs, `transport`, `weight`, and optional SHA-256 `thumbprint` pins) and
@@ -947,12 +949,12 @@ curl -fsSLO -b porta.cookies \
 expected=763e9e1dd32d2f6538149d7b86809af698d1f96c9e29b4e30ec35fc1a8969bd8
 actual=$(openssl x509 -inform DER -in release-signing-cert.der \
   -noout -fingerprint -sha256 | tr -d ':' | cut -d= -f2 | tr '[:upper:]' '[:lower:]')
-test "$actual" = "$expected"
-openssl x509 -inform DER -in release-signing-cert.der -pubkey -noout \
-  > release-public-key.pem
-openssl dgst -sha256 -verify release-public-key.pem \
-  -signature SHA256SUMS.sig SHA256SUMS
-grep ' porta-android-arm64-v8a.apk$' SHA256SUMS | sha256sum -c -
+test "$actual" = "$expected" &&
+  openssl x509 -inform DER -in release-signing-cert.der -pubkey -noout \
+    > release-public-key.pem &&
+  openssl dgst -sha256 -verify release-public-key.pem \
+    -signature SHA256SUMS.sig SHA256SUMS &&
+  { set -o pipefail; grep ' porta-android-arm64-v8a.apk$' SHA256SUMS | sha256sum -c -; }
 ```
 
 Only the listed release filenames are served. When `--download-base-url URL`

@@ -108,6 +108,7 @@ static LAST_KNOWN_GOOD: LazyLock<Mutex<HashMap<String, LkgEndpointEntry>>> =
 
 static LKG_CACHE_PATH: LazyLock<Mutex<Option<std::path::PathBuf>>> =
     LazyLock::new(|| Mutex::new(None));
+static LKG_PERSIST_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
 
 fn now_unix_secs() -> u64 {
     std::time::SystemTime::now()
@@ -418,6 +419,9 @@ pub fn record_verified_endpoint(origin_url: &str, address: SocketAddr) {
     let key = format!("https://{host}:{port}");
     let now = now_unix_secs();
 
+    let _persist_guard = LKG_PERSIST_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let snapshot = {
         let Ok(mut map) = LAST_KNOWN_GOOD.lock() else {
             return;
@@ -1601,17 +1605,33 @@ pub fn order_weighted_with_rng<R: rand::Rng + ?Sized>(
                 result.push(band.remove(0).1);
                 break;
             }
-            let total_weight: u64 = band.iter().map(|item| item.4).sum();
+            // Sample distinct gateways once per gateway weight so multi-IP
+            // DNS records do not multiply a gateway's selection probability,
+            // then emit the lowest-RTT candidate of the selected gateway.
+            let mut distinct_gateways: Vec<(usize, u64)> = Vec::new();
+            for item in &band {
+                if !distinct_gateways
+                    .iter()
+                    .any(|(gw, _)| *gw == item.1.gateway)
+                {
+                    distinct_gateways.push((item.1.gateway, item.4));
+                }
+            }
+            let total_weight: u64 = distinct_gateways.iter().map(|(_, w)| *w).sum();
             let ticket = rng.random_range(0..total_weight.max(1));
             let mut acc = 0_u64;
-            let mut chosen = band.len() - 1;
-            for (pos, item) in band.iter().enumerate() {
-                acc += item.4;
+            let mut chosen_gateway = distinct_gateways.last().map_or(0, |(gw, _)| *gw);
+            for &(gw, w) in &distinct_gateways {
+                acc += w;
                 if ticket < acc {
-                    chosen = pos;
+                    chosen_gateway = gw;
                     break;
                 }
             }
+            let chosen = band
+                .iter()
+                .position(|item| item.1.gateway == chosen_gateway)
+                .unwrap_or(0);
             result.push(band.remove(chosen).1);
         }
         cursor = band_end;

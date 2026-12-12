@@ -32,6 +32,8 @@ pub struct ProbeTarget {
     pub tls: Arc<RustlsClientConfig>,
     pub tls_sni: Option<String>,
     pub dial_addresses: Vec<std::net::SocketAddr>,
+    pub evasion: porta_wire::evasion::EvasionConfig,
+    pub ech_config: Option<Vec<u8>>,
 }
 
 /// Profile inputs used to assemble captive-network sign-in probe targets,
@@ -44,6 +46,8 @@ pub struct SignInProfile<'a> {
     pub default_tls: &'a Arc<RustlsClientConfig>,
     pub ca_path: Option<&'a Path>,
     pub tls_sni: Option<&'a str>,
+    pub evasion: porta_wire::evasion::EvasionConfig,
+    pub ech_config: Option<&'a [u8]>,
     pub doh_urls: &'a [String],
     pub manifest_sources: &'a [String],
     pub manifest_key: &'a str,
@@ -163,11 +167,20 @@ pub fn build_sign_in_targets(profile: &SignInProfile<'_>) -> (Vec<ProbeTarget>, 
                 } else {
                     Some(sni.to_ascii_lowercase())
                 };
+                let ech_config = if gw.ech_config.trim().is_empty() {
+                    profile.ech_config.map(<[u8]>::to_vec)
+                } else {
+                    porta_wire::evasion::decode_ech_config_base64(&gw.ech_config)
+                        .ok()
+                        .or_else(|| profile.ech_config.map(<[u8]>::to_vec))
+                };
                 let target = ProbeTarget {
                     url: gw_url.to_owned(),
                     tls: gw_tls,
                     tls_sni,
                     dial_addresses,
+                    evasion: gw.evasion.merge(profile.evasion),
+                    ech_config,
                 };
                 if gw.weight > 0 {
                     push_unique(&mut targets, &mut draining_targets, target);
@@ -190,6 +203,8 @@ pub fn build_sign_in_targets(profile: &SignInProfile<'_>) -> (Vec<ProbeTarget>, 
                 tls: Arc::clone(profile.default_tls),
                 tls_sni: default_tls_sni.clone(),
                 dial_addresses: Vec::new(),
+                evasion: profile.evasion,
+                ech_config: profile.ech_config.map(<[u8]>::to_vec),
             },
         );
     }
@@ -284,6 +299,8 @@ pub async fn wait_for_sign_in(
             tls: Arc::clone(tls),
             tls_sni: None,
             dial_addresses: Vec::new(),
+            evasion: porta_wire::evasion::EvasionConfig::default(),
+            ech_config: None,
         })
         .collect();
     wait_targets(&targets, &[], browser, pause, PROBE_INTERVAL, cancellation).await
@@ -327,6 +344,8 @@ async fn wait(
             tls: Arc::clone(tls),
             tls_sni: None,
             dial_addresses: Vec::new(),
+            evasion: porta_wire::evasion::EvasionConfig::default(),
+            ech_config: None,
         })
         .collect();
     wait_targets(&targets, &[], browser, pause, interval, cancellation).await
@@ -354,12 +373,14 @@ async fn wait_targets(
         }
         for target in targets {
             let timeout = PROBE_TIMEOUT.min(deadline.saturating_duration_since(Instant::now()));
-            if crate::tunnel::probe_with_dial_and_options(
+            if crate::tunnel::probe_with_dial_options_and_evasion(
                 &target.url,
                 &target.tls,
                 target.tls_sni.as_deref(),
                 &target.dial_addresses,
                 doh_opt,
+                target.evasion,
+                target.ech_config.as_deref(),
                 browser,
                 timeout,
                 cancellation,
@@ -595,6 +616,8 @@ mod tests {
             default_tls: &trusted,
             ca_path: None,
             tls_sni: None,
+            evasion: porta_wire::evasion::EvasionConfig::default(),
+            ech_config: None,
             doh_urls: &[],
             manifest_sources: &manifest_sources,
             manifest_key: &public_key,
@@ -664,6 +687,8 @@ mod tests {
             default_tls: &trusted,
             ca_path: None,
             tls_sni: None,
+            evasion: porta_wire::evasion::EvasionConfig::default(),
+            ech_config: None,
             doh_urls: &[],
             manifest_sources: &[],
             manifest_key: "",

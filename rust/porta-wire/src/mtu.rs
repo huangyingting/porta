@@ -374,7 +374,10 @@ pub fn icmpv6_packet_too_big(
     if packet.len() <= mtu
         || !unicast6(gateway)
         || !unicast6(source)
-        || !unicast6(destination)
+        // RFC 4443 §2.4(e.3) & §3.2 explicitly allow Packet Too Big for IPv6
+        // multicast destinations while still forbidding unspecified/loopback.
+        || destination.is_unspecified()
+        || destination.is_loopback()
         // Never answer an ICMPv6 error with another (RFC 4443 2.4), including
         // when IPv6 extension headers precede the ICMPv6 payload.
         || crate::ip::transport(packet).is_icmp_error()
@@ -1222,10 +1225,16 @@ mod tests {
             icmpv6_packet_too_big(&wrapped_error, gateway, 1300),
             Err(MtuError::IcmpSuppressed)
         );
+        // RFC 4443 §2.4(e.3) & §3.2 permit Packet Too Big for IPv6 multicast destinations.
         let multicast =
             crate::ip::tests::ipv6_packet(sender, "ff02::1".parse().unwrap(), 17, &vec![0; 1400]);
+        let multicast_ptb = icmpv6_packet_too_big(&multicast, gateway, 1300).unwrap();
+        assert_eq!(icmpv6_checksum(&multicast_ptb), 0);
+        // Loopback and unspecified destinations remain suppressed.
+        let loopback =
+            crate::ip::tests::ipv6_packet(sender, "::1".parse().unwrap(), 17, &vec![0; 1400]);
         assert_eq!(
-            icmpv6_packet_too_big(&multicast, gateway, 1300),
+            icmpv6_packet_too_big(&loopback, gateway, 1300),
             Err(MtuError::IcmpSuppressed)
         );
         assert_eq!(

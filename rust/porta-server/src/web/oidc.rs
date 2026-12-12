@@ -48,6 +48,8 @@ struct Metadata {
     authorization_endpoint: String,
     token_endpoint: String,
     jwks_uri: String,
+    #[serde(default)]
+    token_endpoint_auth_methods_supported: Vec<String>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -214,7 +216,6 @@ impl OidcClient {
             ("grant_type", "authorization_code"),
             ("code", code),
             ("redirect_uri", self.config.redirect_url.as_str()),
-            ("client_id", self.config.client_id.as_str()),
             ("code_verifier", pending.verifier.as_str()),
         ];
         let secret = self
@@ -222,19 +223,39 @@ impl OidcClient {
             .client_secret
             .as_ref()
             .map(|secret| secret.to_string());
-        if let Some(secret) = &secret {
-            form.push(("client_secret", secret.as_str()));
+        let use_basic_auth = secret.is_some()
+            && (metadata.token_endpoint_auth_methods_supported.is_empty()
+                || metadata
+                    .token_endpoint_auth_methods_supported
+                    .iter()
+                    .any(|m| m == "client_secret_basic"));
+        if !use_basic_auth {
+            form.push(("client_id", self.config.client_id.as_str()));
+            if let Some(secret) = &secret {
+                form.push(("client_secret", secret.as_str()));
+            }
         }
         let body = form
             .iter()
             .map(|(name, value)| format!("{name}={}", form_component(value)))
             .collect::<Vec<_>>()
             .join("&");
-        let response = self
+        let mut req_builder = self
             .http
             .post(&metadata.token_endpoint)
             .header("Content-Type", "application/x-www-form-urlencoded")
-            .header("Accept", "application/json")
+            .header("Accept", "application/json");
+        if use_basic_auth {
+            if let Some(secret) = &secret {
+                let encoded_creds = base64::engine::general_purpose::STANDARD.encode(format!(
+                    "{}:{}",
+                    form_component(&self.config.client_id),
+                    form_component(secret)
+                ));
+                req_builder = req_builder.header("Authorization", format!("Basic {encoded_creds}"));
+            }
+        }
+        let response = req_builder
             .body(body)
             .send()
             .await
@@ -495,11 +516,23 @@ fn verify_id_token(
     })
 }
 
-async fn json<T: serde::de::DeserializeOwned>(response: reqwest::Response) -> Result<T, String> {
-    let body = response
-        .bytes()
-        .await
-        .map_err(|failure| failure.to_string())?;
+async fn json<T: serde::de::DeserializeOwned>(
+    mut response: reqwest::Response,
+) -> Result<T, String> {
+    const MAX_OIDC_RESPONSE_BYTES: usize = 1 << 20;
+    if response
+        .content_length()
+        .is_some_and(|len| len > MAX_OIDC_RESPONSE_BYTES as u64)
+    {
+        return Err("OIDC response exceeds 1 MiB limit".to_owned());
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(|err| err.to_string())? {
+        if body.len() + chunk.len() > MAX_OIDC_RESPONSE_BYTES {
+            return Err("OIDC response exceeds 1 MiB limit".to_owned());
+        }
+        body.extend_from_slice(&chunk);
+    }
     serde_json::from_slice(&body).map_err(|failure| failure.to_string())
 }
 
@@ -716,6 +749,7 @@ mod tests {
             authorization_endpoint: "https://id.example/authorize".into(),
             token_endpoint: format!("http://{token_addr}/token"),
             jwks_uri: "https://id.example/jwks".into(),
+            token_endpoint_auth_methods_supported: Vec::new(),
         });
         *client.keys.lock().await = Some((vec![jwk], Instant::now()));
 

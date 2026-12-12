@@ -214,6 +214,7 @@ struct FederationClientInner {
     mirrored_manifest_cache_path: Option<PathBuf>,
     manifest_export_path: Option<PathBuf>,
     sync_lock: tokio::sync::Mutex<()>,
+    apply_epoch: std::sync::atomic::AtomicU64,
     last_registry_sync: Mutex<Option<(String, usize)>>,
 }
 
@@ -283,6 +284,7 @@ impl FederationClient {
                     .collect::<HashMap<_, _>>()
             })
             .unwrap_or_default();
+        registry.seed_unanchored_replica_baselines(&boot_baseline);
         let mirrored_manifest_cache_path = registry
             .path()
             .parent()
@@ -316,6 +318,7 @@ impl FederationClient {
                 mirrored_manifest_cache_path,
                 manifest_export_path,
                 sync_lock: tokio::sync::Mutex::new(()),
+                apply_epoch: std::sync::atomic::AtomicU64::new(0),
                 last_registry_sync: Mutex::new(None),
             }),
         })
@@ -353,11 +356,34 @@ impl FederationClient {
             .collect()
     }
 
+    async fn read_response_bounded(
+        mut resp: reqwest::Response,
+        max_bytes: usize,
+    ) -> Result<(u16, reqwest::header::HeaderMap, Vec<u8>), String> {
+        if resp
+            .content_length()
+            .is_some_and(|len| len > max_bytes as u64)
+        {
+            return Err("response exceeds size bounds".to_owned());
+        }
+        let status = resp.status().as_u16();
+        let headers = resp.headers().clone();
+        let mut out = Vec::new();
+        while let Some(chunk) = resp.chunk().await.map_err(|err| err.to_string())? {
+            if out.len() + chunk.len() > max_bytes {
+                return Err("response exceeds size bounds".to_owned());
+            }
+            out.extend_from_slice(&chunk);
+        }
+        Ok((status, headers, out))
+    }
+
     async fn get_with_failover_etag(
         &self,
         path: &str,
         if_none_match: Option<&str>,
-    ) -> Result<reqwest::Response, String> {
+        max_bytes: usize,
+    ) -> Result<(u16, reqwest::header::HeaderMap, Vec<u8>), String> {
         let candidates = self.ordered_endpoints();
         let mut last_error = String::new();
         for (idx, base_url) in candidates {
@@ -369,7 +395,8 @@ impl FederationClient {
                     "Authorization",
                     format!("Bearer {}", self.inner.token.as_str()),
                 )
-                .header("Accept-Encoding", "gzip");
+                .header("Accept-Encoding", "gzip")
+                .header("X-Porta-Replica-Id", self.inner.replica_id.as_str());
             if let Some(etag) = if_none_match {
                 req = req.header("If-None-Match", etag);
             }
@@ -377,12 +404,17 @@ impl FederationClient {
                 Ok(resp) if resp.status().is_server_error() || resp.status().as_u16() == 429 => {
                     last_error = format!("primary returned {}", resp.status());
                 }
-                Ok(resp) => {
-                    if resp.status().is_success() || resp.status().as_u16() == 304 {
-                        self.inner.preferred.store(idx, Ordering::Relaxed);
+                Ok(resp) => match Self::read_response_bounded(resp, max_bytes).await {
+                    Ok((status, headers, body)) => {
+                        if (200..300).contains(&status) || status == 304 {
+                            self.inner.preferred.store(idx, Ordering::Relaxed);
+                        }
+                        return Ok((status, headers, body));
                     }
-                    return Ok(resp);
-                }
+                    Err(error) => {
+                        last_error = format!("body read failed: {error}");
+                    }
+                },
                 Err(error) => {
                     last_error = format!("request failed: {error}");
                 }
@@ -395,7 +427,8 @@ impl FederationClient {
         &self,
         path: &str,
         body: &[u8],
-    ) -> Result<reqwest::Response, String> {
+        max_bytes: usize,
+    ) -> Result<(u16, Vec<u8>), String> {
         let candidates = self.ordered_endpoints();
         let mut last_error = String::new();
         for (idx, base_url) in candidates {
@@ -415,12 +448,17 @@ impl FederationClient {
                 Ok(resp) if resp.status().is_server_error() || resp.status().as_u16() == 429 => {
                     last_error = format!("primary returned {}", resp.status());
                 }
-                Ok(resp) => {
-                    if resp.status().is_success() {
-                        self.inner.preferred.store(idx, Ordering::Relaxed);
+                Ok(resp) => match Self::read_response_bounded(resp, max_bytes).await {
+                    Ok((status, _headers, resp_body)) => {
+                        if (200..300).contains(&status) {
+                            self.inner.preferred.store(idx, Ordering::Relaxed);
+                        }
+                        return Ok((status, resp_body));
                     }
-                    return Ok(resp);
-                }
+                    Err(error) => {
+                        last_error = format!("body read failed: {error}");
+                    }
+                },
                 Err(error) => {
                     last_error = format!("request failed: {error}");
                 }
@@ -449,47 +487,70 @@ impl FederationClient {
                 None
             }
         };
-        let cached_sync = if pushed_accounts.is_none() && self.inner.registry.is_ready() {
-            self.inner.last_registry_sync.lock().clone()
-        } else {
-            None
-        };
-        let response = self
+        let clients = self.sync_registry_locked(pushed_accounts, true).await?;
+        if let Err(error) = self.sync_manifest().await {
+            tracing::debug!(%error, "could not mirror signed manifest from primary gateway");
+        }
+        Ok(clients)
+    }
+
+    async fn sync_registry_locked(
+        &self,
+        pushed_accounts: Option<HashMap<String, u64>>,
+        allow_etag: bool,
+    ) -> Result<usize, String> {
+        let cached_sync =
+            if allow_etag && pushed_accounts.is_none() && self.inner.registry.is_ready() {
+                self.inner.last_registry_sync.lock().clone()
+            } else {
+                None
+            };
+        let (status, headers, raw_body) = self
             .get_with_failover_etag(
                 REGISTRY_PATH,
                 cached_sync.as_ref().map(|(etag, _)| etag.as_str()),
+                MAX_REGISTRY_BYTES,
             )
             .await?;
-        if response.status().as_u16() == 304 {
+        if status == 304 {
             if let Some((_, cached_clients)) = cached_sync {
-                if let Err(error) = self.sync_manifest().await {
-                    tracing::debug!(%error, "could not mirror signed manifest from primary gateway");
-                }
                 return Ok(cached_clients);
             }
         }
-        if !response.status().is_success() {
-            return Err(format!("primary returned {}", response.status()));
+        if !(200..300).contains(&status) {
+            return Err(format!("primary returned {status}"));
         }
-        let response_etag = response
-            .headers()
+        let response_etag = headers
             .get("etag")
             .and_then(|v| v.to_str().ok())
             .map(str::trim)
             .filter(|v| !v.is_empty())
             .map(ToOwned::to_owned);
-        let is_gzip = response
-            .headers()
+        let reconciled_pushed = pushed_accounts.or_else(|| {
+            let ack_b64 = headers.get("x-porta-replica-ack")?.to_str().ok()?.trim();
+            let decoded = base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .decode(ack_b64)
+                .ok()?;
+            let tracker: crate::state::registry::ReplicaBootTracker =
+                serde_json::from_slice(&decoded).ok()?;
+            if tracker.boot_id != self.inner.boot_id {
+                return None;
+            }
+            Some(
+                tracker
+                    .last_boot_bytes
+                    .into_iter()
+                    .map(|(id, acked_boot)| {
+                        let base = self.inner.boot_baseline.get(&id).copied().unwrap_or(0);
+                        (id, base.saturating_add(acked_boot))
+                    })
+                    .collect(),
+            )
+        });
+        let is_gzip = headers
             .get("content-encoding")
             .and_then(|v| v.to_str().ok())
             .is_some_and(|v| v.trim().eq_ignore_ascii_case("gzip"));
-        let raw_body = response
-            .bytes()
-            .await
-            .map_err(|error| format!("read the registry: {error}"))?;
-        if raw_body.len() > MAX_REGISTRY_BYTES {
-            return Err("the primary's registry is too large".into());
-        }
         let decoded_vec;
         let body: &[u8] = if is_gzip {
             decoded_vec = porta_client::manifest::gunzip_bounded(&raw_body, MAX_REGISTRY_BYTES)?;
@@ -503,9 +564,16 @@ impl FederationClient {
         let sync = self
             .inner
             .registry
-            .replace_from_primary_with_usage(file, pushed_accounts.as_ref(), current_local.as_ref())
+            .replace_from_primary_with_usage(
+                file,
+                reconciled_pushed.as_ref(),
+                current_local.as_ref(),
+            )
             .await
             .map_err(|error| error.to_string())?;
+        self.inner
+            .apply_epoch
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         *self.inner.last_registry_sync.lock() = response_etag.map(|etag| (etag, sync.clients));
         if sync.ended_accounts > 0 || sync.ended_devices > 0 {
             tracing::info!(
@@ -514,42 +582,40 @@ impl FederationClient {
                 "ended sessions the primary gateway revoked"
             );
         }
-        if let Err(error) = self.sync_manifest().await {
-            tracing::debug!(%error, "could not mirror signed manifest from primary gateway");
-        }
         Ok(sync.clients)
     }
 
     async fn sync_manifest(&self) -> Result<(), String> {
         let prev_etag = self.inner.mirrored_manifest.get().map(|s| s.etag.clone());
-        let response = self
-            .get_with_failover_etag(MANIFEST_FEDERATION_PATH, prev_etag.as_deref())
+        let max_manifest_raw = porta_wire::manifest::MAX_MANIFEST_BYTES * 2;
+        let (status, headers, raw_body) = self
+            .get_with_failover_etag(
+                MANIFEST_FEDERATION_PATH,
+                prev_etag.as_deref(),
+                max_manifest_raw,
+            )
             .await?;
-        let status = response.status().as_u16();
         if status == 304 || status == 404 {
             return Ok(());
         }
-        if !response.status().is_success() {
+        if !(200..300).contains(&status) {
             return Err(format!("primary manifest endpoint returned {status}"));
         }
-        let manifest_path = response
-            .headers()
+        let manifest_path = headers
             .get("x-porta-manifest-path")
             .and_then(|v| v.to_str().ok())
             .map(str::trim)
             .filter(|p| !p.is_empty() && porta_wire::manifest::valid_ws_path(p))
             .unwrap_or(porta_wire::manifest::MANIFEST_PATH)
             .to_owned();
-        let public_key_b64 = response
-            .headers()
+        let public_key_b64 = headers
             .get("x-porta-manifest-key")
             .and_then(|v| v.to_str().ok())
             .map(str::trim)
             .filter(|k| !k.is_empty() && porta_wire::manifest::parse_verifying_keys(k).is_ok())
             .unwrap_or_default()
             .to_owned();
-        let header_bootstraps: Vec<String> = response
-            .headers()
+        let header_bootstraps: Vec<String> = headers
             .get("x-porta-manifest-bootstraps")
             .and_then(|v| v.to_str().ok())
             .and_then(|b64| {
@@ -562,14 +628,19 @@ impl FederationClient {
             .into_iter()
             .filter(|u| porta_wire::manifest::valid_bootstrap_source(u))
             .collect();
-        let body = response
-            .bytes()
-            .await
-            .map_err(|err| format!("read primary manifest: {err}"))?;
-        if body.is_empty() || body.len() > porta_wire::manifest::MAX_MANIFEST_BYTES * 2 {
+        let is_gzip = headers
+            .get("content-encoding")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case("gzip"));
+        let body = if is_gzip || raw_body.starts_with(&[0x1f, 0x8b]) {
+            porta_client::manifest::gunzip_bounded(&raw_body, max_manifest_raw)?
+        } else {
+            raw_body
+        };
+        if body.is_empty() || body.len() > max_manifest_raw {
             return Err("primary manifest exceeds size bounds".into());
         }
-        let document = String::from_utf8(body.to_vec())
+        let document = String::from_utf8(body)
             .map_err(|_| "primary manifest is not valid UTF-8".to_owned())?;
         let snapshot = build_validated_mirrored_snapshot(
             document,
@@ -634,19 +705,16 @@ impl FederationClient {
         };
         let body =
             serde_json::to_vec(&report).map_err(|error| format!("encode usage report: {error}"))?;
-        let response = self
-            .post_json_with_failover(USAGE_PATH, &body)
+        let (status, _) = self
+            .post_json_with_failover(USAGE_PATH, &body, 4096)
             .await
             .map_err(|error| format!("usage report failed: {error}"))?;
-        if response.status().is_success() {
+        if (200..300).contains(&status) {
             Ok(pushed_snapshot)
-        } else if response.status().as_u16() == 404 {
+        } else if status == 404 {
             Ok(None)
         } else {
-            Err(format!(
-                "primary usage endpoint returned {}",
-                response.status()
-            ))
+            Err(format!("primary usage endpoint returned {status}"))
         }
     }
 
@@ -659,7 +727,6 @@ impl FederationClient {
         method: &str,
         path: &str,
     ) -> Result<(), RegistryError> {
-        let _sync_guard = self.inner.sync_lock.lock().await;
         let payload = FederationEnrollRequest {
             token: token.to_owned(),
             device_id: proof.device_id.clone(),
@@ -671,33 +738,45 @@ impl FederationClient {
             method: method.to_owned(),
             path: path.to_owned(),
         };
+        let epoch_before = self
+            .inner
+            .apply_epoch
+            .load(std::sync::atomic::Ordering::Acquire);
         let body = serde_json::to_vec(&payload).map_err(|_| RegistryError::EnrollOnPrimary)?;
-        let response = self
-            .post_json_with_failover(ENROLL_PATH, &body)
+        let (status, bytes) = self
+            .post_json_with_failover(ENROLL_PATH, &body, MAX_REGISTRY_BYTES)
             .await
             .map_err(|error| {
                 tracing::warn!(%error, "could not reach primary gateway for device enrollment");
                 RegistryError::EnrollOnPrimary
             })?;
-        if !response.status().is_success() {
-            return Err(RegistryError::EnrollOnPrimary);
-        }
-        let bytes = response
-            .bytes()
-            .await
-            .map_err(|_| RegistryError::EnrollOnPrimary)?;
-        if bytes.len() > MAX_REGISTRY_BYTES {
+        if !(200..300).contains(&status) {
             return Err(RegistryError::EnrollOnPrimary);
         }
         let parsed: FederationEnrollResponse =
             serde_json::from_slice(&bytes).map_err(|_| RegistryError::EnrollOnPrimary)?;
         if let Some(file) = parsed.registry {
+            let _sync_guard = self.inner.sync_lock.lock().await;
             *self.inner.last_registry_sync.lock() = None;
-            let current_local = self.local_account_totals();
-            self.inner
-                .registry
-                .replace_from_primary_with_usage(file, None, current_local.as_ref())
-                .await?;
+            if self
+                .inner
+                .apply_epoch
+                .load(std::sync::atomic::Ordering::Acquire)
+                == epoch_before
+            {
+                let current_local = self.local_account_totals();
+                self.inner
+                    .registry
+                    .replace_from_primary_with_usage(file, None, current_local.as_ref())
+                    .await?;
+                self.inner
+                    .apply_epoch
+                    .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            } else {
+                self.sync_registry_locked(None, false)
+                    .await
+                    .map_err(|_| RegistryError::EnrollOnPrimary)?;
+            }
         }
         match parsed.outcome.as_str() {
             "enrolled" => Ok(()),
@@ -718,7 +797,6 @@ impl FederationClient {
     /// Proxies a device hardware attestation request to the primary gateway
     /// and mirrors any updated hardware record before returning.
     pub async fn proxy_attestation(&self, request: &RequestContext) -> Response {
-        let _sync_guard = self.inner.sync_lock.lock().await;
         let payload = FederationAttestationRequest {
             path: request.path.clone(),
             headers: request.headers.clone(),
@@ -730,11 +808,15 @@ impl FederationClient {
                 b"{\"error\":\"the gateway cannot verify devices right now\"}".to_vec(),
             );
         };
-        let response = match self
-            .post_json_with_failover(ATTESTATION_PROXY_PATH, &body)
+        let epoch_before = self
+            .inner
+            .apply_epoch
+            .load(std::sync::atomic::Ordering::Acquire);
+        let bytes = match self
+            .post_json_with_failover(ATTESTATION_PROXY_PATH, &body, MAX_REGISTRY_BYTES)
             .await
         {
-            Ok(resp) if resp.status().is_success() => resp,
+            Ok((status, resp_bytes)) if (200..300).contains(&status) => resp_bytes,
             _ => {
                 return Response::json(
                     503,
@@ -743,18 +825,6 @@ impl FederationClient {
                 )
             }
         };
-        let Ok(bytes) = response.bytes().await else {
-            return Response::json(
-                503,
-                b"{\"error\":\"invalid response from the primary gateway\"}".to_vec(),
-            );
-        };
-        if bytes.len() > MAX_REGISTRY_BYTES {
-            return Response::json(
-                503,
-                b"{\"error\":\"response from the primary gateway is too large\"}".to_vec(),
-            );
-        }
         let Ok(parsed) = serde_json::from_slice::<FederationAttestationResponse>(&bytes) else {
             return Response::json(
                 503,
@@ -762,13 +832,26 @@ impl FederationClient {
             );
         };
         if let Some(file) = parsed.registry {
+            let _sync_guard = self.inner.sync_lock.lock().await;
             *self.inner.last_registry_sync.lock() = None;
-            let current_local = self.local_account_totals();
-            let _ = self
+            if self
                 .inner
-                .registry
-                .replace_from_primary_with_usage(file, None, current_local.as_ref())
-                .await;
+                .apply_epoch
+                .load(std::sync::atomic::Ordering::Acquire)
+                == epoch_before
+            {
+                let current_local = self.local_account_totals();
+                let _ = self
+                    .inner
+                    .registry
+                    .replace_from_primary_with_usage(file, None, current_local.as_ref())
+                    .await;
+                self.inner
+                    .apply_epoch
+                    .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            } else {
+                let _ = self.sync_registry_locked(None, false).await;
+            }
         }
         let decoded_body = STANDARD.decode(&parsed.body_base64).unwrap_or_default();
         let mut out = Response::new(parsed.status);
@@ -807,7 +890,11 @@ impl FederationHub {
             .map(|parent| parent.join("federation-usage.json"));
         if let Some(path) = &usage_path {
             if let Ok(bytes) = std::fs::read(path) {
-                if let Ok(snapshot) =
+                if let Ok(persisted) =
+                    serde_json::from_slice::<crate::state::registry::PersistedReplicaUsage>(&bytes)
+                {
+                    registry.restore_replica_usage_state(persisted);
+                } else if let Ok(snapshot) =
                     serde_json::from_slice::<HashMap<String, HashMap<String, u64>>>(&bytes)
                 {
                     registry.restore_replica_usage(snapshot);
@@ -996,10 +1083,27 @@ impl FederationHub {
 
     pub async fn handle_authenticated(&self, request: &RequestContext) -> Response {
         match (request.method.as_str(), request.path.as_str()) {
-            ("GET", REGISTRY_PATH) => crate::web::portal::negotiated_registry_response(
-                request,
-                serde_json::to_vec(&self.registry.export()).unwrap_or_default(),
-            ),
+            ("GET", REGISTRY_PATH) => {
+                let mut response = crate::web::portal::negotiated_registry_response(
+                    request,
+                    serde_json::to_vec(&self.registry.export()).unwrap_or_default(),
+                );
+                if let Some(replica_id) = request
+                    .header("x-porta-replica-id")
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    if let Some(watermark) = self.registry.replica_boot_watermark(replica_id) {
+                        if let Ok(json) = serde_json::to_vec(&watermark) {
+                            response.set_header(
+                                "X-Porta-Replica-Ack",
+                                base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(json),
+                            );
+                        }
+                    }
+                }
+                response
+            }
             ("GET", MANIFEST_FEDERATION_PATH) => {
                 let Some(publisher) = self.manifest.lock().clone() else {
                     return Response::not_found();
@@ -1070,7 +1174,7 @@ impl FederationHub {
                 }
                 if let Some(path) = &self.usage_path {
                     let _persist_guard = self.usage_persist_lock.lock();
-                    let snapshot = self.registry.replica_usage_snapshot();
+                    let snapshot = self.registry.replica_usage_state_snapshot();
                     match serde_json::to_vec(&snapshot) {
                         Ok(encoded) => {
                             if let Err(error) = write_atomic_private(path, &encoded) {
@@ -1452,7 +1556,8 @@ fn write_atomic_private(path: &Path, content: &[u8]) -> std::io::Result<()> {
     file.write_all(content)?;
     file.sync_all()?;
     drop(file);
-    std::fs::rename(&tmp, path)
+    std::fs::rename(&tmp, path)?;
+    std::fs::File::open(parent)?.sync_all()
 }
 
 #[cfg(test)]

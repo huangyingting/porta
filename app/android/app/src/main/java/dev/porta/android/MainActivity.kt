@@ -152,7 +152,13 @@ class MainActivity : FlutterActivity() {
                 "saveProfile" -> {
                     val profile = buildProfileFromCall(call)
                     if (!store.save(profile)) {
-                        result.error("SAVE_FAILED", "Could not save VPN profile.", null)
+                        val needsRecovery = store.read().second.needsRecovery
+                        val msg = if (needsRecovery) {
+                            "Saved profile storage needs recovery first; tap Restore Network to archive damaged entries."
+                        } else {
+                            "Could not save VPN profile."
+                        }
+                        result.error("SAVE_FAILED", msg, null)
                         return
                     }
                     store.select(profile.id)
@@ -166,7 +172,13 @@ class MainActivity : FlutterActivity() {
                         stopTunnelService()
                     }
                     if (!store.delete(id)) {
-                        result.error("DELETE_FAILED", "Could not delete VPN profile.", null)
+                        val needsRecovery = store.read().second.needsRecovery
+                        val msg = if (needsRecovery) {
+                            "Saved profile storage needs recovery first; tap Restore Network to archive damaged entries."
+                        } else {
+                            "Could not delete VPN profile."
+                        }
+                        result.error("DELETE_FAILED", msg, null)
                         return
                     }
                     val snap = snapshotJson()
@@ -209,8 +221,28 @@ class MainActivity : FlutterActivity() {
                         result.success(snap.toString())
                     }
                 }
-                "disconnect", "restoreNetwork", "signInNetwork" -> {
+                "disconnect", "signInNetwork" -> {
                     stopTunnelService()
+                    val snap = snapshotJson()
+                    emitEvent("snapshot", snap)
+                    result.success(snap.toString())
+                }
+                "restoreNetwork" -> {
+                    stopTunnelService()
+                    val (currentSnapshot, readResult) = store.read()
+                    if (readResult.needsRecovery) {
+                        if (!store.recover(currentSnapshot)) {
+                            result.error("RECOVERY_FAILED", "Could not recover saved profile storage.", null)
+                            return
+                        }
+                        store.restoreArchives()
+                        logStore.add("Archived unreadable profile data and recovered readable profiles")
+                    } else if (store.archiveCount() > 0) {
+                        val restored = store.restoreArchives()
+                        if (restored > 0) {
+                            logStore.add("Restored $restored profile(s) from recovery archive")
+                        }
+                    }
                     val snap = snapshotJson()
                     emitEvent("snapshot", snap)
                     result.success(snap.toString())
@@ -434,7 +466,9 @@ class MainActivity : FlutterActivity() {
     }
 
     private fun snapshotJson(): JSONObject {
-        val profiles = store.profiles()
+        val (_, readResult) = store.read()
+        val profiles = readResult.profiles
+        val storageNeedsRecovery = readResult.needsRecovery
         val selectedId = store.selectedProfileId() ?: profiles.firstOrNull()?.id.orEmpty()
         val activeId = TunnelService.currentProfileId().orEmpty()
         val rawStatus = TunnelService.currentStatus()
@@ -445,7 +479,8 @@ class MainActivity : FlutterActivity() {
         val running = activeId.isNotEmpty() && !rawStatus.equals("Disconnected", ignoreCase = true)
         val tone = when {
             connected -> "connected"
-            rawStatus.contains("blocked", ignoreCase = true) ||
+            (!running && storageNeedsRecovery) ||
+                rawStatus.contains("blocked", ignoreCase = true) ||
                 rawStatus.contains("failed", ignoreCase = true) ||
                 rawStatus.contains("rejected", ignoreCase = true) ||
                 rawStatus.contains("expired", ignoreCase = true) -> "danger"
@@ -499,10 +534,22 @@ class MainActivity : FlutterActivity() {
         val versionName = try {
             packageManager.getPackageInfo(packageName, 0).versionName.orEmpty()
         } catch (_: Exception) {
-            "0.1.61"
+            "0.1.62"
         }
 
         val evasionTelemetry = runCatching { JSONObject(Portamobile.evasionTelemetry()) }.getOrNull()
+
+        val effectiveStatus = when {
+            connected -> "Connected"
+            !running && storageNeedsRecovery -> "Action required"
+            else -> rawStatus
+        }
+        val effectiveDetail = when {
+            connected -> rawStatus
+            !running && storageNeedsRecovery -> "Saved profile storage needs recovery; tap Restore Network to archive damaged entries."
+            profiles.isEmpty() -> "Add a profile to connect securely."
+            else -> ""
+        }
 
         return JSONObject()
             .put("platform", "android")
@@ -510,14 +557,14 @@ class MainActivity : FlutterActivity() {
             .put("profiles", profilesArray)
             .put("selectedProfileId", selectedId)
             .put("activeProfileId", activeId)
-            .put("status", if (connected) "Connected" else rawStatus)
-            .put("detail", if (connected) rawStatus else if (profiles.isEmpty()) "Add a profile to connect securely." else "")
+            .put("status", effectiveStatus)
+            .put("detail", effectiveDetail)
             .put("tone", tone)
             .put("running", running)
             .put("connected", connected)
             .put("restoring", false)
             .put("disconnecting", false)
-            .put("recoveryAvailable", false)
+            .put("recoveryAvailable", storageNeedsRecovery)
             .put("startupBlocked", false)
             .put("address", details?.address.orEmpty())
             .put("transport", details?.transport.orEmpty())

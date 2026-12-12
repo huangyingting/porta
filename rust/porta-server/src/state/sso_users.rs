@@ -96,16 +96,19 @@ impl SsoUsers {
             }
             None => candidate.push(user),
         }
-        persist(&self.path, &candidate)?;
-        *users = candidate;
+        persist_into(&self.path, &mut users, candidate)?;
         Ok(())
     }
 }
 
-fn persist(path: &Path, users: &[SsoUser]) -> Result<(), SsoUserError> {
+fn persist_into(
+    path: &Path,
+    in_memory: &mut Vec<SsoUser>,
+    candidate: Vec<SsoUser>,
+) -> Result<(), SsoUserError> {
     let data = serde_json::to_vec_pretty(&StoreFile {
         version: STORE_VERSION,
-        users: users.to_vec(),
+        users: candidate.clone(),
     })?;
     let temporary = path.with_extension("json.new");
     {
@@ -119,6 +122,7 @@ fn persist(path: &Path, users: &[SsoUser]) -> Result<(), SsoUserError> {
         file.sync_all()?;
     }
     std::fs::rename(&temporary, path)?;
+    *in_memory = candidate;
     let parent = match path.parent() {
         Some(parent) if !parent.as_os_str().is_empty() => parent,
         _ => Path::new("."),

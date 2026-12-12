@@ -186,9 +186,11 @@ conceal the tunnel from network inspection.
     `thumbprint` pin (`thumbprint=`). Never enable `--allow-any-sni` on a
     gateway unless clients authenticate its certificate via matching SANs or a
     pinned leaf `thumbprint`.
-  - Porta intentionally excludes RFC-violating and root-only raw-socket
-    techniques (such as TTL-limited bad-checksum fake packets) to avoid
-    fragile middlebox breakage and maintain unprivileged client safety.
+  - Portable cross-platform modes (desktop/mobile/unprivileged CLI) exclude
+    RFC-violating and raw-socket techniques to avoid fragile middlebox breakage
+    and preserve sandbox safety; on Linux, privileged kernel-level TCP packet
+    splitting, out-of-order segments, and bad-checksum decoy injection remain
+    strictly opt-in via NFQUEUE (`--tcp-evasion`).
 - Mainland China direct bypass (`--bypass-china` / `bypass_china=1`) and custom
   excluded prefixes (`--exclude-route` / `exclude=`) intentionally route matching
   destination CIDRs directly over the local ISP interface outside the VPN tunnel

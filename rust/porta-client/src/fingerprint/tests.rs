@@ -466,17 +466,24 @@ fn every_browsers_hellos_complete_handshakes() {
 fn firefox_completes_its_p256_share() {
     use rustls::crypto::aws_lc_rs::kx_group;
 
-    let mut client =
-        ClientConnection::new(client_config(Browser::Firefox, false), server_name()).unwrap();
-    let mut server = ServerConnection::new(server_config(Some(vec![kx_group::SECP256R1]))).unwrap();
-    let hellos = handshake(&mut client, &mut server);
-    assert_eq!(hellos.len(), 1, "no HelloRetryRequest for P-256");
-    assert_eq!(
-        client
-            .negotiated_key_exchange_group()
-            .map(|group| group.name()),
-        Some(rustls::NamedGroup::secp256r1)
-    );
+    let shared_client_cfg = client_config(Browser::Firefox, false);
+    let shared_server_cfg = server_config(Some(vec![kx_group::SECP256R1]));
+    for attempt in 1..=2 {
+        let mut client = ClientConnection::new(shared_client_cfg.clone(), server_name()).unwrap();
+        let mut server = ServerConnection::new(shared_server_cfg.clone()).unwrap();
+        let hellos = handshake(&mut client, &mut server);
+        assert_eq!(
+            hellos.len(),
+            1,
+            "no HelloRetryRequest or duplicate P-256 share on attempt {attempt}"
+        );
+        assert_eq!(
+            client
+                .negotiated_key_exchange_group()
+                .map(|group| group.name()),
+            Some(rustls::NamedGroup::secp256r1)
+        );
+    }
 }
 
 #[test]
