@@ -2018,9 +2018,14 @@ class AutomationTests(unittest.TestCase):
 
     def test_backups_round_trip_verify_prune_and_restore_with_an_undo_copy(self):
         root = self.root / "backup"
-        config, state, archives, tools = (root / name for name in ("etc", "state", "archives", "bin"))
-        for directory in (config / "tls", state / "acme", state / "downloads", tools):
+        config, state, archives, tools, systemd_dir = (
+            root / name for name in ("etc", "state", "archives", "bin", "systemd")
+        )
+        for directory in (config / "tls", state / "acme", state / "downloads", tools, systemd_dir):
             directory.mkdir(parents=True)
+        systemd_unit = systemd_dir / "porta.service"
+        systemd_unit.write_text("[Service]\nExecStart=/usr/local/bin/porta-server --v1\n")
+        systemd_unit.chmod(0o600)
         (config / "porta.env").write_text("PORTA_ADMIN_TOKEN=secret\n")
         (config / "tls/server.key").write_text("key")
         for name, text in {"clients.json": "clients-v1", "leases.json": "leases-v1",
@@ -2036,7 +2041,8 @@ class AutomationTests(unittest.TestCase):
             (tools / tool).chmod(0o755)
         env = {**os.environ, "PATH": f"{tools}:/usr/bin:/bin", "PORTA_BACKUP_ALLOW_NONROOT": "1",
                "PORTA_CONFIG_DIR": str(config), "PORTA_STATE_DIR": str(state),
-               "PORTA_BACKUP_DIR": str(archives), "PORTA_READY_URL": "http://127.0.0.1:1/readyz",
+               "PORTA_BACKUP_DIR": str(archives), "PORTA_SYSTEMD_UNIT_PATH": str(systemd_unit),
+               "PORTA_READY_URL": "http://127.0.0.1:1/readyz",
                "TMPDIR": str(self.root / "scratch")}
 
         def backup(*args, success=True):
@@ -2050,7 +2056,8 @@ class AutomationTests(unittest.TestCase):
         listing = subprocess.run(["tar", "-tzf", str(first)], text=True, capture_output=True).stdout
         for member in ("config/porta.env", "config/tls/server.key", "state/clients.json",
                        "state/federation-usage.json", "state/replica.id",
-                       "state/sso-users.json", "state/audit.log.1", "state/acme/cert", "MANIFEST", "SHA256SUMS"):
+                       "state/sso-users.json", "state/audit.log.1", "state/acme/cert",
+                       "systemd/porta.service", "MANIFEST", "SHA256SUMS"):
             self.assertIn(member, listing)
         self.assertNotIn("downloads", listing)
         self.assertNotIn("clients.json.lock", listing)
@@ -2084,6 +2091,7 @@ class AutomationTests(unittest.TestCase):
         (state / "leases.json").unlink()
         (config / "added-later.conf").write_text("new")
         (config / "porta.env").write_text("PORTA_ADMIN_TOKEN=rotated\n")
+        systemd_unit.write_text("[Service]\nExecStart=/usr/local/bin/porta-server --v2\n")
         restored = backup("restore", newest).stdout
         self.assertFalse((config / "added-later.conf").exists())
         self.assertEqual((config / "porta.env").read_text(), "PORTA_ADMIN_TOKEN=secret\n")
@@ -2092,11 +2100,16 @@ class AutomationTests(unittest.TestCase):
         self.assertEqual((state / "federation-usage.json").read_text(), "{\"r1\":{}}")
         self.assertEqual((state / "replica.id").read_text(), "r1")
         self.assertEqual((state / "downloads/porta-client").read_text(), "binary")
+        self.assertEqual(systemd_unit.read_text(), "[Service]\nExecStart=/usr/local/bin/porta-server --v1\n")
+        self.assertEqual(systemd_unit.stat().st_mode & 0o777, 0o600)
         undo = next(state.glob("restore-replaced-*"))
         self.assertEqual((undo / "state/clients.json").read_text(), "clients-v2")
         self.assertEqual((undo / "config/added-later.conf").read_text(), "new")
+        self.assertEqual((undo / "systemd/porta.service").read_text(),
+                         "[Service]\nExecStart=/usr/local/bin/porta-server --v2\n")
         self.assertIn("previous state kept in", restored)
-        self.assertEqual(log.read_text().split("\n")[:2], ["stop porta.service", "start porta.service"])
+        self.assertEqual(log.read_text().split("\n")[:3],
+                         ["stop porta.service", "daemon-reload", "start porta.service"])
 
     def test_documentation_links_and_anchors_resolve(self):
         def slug(heading):
@@ -2962,6 +2975,7 @@ mkdir porta
             ("--max-egress-mbps", "0"),
             ("--public-origin", "http://insecure.example.com"),
             ("--camouflage-upstream", "ftp://bad.example.com"),
+            ("--camouflage-upstream", "https://decoy.example.org"),
             ("--dns-china-upstreams", "auto"),
             ("--upstream-tls-sni", "cdn.example.com"),
             ("--exclude-routes", "0.0.0.0/0"),

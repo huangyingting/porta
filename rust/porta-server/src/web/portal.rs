@@ -5,9 +5,10 @@ use super::downloads::{
 use super::landing::set_crawler_policy;
 use super::oidc::{OidcClient, OidcIdentity, SignInPurpose};
 use super::session::{
-    constant_time_eq, expired_session_cookie, form_urlencode, hash_token, html_escape, parse_form,
-    unix_time_now, CredentialCipher, PortalRole, PortalSession, RequestContext, Response,
-    SessionStore, PORTAL_COOKIE_NAME, PORTAL_SESSION_TTL_SECS,
+    constant_time_eq, expired_oidc_binding_cookie, expired_session_cookie, form_urlencode,
+    hash_token, html_escape, oidc_binding_cookie, parse_form, unix_time_now, CredentialCipher,
+    PortalRole, PortalSession, RequestContext, Response, SessionStore, OIDC_BINDING_COOKIE_NAME,
+    PORTAL_COOKIE_NAME, PORTAL_SESSION_TTL_SECS,
 };
 use crate::ops::abuse::{AbuseGuard, Surface};
 use crate::ops::audit::{Actor, AuditEvent, AuditLog};
@@ -1273,9 +1274,10 @@ impl Portal {
             return Response::not_found();
         };
         match oidc.start(SignInPurpose::Admin).await {
-            Ok(location) => {
-                let mut response = Response::redirect(&location);
+            Ok(start) => {
+                let mut response = Response::redirect(&start.url);
                 response.set_header("Cache-Control", "no-store");
+                response.set_header("Set-Cookie", oidc_binding_cookie(&start.binding_token));
                 response
             }
             Err(error) => {
@@ -1296,9 +1298,10 @@ impl Portal {
             return Response::not_found();
         };
         match oidc.start(SignInPurpose::User).await {
-            Ok(location) => {
-                let mut response = Response::redirect(&location);
+            Ok(start) => {
+                let mut response = Response::redirect(&start.url);
                 response.set_header("Cache-Control", "no-store");
+                response.set_header("Set-Cookie", oidc_binding_cookie(&start.binding_token));
                 response
             }
             Err(error) => {
@@ -1325,9 +1328,12 @@ impl Portal {
         if code.is_empty() || state.is_empty() {
             return admin_sign_in_page(request, true, "", "Single sign-on was cancelled.", 400);
         }
-        let identity = match oidc.finish(&code, &state).await {
+        let binding_token = request.cookie(OIDC_BINDING_COOKIE_NAME);
+        let identity = match oidc.finish(&code, &state, binding_token).await {
             Ok((identity, SignInPurpose::User)) => {
-                return self.user_sso_finish(request, identity, now).await
+                let mut response = self.user_sso_finish(request, identity, now).await;
+                response.add_header("Set-Cookie", expired_oidc_binding_cookie());
+                return response;
             }
             Ok((identity, SignInPurpose::Admin)) => identity,
             Err(error) => {
@@ -1356,7 +1362,9 @@ impl Portal {
             }
         };
         let Some(store) = &self.admins else {
-            return Response::not_found();
+            let mut response = Response::not_found();
+            response.add_header("Set-Cookie", expired_oidc_binding_cookie());
+            return response;
         };
         let admin = identity
             .email_verified
@@ -1377,13 +1385,15 @@ impl Portal {
                 .address(address)
                 .detail(serde_json::json!({ "error": "no administrator for this verified email" })),
             );
-            return admin_sign_in_page(
+            let mut response = admin_sign_in_page(
                 request,
                 true,
                 "",
                 "This account is not an administrator of this gateway.",
                 403,
             );
+            response.add_header("Set-Cookie", expired_oidc_binding_cookie());
+            return response;
         };
         self.record(
             AuditEvent::new(
@@ -1398,11 +1408,13 @@ impl Portal {
             .address(address)
             .detail(serde_json::json!({ "email": identity.email })),
         );
-        self.start_session(
+        let mut response = self.start_session(
             PortalSession::named_admin(&admin.id, &admin.username, "sso", now),
             "/portal/admin",
             now,
-        )
+        );
+        response.add_header("Set-Cookie", expired_oidc_binding_cookie());
+        response
     }
 
     /// Signs a user in with their account, provisioned on first sign-in.

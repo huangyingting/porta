@@ -7,8 +7,9 @@
 //! - a TCP rule matches segments that open a connection (SYN without
 //!   ACK) to one of its ports; later segments of any connection need only
 //!   the address to be allowed, so replies flow;
-//! - a UDP rule matches datagrams with one of its ports at either end, so
-//!   replies from the service match too;
+//! - a UDP rule matches datagrams sent to one of its destination ports;
+//!   replies from a service to the client are admitted by the peer/destination
+//!   address check rather than by matching client-controlled source ports;
 //! - ICMP errors and fragments after the first need only the address.
 
 use std::fmt;
@@ -70,9 +71,9 @@ impl AccessRule {
             }
             Protocol::Udp => {
                 transport.protocol == 17
-                    && transport.ports.is_some_and(|(source, destination)| {
-                        in_range(source) || in_range(destination)
-                    })
+                    && transport
+                        .ports
+                        .is_some_and(|(_, destination)| in_range(destination))
             }
         }
     }
@@ -239,7 +240,7 @@ mod tests {
             ..Transport::default()
         };
         assert!(dns.matches(address, &udp(50_000, 53)));
-        assert!(dns.matches(address, &udp(53, 50_000)));
+        assert!(!dns.matches(address, &udp(53, 50_000)));
         assert!(!dns.matches(address, &udp(50_000, 54)));
         let ping: AccessRule = "10.1.2.0/24 icmp".parse().unwrap();
         assert!(ping.matches(

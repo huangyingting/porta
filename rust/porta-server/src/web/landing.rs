@@ -95,6 +95,7 @@ impl CachedCamouflageEntry {
         Response {
             status: self.status,
             headers: self.headers.clone(),
+            extra_headers: Vec::new(),
             body: self.body.clone(),
             file: None,
         }
@@ -366,6 +367,12 @@ impl CamouflageProxy {
                 _ => {}
             }
         }
+        // Isolate proxied decoy responses from any same-origin script, framing,
+        // MIME-sniffing, or referrer leakage even when the public portal is off.
+        response.set_header("Content-Security-Policy", "sandbox");
+        response.set_header("X-Content-Type-Options", "nosniff");
+        response.set_header("X-Frame-Options", "DENY");
+        response.set_header("Referrer-Policy", "no-referrer");
         if request.method == "HEAD" {
             if let Some(len) = upstream
                 .headers()
@@ -1005,5 +1012,53 @@ mod tests {
         assert_eq!(shed.status, 200);
         assert!(String::from_utf8_lossy(&shed.body).contains("<title>Porta"));
         let _ = slow_task.await;
+    }
+
+    #[tokio::test]
+    async fn camouflage_proxy_forces_sandbox_headers_on_fresh_and_cached_responses() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let decoy_addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0_u8; 1024];
+                    let _ = stream.read(&mut buf).await;
+                    let body = "<html><body><script>alert(1)</script></body></html>";
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nCache-Control: public, max-age=60\r\nContent-Security-Policy: default-src * 'unsafe-inline'\r\nX-Frame-Options: ALLOWALL\r\nReferrer-Policy: unsafe-url\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let proxy = CamouflageProxy::new(format!("http://{decoy_addr}")).unwrap();
+        let site = LandingSite::new(true)
+            .with_public_portal_disabled(true)
+            .with_camouflage(Some(proxy));
+
+        let fresh = site
+            .handle_async(&RequestContext::new("GET", "/decoy"))
+            .await
+            .unwrap();
+        let cached = site
+            .handle_async(&RequestContext::new("GET", "/decoy"))
+            .await
+            .unwrap();
+        let cached_head = site
+            .handle_async(&RequestContext::new("HEAD", "/decoy"))
+            .await
+            .unwrap();
+
+        for response in [&fresh, &cached, &cached_head] {
+            assert_eq!(response.status, 200);
+            assert_eq!(response.header("Content-Security-Policy"), Some("sandbox"));
+            assert_eq!(response.header("X-Content-Type-Options"), Some("nosniff"));
+            assert_eq!(response.header("X-Frame-Options"), Some("DENY"));
+            assert_eq!(response.header("Referrer-Policy"), Some("no-referrer"));
+        }
     }
 }

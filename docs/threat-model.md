@@ -38,7 +38,11 @@
   intermediary CDNs, object storage, and DNS resolvers. Cached manifests on disk
   re-verify their cryptographic signature on load and expire hard after the
   7-day `stale-if-error` blackout window.
-- With `--camouflage-upstream` (and optional `--disable-public-portal`),
+- With `--camouflage-upstream` (which requires `--disable-public-portal` so
+  proxied decoy content cannot share an origin with authenticated portal/admin
+  routes, and stamps `Content-Security-Policy: sandbox`,
+  `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, and
+  `Referrer-Policy: no-referrer` on every decoy response),
   unauthenticated or invalid-credential requests across HTTP/1.1, HTTP/2,
   HTTP/3, WebSocket upgrades, MASQUE Extended `CONNECT`, attestation routes, and
   federation routes receive decoy upstream responses without leaking `Bearer`
@@ -69,12 +73,22 @@
   reconstructed system-only environment.
 - The access invitation travels in a URL fragment, which is removed before
   same-origin POST redemption. Pages use no-store, restrictive CSP, and secure
-  HttpOnly session cookies. The join page uses `Referrer-Policy: same-origin`
+  HttpOnly session cookies. OpenID Connect sign-in flows bind the callback
+  `state` to a short-lived `HttpOnly; Secure; SameSite=Lax` browser cookie
+  (`porta_oidc_state`) scoped to `/auth/oidc/callback`, verified in constant
+  time before consuming the pending state to prevent OIDC Login CSRF. The join
+  page uses `Referrer-Policy: same-origin`
   so browsers preserve the POST's Origin for validation; other portal pages use
   `no-referrer`. Neither sends cross-origin referrers. Profile QR payloads contain the
   client token; protect screenshots, downloaded access QR images, copied
   setup text, clipboard history, and messages as credentials. These controls
   do not protect a compromised browser, server process, or recipient device.
+- Hardware attestation for Android verifies the key attestation certificate
+  chain against Google's attestation roots and revocation list, confirms the
+  key was generated in TEE or StrongBox, checks the pinned Porta APK signing
+  certificate digest alongside the application package name, and requires a
+  hardware-enforced locked bootloader with Verified Boot
+  (`deviceLocked == true`, `verifiedBootState == Verified`).
 
 ## Operator responsibilities
 

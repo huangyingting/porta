@@ -69,10 +69,10 @@ sudo sed -n 's/^PORTA_TOKEN=//p' /etc/porta/porta.env
 面对主动审查探测或端口扫描，可在 `/etc/porta/porta.env` 中配置反向代理伪装站点，未携带合法 Porta 凭据的常规 HTTPS 浏览器或爬虫流量将被原样反向代理到真实网站，而合法客户端则正常建立 MASQUE / HTTP/2 / WebSocket 隧道：
 
 ```sh
-PORTA_SERVER_ARGS="--camouflage-upstream https://example.org --ws-path /cdn-cgi/ws"
+PORTA_SERVER_ARGS="--camouflage-upstream https://example.org --disable-public-portal --ws-path /cdn-cgi/ws"
 ```
 
-- `--camouflage-upstream`：未认证请求透明代理到真实上游站并剔除内部指纹头。
+- `--camouflage-upstream`：未认证请求透明代理到真实上游站并剔除内部指纹头（必须配合 `--disable-public-portal` 以避免伪装页面与门户/管理接口同源，且响应会自动附加 `Content-Security-Policy: sandbox` 等隔离头）。
 - `--ws-path`：自定义 WebSocket 救援路径（默认 `/v1/ws`），便于隐藏在 Cloudflare/Fastly 等 CDN 与反向代理之后。
 - **TLS SNI 伪装、指纹锁定与按节点 DPI 规避：** 客户端侧可通过 `--tls-sni` 与 `--thumbprint`（或配置链接参数 `sni` / `thumbprint`）对外呈现自定义 SNI 并以 SHA-256 指纹强锁定网关证书；服务端与 `scripts/deploy.sh` 均支持 `--profile-evasion off|auto|aggressive`、`--profile-tls-ech off|auto|require` 及 `--profile-ech-config BASE64` 在下发 `porta://profile` 链接中内嵌默认规避与 ECH 策略，并可在 `--manifest-gateways` 中按节点附加 `+evasion=`、`+tls_fragment=`、`+tls_sni_mode=`、`+tls_padding=`、`+tls_ech=`、`+ech_config=` 与 `+quic_evasion=` 属性（服务端 SNI 校验自动归一化 `trailing_dot` 末尾点；使用 `omit` 模式时需配合服务端 `--allow-any-sni` 与客户端 `thumbprint` 锁定）。
 

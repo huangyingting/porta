@@ -219,11 +219,10 @@ impl NetworkPolicy {
         destination: IpAddr,
         transport: &porta_wire::ip::Transport,
     ) -> bool {
-        if self
-            .deny
-            .iter()
-            .any(|rule| rule.matches(destination, transport))
-        {
+        if self.deny.iter().any(|rule| {
+            rule.matches(destination, transport)
+                || (transport.obscured && rule.prefix.contains(&destination))
+        }) {
             return false;
         }
         if self.allow.is_empty() {
@@ -231,11 +230,14 @@ impl NetworkPolicy {
         }
         // Later segments of TCP connections, ICMP errors and later fragments
         // belong to traffic whose opening packet the rules already decided.
-        let follows_up = transport.later_fragment
-            || transport.is_icmp_error()
-            || (transport.protocol == 6
-                && transport.tcp_flags.is_some()
-                && !transport.opens_tcp_connection());
+        // Packets whose transport header could not be inspected must never
+        // satisfy follow-up exemptions.
+        let follows_up = !transport.obscured
+            && (transport.later_fragment
+                || transport.is_icmp_error()
+                || (transport.protocol == 6
+                    && transport.tcp_flags.is_some()
+                    && !transport.opens_tcp_connection()));
         if follows_up {
             return self.permits(destination);
         }
@@ -2178,5 +2180,83 @@ mod tests {
             icmp_fragmentation_needed(&df, &lease, 1100, 7),
             Err(MtuError::InvalidPacket)
         );
+    }
+
+    #[test]
+    fn access_filter_blocks_obscured_ipv6_and_udp_source_port_spoofing() {
+        use crate::policy::{AccessRule, Protocol};
+        use porta_wire::ip::Transport;
+        use std::net::IpAddr;
+
+        let denied_v6: IpAddr = "2001:db8::1".parse().unwrap();
+        let other_v6: IpAddr = "2001:db9::1".parse().unwrap();
+        let deny_https = AccessRule {
+            prefix: "2001:db8::/32".parse().unwrap(),
+            protocol: Protocol::Tcp,
+            ports: Some((443, 443)),
+        };
+
+        let deny_only = NetworkPolicy {
+            deny: vec![deny_https],
+            ..NetworkPolicy::default()
+        };
+        let obscured_v6 = Transport {
+            protocol: 51,
+            ports: None,
+            tcp_flags: None,
+            icmp_type: None,
+            later_fragment: false,
+            obscured: true,
+        };
+        // Obscured IPv6 transport fails closed on any deny rule matching the prefix.
+        assert!(!deny_only.permits_packet(denied_v6, &obscured_v6));
+        assert!(deny_only.permits_packet(other_v6, &obscured_v6));
+
+        // When an allowlist is active, obscured packets never satisfy follow-up exemptions.
+        let allow_only = NetworkPolicy {
+            allow: vec![AccessRule {
+                prefix: "2001:db8::/32".parse().unwrap(),
+                protocol: Protocol::Tcp,
+                ports: Some((443, 443)),
+            }],
+            ..NetworkPolicy::default()
+        };
+        let obscured_followup = Transport {
+            protocol: 6,
+            ports: None,
+            tcp_flags: Some(Transport::TCP_ACK),
+            icmp_type: None,
+            later_fragment: true,
+            obscured: true,
+        };
+        assert!(!allow_only.permits_packet(denied_v6, &obscured_followup));
+
+        // UDP port rules match destination port only so clients cannot spoof source port.
+        let udp_dst: IpAddr = "198.51.100.1".parse().unwrap();
+        let udp_filter = NetworkPolicy {
+            allow: vec![AccessRule {
+                prefix: "198.51.100.0/24".parse().unwrap(),
+                protocol: Protocol::Udp,
+                ports: Some((53, 53)),
+            }],
+            deny: vec![AccessRule {
+                prefix: "198.51.100.0/24".parse().unwrap(),
+                protocol: Protocol::Udp,
+                ports: Some((123, 123)),
+            }],
+            ..NetworkPolicy::default()
+        };
+        let udp = |sport: u16, dport: u16| Transport {
+            protocol: 17,
+            ports: Some((sport, dport)),
+            tcp_flags: None,
+            icmp_type: None,
+            later_fragment: false,
+            obscured: false,
+        };
+        assert!(!udp_filter.permits_packet(udp_dst, &udp(53, 443)));
+        assert!(udp_filter.permits_packet(udp_dst, &udp(53000, 53)));
+        assert!(udp_filter.permits_packet(udp_dst, &udp(123, 53)));
+        assert!(!udp_filter.permits_packet(udp_dst, &udp(53, 123)));
     }
 }

@@ -480,6 +480,7 @@ async fn run() -> Result<Stop> {
             .filter_map(|relay| Some((relay.name()?.to_owned(), relay.readiness())))
             .collect(),
         ipv6: ipv6.map(|ipv6| (ipv6.gateway(), ipv6.prefix())),
+        ipv6_routed: config.ipv6_routed,
         replica: registry.is_replica().then(|| {
             let replica_registry = registry.clone();
             ReplicaReadiness {

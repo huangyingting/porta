@@ -849,6 +849,8 @@ fi
 if [[ -n $camouflage_upstream ]]; then
   [[ $camouflage_upstream =~ ^https?://[][A-Za-z0-9.:-]+(/[A-Za-z0-9._~/-]*)?$ ]] ||
     die "--camouflage-upstream must be an HTTP or HTTPS URL without credentials"
+  $disable_public_portal ||
+    die "--camouflage-upstream requires --disable-public-portal to prevent same-origin session exposure"
   camouflage_upstream=${camouflage_upstream%/}
 fi
 if [[ -n $download_base_url ]]; then
@@ -905,6 +907,9 @@ PY
 ) || die "invalid --ipv6-pool $ipv6_pool"
   read -r ipv6_gateway_cidr ipv6_pool <<<"$ipv6_layout"
   ipv6_arguments=" --ipv6-pool $ipv6_pool"
+  if $ipv6_routed; then
+    ipv6_arguments+=" --ipv6-routed"
+  fi
 elif $ipv6_routed; then
   die "--ipv6-routed requires --ipv6 or --ipv6-pool"
 fi
@@ -2295,6 +2300,7 @@ else
   rm -f /etc/porta/manifest-extra-signing.key
 fi
 chmod 0600 "$environment_file"
+chown root:root "$environment_file"
 {
   echo "# Written by deploy.sh; later runs reuse these options. Edit with care."
   for name in "${saved_option_names[@]}"; do

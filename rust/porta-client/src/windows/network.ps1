@@ -192,7 +192,14 @@ if ($Operation -eq "down") {
             Set-NetIPInterface -InterfaceIndex $restoreIndex -AddressFamily IPv4 -NlMtuBytes $state.mtu.original -ErrorAction Stop
         }
     }
+    if ($state.mtu6 -and $sameInterface) {
+        $current6 = @(Get-NetIPInterface -InterfaceIndex $restoreIndex -AddressFamily IPv6 -ErrorAction SilentlyContinue)
+        if ($current6.Count -eq 1 -and $current6[0].NlMtuBytes -in @($state.mtu6.applied, $state.mtu6.pending)) {
+            Set-NetIPInterface -InterfaceIndex $restoreIndex -AddressFamily IPv6 -NlMtuBytes $state.mtu6.original -ErrorAction Stop
+        }
+    }
     Set-StateField "mtu" $null
+    Set-StateField "mtu6" $null
     Set-StateField "dns" $null
     Save-State
     foreach ($owned in @($state.addresses | Where-Object { $_ -and $sameInterface })) {
@@ -295,6 +302,31 @@ if (-not ($state.mtu -and $state.mtu.applied -eq $Mtu -and -not $state.mtu.pendi
     Set-NetIPInterface -InterfaceIndex $index -AddressFamily IPv4 -NlMtuBytes $Mtu -ErrorAction Stop
     $state.mtu.applied = $Mtu
     $state.mtu.pending = 0
+    Save-State
+}
+if ($AddressCidr6) {
+    if (-not ($state.mtu6 -and $state.mtu6.applied -eq $Mtu -and -not $state.mtu6.pending)) {
+        if (-not $state.mtu6) {
+            $current6 = @(Get-NetIPInterface -InterfaceIndex $index -AddressFamily IPv6 -ErrorAction Stop)
+            if ($current6.Count -ne 1 -or -not $current6[0].NlMtuBytes) {
+                throw "Cannot snapshot the tunnel interface IPv6 MTU."
+            }
+            Set-StateField "mtu6" ([PSCustomObject]@{original=[uint32]$current6[0].NlMtuBytes; applied=0; pending=$Mtu})
+        } else {
+            $state.mtu6.pending = $Mtu
+        }
+        Save-State
+        Set-NetIPInterface -InterfaceIndex $index -AddressFamily IPv6 -NlMtuBytes $Mtu -ErrorAction Stop
+        $state.mtu6.applied = $Mtu
+        $state.mtu6.pending = 0
+        Save-State
+    }
+} elseif ($state.mtu6) {
+    $current6 = @(Get-NetIPInterface -InterfaceIndex $index -AddressFamily IPv6 -ErrorAction SilentlyContinue)
+    if ($current6.Count -eq 1 -and $current6[0].NlMtuBytes -in @($state.mtu6.applied, $state.mtu6.pending)) {
+        Set-NetIPInterface -InterfaceIndex $index -AddressFamily IPv6 -NlMtuBytes $state.mtu6.original -ErrorAction Stop
+    }
+    Set-StateField "mtu6" $null
     Save-State
 }
 $split = $SplitRoutes.Count -gt 0

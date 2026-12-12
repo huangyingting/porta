@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # Backs up and restores a Porta gateway's configuration and state:
 # accounts and devices, leases, usage, administrators, the audit log, the
-# relay identity, ACME certificates, TLS files and /etc/porta (including
-# the tokens in porta.env). Client downloads are left out; deploy.sh
-# fetches them again.
+# relay identity, ACME certificates, TLS files, the systemd service unit
+# (porta.service), and /etc/porta (including the tokens in porta.env).
+# Client downloads are left out; deploy.sh fetches them again.
 #
 # Usage:
 #   sudo porta-backup create [--keep N]   write a new archive (default keep: 14)
@@ -20,6 +20,7 @@ config_directory=${PORTA_CONFIG_DIR:-/etc/porta}
 state_directory=${PORTA_STATE_DIR:-/var/lib/porta}
 backup_directory=${PORTA_BACKUP_DIR:-/var/backups/porta}
 service=porta.service
+systemd_unit_path=${PORTA_SYSTEMD_UNIT_PATH:-/etc/systemd/system/$service}
 ready_url=${PORTA_READY_URL:-}
 
 cleanup=()
@@ -57,8 +58,8 @@ admin_url() {
     return
   fi
   local port=9090
-  if [[ -f /etc/systemd/system/$service ]]; then
-    port=$(sed -n 's/.*--admin-listen 127\.0\.0\.1:\([0-9]*\).*/\1/p' "/etc/systemd/system/$service" | head -n 1)
+  if [[ -f $systemd_unit_path ]]; then
+    port=$(sed -n 's/.*--admin-listen 127\.0\.0\.1:\([0-9]*\).*/\1/p' "$systemd_unit_path" | head -n 1)
     port=${port:-9090}
   fi
   printf 'http://127.0.0.1:%s/readyz' "$port"
@@ -90,6 +91,14 @@ create() {
     mkdir -p "$staging/state/$(dirname "$entry")"
     cp -a "$state_directory/$entry" "$staging/state/$entry"
   done < <(state_entries)
+  local entries=(MANIFEST SHA256SUMS config state)
+  local hash_paths=(config state MANIFEST)
+  if [[ -f $systemd_unit_path ]]; then
+    mkdir -p "$staging/systemd"
+    cp -pL "$systemd_unit_path" "$staging/systemd/$service"
+    entries+=(systemd)
+    hash_paths+=(systemd)
+  fi
   {
     echo "format=1"
     echo "created=$stamp"
@@ -98,10 +107,10 @@ create() {
       echo "server=$(/usr/local/bin/porta-server --version 2>/dev/null | head -n 1)"
     fi
   } >"$staging/MANIFEST"
-  (cd "$staging" && find config state MANIFEST -type f -print0 | sort -z | xargs -0 sha256sum) \
+  (cd "$staging" && find "${hash_paths[@]}" -type f -print0 | sort -z | xargs -0 sha256sum) \
     >"$staging/SHA256SUMS"
   archive="$backup_directory/porta-$stamp.tar.gz"
-  tar -C "$staging" -czpf "$archive.partial" MANIFEST SHA256SUMS config state
+  tar -C "$staging" -czpf "$archive.partial" "${entries[@]}"
   mv "$archive.partial" "$archive"
   chmod 0600 "$archive"
   echo "$archive"
@@ -173,6 +182,18 @@ restore() {
     while IFS= read -r entry; do
       chown -R porta:porta "$state_directory/$entry"
     done < <(state_entries)
+  fi
+  if [[ -f $directory/systemd/$service ]]; then
+    if [[ -f $systemd_unit_path ]]; then
+      mkdir -p "$aside/systemd"
+      cp -pL "$systemd_unit_path" "$aside/systemd/$service"
+    fi
+    install -d -m 0755 "$(dirname "$systemd_unit_path")"
+    cp -p "$directory/systemd/$service" "$systemd_unit_path"
+    if [[ $EUID -eq 0 ]]; then
+      chown root:root "$systemd_unit_path"
+    fi
+    systemctl daemon-reload
   fi
   echo "starting $service"
   systemctl start "$service"

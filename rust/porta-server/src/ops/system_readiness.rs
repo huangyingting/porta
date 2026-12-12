@@ -1,7 +1,7 @@
 use crate::ops::readiness::{Probe, Readiness, ReadinessCheck};
 use anyhow::{anyhow, bail, Context, Result};
 use futures_util::FutureExt;
-use ipnet::Ipv4Net;
+use ipnet::{IpNet, Ipv4Net};
 use serde::Deserialize;
 use serde_json::{Map, Value};
 use std::collections::BTreeSet;
@@ -34,6 +34,9 @@ pub struct SystemReadinessConfig {
     /// The gateway's IPv6 address and the IPv6 client pool, when clients
     /// get IPv6.
     pub ipv6: Option<(std::net::Ipv6Addr, ipnet::Ipv6Net)>,
+    /// True when the IPv6 pool is globally routed rather than masqueraded in
+    /// nftables (`--ipv6-routed`).
+    pub ipv6_routed: bool,
     /// Replica account-sync readiness check when running with `--federation-primary`.
     pub replica: Option<ReplicaReadiness>,
 }
@@ -198,6 +201,60 @@ pub fn system_readiness(config: SystemReadinessConfig) -> Result<Readiness> {
                 Ok(())
             }
         }));
+        checks.push(required_probe("pool_ipv6_route", {
+            let config = config.clone();
+            move |cancellation| {
+                let config = config.clone();
+                async move {
+                    let routes = read_routes_family(
+                        "-6",
+                        &["exact".to_string(), prefix.to_string()],
+                        cancellation,
+                    )
+                    .await?;
+                    if routes.iter().any(|route| {
+                        route.destination.parse::<ipnet::Ipv6Net>().ok() == Some(prefix)
+                            && route.device == config.interface
+                            && route.usable()
+                    }) {
+                        return Ok(());
+                    }
+                    bail!(
+                        "missing usable IPv6 route for {prefix} on {}",
+                        config.interface
+                    )
+                }
+            }
+        }));
+        checks.push(required_probe("egress_ipv6_route", {
+            let config = config.clone();
+            move |cancellation| {
+                let config = config.clone();
+                async move {
+                    readiness_egress_ipv6(&config, cancellation).await?;
+                    Ok(())
+                }
+            }
+        }));
+        checks.push(required_probe("porta_ipv6_forward_rules", {
+            let config = config.clone();
+            move |cancellation| {
+                let config = config.clone();
+                async move { check_porta_ipv6_rules(&config, prefix, false, cancellation).await }
+            }
+        }));
+        let require_ipv6_nat = config.require_nat && !config.ipv6_routed;
+        checks.push(optional_or_required_probe(
+            "porta_ipv6_nat_rules",
+            require_ipv6_nat,
+            require_ipv6_nat.then(|| {
+                let config = config.clone();
+                move |cancellation| {
+                    let config = config.clone();
+                    async move { check_porta_ipv6_rules(&config, prefix, true, cancellation).await }
+                }
+            }),
+        ));
     }
     checks.push(required_probe("porta_forward_rules", {
         let config = config.clone();
@@ -321,6 +378,9 @@ fn validate_config(config: &SystemReadinessConfig) -> Result<()> {
             bail!("--readiness-egress-url must be an HTTP(S) URL without credentials");
         }
     }
+    if config.ipv6_routed && config.ipv6.is_none() {
+        bail!("--ipv6-routed requires --ipv6-pool");
+    }
     if config.dns_name.is_some() && config.dns_address.is_none() {
         bail!("--dns must be an IP address when --readiness-dns-name is configured");
     }
@@ -432,9 +492,17 @@ async fn read_routes(
     selector: &[String],
     cancellation: CancellationToken,
 ) -> Result<Vec<ReadinessRoute>> {
+    read_routes_family("-4", selector, cancellation).await
+}
+
+async fn read_routes_family(
+    family: &str,
+    selector: &[String],
+    cancellation: CancellationToken,
+) -> Result<Vec<ReadinessRoute>> {
     let mut arguments = vec![
         "-j".to_string(),
-        "-4".to_string(),
+        family.to_string(),
         "route".to_string(),
         "show".to_string(),
     ];
@@ -448,7 +516,23 @@ async fn readiness_egress(
     config: &SystemReadinessConfig,
     cancellation: CancellationToken,
 ) -> Result<String> {
-    let mut routes = read_routes(&["default".to_string()], cancellation.clone()).await?;
+    readiness_egress_family(config, "-4", cancellation).await
+}
+
+async fn readiness_egress_ipv6(
+    config: &SystemReadinessConfig,
+    cancellation: CancellationToken,
+) -> Result<String> {
+    readiness_egress_family(config, "-6", cancellation).await
+}
+
+async fn readiness_egress_family(
+    config: &SystemReadinessConfig,
+    family: &str,
+    cancellation: CancellationToken,
+) -> Result<String> {
+    let mut routes =
+        read_routes_family(family, &["default".to_string()], cancellation.clone()).await?;
     if routes.is_empty() {
         bail!("no default route");
     }
@@ -471,7 +555,7 @@ async fn readiness_egress(
     {
         bail!("default routes have ambiguous equal-priority egress interfaces");
     }
-    let link = read_link(&route.device, cancellation).await?;
+    let link = read_link_family(&route.device, family, cancellation).await?;
     if !link.flags.iter().any(|flag| flag == "UP") {
         bail!("egress interface {} is down", route.device);
     }
@@ -835,7 +919,50 @@ async fn check_porta_rules(
         Some(upstream) => upstream.interface.clone(),
         None => readiness_egress(config, cancellation.clone()).await?,
     };
-    let data = run_command("nft", &["-j", "list", "table", "ip", "porta"], cancellation).await?;
+    check_porta_family_rules(
+        &config.interface,
+        &egress,
+        "ip",
+        IpNet::V4(config.pool),
+        nat,
+        cancellation,
+    )
+    .await
+}
+
+async fn check_porta_ipv6_rules(
+    config: &SystemReadinessConfig,
+    prefix: ipnet::Ipv6Net,
+    nat: bool,
+    cancellation: CancellationToken,
+) -> Result<()> {
+    // IPv6 leaves only through the physical egress interface (server-up.sh).
+    let egress = readiness_egress_ipv6(config, cancellation.clone()).await?;
+    check_porta_family_rules(
+        &config.interface,
+        &egress,
+        "ip6",
+        IpNet::V6(prefix),
+        nat,
+        cancellation,
+    )
+    .await
+}
+
+async fn check_porta_family_rules(
+    interface: &str,
+    egress: &str,
+    family: &str,
+    pool: IpNet,
+    nat: bool,
+    cancellation: CancellationToken,
+) -> Result<()> {
+    let data = run_command(
+        "nft",
+        &["-j", "list", "table", family, "porta"],
+        cancellation,
+    )
+    .await?;
     let table: NftDocument =
         serde_json::from_slice(&data).context("decode Porta nftables rules")?;
     let (chain_name, chain_type, hook) = if nat {
@@ -859,20 +986,22 @@ async fn check_porta_rules(
         }
     }
     if !found_chain {
-        bail!("Porta {chain_name} base chain is missing or has the wrong hook/type/policy");
+        bail!(
+            "Porta {family} {chain_name} base chain is missing or has the wrong hook/type/policy"
+        );
     }
     if nat {
         if !rules.first().is_some_and(|rule| {
-            matches_porta_rule(rule, "", &egress, Some(config.pool), false, "masquerade")
+            matches_porta_rule(rule, "", egress, Some(pool), false, "masquerade")
         }) {
-            bail!("Porta pool masquerade rule is missing or preceded by another rule");
+            bail!("Porta {family} pool masquerade rule is missing or preceded by another rule");
         }
     } else if rules.len() < 2
-        || !matches_porta_rule(&rules[0], &config.interface, &egress, None, false, "accept")
-        || !matches_porta_rule(&rules[1], &egress, &config.interface, None, true, "accept")
+        || !matches_porta_rule(&rules[0], interface, egress, None, false, "accept")
+        || !matches_porta_rule(&rules[1], egress, interface, None, true, "accept")
     {
         bail!(
-            "Porta outbound/established-return forwarding rules are missing or preceded by other rules"
+            "Porta {family} outbound/established-return forwarding rules are missing or preceded by other rules"
         );
     }
     Ok(())
@@ -1219,7 +1348,7 @@ fn matches_porta_rule(
     rule: &NftRule,
     input: &str,
     output: &str,
-    pool: Option<Ipv4Net>,
+    pool: Option<IpNet>,
     established: bool,
     verdict: &str,
 ) -> bool {
@@ -1273,6 +1402,10 @@ fn matches_porta_rule(
                 }
             }
             if let Some(pool) = pool {
+                let expected_protocol = match pool {
+                    IpNet::V4(_) => "ip",
+                    IpNet::V6(_) => "ip6",
+                };
                 let payload = left.get("payload").and_then(Value::as_object);
                 let prefix = matcher
                     .get("right")
@@ -1282,7 +1415,7 @@ fn matches_porta_rule(
                 if payload
                     .and_then(|payload| payload.get("protocol"))
                     .and_then(Value::as_str)
-                    == Some("ip")
+                    == Some(expected_protocol)
                     && payload
                         .and_then(|payload| payload.get("field"))
                         .and_then(Value::as_str)
@@ -1290,7 +1423,8 @@ fn matches_porta_rule(
                     && prefix
                         .and_then(|prefix| prefix.get("addr"))
                         .and_then(Value::as_str)
-                        .is_some_and(|address| address == pool.network().to_string())
+                        .and_then(|address| address.parse::<IpAddr>().ok())
+                        == Some(pool.network())
                     && prefix
                         .and_then(|prefix| prefix.get("len"))
                         .and_then(Value::as_u64)
@@ -1356,6 +1490,7 @@ mod tests {
             upstream: None,
             exits: Vec::new(),
             ipv6: None,
+            ipv6_routed: false,
             replica: None,
         };
         assert!(validate_config(&base).is_ok());
@@ -1399,6 +1534,7 @@ mod tests {
             }),
             exits: Vec::new(),
             ipv6: None,
+            ipv6_routed: false,
             replica: None,
         };
         let report = system_readiness(config).unwrap().check().await;
@@ -1581,6 +1717,85 @@ mod tests {
             "eth0",
             8443,
             &expected
+        ));
+    }
+
+    #[tokio::test]
+    async fn ipv6_readiness_validates_routed_mode_registers_checks_and_matches_nft_rules() {
+        let mut config = SystemReadinessConfig {
+            interface: "porta0".to_string(),
+            gateway: "10.66.0.1".parse().unwrap(),
+            pool: "10.66.0.0/24".parse().unwrap(),
+            mtu: 1400,
+            egress_interface: Some("eth0".to_string()),
+            require_nat: true,
+            require_input_guard: false,
+            public_port: 8443,
+            timeout: Duration::from_millis(500),
+            egress_url: None,
+            dns_name: None,
+            dns_address: None,
+            upstream: None,
+            exits: Vec::new(),
+            ipv6: None,
+            ipv6_routed: true,
+            replica: None,
+        };
+        assert!(validate_config(&config).is_err());
+
+        config.ipv6 = Some(("fd66::1".parse().unwrap(), "fd66::/64".parse().unwrap()));
+        assert!(validate_config(&config).is_ok());
+
+        // Routed IPv6 disables NAT66 check while still requiring route and forwarding checks.
+        let routed_report = system_readiness(config.clone()).unwrap().check().await;
+        assert!(routed_report.components["pool_ipv6_route"].required);
+        assert!(routed_report.components["egress_ipv6_route"].required);
+        assert!(routed_report.components["porta_ipv6_forward_rules"].required);
+        assert!(!routed_report.components["porta_ipv6_nat_rules"].required);
+        assert_eq!(
+            routed_report.components["porta_ipv6_nat_rules"].status,
+            "disabled"
+        );
+
+        // NAT66 mode requires porta_ipv6_nat_rules.
+        config.ipv6_routed = false;
+        let nat_report = system_readiness(config).unwrap().check().await;
+        assert!(nat_report.components["porta_ipv6_nat_rules"].required);
+        assert_ne!(
+            nat_report.components["porta_ipv6_nat_rules"].status,
+            "disabled"
+        );
+
+        // matches_porta_rule distinguishes IPv6 prefix rules from IPv4 rules.
+        let pool6: IpNet = "fd66::/64".parse().unwrap();
+        let nat6_rule = rule(json!([
+            {"match": {"op": "==", "left": {"meta": {"key": "oifname"}}, "right": "eth0"}},
+            {"match": {"op": "==", "left": {"payload": {"protocol": "ip6", "field": "saddr"}}, "right": {"prefix": {"addr": "fd66::", "len": 64}}}},
+            {"masquerade": null}
+        ]));
+        assert!(matches_porta_rule(
+            &nat6_rule,
+            "",
+            "eth0",
+            Some(pool6),
+            false,
+            "masquerade"
+        ));
+        assert!(!matches_porta_rule(
+            &nat6_rule,
+            "",
+            "eth0",
+            Some("10.66.0.0/24".parse().unwrap()),
+            false,
+            "masquerade"
+        ));
+        assert!(!matches_porta_rule(
+            &nat6_rule,
+            "",
+            "eth0",
+            Some("fd67::/64".parse().unwrap()),
+            false,
+            "masquerade"
         ));
     }
 }

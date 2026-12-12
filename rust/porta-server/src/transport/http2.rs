@@ -1,4 +1,4 @@
-use anyhow::Result;
+use anyhow::{Context as _, Result};
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use futures_util::future::BoxFuture;
 use http::{HeaderMap, Request, Response, StatusCode, Version};
@@ -788,6 +788,57 @@ where
     }
 }
 
+async fn prepare_downlink_packet(
+    session: &Session,
+    packet: Bytes,
+    mtu_usize: usize,
+    icmp_after: &mut Instant,
+) -> Result<Vec<Bytes>> {
+    let packet = clamp_packet_mss(packet, mtu_usize);
+    if packet.len() <= mtu_usize {
+        return Ok(vec![packet]);
+    }
+    match fragment_ipv4(&packet, mtu_usize) {
+        Ok(fragments) => {
+            session.services().metrics.mtu_fragmented();
+            Ok(fragments)
+        }
+        Err(MtuError::FragmentationNeeded) => {
+            let now = Instant::now();
+            if now < *icmp_after {
+                session.services().metrics.mtu_icmp_rate_limited();
+                return Ok(Vec::new());
+            }
+            match icmp_fragmentation_needed(
+                &packet,
+                &session.lease,
+                mtu_usize,
+                ICMP_IDENTIFICATION.fetch_add(1, Ordering::Relaxed) as u16,
+            ) {
+                Ok(reply) => {
+                    session
+                        .services()
+                        .router
+                        .inject_validated(session.cancellation.clone(), reply)
+                        .await
+                        .map_err(anyhow::Error::new)?;
+                    *icmp_after = now + Duration::from_millis(100);
+                    session.services().metrics.mtu_icmp_sent();
+                }
+                Err(MtuError::IcmpSuppressed) => {
+                    session.services().metrics.mtu_icmp_suppressed();
+                }
+                Err(_) => session.services().metrics.invalid_tun_packet(),
+            }
+            Ok(Vec::new())
+        }
+        Err(_) => {
+            session.services().metrics.invalid_tun_packet();
+            Ok(Vec::new())
+        }
+    }
+}
+
 async fn send_masque_downlink<W>(
     session: &Session,
     packet: Bytes,
@@ -799,74 +850,26 @@ where
     W: AsyncWrite + Unpin,
 {
     let mtu_usize = usize::from(mtu);
-    let packet = clamp_packet_mss(packet, mtu_usize);
-    if packet.len() > mtu_usize {
-        match fragment_ipv4(&packet, usize::from(mtu)) {
-            Ok(fragments) => {
-                session.services().metrics.mtu_fragmented();
-                let mut control = BytesMut::with_capacity(packet.len() + fragments.len() * 16);
-                for fragment in fragments {
-                    append_ip_capsule(&mut control, &fragment)?;
-                    session.services().metrics.sent_to_client();
-                    session.usage.downloaded(fragment.len() as u64, 1);
-                }
-                write_masque_output(output, &control, session).await?;
-                return Ok(());
-            }
-            Err(MtuError::FragmentationNeeded) => {
-                let now = Instant::now();
-                if now < *icmp_after {
-                    session.services().metrics.mtu_icmp_rate_limited();
-                    return Ok(());
-                }
-                match icmp_fragmentation_needed(
-                    &packet,
-                    &session.lease,
-                    usize::from(mtu),
-                    ICMP_IDENTIFICATION.fetch_add(1, Ordering::Relaxed) as u16,
-                ) {
-                    Ok(reply) => {
-                        session
-                            .services()
-                            .router
-                            .inject_validated(session.cancellation.clone(), reply)
-                            .await
-                            .map_err(anyhow::Error::new)?;
-                        *icmp_after = now + Duration::from_millis(100);
-                        session.services().metrics.mtu_icmp_sent();
-                    }
-                    Err(MtuError::IcmpSuppressed) => {
-                        session.services().metrics.mtu_icmp_suppressed();
-                    }
-                    Err(_) => session.services().metrics.invalid_tun_packet(),
-                }
-                return Ok(());
-            }
-            Err(_) => {
-                session.services().metrics.invalid_tun_packet();
-                return Ok(());
-            }
-        }
-    }
-
-    let mut control = BytesMut::with_capacity(packet.len() + 16);
-    append_ip_capsule(&mut control, &packet)?;
-    session.services().metrics.sent_to_client();
-    session.usage.downloaded(packet.len() as u64, 1);
-    let mut count = 1;
-    let mut bytes = packet.len();
-    while count < PACKET_BATCH && bytes < BATCH_BYTES {
-        let Some(packet) = session.downlink.try_packet() else {
-            break;
-        };
-        let packet = clamp_packet_mss(packet, mtu_usize);
-        append_ip_capsule(&mut control, &packet)?;
+    let mut control = BytesMut::with_capacity((packet.len() + 16).min(BATCH_BYTES));
+    let mut next_packet = Some(packet);
+    let mut count = 0;
+    let mut bytes = 0;
+    while let Some(packet) = next_packet {
         count += 1;
-        bytes += packet.len();
-        session.services().metrics.sent_to_client();
-        session.usage.downloaded(packet.len() as u64, 1);
+        for ready in prepare_downlink_packet(session, packet, mtu_usize, icmp_after).await? {
+            append_ip_capsule(&mut control, &ready)?;
+            bytes += ready.len();
+            session.services().metrics.sent_to_client();
+            session.usage.downloaded(ready.len() as u64, 1);
+        }
+        if count >= PACKET_BATCH || bytes >= BATCH_BYTES {
+            break;
+        }
+        next_packet = session.downlink.try_packet();
     }
-    write_masque_output(output, &control, session).await?;
+    if !control.is_empty() {
+        write_masque_output(output, &control, session).await?;
+    }
     Ok(())
 }
 
@@ -1044,83 +1047,21 @@ where
 
     out_buffer.clear();
     let mtu_usize = usize::from(mtu);
-    let append_one =
-        |pkt: Bytes, out: &mut Vec<u8>, icmp_after: &mut Instant| -> Result<Option<Bytes>> {
-            let pkt = clamp_packet_mss(pkt, mtu_usize);
-            if pkt.len() > mtu_usize {
-                match fragment_ipv4(&pkt, mtu_usize) {
-                    Ok(fragments) => {
-                        session.services().metrics.mtu_fragmented();
-                        for fragment in fragments {
-                            encode_frame(Opcode::Binary, &fragment, None, out)
-                                .map_err(anyhow::Error::new)?;
-                            session.services().metrics.sent_to_client();
-                            session.usage.downloaded(fragment.len() as u64, 1);
-                        }
-                        return Ok(None);
-                    }
-                    Err(MtuError::FragmentationNeeded) => {
-                        let now = Instant::now();
-                        if now < *icmp_after {
-                            session.services().metrics.mtu_icmp_rate_limited();
-                            return Ok(None);
-                        }
-                        match icmp_fragmentation_needed(
-                            &pkt,
-                            &session.lease,
-                            mtu_usize,
-                            ICMP_IDENTIFICATION.fetch_add(1, Ordering::Relaxed) as u16,
-                        ) {
-                            Ok(reply) => {
-                                *icmp_after = now + Duration::from_millis(100);
-                                return Ok(Some(reply));
-                            }
-                            Err(MtuError::IcmpSuppressed) => {
-                                session.services().metrics.mtu_icmp_suppressed();
-                            }
-                            Err(_) => session.services().metrics.invalid_tun_packet(),
-                        }
-                        return Ok(None);
-                    }
-                    Err(_) => {
-                        session.services().metrics.invalid_tun_packet();
-                        return Ok(None);
-                    }
-                }
-            }
-            encode_frame(Opcode::Binary, &pkt, None, out).map_err(anyhow::Error::new)?;
-            session.services().metrics.sent_to_client();
-            session.usage.downloaded(pkt.len() as u64, 1);
-            Ok(None)
-        };
-
-    let first_len = packet.len();
-    if let Some(reply) = append_one(packet, out_buffer, icmp_after)? {
-        session
-            .services()
-            .router
-            .inject_validated(session.cancellation.clone(), reply)
-            .await
-            .map_err(anyhow::Error::new)?;
-        session.services().metrics.mtu_icmp_sent();
-    }
-    let mut count = 1;
-    let mut bytes = first_len;
-    while count < PACKET_BATCH && bytes < BATCH_BYTES {
-        let Some(next) = session.downlink.try_packet() else {
-            break;
-        };
+    let mut next_packet = Some(packet);
+    let mut count = 0;
+    let mut bytes = 0;
+    while let Some(packet) = next_packet {
         count += 1;
-        bytes += next.len();
-        if let Some(reply) = append_one(next, out_buffer, icmp_after)? {
-            session
-                .services()
-                .router
-                .inject_validated(session.cancellation.clone(), reply)
-                .await
-                .map_err(anyhow::Error::new)?;
-            session.services().metrics.mtu_icmp_sent();
+        for ready in prepare_downlink_packet(session, packet, mtu_usize, icmp_after).await? {
+            encode_frame(Opcode::Binary, &ready, None, out_buffer).map_err(anyhow::Error::new)?;
+            bytes += ready.len();
+            session.services().metrics.sent_to_client();
+            session.usage.downloaded(ready.len() as u64, 1);
         }
+        if count >= PACKET_BATCH || bytes >= BATCH_BYTES {
+            break;
+        }
+        next_packet = session.downlink.try_packet();
     }
     if !out_buffer.is_empty() {
         write_masque_output(output, out_buffer, session).await?;
@@ -1139,6 +1080,7 @@ where
     B::Error: std::error::Error + Send + Sync + 'static,
 {
     let mut input = BytesMut::with_capacity(usize::from(config.mtu) * 2);
+    let mut icmp_after = Instant::now();
     let mut next_keepalive = tokio::time::Instant::now()
         + porta_client::tunnel::ws::jitter_keepalive(config.keepalive_interval);
     loop {
@@ -1160,8 +1102,14 @@ where
                 let Some(packet) = packet else {
                     return Ok(());
                 };
-                let batch = frame_downlink_batch(packet, &session, usize::from(config.mtu));
-                if !send_output(&output, batch, &session).await {
+                let batch = frame_downlink_batch(
+                    packet,
+                    &session,
+                    usize::from(config.mtu),
+                    &mut icmp_after,
+                )
+                .await?;
+                if !batch.is_empty() && !send_output(&output, batch, &session).await {
                     return Ok(());
                 }
             }
@@ -1225,28 +1173,33 @@ async fn consume_uploads(input: &mut BytesMut, session: &Session, mtu: u16) -> R
     }
 }
 
-fn frame_downlink_batch(first: Bytes, session: &Session, mtu: usize) -> Bytes {
+async fn frame_downlink_batch(
+    first: Bytes,
+    session: &Session,
+    mtu: usize,
+    icmp_after: &mut Instant,
+) -> Result<Bytes> {
     let mut output = BytesMut::with_capacity((first.len() + 2).min(BATCH_BYTES));
-    let mut packet = first;
+    let mut next_packet = Some(first);
     let mut count = 0;
     let mut packet_bytes = 0;
-    loop {
-        let packet_clamped = clamp_packet_mss(packet, mtu);
-        output.put_u16(packet_clamped.len() as u16);
-        output.extend_from_slice(&packet_clamped);
-        packet_bytes += packet_clamped.len();
+    while let Some(packet) = next_packet {
         count += 1;
-        session.services().metrics.sent_to_client();
-        session.usage.downloaded(packet_clamped.len() as u64, 1);
+        for ready in prepare_downlink_packet(session, packet, mtu, icmp_after).await? {
+            let length =
+                u16::try_from(ready.len()).context("downlink packet exceeds u16 frame length")?;
+            output.put_u16(length);
+            output.extend_from_slice(&ready);
+            packet_bytes += ready.len();
+            session.services().metrics.sent_to_client();
+            session.usage.downloaded(ready.len() as u64, 1);
+        }
         if count >= PACKET_BATCH || packet_bytes >= BATCH_BYTES {
             break;
         }
-        let Some(next) = session.downlink.try_packet() else {
-            break;
-        };
-        packet = next;
+        next_packet = session.downlink.try_packet();
     }
-    output.freeze()
+    Ok(output.freeze())
 }
 
 struct ChannelBody {
@@ -1491,7 +1444,10 @@ mod tests {
         consume_uploads(&mut framed, &session, 1400).await.unwrap();
         assert_eq!(uploads.lock().unwrap().len(), 1);
         let echoed = downlink.try_packet().unwrap();
-        let batch = frame_downlink_batch(echoed, &session, 1400);
+        let mut icmp_after = Instant::now();
+        let batch = frame_downlink_batch(echoed, &session, 1400, &mut icmp_after)
+            .await
+            .unwrap();
         assert_eq!(&batch[..2], &28_u16.to_be_bytes());
         assert_eq!(&batch[2..], &packet);
 
@@ -2278,5 +2234,167 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
+    }
+
+    struct FakeDualStackLeases;
+
+    impl LeaseAllocator for FakeDualStackLeases {
+        fn acquire(&self, _request: LeaseRequest) -> BoxFuture<'static, Result<Lease, LeaseError>> {
+            Box::pin(async {
+                Ok(Lease {
+                    address: "10.66.0.2".parse().unwrap(),
+                    prefix_len: 24,
+                    gateway: "10.66.0.1".parse().unwrap(),
+                    opaque_id: 1,
+                    ipv6: Some(crate::transport::session::Ipv6Lease {
+                        address: "fd66::2".parse().unwrap(),
+                        prefix_len: 64,
+                        gateway: "fd66::1".parse().unwrap(),
+                    }),
+                })
+            })
+        }
+
+        fn release(&self, _lease: &Lease) {}
+    }
+
+    struct CaptureRouter {
+        injected: Arc<Mutex<Vec<Bytes>>>,
+        downlink: Arc<PacketQueue>,
+    }
+
+    impl PacketRouter for CaptureRouter {
+        fn register(
+            &self,
+            request: RouteRequest,
+        ) -> BoxFuture<'static, Result<RouteSession, RouteError>> {
+            let downlink = self.downlink.clone();
+            Box::pin(async move {
+                Ok(RouteSession {
+                    downlink,
+                    cancellation: request.parent.child_token(),
+                    collapsed_backend: false,
+                    cleanup: Arc::new(NoopCleanup),
+                })
+            })
+        }
+
+        fn inject_from_client(
+            &self,
+            _cancellation: CancellationToken,
+            _lease: std::net::Ipv4Addr,
+            packet: Bytes,
+        ) -> BoxFuture<'static, Result<(), RouteError>> {
+            let injected = self.injected.clone();
+            Box::pin(async move {
+                injected.lock().unwrap().push(packet);
+                Ok(())
+            })
+        }
+
+        fn inject_validated(
+            &self,
+            _cancellation: CancellationToken,
+            packet: Bytes,
+        ) -> BoxFuture<'static, Result<(), RouteError>> {
+            let injected = self.injected.clone();
+            Box::pin(async move {
+                injected.lock().unwrap().push(packet);
+                Ok(())
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn downlink_preparation_handles_oversized_ipv6_ptb_and_ipv4_fragmentation() {
+        let uploads = Arc::new(Mutex::new(Vec::new()));
+        let downlink = PacketQueue::new(QueueConfig::HTTP2, 0, Arc::new(NoopMetrics));
+        let services = Arc::new(Services {
+            authenticator: Arc::new(FakeAuthenticator),
+            leases: Arc::new(FakeDualStackLeases),
+            router: Arc::new(CaptureRouter {
+                injected: uploads.clone(),
+                downlink: downlink.clone(),
+            }),
+            usage: Arc::new(NoopUsage),
+            metrics: Arc::new(NoopMetrics),
+            routing: Default::default(),
+            capacity: Default::default(),
+            shutdown: tokio_util::sync::CancellationToken::new(),
+        });
+        let session = services
+            .open(OpenSessionRequest {
+                authentication: AuthenticationRequest {
+                    bearer_token: "0123456789abcdef".into(),
+                    proof: DeviceProof {
+                        device_id: "d-test".into(),
+                        ..DeviceProof::default()
+                    },
+                    method: http::Method::POST,
+                    path: TUNNEL_PATH.into(),
+                    peer: "127.0.0.1:1234".parse().unwrap(),
+                    standard: false,
+                    client_version: None,
+                },
+                group_id: Some("session-ipv6-ptb".into()),
+                route: RouteKind::Http2Lane {
+                    session_id: "session-ipv6-ptb".into(),
+                    lane: 0,
+                    lanes: 1,
+                    backend_connection: "peer".into(),
+                },
+                transport: "HTTP/2".into(),
+            })
+            .await
+            .unwrap();
+
+        // Oversized IPv6 packet (1400 bytes, tunnel MTU 1280) is not framed and triggers ICMPv6 PTB.
+        let mut ipv6 = vec![0x55_u8; 1400];
+        ipv6[..40].fill(0);
+        ipv6[0] = 0x60;
+        ipv6[4..6].copy_from_slice(&((1400 - 40) as u16).to_be_bytes());
+        ipv6[6] = 17; // UDP
+        ipv6[7] = 64;
+        let peer_v6: std::net::Ipv6Addr = "2001:db8::1".parse().unwrap();
+        let client_v6: std::net::Ipv6Addr = "fd66::2".parse().unwrap();
+        let gw_v6: std::net::Ipv6Addr = "fd66::1".parse().unwrap();
+        ipv6[8..24].copy_from_slice(&peer_v6.octets());
+        ipv6[24..40].copy_from_slice(&client_v6.octets());
+        let mut icmp_after = Instant::now();
+        let batch = frame_downlink_batch(Bytes::from(ipv6), &session, 1280, &mut icmp_after)
+            .await
+            .unwrap();
+        assert!(batch.is_empty());
+        {
+            let sent = uploads.lock().unwrap();
+            assert_eq!(sent.len(), 1);
+            let ptb = &sent[0];
+            assert_eq!(ptb[0] >> 4, 6);
+            assert_eq!(ptb[6], 58); // ICMPv6
+            assert_eq!(&ptb[8..24], &gw_v6.octets());
+            assert_eq!(&ptb[24..40], &peer_v6.octets());
+            assert_eq!(ptb[40], 2); // Packet Too Big
+            assert_eq!(ptb[41], 0);
+            assert_eq!(
+                u32::from_be_bytes([ptb[44], ptb[45], ptb[46], ptb[47]]),
+                1280
+            );
+        }
+
+        // Oversized non-DF IPv4 packet fragments cleanly to fit the tunnel MTU.
+        let mut ipv4 = vec![0x33_u8; 1400];
+        ipv4[..20].fill(0);
+        ipv4[0] = 0x45;
+        ipv4[2..4].copy_from_slice(&(1400_u16).to_be_bytes());
+        ipv4[8] = 64;
+        ipv4[9] = 17;
+        ipv4[12..16].copy_from_slice(&[198, 51, 100, 1]);
+        ipv4[16..20].copy_from_slice(&[10, 66, 0, 2]);
+        crate::wire::ip::set_ipv4_header_checksum(&mut ipv4[..20]).unwrap();
+        let fragments = prepare_downlink_packet(&session, Bytes::from(ipv4), 1200, &mut icmp_after)
+            .await
+            .unwrap();
+        assert_eq!(fragments.len(), 2);
+        assert!(fragments.iter().all(|f| f.len() <= 1200));
     }
 }

@@ -1353,7 +1353,9 @@ async fn run_loop(
         }
 
         let replace_device = runtime.lease.is_none_or(|lease| {
-            lease.address != connection.lease.address || lease.mtu != connection.lease.mtu
+            lease.address != connection.lease.address
+                || lease.ipv6() != connection.lease.ipv6()
+                || lease.mtu != connection.lease.mtu
         });
         if replace_device {
             if let Err(error) = runtime

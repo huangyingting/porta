@@ -10,7 +10,7 @@ use std::sync::Arc;
 use parking_lot::RwLock;
 use time::OffsetDateTime;
 
-use super::der::{self, Tlv, CONTEXT, OCTET_STRING, SEQUENCE, SET, UNIVERSAL};
+use super::der::{self, Tlv, CONTEXT, ENUMERATED, OCTET_STRING, SEQUENCE, SET, UNIVERSAL};
 use super::x509;
 use super::AttestationError;
 use porta_wire::attestation::AttestationResult;
@@ -18,6 +18,9 @@ use porta_wire::attestation::AttestationResult;
 /// Google's hardware attestation roots, as published at
 /// <https://android.googleapis.com/attestation/root>.
 const GOOGLE_ROOTS: &str = include_str!("../../assets/android-attestation-roots.pem");
+/// SHA-256 of Porta's Android APK signing certificate (hex-encoded).
+const SIGNING_CERTIFICATE_SHA256: &str =
+    include_str!("../../../../app/android/signing-certificate.sha256");
 /// The Android Keystore key description extension.
 const KEY_DESCRIPTION: &str = "1.3.6.1.4.1.11129.2.1.17";
 /// Google's list of revoked attestation certificates.
@@ -28,14 +31,29 @@ pub const PACKAGE: &str = "dev.porta.android";
 const TRUSTED_ENVIRONMENT: u64 = 1;
 const STRONGBOX: u64 = 2;
 const TAG_ORIGIN: u32 = 702;
+const TAG_ROOT_OF_TRUST: u32 = 704;
 const TAG_APPLICATION_ID: u32 = 709;
 const TAG_BRAND: u32 = 710;
 const ORIGIN_GENERATED: u64 = 0;
+const VERIFIED_BOOT_VERIFIED: u64 = 0;
+
+fn default_signature_digests() -> Vec<Vec<u8>> {
+    let digest = hex::decode(SIGNING_CERTIFICATE_SHA256.trim())
+        .expect("bundled Android signing certificate SHA-256 is valid hex");
+    assert_eq!(
+        digest.len(),
+        32,
+        "Android signing certificate SHA-256 must be 32 bytes"
+    );
+    vec![digest]
+}
 
 pub struct AndroidVerifier {
     anchors: Vec<Vec<u8>>,
     packages: Vec<String>,
+    signature_digests: Vec<Vec<u8>>,
     challenge: Vec<u8>,
+    require_verified_boot: bool,
     /// Serial numbers (lowercase hex) of revoked attestation certificates.
     revoked: Arc<RwLock<HashSet<String>>>,
 }
@@ -45,15 +63,25 @@ impl AndroidVerifier {
         Self::with_policy(
             x509::anchors_from_pem(GOOGLE_ROOTS),
             vec![PACKAGE.to_owned()],
+            default_signature_digests(),
             porta_wire::attestation::ANDROID_ATTESTATION_CHALLENGE.to_vec(),
+            true,
         )
     }
 
-    pub fn with_policy(anchors: Vec<Vec<u8>>, packages: Vec<String>, challenge: Vec<u8>) -> Self {
+    pub fn with_policy(
+        anchors: Vec<Vec<u8>>,
+        packages: Vec<String>,
+        signature_digests: Vec<Vec<u8>>,
+        challenge: Vec<u8>,
+        require_verified_boot: bool,
+    ) -> Self {
         Self {
             anchors,
             packages,
+            signature_digests,
             challenge,
+            require_verified_boot,
             revoked: Arc::default(),
         }
     }
@@ -151,6 +179,21 @@ impl AndroidVerifier {
                 "the key was not generated in secure hardware",
             ));
         }
+        if self.require_verified_boot {
+            let Some(root_of_trust) = &description.root_of_trust else {
+                return Err(AttestationError::untrusted(
+                    "the attestation has no hardware root of trust",
+                ));
+            };
+            if !root_of_trust.device_locked
+                || root_of_trust.verified_boot_state != VERIFIED_BOOT_VERIFIED
+                || root_of_trust.verified_boot_key.is_empty()
+            {
+                return Err(AttestationError::untrusted(
+                    "the device bootloader is unlocked or verified boot failed",
+                ));
+            }
+        }
         if !self.packages.is_empty()
             && !description
                 .packages
@@ -159,6 +202,16 @@ impl AndroidVerifier {
         {
             return Err(AttestationError::untrusted(
                 "the key does not belong to the Porta app",
+            ));
+        }
+        if !self.signature_digests.is_empty()
+            && !description
+                .signature_digests
+                .iter()
+                .any(|digest| self.signature_digests.contains(digest))
+        {
+            return Err(AttestationError::untrusted(
+                "the app signing certificate does not match Porta",
             ));
         }
         Ok(AttestationResult {
@@ -180,6 +233,13 @@ impl Default for AndroidVerifier {
     }
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct RootOfTrust {
+    verified_boot_key: Vec<u8>,
+    device_locked: bool,
+    verified_boot_state: u64,
+}
+
 #[derive(Debug, Default)]
 struct KeyDescription {
     attestation_level: u64,
@@ -187,7 +247,9 @@ struct KeyDescription {
     challenge: Vec<u8>,
     /// From the hardware-enforced list.
     origin: Option<u64>,
+    root_of_trust: Option<RootOfTrust>,
     packages: Vec<String>,
+    signature_digests: Vec<Vec<u8>>,
     brand: Option<String>,
 }
 
@@ -212,6 +274,9 @@ impl KeyDescription {
         for (tag, value) in &hardware {
             match *tag {
                 TAG_ORIGIN => description.origin = Some(value.small_unsigned()?),
+                TAG_ROOT_OF_TRUST => {
+                    description.root_of_trust = Some(parse_root_of_trust(value)?);
+                }
                 TAG_BRAND if value.is(UNIVERSAL, OCTET_STRING) => {
                     description.brand = std::str::from_utf8(value.value)
                         .ok()
@@ -220,12 +285,13 @@ impl KeyDescription {
                 _ => {}
             }
         }
-        // The application identity is usually software-enforced.
+        // The application identity is usually software-enforced; hardware
+        // RootOfTrust enforces that the OS providing it is locked and verified.
         for (tag, value) in software.iter().chain(&hardware) {
             if *tag == TAG_APPLICATION_ID && value.is(UNIVERSAL, OCTET_STRING) {
-                description
-                    .packages
-                    .extend(application_packages(value.value)?);
+                let (packages, digests) = application_identity(value.value)?;
+                description.packages.extend(packages);
+                description.signature_digests.extend(digests);
             }
         }
         Some(description)
@@ -249,12 +315,39 @@ fn authorizations<'a>(list: &Tlv<'a>) -> Option<Vec<(u32, Tlv<'a>)>> {
         .collect()
 }
 
-/// Package names in an AttestationApplicationId.
-fn application_packages(encoded: &[u8]) -> Option<Vec<String>> {
-    let (sequence, _) = der::read(encoded)?;
+/// Hardware-enforced RootOfTrust sequence:
+/// `SEQUENCE { verifiedBootKey OCTET STRING, deviceLocked BOOLEAN, verifiedBootState ENUMERATED, ... }`
+fn parse_root_of_trust(tlv: &Tlv<'_>) -> Option<RootOfTrust> {
+    if !tlv.is(UNIVERSAL, SEQUENCE) {
+        return None;
+    }
+    let fields = tlv.children()?;
+    if fields.len() < 3
+        || !fields[0].is(UNIVERSAL, OCTET_STRING)
+        || !fields[2].is(UNIVERSAL, ENUMERATED)
+    {
+        return None;
+    }
+    Some(RootOfTrust {
+        verified_boot_key: fields[0].value.to_vec(),
+        device_locked: fields[1].boolean()?,
+        verified_boot_state: fields[2].small_unsigned()?,
+    })
+}
+
+/// Package names and APK signing certificate SHA-256 digests in an
+/// AttestationApplicationId.
+fn application_identity(encoded: &[u8]) -> Option<(Vec<String>, Vec<Vec<u8>>)> {
+    let (sequence, rest) = der::read(encoded)?;
+    if !rest.is_empty() || !sequence.is(UNIVERSAL, SEQUENCE) {
+        return None;
+    }
     let fields = sequence.children()?;
+    if fields.len() < 2 {
+        return None;
+    }
     let infos = fields.first().filter(|infos| infos.is(UNIVERSAL, SET))?;
-    infos
+    let packages = infos
         .children()?
         .iter()
         .map(|info| {
@@ -264,16 +357,29 @@ fn application_packages(encoded: &[u8]) -> Option<Vec<String>> {
                 .filter(|name| name.is(UNIVERSAL, OCTET_STRING))?;
             String::from_utf8(name.value.to_vec()).ok()
         })
-        .collect()
+        .collect::<Option<Vec<_>>>()?;
+    let digests_set = fields.get(1).filter(|digests| digests.is(UNIVERSAL, SET))?;
+    let signature_digests = digests_set
+        .children()?
+        .iter()
+        .map(|entry| {
+            entry
+                .is(UNIVERSAL, OCTET_STRING)
+                .then(|| entry.value.to_vec())
+        })
+        .collect::<Option<Vec<_>>>()?;
+    Some((packages, signature_digests))
 }
 
 #[cfg(test)]
 pub(crate) mod test_support {
-    use super::{TAG_APPLICATION_ID, TAG_ORIGIN};
+    use super::{TAG_APPLICATION_ID, TAG_ORIGIN, TAG_ROOT_OF_TRUST};
     use rcgen::{
         BasicConstraints, CertificateParams, CustomExtension, IsCa, Issuer, KeyPair,
         PublicKeyData as _, PKCS_ECDSA_P256_SHA256,
     };
+
+    pub(crate) const TEST_SIGNATURE_DIGEST: [u8; 32] = [0xAB; 32];
 
     fn tlv(tag: &[u8], content: &[u8]) -> Vec<u8> {
         let mut out = tag.to_vec();
@@ -306,11 +412,17 @@ pub(crate) mod test_support {
         pub level: u8,
         pub origin: u8,
         pub package: &'static str,
+        pub signature_digest: &'static [u8],
         pub challenge: &'static [u8],
+        pub include_root_of_trust: bool,
+        pub device_locked: bool,
+        pub verified_boot_state: u8,
+        pub root_of_trust_in_software: bool,
     }
 
     fn key_description(key: &Key) -> Vec<u8> {
         let integer = |value: u8| tlv(&[0x02], &[value]);
+        let boolean = |value: bool| tlv(&[0x01], &[if value { 0xFF } else { 0x00 }]);
         let enumerated = |value: u8| tlv(&[0x0A], &[value]);
         let application = tlv(
             &[0x30],
@@ -322,23 +434,35 @@ pub(crate) mod test_support {
                         &[tlv(&[0x04], key.package.as_bytes()), integer(1)].concat(),
                     ),
                 ),
-                tlv(&[0x31], &tlv(&[0x04], &[0xAB; 32])),
+                tlv(&[0x31], &tlv(&[0x04], key.signature_digest)),
             ]
             .concat(),
         );
-        let software = tlv(
-            &[0x30],
-            &explicit(TAG_APPLICATION_ID, &tlv(&[0x04], &application)),
-        );
-        let hardware = tlv(
+        let root_of_trust = tlv(
             &[0x30],
             &[
-                explicit(1, &tlv(&[0x31], &integer(2))),
-                explicit(2, &integer(3)),
-                explicit(TAG_ORIGIN, &integer(key.origin)),
+                tlv(&[0x04], &[0x42; 32]),
+                boolean(key.device_locked),
+                enumerated(key.verified_boot_state),
+                tlv(&[0x04], &[0x24; 32]),
             ]
             .concat(),
         );
+        let mut software_fields = explicit(TAG_APPLICATION_ID, &tlv(&[0x04], &application));
+        if key.include_root_of_trust && key.root_of_trust_in_software {
+            software_fields.extend(explicit(TAG_ROOT_OF_TRUST, &root_of_trust));
+        }
+        let software = tlv(&[0x30], &software_fields);
+        let mut hardware_fields = [
+            explicit(1, &tlv(&[0x31], &integer(2))),
+            explicit(2, &integer(3)),
+            explicit(TAG_ORIGIN, &integer(key.origin)),
+        ]
+        .concat();
+        if key.include_root_of_trust && !key.root_of_trust_in_software {
+            hardware_fields.extend(explicit(TAG_ROOT_OF_TRUST, &root_of_trust));
+        }
+        let hardware = tlv(&[0x30], &hardware_fields);
         tlv(
             &[0x30],
             &[
@@ -392,13 +516,18 @@ pub(crate) mod test_support {
         level: 2,
         origin: 0,
         package: super::PACKAGE,
+        signature_digest: &TEST_SIGNATURE_DIGEST,
         challenge: porta_wire::attestation::ANDROID_ATTESTATION_CHALLENGE,
+        include_root_of_trust: true,
+        device_locked: true,
+        verified_boot_state: 0,
+        root_of_trust_in_software: false,
     };
 }
 
 #[cfg(test)]
 mod tests {
-    use super::test_support::{synthetic_for, Key, PORTA_STRONGBOX};
+    use super::test_support::{synthetic_for, Key, PORTA_STRONGBOX, TEST_SIGNATURE_DIGEST};
     use super::*;
     use rcgen::{KeyPair, PublicKeyData as _, PKCS_ECDSA_P256_SHA256};
 
@@ -440,10 +569,34 @@ mod tests {
         let parsed = description(&chain);
         assert_eq!(parsed.origin, Some(ORIGIN_GENERATED));
         assert!(!parsed.packages.is_empty());
+        assert!(!parsed.signature_digests.is_empty());
+        // This captured fixture comes from an unlocked test device
+        // (deviceLocked = false, verifiedBootState = Unverified), so verified
+        // boot enforcement must reject it.
+        let rot = parsed.root_of_trust.as_ref().expect("hardware RootOfTrust");
+        assert!(!rot.device_locked);
+        assert_ne!(rot.verified_boot_state, VERIFIED_BOOT_VERIFIED);
+
+        let strict_verifier = AndroidVerifier::with_policy(
+            x509::anchors_from_pem(GOOGLE_ROOTS),
+            parsed.packages.clone(),
+            parsed.signature_digests.clone(),
+            parsed.challenge.clone(),
+            true,
+        );
+        assert!(strict_verifier
+            .verify(&chain, &device_key(&chain), when())
+            .is_err());
+
+        // With verified boot check disabled for the unlocked fixture, the real
+        // chain verifies when package + signing digest match, and fails if the
+        // signing certificate digest differs.
         let verifier = AndroidVerifier::with_policy(
             x509::anchors_from_pem(GOOGLE_ROOTS),
             parsed.packages.clone(),
+            parsed.signature_digests.clone(),
             parsed.challenge.clone(),
+            false,
         );
         let result = verifier
             .verify(&chain, &device_key(&chain), when())
@@ -456,6 +609,17 @@ mod tests {
         verifier
             .verify(&chain[..3], &device_key(&chain), when())
             .unwrap();
+
+        let wrong_signer = AndroidVerifier::with_policy(
+            x509::anchors_from_pem(GOOGLE_ROOTS),
+            parsed.packages.clone(),
+            vec![vec![0xFF; 32]],
+            parsed.challenge.clone(),
+            false,
+        );
+        assert!(wrong_signer
+            .verify(&chain, &device_key(&chain), when())
+            .is_err());
 
         // The evidence must describe this key, under Google's roots, now.
         let stranger = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
@@ -471,12 +635,14 @@ mod tests {
         let elsewhere = AndroidVerifier::with_policy(
             vec![stranger.subject_public_key_info()],
             parsed.packages.clone(),
+            parsed.signature_digests.clone(),
             parsed.challenge.clone(),
+            false,
         );
         assert!(elsewhere
             .verify(&chain[..3], &device_key(&chain), when())
             .is_err());
-        // Porta's own app and challenge are required by default.
+        // Porta's own app, signing certificate, challenge, and verified boot are required by default.
         assert!(AndroidVerifier::new()
             .verify(&chain, &device_key(&chain), when())
             .is_err());
@@ -494,7 +660,9 @@ mod tests {
         AndroidVerifier::with_policy(
             vec![root],
             vec![PACKAGE.to_owned()],
+            vec![TEST_SIGNATURE_DIGEST.to_vec()],
             porta_wire::attestation::ANDROID_ATTESTATION_CHALLENGE.to_vec(),
+            true,
         )
         .verify(&chain, &device, OffsetDateTime::now_utc())
     }
@@ -536,6 +704,41 @@ mod tests {
             ),
             (
                 Key {
+                    signature_digest: &[0x11; 32],
+                    ..PORTA_STRONGBOX
+                },
+                "a sideloaded app with a different signing certificate",
+            ),
+            (
+                Key {
+                    include_root_of_trust: false,
+                    ..PORTA_STRONGBOX
+                },
+                "an attestation missing hardware RootOfTrust",
+            ),
+            (
+                Key {
+                    root_of_trust_in_software: true,
+                    ..PORTA_STRONGBOX
+                },
+                "a software-only RootOfTrust outside hardwareEnforced",
+            ),
+            (
+                Key {
+                    device_locked: false,
+                    ..PORTA_STRONGBOX
+                },
+                "an unlocked bootloader",
+            ),
+            (
+                Key {
+                    verified_boot_state: 2,
+                    ..PORTA_STRONGBOX
+                },
+                "an unverified boot state",
+            ),
+            (
+                Key {
                     challenge: b"replayed",
                     ..PORTA_STRONGBOX
                 },
@@ -549,5 +752,6 @@ mod tests {
     #[test]
     fn both_published_google_roots_are_trusted() {
         assert_eq!(x509::anchors_from_pem(GOOGLE_ROOTS).len(), 2);
+        assert_eq!(default_signature_digests().len(), 1);
     }
 }

@@ -116,7 +116,7 @@ in_ns web ip -6 address add "$web6/128" dev lo nodad
 in_ns alpha ip route add default via 172.31.0.2
 in_ns beta ip route add default via 172.31.1.2
 in_ns gateway ip route add default via 172.31.9.2
-in_ns gateway ip -6 route add 2001:db8:80::/48 via 2001:db8:9::2
+in_ns gateway ip -6 route add default via 2001:db8:9::2
 # The client's own network reaches the web server over IPv6 directly.
 in_ns alpha ip -6 route add default via 2001:db8:5::2
 
