@@ -58,7 +58,7 @@ tokio = "1.48.0"
 tokio-rustls = "0.26.4"
 tokio-util = "0.7.17"
 url = "2.5.7"
-windows-sys = "0.61.2"
+windows-sys = "0.101.0"
 x509-parser = "0.18.1"
 zeroize = "1.8.2"
 
