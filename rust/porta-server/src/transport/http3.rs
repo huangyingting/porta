@@ -3866,7 +3866,10 @@ mod tests {
         )
         .await
         .unwrap();
-        let capsule = commands.data.try_recv().expect("expected reliable capsule for 1280B IPv6");
+        let capsule = commands
+            .data
+            .try_recv()
+            .expect("expected reliable capsule for 1280B IPv6");
         let mut buf = BytesMut::from(capsule.data.as_ref());
         let (kind, value) = take_capsule(&mut buf).unwrap().unwrap();
         assert_eq!(kind, CAPSULE_DATAGRAM);
@@ -3894,7 +3897,10 @@ mod tests {
         assert_eq!(ptb[6], 58);
         assert_eq!(ptb[40], 2);
         assert_eq!(ptb[41], 0);
-        assert_eq!(u32::from_be_bytes([ptb[44], ptb[45], ptb[46], ptb[47]]), 1280);
+        assert_eq!(
+            u32::from_be_bytes([ptb[44], ptb[45], ptb[46], ptb[47]]),
+            1280
+        );
     }
 
     struct FakeAuthenticator;

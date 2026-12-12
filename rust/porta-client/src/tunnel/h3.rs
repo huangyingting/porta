@@ -1874,17 +1874,19 @@ mod tests {
         }
     }
 
+    type WriterHarness = (
+        Connection,
+        Arc<Mutex<MockWriterState>>,
+        mpsc::Sender<Inbound>,
+        oneshot::Sender<(Lease, u16)>,
+    );
+
     fn writer_harness(
         datagrams: bool,
         gateway: bool,
         capacity: Option<usize>,
         write_timeout: Duration,
-    ) -> (
-        Connection,
-        Arc<Mutex<MockWriterState>>,
-        mpsc::Sender<Inbound>,
-        oneshot::Sender<(Lease, u16)>,
-    ) {
+    ) -> WriterHarness {
         let cancellation = CancellationToken::new();
         let failures = Arc::new(FailureSignal::default());
         let tasks = TaskTracker::new();
@@ -2011,7 +2013,9 @@ mod tests {
     async fn writer_applies_live_mtu_without_changing_interface_or_receive_ceiling() {
         let (connection, state, inbound, ready) =
             writer_harness(true, true, Some(1400), WRITE_TIMEOUT);
-        ready.send((connection.lease, connection.lease.mtu)).unwrap();
+        ready
+            .send((connection.lease, connection.lease.mtu))
+            .unwrap();
         let original = ipv4_packet(1400, false);
         connection.send(&original).await.unwrap();
         state.lock().unwrap().capacity = Some(1160);
@@ -2076,7 +2080,9 @@ mod tests {
     #[tokio::test]
     async fn writer_races_refragment_only_the_unsent_fragment() {
         let (connection, state, _, ready) = writer_harness(true, true, Some(1160), WRITE_TIMEOUT);
-        ready.send((connection.lease, connection.lease.mtu)).unwrap();
+        ready
+            .send((connection.lease, connection.lease.mtu))
+            .unwrap();
         state.lock().unwrap().reductions.push_back((2, 200));
         let original = ipv4_packet(1400, false);
         connection.send(&original).await.unwrap();
@@ -2110,7 +2116,9 @@ mod tests {
     #[tokio::test]
     async fn writer_race_on_df_sends_feedback_and_persistent_races_are_bounded() {
         let (connection, state, _, ready) = writer_harness(true, true, Some(1400), WRITE_TIMEOUT);
-        ready.send((connection.lease, connection.lease.mtu)).unwrap();
+        ready
+            .send((connection.lease, connection.lease.mtu))
+            .unwrap();
         state.lock().unwrap().reductions.push_back((1, 1160));
         let packet = ipv4_packet(1400, true);
         connection.send(&packet).await.unwrap();
@@ -2155,7 +2163,9 @@ mod tests {
         .unwrap();
         assert_eq!(state.lock().unwrap().capacity_reads, 0);
         state.lock().unwrap().capacity = Some(1400);
-        ready.send((connection.lease, connection.lease.mtu)).unwrap();
+        ready
+            .send((connection.lease, connection.lease.mtu))
+            .unwrap();
         connection.send(&ipv4_packet(1400, true)).await.unwrap();
         assert_eq!(state.lock().unwrap().packets.len(), 2);
         assert_eq!(state.lock().unwrap().capsules.len(), 1);
@@ -2178,7 +2188,9 @@ mod tests {
         .unwrap();
         assert_eq!(state.lock().unwrap().capacity_reads, 0);
         connection.lease.mtu = 1100;
-        ready.send((connection.lease, connection.lease.mtu)).unwrap();
+        ready
+            .send((connection.lease, connection.lease.mtu))
+            .unwrap();
         let packet = ipv4_packet(1100, true);
         connection.send(&packet).await.unwrap();
         assert_eq!(state.lock().unwrap().packets.len(), 1);
@@ -2255,7 +2267,9 @@ mod tests {
         ] {
             let (connection, state, _, ready) =
                 writer_harness(datagrams, gateway, capacity, WRITE_TIMEOUT);
-            ready.send((connection.lease, connection.lease.mtu)).unwrap();
+            ready
+                .send((connection.lease, connection.lease.mtu))
+                .unwrap();
             state.lock().unwrap().unavailable = unavailable;
             connection.send(&ipv4_packet(100, true)).await.unwrap();
             let packet = ipv4_packet(1400, true);
@@ -2281,7 +2295,9 @@ mod tests {
         for capacity in [0, 67] {
             let (connection, state, _, ready) =
                 writer_harness(true, true, Some(capacity), WRITE_TIMEOUT);
-            ready.send((connection.lease, connection.lease.mtu)).unwrap();
+            ready
+                .send((connection.lease, connection.lease.mtu))
+                .unwrap();
             assert!(matches!(
                 connection.send(&ipv4_packet(100, false)).await,
                 Err(ClientError::Retryable(message))
@@ -2300,7 +2316,9 @@ mod tests {
     #[tokio::test]
     async fn writer_ignored_feedback_has_grace_and_resets_after_further_reduction() {
         let (connection, state, _, ready) = writer_harness(true, true, Some(1160), WRITE_TIMEOUT);
-        ready.send((connection.lease, connection.lease.mtu)).unwrap();
+        ready
+            .send((connection.lease, connection.lease.mtu))
+            .unwrap();
         let packet = tcp_packet(1400);
         for _ in 0..3 {
             connection.send(&packet).await.unwrap();
@@ -2327,7 +2345,9 @@ mod tests {
     #[tokio::test]
     async fn writer_feedback_suppression_is_counted_without_invalid_icmp_or_capsules() {
         let (connection, state, _, ready) = writer_harness(true, true, Some(1160), WRITE_TIMEOUT);
-        ready.send((connection.lease, connection.lease.mtu)).unwrap();
+        ready
+            .send((connection.lease, connection.lease.mtu))
+            .unwrap();
         let packet = ipv4_packet(1400, true);
         connection.send(&packet).await.unwrap();
         connection.receive().await.unwrap();
@@ -2350,7 +2370,9 @@ mod tests {
         for cancel in [false, true] {
             let (connection, state, inbound, ready) =
                 writer_harness(false, true, Some(1160), Duration::from_millis(150));
-            ready.send((connection.lease, connection.lease.mtu)).unwrap();
+            ready
+                .send((connection.lease, connection.lease.mtu))
+                .unwrap();
             state.lock().unwrap().blocked = true;
             let connection = Arc::new(connection);
             let sending_connection = connection.clone();
@@ -2405,7 +2427,9 @@ mod tests {
     #[tokio::test]
     async fn writer_reliable_failure_is_not_acknowledged_as_success() {
         let (connection, state, _, ready) = writer_harness(false, false, None, WRITE_TIMEOUT);
-        ready.send((connection.lease, connection.lease.mtu)).unwrap();
+        ready
+            .send((connection.lease, connection.lease.mtu))
+            .unwrap();
         state.lock().unwrap().write_error = true;
         assert!(
             matches!(connection.send(&ipv4_packet(100, false)).await, Err(ClientError::Retryable(message)) if message == "test stream write failed")
@@ -2420,7 +2444,9 @@ mod tests {
     async fn writer_deadline_releases_saturated_outbound_backpressure() {
         let (connection, state, _, ready) =
             writer_harness(false, false, None, Duration::from_millis(150));
-        ready.send((connection.lease, connection.lease.mtu)).unwrap();
+        ready
+            .send((connection.lease, connection.lease.mtu))
+            .unwrap();
         state.lock().unwrap().blocked = true;
         let connection = Arc::new(connection);
         let mut sends = Vec::new();
@@ -3035,7 +3061,12 @@ mod tests {
         ipv6[6] = 17;
         ipv6[7] = 64;
         ipv6[8..24].copy_from_slice(&"fd66::2".parse::<std::net::Ipv6Addr>().unwrap().octets());
-        ipv6[24..40].copy_from_slice(&"2001:db8::1".parse::<std::net::Ipv6Addr>().unwrap().octets());
+        ipv6[24..40].copy_from_slice(
+            &"2001:db8::1"
+                .parse::<std::net::Ipv6Addr>()
+                .unwrap()
+                .octets(),
+        );
 
         connection.send(&ipv6).await.unwrap();
         {

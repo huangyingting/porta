@@ -1813,7 +1813,7 @@ dependencies = [
 
 [[package]]
 name = "porta-android"
-version = "0.1.55"
+version = "0.1.56"
 dependencies = [
  "base64 0.23.1",
  "jni",
@@ -1830,7 +1830,7 @@ dependencies = [
 
 [[package]]
 name = "porta-apple"
-version = "0.1.55"
+version = "0.1.56"
 dependencies = [
  "base64 0.23.1",
  "p256",
@@ -1846,7 +1846,7 @@ dependencies = [
 
 [[package]]
 name = "porta-client-rust"
-version = "0.1.55"
+version = "0.1.56"
 dependencies = [
  "async-trait",
  "aws-lc-rs",
@@ -1892,7 +1892,7 @@ dependencies = [
 
 [[package]]
 name = "porta-keygen"
-version = "0.1.55"
+version = "0.1.56"
 dependencies = [
  "aws-lc-rs",
  "base64 0.23.1",
@@ -1910,7 +1910,7 @@ dependencies = [
 
 [[package]]
 name = "porta-loadgen"
-version = "0.1.55"
+version = "0.1.56"
 dependencies = [
  "anyhow",
  "p256",
@@ -1924,7 +1924,7 @@ dependencies = [
 
 [[package]]
 name = "porta-server-rust"
-version = "0.1.55"
+version = "0.1.56"
 dependencies = [
  "aes-gcm",
  "anyhow",
@@ -1978,7 +1978,7 @@ dependencies = [
 
 [[package]]
 name = "porta-windows"
-version = "0.1.55"
+version = "0.1.56"
 dependencies = [
  "chrono",
  "porta-client-rust",
@@ -1993,7 +1993,7 @@ dependencies = [
 
 [[package]]
 name = "porta-windows-package"
-version = "0.1.55"
+version = "0.1.56"
 dependencies = [
  "tempfile",
  "zip",
@@ -2001,7 +2001,7 @@ dependencies = [
 
 [[package]]
 name = "porta-wire"
-version = "0.1.55"
+version = "0.1.56"
 dependencies = [
  "base64 0.23.1",
  "hex",

@@ -190,7 +190,6 @@ restore() {
     fi
     install -d -m 0755 "$(dirname "$systemd_unit_path")"
     cp -p "$directory/systemd/$service" "$systemd_unit_path"
-    chmod 0644 "$systemd_unit_path"
     if [[ $EUID -eq 0 ]]; then
       chown root:root "$systemd_unit_path"
     fi

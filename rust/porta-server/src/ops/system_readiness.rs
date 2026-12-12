@@ -219,7 +219,10 @@ pub fn system_readiness(config: SystemReadinessConfig) -> Result<Readiness> {
                     }) {
                         return Ok(());
                     }
-                    bail!("missing usable IPv6 route for {prefix} on {}", config.interface)
+                    bail!(
+                        "missing usable IPv6 route for {prefix} on {}",
+                        config.interface
+                    )
                 }
             }
         }));
@@ -954,7 +957,12 @@ async fn check_porta_family_rules(
     nat: bool,
     cancellation: CancellationToken,
 ) -> Result<()> {
-    let data = run_command("nft", &["-j", "list", "table", family, "porta"], cancellation).await?;
+    let data = run_command(
+        "nft",
+        &["-j", "list", "table", family, "porta"],
+        cancellation,
+    )
+    .await?;
     let table: NftDocument =
         serde_json::from_slice(&data).context("decode Porta nftables rules")?;
     let (chain_name, chain_type, hook) = if nat {
@@ -978,7 +986,9 @@ async fn check_porta_family_rules(
         }
     }
     if !found_chain {
-        bail!("Porta {family} {chain_name} base chain is missing or has the wrong hook/type/policy");
+        bail!(
+            "Porta {family} {chain_name} base chain is missing or has the wrong hook/type/policy"
+        );
     }
     if nat {
         if !rules.first().is_some_and(|rule| {
@@ -1733,10 +1743,7 @@ mod tests {
         };
         assert!(validate_config(&config).is_err());
 
-        config.ipv6 = Some((
-            "fd66::1".parse().unwrap(),
-            "fd66::/64".parse().unwrap(),
-        ));
+        config.ipv6 = Some(("fd66::1".parse().unwrap(), "fd66::/64".parse().unwrap()));
         assert!(validate_config(&config).is_ok());
 
         // Routed IPv6 disables NAT66 check while still requiring route and forwarding checks.
@@ -1745,13 +1752,19 @@ mod tests {
         assert!(routed_report.components["egress_ipv6_route"].required);
         assert!(routed_report.components["porta_ipv6_forward_rules"].required);
         assert!(!routed_report.components["porta_ipv6_nat_rules"].required);
-        assert_eq!(routed_report.components["porta_ipv6_nat_rules"].status, "disabled");
+        assert_eq!(
+            routed_report.components["porta_ipv6_nat_rules"].status,
+            "disabled"
+        );
 
         // NAT66 mode requires porta_ipv6_nat_rules.
         config.ipv6_routed = false;
         let nat_report = system_readiness(config).unwrap().check().await;
         assert!(nat_report.components["porta_ipv6_nat_rules"].required);
-        assert_ne!(nat_report.components["porta_ipv6_nat_rules"].status, "disabled");
+        assert_ne!(
+            nat_report.components["porta_ipv6_nat_rules"].status,
+            "disabled"
+        );
 
         // matches_porta_rule distinguishes IPv6 prefix rules from IPv4 rules.
         let pool6: IpNet = "fd66::/64".parse().unwrap();

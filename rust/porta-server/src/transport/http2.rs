@@ -2375,7 +2375,10 @@ mod tests {
             assert_eq!(&ptb[24..40], &peer_v6.octets());
             assert_eq!(ptb[40], 2); // Packet Too Big
             assert_eq!(ptb[41], 0);
-            assert_eq!(u32::from_be_bytes([ptb[44], ptb[45], ptb[46], ptb[47]]), 1280);
+            assert_eq!(
+                u32::from_be_bytes([ptb[44], ptb[45], ptb[46], ptb[47]]),
+                1280
+            );
         }
 
         // Oversized non-DF IPv4 packet fragments cleanly to fit the tunnel MTU.
