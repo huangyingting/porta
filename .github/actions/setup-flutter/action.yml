@@ -10,7 +10,51 @@ inputs:
 runs:
   using: composite
   steps:
-    - uses: subosito/flutter-action@1508160852fb97248640997f7cfb38da241df0ba # v2.9.1
+    - name: Ensure unzip is available on Windows
+      if: runner.os == 'Windows'
+      shell: bash
+      run: |
+        set -euo pipefail
+        if command -v unzip >/dev/null 2>&1; then
+          exit 0
+        fi
+        bin_dir="$(cygpath -u "$RUNNER_TEMP")/porta-bin"
+        mkdir -p "$bin_dir"
+        cat > "$bin_dir/unzip" <<'EOF'
+        #!/usr/bin/env bash
+        set -euo pipefail
+        dest="."
+        archive=""
+        while [ $# -gt 0 ]; do
+          case "$1" in
+            -q|-o|-n|-u) shift ;;
+            -d) dest="$2"; shift 2 ;;
+            -d?*) dest="${1#-d}"; shift ;;
+            -*) shift ;;
+            *) archive="$1"; shift ;;
+          esac
+        done
+        if [ -z "$archive" ]; then
+          echo "unzip shim: missing archive argument" >&2
+          exit 1
+        fi
+        dest_win=$(cygpath -w "$dest")
+        archive_win=$(cygpath -w "$archive")
+        mkdir -p "$dest"
+        if seven_z=$(command -v 7z 2>/dev/null) && [ -n "$seven_z" ]; then
+          exec env MSYS_NO_PATHCONV=1 "$seven_z" x -y -bd "-o${dest_win}" "$archive_win" >/dev/null
+        elif [ -x "/c/Program Files/7-Zip/7z.exe" ]; then
+          exec env MSYS_NO_PATHCONV=1 "/c/Program Files/7-Zip/7z.exe" x -y -bd "-o${dest_win}" "$archive_win" >/dev/null
+        elif [ -x "/c/Windows/System32/tar.exe" ]; then
+          exec env MSYS_NO_PATHCONV=1 "/c/Windows/System32/tar.exe" -xf "$archive_win" -C "$dest_win"
+        else
+          echo "unzip shim: neither 7z nor Windows tar.exe found" >&2
+          exit 1
+        fi
+        EOF
+        chmod +x "$bin_dir/unzip"
+        cygpath -w "$bin_dir" >> "$GITHUB_PATH"
+    - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2.23.0
       with:
         channel: stable
         cache: true
