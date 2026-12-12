@@ -1014,6 +1014,35 @@ pub async fn measure_with_sni_and_evasion(
     .await
 }
 
+/// Like [`measure_with_sni`], but requires the TLS 1.3 handshake and X.509 /
+/// thumbprint verification to succeed before returning `Some(latency)`.
+#[allow(clippy::too_many_arguments)]
+pub async fn measure_verified_tls_with_sni(
+    url: &url::Url,
+    address: SocketAddr,
+    tls: &Arc<RustlsClientConfig>,
+    tls_sni: Option<&str>,
+    browser: crate::fingerprint::Browser,
+    protector: Option<&Arc<dyn SocketProtector>>,
+    timeout: Duration,
+    cancellation: &CancellationToken,
+) -> Option<Duration> {
+    h2::measure_verified_tls(
+        url,
+        address,
+        tls,
+        tls_sni,
+        porta_wire::evasion::EvasionConfig::default(),
+        None,
+        &[],
+        browser,
+        protector,
+        timeout,
+        cancellation,
+    )
+    .await
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn resolve_ech_config_bytes(
     evasion: porta_wire::evasion::EvasionConfig,

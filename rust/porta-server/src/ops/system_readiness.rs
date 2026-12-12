@@ -578,8 +578,15 @@ async fn check_upstream_route(
         .upstream
         .as_ref()
         .context("upstream readiness is not configured")?;
-    let client = Ipv4Addr::from(u32::from(config.gateway).wrapping_add(1));
-    let client = client.to_string();
+    // Probe with a non-leased RFC 2544 benchmark source IP outside `config.pool`
+    // so per-account `ip rule` exit overrides (`priority 10065 from <lease_ip>`)
+    // never shadow the gateway's default cascade rule (`priority 10066 iif <tun>`).
+    let probe_source = if config.pool.contains(&Ipv4Addr::new(198, 18, 0, 254)) {
+        Ipv4Addr::new(198, 19, 0, 254)
+    } else {
+        Ipv4Addr::new(198, 18, 0, 254)
+    };
+    let client = probe_source.to_string();
     let data = run_command(
         "ip",
         &[

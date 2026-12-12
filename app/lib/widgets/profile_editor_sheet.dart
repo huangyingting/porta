@@ -410,6 +410,7 @@ class _ProfileEditorSheetState extends State<ProfileEditorSheet> {
                   items: const <DropdownMenuItem<String>>[
                     DropdownMenuItem(value: 'auto', child: Text('Auto')),
                     DropdownMenuItem(value: 'chrome', child: Text('Chrome')),
+                    DropdownMenuItem(value: 'edge', child: Text('Edge')),
                     DropdownMenuItem(value: 'firefox', child: Text('Firefox')),
                   ],
                   onChanged: (v) {

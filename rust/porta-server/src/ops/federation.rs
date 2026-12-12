@@ -718,6 +718,7 @@ impl FederationClient {
     /// Proxies a device hardware attestation request to the primary gateway
     /// and mirrors any updated hardware record before returning.
     pub async fn proxy_attestation(&self, request: &RequestContext) -> Response {
+        let _sync_guard = self.inner.sync_lock.lock().await;
         let payload = FederationAttestationRequest {
             path: request.path.clone(),
             headers: request.headers.clone(),
@@ -761,7 +762,6 @@ impl FederationClient {
             );
         };
         if let Some(file) = parsed.registry {
-            let _sync_guard = self.inner.sync_lock.lock().await;
             *self.inner.last_registry_sync.lock() = None;
             let current_local = self.local_account_totals();
             let _ = self

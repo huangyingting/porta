@@ -35,9 +35,10 @@ if (Test-Path -LiteralPath $PackageDir) {
     Remove-Item -LiteralPath $PackageDir -Recurse -Force
 }
 New-Item -ItemType Directory -Path $PackageDir -Force | Out-Null
+$cargoTargetDir = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { "rust\target" }
 Copy-Item app\build\windows\x64\runner\Release\* -Destination $PackageDir -Recurse -Force
-Copy-Item rust\target\x86_64-pc-windows-msvc\release\porta_windows.dll (Join-Path $PackageDir "porta_windows.dll")
-Copy-Item rust\target\x86_64-pc-windows-msvc\release\porta-client.exe (Join-Path $PackageDir "porta-cli.exe")
+Copy-Item (Join-Path $cargoTargetDir "x86_64-pc-windows-msvc\release\porta_windows.dll") (Join-Path $PackageDir "porta_windows.dll")
+Copy-Item (Join-Path $cargoTargetDir "x86_64-pc-windows-msvc\release\porta-client.exe") (Join-Path $PackageDir "porta-cli.exe")
 
 $wintunZip = "wintun.zip"
 $wintunDir = "wintun"

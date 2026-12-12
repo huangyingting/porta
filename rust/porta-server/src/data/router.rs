@@ -127,6 +127,12 @@ impl Drop for Session {
     }
 }
 
+impl Drop for SessionInner {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
 struct SessionGroup {
     id: String,
     lane_count: usize,

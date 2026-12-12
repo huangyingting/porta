@@ -873,19 +873,23 @@ where
     Ok(())
 }
 
+const DOWNLINK_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
+
 async fn write_masque_output<W>(output: &mut W, data: &[u8], session: &Session) -> Result<()>
 where
     W: AsyncWrite + Unpin,
 {
     tokio::select! {
-        result = output.write_all(data) => result?,
-        _ = session.cancellation.cancelled() => return Ok(()),
+        result = tokio::time::timeout(DOWNLINK_WRITE_TIMEOUT, async {
+            output.write_all(data).await?;
+            output.flush().await
+        }) => match result {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(error)) => Err(error.into()),
+            Err(_) => anyhow::bail!("downlink write timed out"),
+        },
+        _ = session.cancellation.cancelled() => Ok(()),
     }
-    tokio::select! {
-        result = output.flush() => result?,
-        _ = session.cancellation.cancelled() => {}
-    }
-    Ok(())
 }
 
 async fn run_ws_tunnel<I>(
@@ -1163,7 +1167,9 @@ where
 
 async fn send_output(output: &mpsc::Sender<Bytes>, data: Bytes, session: &Session) -> bool {
     tokio::select! {
-        result = output.send(data) => result.is_ok(),
+        result = tokio::time::timeout(DOWNLINK_WRITE_TIMEOUT, output.send(data)) => {
+            matches!(result, Ok(Ok(())))
+        }
         _ = session.cancellation.cancelled() => false,
     }
 }

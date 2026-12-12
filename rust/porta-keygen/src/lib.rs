@@ -286,7 +286,7 @@ pub fn sign_manifest_file(options: SignManifestOptions<'_>) -> Result<Manifest, 
         doh_urls: parsed.doh_urls,
     };
     manifest
-        .validate(issued_at, None)
+        .validate(issued_at.max(now_unix), None)
         .map_err(|err| GenerateError::Manifest(err.to_string()))?;
 
     let payload = serde_json::to_vec(&manifest)
@@ -357,19 +357,38 @@ fn write_overwrite_atomic(path: &Path, mode: u32, contents: &[u8]) -> Result<(),
 }
 
 fn write_exclusive(path: &Path, mode: u32, contents: &[u8]) -> Result<(), GenerateError> {
-    let mut options = OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        options.mode(mode);
-    }
-    #[cfg(not(unix))]
-    let _ = mode;
-    let mut file = options.open(path).map_err(|source| GenerateError::Create {
-        path: path.display().to_string(),
-        source,
-    })?;
+    #[cfg(windows)]
+    let mut file = if mode & 0o077 == 0 {
+        create_private_windows_file(path).map_err(|source| GenerateError::Create {
+            path: path.display().to_string(),
+            source,
+        })?
+    } else {
+        OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(path)
+            .map_err(|source| GenerateError::Create {
+                path: path.display().to_string(),
+                source,
+            })?
+    };
+    #[cfg(not(windows))]
+    let mut file = {
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.mode(mode);
+        }
+        #[cfg(not(unix))]
+        let _ = mode;
+        options.open(path).map_err(|source| GenerateError::Create {
+            path: path.display().to_string(),
+            source,
+        })?
+    };
     if let Err(source) = file.write_all(contents) {
         drop(file);
         let _ = fs::remove_file(path);
@@ -379,6 +398,105 @@ fn write_exclusive(path: &Path, mode: u32, contents: &[u8]) -> Result<(), Genera
         });
     }
     close(file, path)
+}
+
+#[cfg(windows)]
+fn create_private_windows_file(path: &Path) -> std::io::Result<File> {
+    use std::mem::size_of;
+    use std::os::windows::ffi::OsStrExt as _;
+    use std::os::windows::io::FromRawHandle as _;
+    use std::ptr::null_mut;
+    use windows_sys::Win32::Foundation::{CloseHandle, LocalFree, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Security::Authorization::{
+        ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
+        SDDL_REVISION_1,
+    };
+    use windows_sys::Win32::Security::{
+        GetTokenInformation, TokenUser, SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER,
+    };
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, FILE_GENERIC_WRITE,
+    };
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+    let user_sid = unsafe {
+        let mut token = null_mut();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let mut len = 0u32;
+        let _ = GetTokenInformation(token, TokenUser, null_mut(), 0, &mut len);
+        if len == 0 {
+            let err = std::io::Error::last_os_error();
+            let _ = CloseHandle(token);
+            return Err(err);
+        }
+        let mut buf = vec![0u8; len as usize];
+        if GetTokenInformation(token, TokenUser, buf.as_mut_ptr().cast(), len, &mut len) == 0 {
+            let err = std::io::Error::last_os_error();
+            let _ = CloseHandle(token);
+            return Err(err);
+        }
+        let token_user = &*(buf.as_ptr().cast::<TOKEN_USER>());
+        let mut sid_wstr: *mut u16 = null_mut();
+        if ConvertSidToStringSidW(token_user.User.Sid, &mut sid_wstr) == 0 || sid_wstr.is_null() {
+            let err = std::io::Error::last_os_error();
+            let _ = CloseHandle(token);
+            return Err(err);
+        }
+        let mut slen = 0usize;
+        while *sid_wstr.add(slen) != 0 {
+            slen += 1;
+        }
+        let sid = String::from_utf16_lossy(std::slice::from_raw_parts(sid_wstr, slen));
+        let _ = LocalFree(sid_wstr.cast());
+        let _ = CloseHandle(token);
+        sid
+    };
+
+    let sddl = format!("D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;{user_sid})");
+    let sddl_wide: Vec<u16> = sddl.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut sd = null_mut();
+    if unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl_wide.as_ptr(),
+            SDDL_REVISION_1,
+            &mut sd,
+            null_mut(),
+        )
+    } == 0
+        || sd.is_null()
+    {
+        return Err(std::io::Error::last_os_error());
+    }
+    let attrs = SECURITY_ATTRIBUTES {
+        nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: sd,
+        bInheritHandle: 0,
+    };
+    let wide_path: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let handle = unsafe {
+        CreateFileW(
+            wide_path.as_ptr(),
+            FILE_GENERIC_WRITE,
+            0,
+            &attrs,
+            CREATE_NEW,
+            FILE_ATTRIBUTE_NORMAL,
+            null_mut(),
+        )
+    };
+    unsafe {
+        let _ = LocalFree(sd);
+    }
+    if handle == INVALID_HANDLE_VALUE {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(unsafe { File::from_raw_handle(handle.cast()) })
 }
 
 fn close(file: File, path: &Path) -> Result<(), GenerateError> {

@@ -20,6 +20,7 @@ use zeroize::Zeroizing;
 const PENDING_LIFETIME: Duration = Duration::from_secs(600);
 const MAX_PENDING: usize = 256;
 const KEYS_REFRESH_INTERVAL: Duration = Duration::from_secs(60);
+const KEYS_CACHE_MAX_AGE: Duration = Duration::from_secs(3600);
 const CLOCK_SKEW: i64 = 60;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -255,8 +256,10 @@ impl OidcClient {
         let keys = self.keys(false).await?;
         let identity =
             match verify_id_token(&token.id_token, &keys, &self.config, &pending.nonce, now) {
-                Err(KeyLookup::UnknownKey) => {
-                    // The provider may have rotated its keys.
+                Err(KeyLookup::UnknownKey | KeyLookup::SignatureMismatch) => {
+                    // The provider may have rotated its signing keys (including
+                    // single-key issuers without `kid` or reusing `kid`). `keys(true)`
+                    // rate-limits upstream JWKS refetches by KEYS_REFRESH_INTERVAL.
                     let keys = self.keys(true).await?;
                     verify_id_token(&token.id_token, &keys, &self.config, &pending.nonce, now)
                         .map_err(KeyLookup::into_error)
@@ -295,7 +298,10 @@ impl OidcClient {
     async fn keys(&self, refresh: bool) -> Result<Vec<Jwk>, OidcError> {
         let mut cached = self.keys.lock().await;
         if let Some((keys, fetched)) = cached.as_ref() {
-            if !refresh || fetched.elapsed() < KEYS_REFRESH_INTERVAL {
+            let elapsed = fetched.elapsed();
+            if (!refresh && elapsed < KEYS_CACHE_MAX_AGE)
+                || (refresh && elapsed < KEYS_REFRESH_INTERVAL)
+            {
                 return Ok(keys.clone());
             }
         }
@@ -317,6 +323,7 @@ impl OidcClient {
 
 enum KeyLookup {
     UnknownKey,
+    SignatureMismatch,
     Invalid(String),
 }
 
@@ -324,6 +331,7 @@ impl KeyLookup {
     fn into_error(self) -> OidcError {
         match self {
             Self::UnknownKey => error("the ID token is signed with an unknown key"),
+            Self::SignatureMismatch => error("the ID token signature is invalid"),
             Self::Invalid(message) => error(message),
         }
     }
@@ -436,7 +444,7 @@ fn verify_id_token(
         }
     };
     if !verified {
-        return Err(invalid("the ID token signature is invalid"));
+        return Err(KeyLookup::SignatureMismatch);
     }
     #[derive(Deserialize)]
     struct Claims {
@@ -617,7 +625,7 @@ mod tests {
         );
         assert!(matches!(
             verify_id_token(&parts.join("."), &[jwk], &config(), "n1", now),
-            Err(KeyLookup::Invalid(_))
+            Err(KeyLookup::SignatureMismatch)
         ));
     }
 

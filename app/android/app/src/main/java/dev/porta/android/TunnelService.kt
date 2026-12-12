@@ -329,9 +329,15 @@ class TunnelService : VpnService() {
         getSharedPreferences(ATTESTATION_PREFERENCES, MODE_PRIVATE)
             .getBoolean("${gatewayHost(server)}|$deviceId", false)
 
+    private sealed interface AttestationOutcome {
+        data object Verified : AttestationOutcome
+        data class Retryable(val error: Exception, val reason: String) : AttestationOutcome
+        data class Permanent(val reason: String) : AttestationOutcome
+    }
+
     /**
-     * Sends the key's attestation to [server]; returns why it failed, or null
-     * once the gateway has recorded the key as hardware-protected.
+     * Sends the key's attestation to [server]; distinguishes transient network /
+     * HTTP 5xx / 429 failures from permanent policy/certificate rejections.
      */
     private fun attestDevice(
         dialer: Dialer,
@@ -347,7 +353,7 @@ class TunnelService : VpnService() {
         evasion: String = "",
         tlsEch: String = "",
         echConfig: String = "",
-    ): String? = try {
+    ): AttestationOutcome = try {
         dialer.attest(
             server,
             token,
@@ -366,9 +372,14 @@ class TunnelService : VpnService() {
             .putBoolean("${gatewayHost(server)}|${identity.id}", true)
             .apply()
         logEvent("Device key verified as hardware-protected")
-        null
+        AttestationOutcome.Verified
     } catch (error: Exception) {
-        safeErrorMessage(error, token)
+        val reason = safeErrorMessage(error, token)
+        if (nativeFailureKind(error.message.orEmpty()) != NativeFailureKind.PERMANENT) {
+            AttestationOutcome.Retryable(error, reason)
+        } else {
+            AttestationOutcome.Permanent(reason)
+        }
     }
 
     private fun connectNativeOnce(
@@ -460,8 +471,10 @@ class TunnelService : VpnService() {
             }
             val endpoints: List<ResolvedEndpoint> = if (useNativeResolver) {
                 val combinedRelays = buildList {
-                    if (relay.isNotEmpty() && servers.size == 1) {
-                        add("${servers.first()}=$relay")
+                    if (relay.isNotEmpty()) {
+                        for (srv in servers) {
+                            add("$srv=$relay")
+                        }
                     }
                     addAll(currentRelays)
                 }
@@ -627,21 +640,27 @@ class TunnelService : VpnService() {
                         if (accountDenialIn(error.message.orEmpty()) != AccountDenial.HARDWARE_REQUIRED) throw error
                         // Prove the key, then connect again.
                         if (deviceIdentity.attestation.isEmpty()) throw HardwareKeyUpgradeRequired()
-                        attestDevice(
-                            dialer,
-                            server,
-                            token,
-                            remoteAddress,
-                            deviceIdentity,
-                            proofProvider,
-                            protector,
-                            candidateSni,
-                            candidateThumbprint,
-                            currentDohUrls,
-                            candidateEvasion,
-                            currentTlsEch,
-                            candidateEchConfig,
-                        )?.let { failure -> throw PermanentTunnelException(failure) }
+                        when (
+                            val att = attestDevice(
+                                dialer,
+                                server,
+                                token,
+                                remoteAddress,
+                                deviceIdentity,
+                                proofProvider,
+                                protector,
+                                candidateSni,
+                                candidateThumbprint,
+                                currentDohUrls,
+                                candidateEvasion,
+                                currentTlsEch,
+                                candidateEchConfig,
+                            )
+                        ) {
+                            AttestationOutcome.Verified -> {}
+                            is AttestationOutcome.Retryable -> throw att.error
+                            is AttestationOutcome.Permanent -> throw PermanentTunnelException(att.reason)
+                        }
                         dialer.dial(
                             server,
                             token,
@@ -663,22 +682,27 @@ class TunnelService : VpnService() {
                     connected = true
                     connectedServerUrl = server
                     if (deviceIdentity.attestation.isNotEmpty() && !attested(server, deviceIdentity.id)) {
-                        attestDevice(
-                            dialer,
-                            server,
-                            token,
-                            remoteAddress,
-                            deviceIdentity,
-                            proofProvider,
-                            protector,
-                            candidateSni,
-                            candidateThumbprint,
-                            currentDohUrls,
-                            candidateEvasion,
-                            currentTlsEch,
-                            candidateEchConfig,
-                        )
-                            ?.let { failure -> logEvent("Device key not verified: $failure") }
+                        when (
+                            val att = attestDevice(
+                                dialer,
+                                server,
+                                token,
+                                remoteAddress,
+                                deviceIdentity,
+                                proofProvider,
+                                protector,
+                                candidateSni,
+                                candidateThumbprint,
+                                currentDohUrls,
+                                candidateEvasion,
+                                currentTlsEch,
+                                candidateEchConfig,
+                            )
+                        ) {
+                            AttestationOutcome.Verified -> {}
+                            is AttestationOutcome.Retryable -> logEvent("Device key not verified: ${att.reason}")
+                            is AttestationOutcome.Permanent -> logEvent("Device key not verified: ${att.reason}")
+                        }
                     }
                     break
                 } catch (error: HardwareKeyUpgradeRequired) {

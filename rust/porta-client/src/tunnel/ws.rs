@@ -406,8 +406,11 @@ async fn run_ws_writer<W>(
                 let mut mask = [0_u8; 4];
                 rand::rng().fill_bytes(&mut mask);
                 let _ = encode_frame(Opcode::Close, &payload, Some(mask), &mut batch);
-                let _ = writer.write_all(&batch).await;
-                let _ = writer.flush().await;
+                let _ = timeout(Duration::from_secs(2), async {
+                    let _ = writer.write_all(&batch).await;
+                    let _ = writer.flush().await;
+                })
+                .await;
                 return;
             }
             Some((opcode, payload)) = ctrl.recv() => {
@@ -470,22 +473,37 @@ async fn run_ws_writer<W>(
         if batch.is_empty() {
             continue;
         }
-        let write_result = async {
-            writer.write_all(&batch).await?;
-            writer.flush().await
+        if closing {
+            let _ = timeout(Duration::from_secs(2), async {
+                let _ = writer.write_all(&batch).await;
+                let _ = writer.flush().await;
+            })
+            .await;
+            return;
         }
-        .await;
+        let write_result: Result<(), ClientError> = tokio::select! {
+            _ = cancellation.cancelled() => {
+                for ack in pending_acks {
+                    let _ = ack.send(Err(ClientError::Closed));
+                }
+                return;
+            }
+            res = timeout(Duration::from_secs(30), async {
+                writer.write_all(&batch).await?;
+                writer.flush().await
+            }) => match res {
+                Ok(Ok(())) => Ok(()),
+                Ok(Err(io_err)) => Err(ClientError::retryable(io_err)),
+                Err(_) => Err(ClientError::retryable("WebSocket write timed out")),
+            },
+        };
         match write_result {
             Ok(()) => {
                 for ack in pending_acks {
                     let _ = ack.send(Ok(()));
                 }
-                if closing {
-                    return;
-                }
             }
-            Err(io_err) => {
-                let err = ClientError::retryable(io_err);
+            Err(err) => {
                 fail_with(err.clone());
                 for ack in pending_acks {
                     let _ = ack.send(Err(err.clone()));

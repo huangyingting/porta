@@ -175,8 +175,6 @@ ip link show dev "$external_interface" >/dev/null
 for relay_interface in "${relay_interfaces[@]}"; do
   ip link show dev "$relay_interface" >/dev/null
 done
-ip address replace "$gateway_cidr" dev "$tun_interface"
-ip link set dev "$tun_interface" up
 if [[ -e $ip_forward_state ]]; then
   original_ip_forward=$(<"$ip_forward_state")
 else
@@ -191,11 +189,6 @@ fi
   echo "invalid saved IPv4 forwarding state" >&2
   exit 1
 }
-sysctl -w net.ipv4.ip_forward=1
-# Live datagram limits can shrink even with a fixed interface MTU.
-# Permit gateway ICMP only on the owned TUN, not physical interfaces.
-sysctl -w "net/ipv4/conf/$tun_interface/accept_local=1"
-sysctl -w "net/ipv4/conf/$tun_interface/rp_filter=2"
 if [[ -n $ipv6_pool ]]; then
   if [[ -e $ip6_forward_state ]]; then
     original_ip6_forward=$(<"$ip6_forward_state")
@@ -214,35 +207,11 @@ if [[ -n $ipv6_pool ]]; then
     echo "invalid saved IPv6 forwarding state" >&2
     exit 1
   }
-  # With forwarding on, the kernel ignores router advertisements on
-  # interfaces with accept_ra=1, and the host would lose its own IPv6
-  # default route; accept_ra=2 keeps accepting them.
   if [[ ! -e $accept_ra_state ]]; then
     original_accept_ra=$(sysctl -n "net/ipv6/conf/$external_interface/accept_ra") || original_accept_ra=
     printf '%s %s\n' "$external_interface" "$original_accept_ra" >"$accept_ra_state"
   fi
-  read -r saved_ra_interface saved_accept_ra <"$accept_ra_state" || true
-  if [[ $saved_ra_interface == "$external_interface" && $saved_accept_ra == 1 ]]; then
-    sysctl -w "net/ipv6/conf/$external_interface/accept_ra=2"
-  fi
-  sysctl -w net.ipv6.conf.all.forwarding=1
-  sysctl -w "net/ipv6/conf/$tun_interface/disable_ipv6=0"
-  sysctl -w "net/ipv6/conf/$tun_interface/accept_ra=0"
-  ip -6 address replace "$ipv6_gateway" dev "$tun_interface" nodad
-elif [[ -e "/proc/sys/net/ipv6/conf/$tun_interface/disable_ipv6" ]]; then
-  sysctl -w "net/ipv6/conf/$tun_interface/disable_ipv6=1"
 fi
-for relay_interface in "${relay_interfaces[@]}"; do
-  # Relayed replies arrive on the upstream tunnel although the main table
-  # routes their Internet sources through the physical interface. The next
-  # hop's gateway may share this gateway's address when pools overlap, so its
-  # MTU feedback must not be discarded as a martian.
-  sysctl -w "net/ipv4/conf/$relay_interface/rp_filter=2"
-  sysctl -w "net/ipv4/conf/$relay_interface/accept_local=1"
-  if [[ -e "/proc/sys/net/ipv6/conf/$relay_interface/disable_ipv6" ]]; then
-    sysctl -w "net/ipv6/conf/$relay_interface/disable_ipv6=1"
-  fi
-done
 
 nft_guard_uses_explicit_sets() {
   local version_output major minor patch
@@ -439,6 +408,42 @@ table inet porta_guard {
 EOF
   fi
 } | nft -f -
+
+# Activate TUN addressing and kernel IPv4/IPv6 forwarding only after the
+# atomic nftables isolation, metadata-drop, and SMTP-drop rules are committed.
+ip address replace "$gateway_cidr" dev "$tun_interface"
+ip link set dev "$tun_interface" up
+sysctl -w net.ipv4.ip_forward=1
+# Live datagram limits can shrink even with a fixed interface MTU.
+# Permit gateway ICMP only on the owned TUN, not physical interfaces.
+sysctl -w "net/ipv4/conf/$tun_interface/accept_local=1"
+sysctl -w "net/ipv4/conf/$tun_interface/rp_filter=2"
+if [[ -n $ipv6_pool ]]; then
+  # With forwarding on, the kernel ignores router advertisements on
+  # interfaces with accept_ra=1, and the host would lose its own IPv6
+  # default route; accept_ra=2 keeps accepting them.
+  read -r saved_ra_interface saved_accept_ra <"$accept_ra_state" || true
+  if [[ $saved_ra_interface == "$external_interface" && $saved_accept_ra == 1 ]]; then
+    sysctl -w "net/ipv6/conf/$external_interface/accept_ra=2"
+  fi
+  sysctl -w net.ipv6.conf.all.forwarding=1
+  sysctl -w "net/ipv6/conf/$tun_interface/disable_ipv6=0"
+  sysctl -w "net/ipv6/conf/$tun_interface/accept_ra=0"
+  ip -6 address replace "$ipv6_gateway" dev "$tun_interface" nodad
+elif [[ -e "/proc/sys/net/ipv6/conf/$tun_interface/disable_ipv6" ]]; then
+  sysctl -w "net/ipv6/conf/$tun_interface/disable_ipv6=1"
+fi
+for relay_interface in "${relay_interfaces[@]}"; do
+  # Relayed replies arrive on the upstream tunnel although the main table
+  # routes their Internet sources through the physical interface. The next
+  # hop's gateway may share this gateway's address when pools overlap, so its
+  # MTU feedback must not be discarded as a martian.
+  sysctl -w "net/ipv4/conf/$relay_interface/rp_filter=2"
+  sysctl -w "net/ipv4/conf/$relay_interface/accept_local=1"
+  if [[ -e "/proc/sys/net/ipv6/conf/$relay_interface/disable_ipv6" ]]; then
+    sysctl -w "net/ipv6/conf/$relay_interface/disable_ipv6=1"
+  fi
+done
 
 tracked_external_interfaces=()
 if [[ -e $docker_rules_state ]]; then

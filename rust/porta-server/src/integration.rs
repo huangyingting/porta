@@ -471,6 +471,7 @@ impl ProxyAuthorizer for RegistryProxyAuthorizer {
             if device_id != PROXY_DEVICE_ID {
                 return Err("invalid proxy device".into());
             }
+            let policy_registry = self.registry.clone();
             let registry = self.registry.clone();
             let token = Zeroizing::new(token.to_owned());
             // Keep enrollment and persistence together when a CONNECT is cancelled.
@@ -479,6 +480,11 @@ impl ProxyAuthorizer for RegistryProxyAuthorizer {
                     .await
                     .map_err(|error| -> ProxyError { Box::new(error) })?
                     .map_err(|error| -> ProxyError { Box::new(error) })?;
+            let network = network_policy(
+                &policy_registry,
+                &session.identity.account_id,
+                &session.device_id,
+            );
             let session_cancellation = session.cancellation;
             let cancellation = CancellationToken::new();
             let merged = cancellation.clone();
@@ -500,7 +506,8 @@ impl ProxyAuthorizer for RegistryProxyAuthorizer {
                     bridge.abort();
                     drop(guard);
                 },
-            ))
+            )
+            .with_network_policy(network))
         })
     }
 }
@@ -1441,9 +1448,10 @@ pub struct RouterAdapter {
     uplink: Arc<parking_lot::RwLock<HashMap<Ipv4Addr, Arc<AccountRateLimiter>>>>,
     /// Account and network policy of each live session, by lease.
     contexts: Arc<parking_lot::RwLock<HashMap<Ipv4Addr, Arc<RouteContext>>>>,
-    /// Reference counts per `(address, lease.opaque_id)` so multi-lane HTTP/2
-    /// tunnels keep their shared policy, uplink limiter, peers, and exit rule
-    /// alive until the final lane closes.
+    /// Reference counts per `(address, pool_lease.generation())` so multi-lane
+    /// HTTP/2 tunnels (which acquire distinct `opaque_id` handles sharing one
+    /// underlying `PoolLease` generation) keep their shared policy, uplink
+    /// limiter, peers, and exit rule alive until the final lane closes.
     lane_groups: Arc<Mutex<HashMap<(Ipv4Addr, u64), LeaseLaneGroup>>>,
     /// Short-lived reverse UDP pinholes for permitted client-to-client queries.
     peer_udp_pinholes: Arc<Mutex<PeerUdpPinholeTable>>,
@@ -1912,7 +1920,7 @@ impl RouterAdapter {
 struct RouteHandle {
     session: RouterSession,
     address: Ipv4Addr,
-    lease_opaque_id: u64,
+    lease_generation: u64,
     limiter: Arc<AccountRateLimiter>,
     limiters: Arc<RateLimiters>,
     uplink: Arc<parking_lot::RwLock<HashMap<Ipv4Addr, Arc<AccountRateLimiter>>>>,
@@ -1968,7 +1976,7 @@ impl Cleanup for RouteHandle {
         self.session.close();
         let exit_to_release = {
             let mut groups = self.lane_groups.lock();
-            let key = (self.address, self.lease_opaque_id);
+            let key = (self.address, self.lease_generation);
             match groups.get_mut(&key) {
                 Some(group) if group.active_handles > 1 => {
                     group.active_handles -= 1;
@@ -2020,6 +2028,7 @@ impl PacketRouter for RouterAdapter {
         let exits = self.switching.exits.clone();
         Box::pin(async move {
             let lease = lease.ok_or(RouteError::Conflict)?;
+            let lease_generation = lease.generation();
             let mut registered = None;
             let current = pool.register_lease(&lease, || {
                 registered = Some(match request.kind {
@@ -2054,7 +2063,7 @@ impl PacketRouter for RouterAdapter {
             let address = request.lease.address;
             let need_exit_assign = {
                 let groups = lane_groups.lock();
-                !groups.contains_key(&(address, lease_opaque_id))
+                !groups.contains_key(&(address, lease_generation))
             };
             // The exit rule is in place before the client can send.
             let assigned_exit = if need_exit_assign {
@@ -2099,13 +2108,12 @@ impl PacketRouter for RouterAdapter {
             };
             {
                 let mut groups = lane_groups.lock();
-                let group =
-                    groups
-                        .entry((address, lease_opaque_id))
-                        .or_insert_with(|| LeaseLaneGroup {
-                            active_handles: 0,
-                            exit: None,
-                        });
+                let group = groups
+                    .entry((address, lease_generation))
+                    .or_insert_with(|| LeaseLaneGroup {
+                        active_handles: 0,
+                        exit: None,
+                    });
                 group.active_handles += 1;
                 if group.exit.is_none() {
                     group.exit = assigned_exit;
@@ -2118,7 +2126,7 @@ impl PacketRouter for RouterAdapter {
             let handle = Arc::new(RouteHandle {
                 session,
                 address,
-                lease_opaque_id,
+                lease_generation,
                 limiter,
                 limiters,
                 uplink,
@@ -3499,14 +3507,26 @@ mod tests {
     {
         let pool = Arc::new(Pool::new("10.66.0.0/29").unwrap());
         let leases = PoolAdapter::new(pool);
-        let lease_a = leases
+        // Acquire two distinct HTTP/2 lane handles in the same LaneGroup so they
+        // have different `opaque_id`s sharing one underlying `PoolLease` generation.
+        let lease_a0 = leases
             .acquire(LeaseRequest {
                 lease_id: "client-a".into(),
-                group_id: None,
-                mode: LeaseMode::Exclusive,
+                group_id: Some("sess-7".into()),
+                mode: LeaseMode::LaneGroup,
             })
             .await
             .unwrap();
+        let lease_a = leases
+            .acquire(LeaseRequest {
+                lease_id: "client-a".into(),
+                group_id: Some("sess-7".into()),
+                mode: LeaseMode::LaneGroup,
+            })
+            .await
+            .unwrap();
+        assert_ne!(lease_a0.opaque_id, lease_a.opaque_id);
+        assert_eq!(lease_a0.address, lease_a.address);
         let lease_b = leases
             .acquire(LeaseRequest {
                 lease_id: "client-b".into(),
@@ -3534,7 +3554,7 @@ mod tests {
         let parent = CancellationToken::new();
         let lane0 = adapter
             .register(RouteRequest {
-                lease: lease_a.clone(),
+                lease: lease_a0.clone(),
                 kind: RouteKind::Http2Lane {
                     session_id: "sess-7".into(),
                     lane: 0,

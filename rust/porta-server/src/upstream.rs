@@ -1100,7 +1100,7 @@ impl Upstream {
             }
         };
         let addr = dial?;
-        tunnel::measure_with_sni(
+        tunnel::measure_verified_tls_with_sni(
             &parsed,
             addr,
             &target.tls,

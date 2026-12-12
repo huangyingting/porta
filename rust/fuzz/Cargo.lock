@@ -368,7 +368,7 @@ dependencies = [
 
 [[package]]
 name = "porta-fuzz"
-version = "0.1.58"
+version = "0.1.59"
 dependencies = [
  "http",
  "libfuzzer-sys",
@@ -378,7 +378,7 @@ dependencies = [
 
 [[package]]
 name = "porta-wire"
-version = "0.1.58"
+version = "0.1.59"
 dependencies = [
  "base64",
  "hex",
