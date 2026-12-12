@@ -127,26 +127,34 @@ table inet $table {
 EOF
 )
 
-nft delete table inet "$table" 2>/dev/null || true
-nft -f - <<<"$ruleset"
+existing_tables=$(nft list tables 2>/dev/null || true)
+{
+  if grep -qx "table inet $table" <<<"$existing_tables"; then
+    printf 'delete table inet %s\n' "$table"
+  fi
+  printf '%s\n' "$ruleset"
+} | nft -f -
 umask 077
 mkdir -p "$state_dir"
+touch "$state_dir/sysctl.prev"
 extra_sysctl_line=
 extra_exec_start=
 if [[ $family == ip ]]; then
   forwarding=net.ipv4.ip_forward
-  if [[ ! -f $state_dir/sysctl.prev ]]; then
+  if ! grep -q "^$forwarding=" "$state_dir/sysctl.prev"; then
     prev_fwd=$(sysctl -n "$forwarding" 2>/dev/null || echo 0)
-    printf '%s=%s\n' "$forwarding" "$prev_fwd" >"$state_dir/sysctl.prev"
+    printf '%s=%s\n' "$forwarding" "$prev_fwd" >>"$state_dir/sysctl.prev"
   fi
 else
   forwarding=net.ipv6.conf.all.forwarding
   egress_if=$(ip -6 route show default 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="dev"){print $(i+1); exit}}' || true)
-  if [[ ! -f $state_dir/sysctl.prev ]]; then
+  if ! grep -q "^$forwarding=" "$state_dir/sysctl.prev"; then
     prev_fwd=$(sysctl -n "$forwarding" 2>/dev/null || echo 0)
-    printf '%s=%s\n' "$forwarding" "$prev_fwd" >"$state_dir/sysctl.prev"
-    if [[ -n $egress_if && $egress_if =~ ^[A-Za-z0-9_.:-]{1,15}$ ]]; then
-      ra_key="net.ipv6.conf.$egress_if.accept_ra"
+    printf '%s=%s\n' "$forwarding" "$prev_fwd" >>"$state_dir/sysctl.prev"
+  fi
+  if [[ -n $egress_if && $egress_if =~ ^[A-Za-z0-9_.:-]{1,15}$ ]]; then
+    ra_key="net.ipv6.conf.$egress_if.accept_ra"
+    if ! grep -q "^$ra_key=" "$state_dir/sysctl.prev"; then
       prev_ra=$(sysctl -n "$ra_key" 2>/dev/null || echo 1)
       printf '%s=%s\n' "$ra_key" "$prev_ra" >>"$state_dir/sysctl.prev"
     fi

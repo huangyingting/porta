@@ -1545,10 +1545,12 @@ mod token_tests {
 #[cfg(all(target_os = "linux", not(target_os = "android")))]
 #[tokio::main]
 async fn main() {
-    let arguments = std::env::args().skip(1).collect::<Vec<_>>();
-    if arguments.len() == 1 && matches!(arguments[0].as_str(), "--version" | "-version") {
-        println!("{}", porta_client::VERSION.trim());
-        return;
+    let mut arguments = std::env::args_os().skip(1);
+    if let (Some(first), None) = (arguments.next(), arguments.next()) {
+        if first == "--version" || first == "-version" {
+            println!("{}", porta_client::VERSION.trim());
+            return;
+        }
     }
     if let Err(error) = linux::run().await {
         if !matches!(error, porta_client::linux::client::RunError::Cancelled) {
@@ -1561,10 +1563,12 @@ async fn main() {
 #[cfg(target_os = "windows")]
 #[tokio::main]
 async fn main() {
-    let arguments = std::env::args().skip(1).collect::<Vec<_>>();
-    if arguments.len() == 1 && matches!(arguments[0].as_str(), "--version" | "-version") {
-        println!("{}", porta_client::VERSION.trim());
-        return;
+    let mut arguments = std::env::args_os().skip(1);
+    if let (Some(first), None) = (arguments.next(), arguments.next()) {
+        if first == "--version" || first == "-version" {
+            println!("{}", porta_client::VERSION.trim());
+            return;
+        }
     }
     if let Err(error) = windows::run().await {
         if !matches!(error, porta_client::windows::client::RunError::Cancelled) {

@@ -40,6 +40,7 @@ abstract class PortaBackend {
   Future<PortaSnapshot> clearActivity();
   Future<String> exportActivityLog(String content);
   Future<String?> scanQrCode() async => null;
+  Future<PortaSnapshot?> connectAtLogin() async => null;
 
   void dispose();
 }

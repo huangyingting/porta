@@ -433,9 +433,14 @@ async fn connect_address(
             });
             let (send_stream, receive_stream) = stream.split();
 
+            let mut lease = response_lease(response.headers())?;
+            let account = super::parse_account_status(response.headers());
+            let routing = super::parse_routing(response.headers())?;
+
             let writer_cancellation = cancellation.clone();
             let writer_inbound = inbound_tx.clone();
             let writer_failure = failure.clone();
+            let writer_subnets = routing.subnets.clone();
             tasks.spawn(run_writer(
                 outbound_rx,
                 H3Writer {
@@ -445,6 +450,7 @@ async fn connect_address(
                     stream_id: stream_id.into_inner(),
                 },
                 writer_lease_rx,
+                writer_subnets,
                 datagrams,
                 WriterSignals {
                     cancellation: writer_cancellation,
@@ -467,9 +473,6 @@ async fn connect_address(
                 reader_failure,
             ));
 
-            let mut lease = response_lease(response.headers())?;
-            let account = super::parse_account_status(response.headers());
-            let routing = super::parse_routing(response.headers())?;
             // Direct paths leave the tunnel, so a full tunnel never has one.
             let offers_peers = header(response.headers(), PEERS_HEADER) == Some("?1")
                 && !routing.is_full_tunnel();
@@ -1150,6 +1153,7 @@ impl Drop for MtuDiagnostics {
 
 struct PacketWriter {
     lease: Lease,
+    subnets: Vec<ipnet::Ipv4Net>,
     mtu: DatagramMtu,
     feedback: FeedbackPolicy,
     identification: u16,
@@ -1158,9 +1162,20 @@ struct PacketWriter {
 }
 
 impl PacketWriter {
+    #[cfg(test)]
     fn new(lease: Lease, datagram_mtu: u16, use_datagrams: bool) -> Self {
+        Self::with_subnets(lease, Vec::new(), datagram_mtu, use_datagrams)
+    }
+
+    fn with_subnets(
+        lease: Lease,
+        subnets: Vec<ipnet::Ipv4Net>,
+        datagram_mtu: u16,
+        use_datagrams: bool,
+    ) -> Self {
         Self {
             lease,
+            subnets,
             mtu: DatagramMtu::new(datagram_mtu),
             feedback: FeedbackPolicy::default(),
             identification: 0,
@@ -1228,12 +1243,12 @@ impl PacketWriter {
                 )))
             }
         };
-        if feedback.len() > usize::from(self.lease.mtu)
-            || porta_wire::ip::parse_ipv4(&feedback)
-                .map_err(ClientError::retryable)?
-                .destination
-                != self.lease.address.addr()
-        {
+        let feedback_dest = porta_wire::ip::parse_ipv4(&feedback)
+            .map_err(ClientError::retryable)?
+            .destination;
+        let valid_dest = feedback_dest == self.lease.address.addr()
+            || self.subnets.iter().any(|net| net.contains(&feedback_dest));
+        if feedback.len() > usize::from(self.lease.mtu) || !valid_dest {
             return Err(ClientError::retryable(
                 "PMTU feedback violates tunnel receive limits",
             ));
@@ -1366,6 +1381,7 @@ async fn run_writer(
     mut outbound: mpsc::Receiver<Outbound>,
     mut transport: impl WriterTransport,
     mut lease: oneshot::Receiver<(Lease, u16)>,
+    subnets: Vec<ipnet::Ipv4Net>,
     use_datagrams: bool,
     signals: WriterSignals,
 ) {
@@ -1386,7 +1402,12 @@ async fn run_writer(
                         // Startup probes and control writes must finish before sampling the live IP limit.
                         let (lease, datagram_mtu) =
                             (&mut lease).await.map_err(|_| ClientError::Closed)?;
-                        packets = Some(PacketWriter::new(lease, datagram_mtu, use_datagrams));
+                        packets = Some(PacketWriter::with_subnets(
+                            lease,
+                            subnets.clone(),
+                            datagram_mtu,
+                            use_datagrams,
+                        ));
                     }
                     packets
                         .as_mut()
@@ -1771,6 +1792,12 @@ fn header<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
 
 fn classify_quic_connection(error: quinn::ConnectionError) -> ClientError {
     match &error {
+        // TLS 1.3 certificate alerts 42..=48 map to QUIC CRYPTO_ERROR 0x12a..=0x130.
+        quinn::ConnectionError::TransportError(transport)
+            if (0x12a..=0x130).contains(&u64::from(transport.code)) =>
+        {
+            ClientError::Intercepted(format!("QUIC TLS handshake failed: {error}"))
+        }
         quinn::ConnectionError::TransportError(transport)
             if (0x100..=0x1ff).contains(&u64::from(transport.code)) =>
         {
@@ -1916,6 +1943,7 @@ mod tests {
             requests,
             MockWriter(state.clone()),
             lease_rx,
+            Vec::new(),
             datagrams,
             WriterSignals {
                 cancellation: cancellation.clone(),

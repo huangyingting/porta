@@ -398,26 +398,51 @@ private final class PortaAppleBridge: NSObject, FlutterStreamHandler {
 
     let backups = rawBackups.isEmpty ? (parsedLink?.backupServers ?? []) : rawBackups
     let manifestUrls: [String]
-    if let link = parsedLink, !link.manifestUrls.isEmpty {
+    if let link = parsedLink {
       manifestUrls = link.manifestUrls
     } else {
       manifestUrls = prevOpts["manifestUrls"] as? [String] ?? []
     }
-    let manifestKey = (parsedLink?.manifestKey.isEmpty == false ? parsedLink?.manifestKey : nil)
-      ?? (prevOpts["manifestPublicKey"] as? String)
-    let dohUrls = (parsedLink?.dohUrls.isEmpty == false ? parsedLink?.dohUrls : nil)
-      ?? (prevOpts["dohUrls"] as? [String] ?? [])
-    let wsPath = (parsedLink?.wsPath.isEmpty == false ? parsedLink?.wsPath : nil)
-      ?? (prevOpts["wsPath"] as? String)
-    let tlsSni = (parsedLink?.tlsSni.isEmpty == false ? parsedLink?.tlsSni : nil)
-      ?? (prevOpts["tlsSni"] as? String)
-    let thumbprint = (parsedLink?.thumbprint.isEmpty == false ? parsedLink?.thumbprint : nil)
-      ?? (prevOpts["thumbprint"] as? String)
+    let manifestKey: String? = if let link = parsedLink {
+      link.manifestKey.isEmpty ? nil : link.manifestKey
+    } else {
+      prevOpts["manifestPublicKey"] as? String
+    }
+    let dohUrls: [String] = if let link = parsedLink {
+      link.dohUrls
+    } else {
+      prevOpts["dohUrls"] as? [String] ?? []
+    }
+    let wsPath: String? = if let link = parsedLink {
+      link.wsPath.isEmpty ? nil : link.wsPath
+    } else {
+      prevOpts["wsPath"] as? String
+    }
+    let tlsSni: String? = if let link = parsedLink {
+      link.tlsSni.isEmpty ? nil : link.tlsSni
+    } else {
+      prevOpts["tlsSni"] as? String
+    }
+    let thumbprint: String? = if let link = parsedLink {
+      link.thumbprint.isEmpty ? nil : link.thumbprint
+    } else {
+      prevOpts["thumbprint"] as? String
+    }
     let relays: [String]
-    if let link = parsedLink, !link.relays.isEmpty {
+    if let link = parsedLink {
       relays = link.relays
     } else {
-      relays = prevOpts["relays"] as? [String] ?? []
+      let existingRelays = prevOpts["relays"] as? [String] ?? []
+      if !manifestUrls.isEmpty {
+        relays = existingRelays
+      } else {
+        let validOrigins = Set(([serverOrigin] + backups).filter { !$0.isEmpty }.map { $0.lowercased() })
+        relays = existingRelays.filter { entry in
+          guard let eq = entry.firstIndex(of: "=") else { return true }
+          let orig = String(entry[..<eq]).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+          return validOrigins.contains(orig)
+        }
+      }
     }
     let relay = !rawRelay.isEmpty ? rawRelay : (parsedLink?.relay ?? "")
     let normalizedArgTransport = normalizePortaTransport(rawTransport)
@@ -427,10 +452,16 @@ private final class PortaAppleBridge: NSObject, FlutterStreamHandler {
     } else {
       transport = normalizedArgTransport
     }
+    let prevEvasion = (prevOpts["evasion"] as? String) ?? ""
     let normalizedArgEvasion = normalizePortaEvasion(rawEvasion)
     let evasion: String
-    if let link = parsedLink, !link.evasion.isEmpty, normalizedArgEvasion == "auto" {
-      evasion = normalizePortaEvasion(link.evasion)
+    if rawEvasion.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "custom",
+       prevEvasion.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("{") {
+      evasion = prevEvasion
+    } else if let link = parsedLink, !link.evasion.isEmpty, normalizedArgEvasion == "auto" {
+      evasion = link.evasion.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("{")
+        ? link.evasion
+        : normalizePortaEvasion(link.evasion)
     } else {
       evasion = normalizedArgEvasion
     }
@@ -471,6 +502,25 @@ private final class PortaAppleBridge: NSObject, FlutterStreamHandler {
     if token.isEmpty && previous?.passwordReference == nil {
       completion(NSError(domain: "dev.porta", code: 3, userInfo: [
         NSLocalizedDescriptionKey: "Enter a valid access token."
+      ]))
+      return
+    }
+    if token.isEmpty, previous?.passwordReference != nil {
+      let prevServer = ((prevOpts["serverOrigin"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+      let prevBackups = (prevOpts["backupServers"] as? [String] ?? []).map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+      let allowedOrigins = Set(([prevServer] + prevBackups).filter { !$0.isEmpty })
+      let nextOrigins = ([serverOrigin] + backups).map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }.filter { !$0.isEmpty }
+      let prevManifests = Set(prevOpts["manifestUrls"] as? [String] ?? [])
+      if nextOrigins.contains(where: { !allowedOrigins.contains($0) }) || !Set(manifestUrls).isSubset(of: prevManifests) {
+        completion(NSError(domain: "dev.porta", code: 3, userInfo: [
+          NSLocalizedDescriptionKey: "Re-enter the access token when changing the gateway or adding backup servers."
+        ]))
+        return
+      }
+    }
+    if !relay.isEmpty && !backups.isEmpty {
+      completion(NSError(domain: "dev.porta", code: 4, userInfo: [
+        NSLocalizedDescriptionKey: "A single relay address cannot be combined with backup servers; use per-gateway origin=IP:PORT relays."
       ]))
       return
     }
@@ -718,7 +768,7 @@ private final class PortaAppleBridge: NSObject, FlutterStreamHandler {
     let running = [.connecting, .connected, .reasserting].contains(activeStatus)
     let disconnecting = activeStatus == .disconnecting
     let tone = connected ? "connected" : (running || disconnecting ? "working" : "offline")
-    let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.1.60"
+    let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.1.61"
     let connectedAt = (connected ? activeConnectedDate : nil).map { isoFormatter.string(from: $0) } ?? ""
     let reportInfo = connected ? latestReportInfo : nil
 

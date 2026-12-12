@@ -51,13 +51,30 @@ pub fn package_windows(output: &Path, input_directory: &Path) -> io::Result<()> 
         }
     }
 
+    let output_directory = match output.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    };
+    fs::create_dir_all(output_directory)?;
+    let pending = pending_path(output)?;
+    if let Ok(canon_in) = fs::canonicalize(input_directory) {
+        if let Ok(canon_out_dir) = fs::canonicalize(output_directory) {
+            if canon_out_dir.starts_with(&canon_in) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "output archive {} cannot reside inside input directory {}",
+                        output.display(),
+                        input_directory.display()
+                    ),
+                ));
+            }
+        }
+    }
+
     let mut entries = Vec::new();
     collect_files(input_directory, input_directory, &mut entries)?;
     entries.sort();
-
-    let output_directory = output.parent().unwrap_or_else(|| Path::new("."));
-    fs::create_dir_all(output_directory)?;
-    let pending = pending_path(output)?;
     let result = (|| {
         let file = OpenOptions::new()
             .write(true)

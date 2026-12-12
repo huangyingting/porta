@@ -1508,14 +1508,21 @@ async fn measure_inner(
     // The handshake only shapes the connection; its outcome does not change
     // the measurement.
     let handshake = TlsConnector::from(Arc::new(tls_cfg)).connect(server_name, wrapped);
-    let handshake_ok = tokio::select! {
-        _ = cancellation.cancelled() => false,
-        res = tokio::time::timeout_at(deadline, handshake) => matches!(res, Ok(Ok(_))),
+    let handshake_outcome = tokio::select! {
+        _ = cancellation.cancelled() => return None,
+        res = tokio::time::timeout_at(deadline, handshake) => res,
     };
-    if require_tls_handshake && !handshake_ok {
-        return None;
+    match handshake_outcome {
+        Ok(Ok(_)) => Some(latency),
+        Ok(Err(io_err)) => {
+            if require_tls_handshake || classify_tls_error(io_err).is_intercepted() {
+                None
+            } else {
+                Some(latency)
+            }
+        }
+        Err(_) => (!require_tls_handshake).then_some(latency),
     }
-    Some(latency)
 }
 
 #[cfg(unix)]

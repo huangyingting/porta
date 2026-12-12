@@ -257,7 +257,7 @@ impl ProfileUri {
                 self.evasion.quic_evasion.as_str()
             ));
         }
-        if !self.evasion.tls_ech.is_default() {
+        if !self.evasion.tls_ech.is_default() || !self.ech_config.is_empty() {
             params.push(format!("tls_ech={}", self.evasion.tls_ech.as_str()));
         }
         if !self.ech_config.is_empty() {
@@ -624,6 +624,12 @@ mod tests {
             explicit_off.evasion.tls_ech,
             crate::evasion::TlsEchMode::Off
         );
+        let roundtripped_off = ProfileUri::parse(&explicit_off.to_uri().unwrap()).unwrap();
+        assert_eq!(
+            roundtripped_off.evasion.tls_ech,
+            crate::evasion::TlsEchMode::Off
+        );
+        assert_eq!(roundtripped_off.ech_config, valid_ech);
 
         let evasion_off = ProfileUri::parse(&format!(
             "porta://profile?v=1&server=https%3A%2F%2Fgw.example.com&token=secret&evasion=off&ech_config={valid_ech}"

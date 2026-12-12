@@ -216,7 +216,7 @@ impl AbuseGuard {
         };
         let policy = self.policies[surface as usize];
         refill(bucket, policy, now);
-        bucket.last_seen = now;
+        bucket.last_seen = bucket.last_seen.max(now);
         if bucket.tokens < 1.0 {
             drop(shard);
             self.metrics.abuse_rejected(surface.as_str());
@@ -255,16 +255,19 @@ impl Reservation<'_> {
         if let Some(bucket) = bucket {
             refill(bucket, policy, now);
             bucket.tokens = bucket.tokens.min(f64::from(policy.burst) - 1.0) + 1.0;
-            bucket.last_seen = now;
+            bucket.last_seen = bucket.last_seen.max(now);
         }
     }
 }
 
 fn refill(bucket: &mut Bucket, policy: Policy, now: Instant) {
-    let elapsed = now.saturating_duration_since(bucket.updated);
-    bucket.tokens = (bucket.tokens + elapsed.as_secs_f64() / policy.refill_interval.as_secs_f64())
+    if now > bucket.updated {
+        let elapsed = now.duration_since(bucket.updated);
+        bucket.tokens = (bucket.tokens
+            + elapsed.as_secs_f64() / policy.refill_interval.as_secs_f64())
         .min(f64::from(policy.burst));
-    bucket.updated = now;
+        bucket.updated = now;
+    }
 }
 
 fn normalize_address(address: IpAddr) -> IpAddr {

@@ -76,9 +76,21 @@ impl Readiness {
             let is_required = check.required;
             let token = cancellation.child_token();
             tasks.spawn(async move {
-                let result = std::panic::AssertUnwindSafe(probe(token))
-                    .catch_unwind()
-                    .await;
+                let fut =
+                    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| probe(token))) {
+                        Ok(fut) => fut,
+                        Err(_) => {
+                            return (
+                                name,
+                                ComponentState {
+                                    status: "error",
+                                    required: is_required,
+                                    error: Some("readiness probe panicked".to_string()),
+                                },
+                            );
+                        }
+                    };
+                let result = std::panic::AssertUnwindSafe(fut).catch_unwind().await;
                 (
                     name,
                     match result {
@@ -107,17 +119,22 @@ impl Readiness {
         if timed.is_err() {
             cancellation.cancel();
             tasks.abort_all();
-            for check in self.checks.iter() {
-                if check.probe.is_some() && !components.contains_key(&check.name) {
-                    components.insert(
-                        check.name.clone(),
-                        ComponentState {
-                            status: "error",
-                            required: check.required,
-                            error: Some("context deadline exceeded".to_string()),
-                        },
-                    );
-                }
+        }
+        let missing_reason = if timed.is_err() {
+            "context deadline exceeded"
+        } else {
+            "readiness probe task terminated unexpectedly"
+        };
+        for check in self.checks.iter() {
+            if check.probe.is_some() && !components.contains_key(&check.name) {
+                components.insert(
+                    check.name.clone(),
+                    ComponentState {
+                        status: "error",
+                        required: check.required,
+                        error: Some(missing_reason.to_string()),
+                    },
+                );
             }
         }
         if required == 0 {
@@ -190,5 +207,18 @@ mod tests {
             .await;
         assert_eq!(report.status, "not_ready");
         assert_eq!(report.components["local_forwarding"].status, "unknown");
+
+        let sync_panic = Readiness::new(
+            vec![ReadinessCheck {
+                name: "boom".to_string(),
+                required: true,
+                probe: Some(Arc::new(|_| panic!("synchronous probe panic"))),
+            }],
+            Duration::from_secs(1),
+        )
+        .check()
+        .await;
+        assert_eq!(sync_panic.status, "not_ready");
+        assert_eq!(sync_panic.components["boom"].status, "error");
     }
 }

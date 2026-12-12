@@ -17,7 +17,7 @@ class _FakeBackend extends PortaBackend {
 
   PortaSnapshot state = const PortaSnapshot(
     platform: 'linux',
-    version: '0.1.60',
+    version: '0.1.61',
     selectedProfileId: 'p1',
     status: 'Disconnected',
     detail: 'Choose a profile to connect securely.',
@@ -405,6 +405,16 @@ void main() {
     expect(disabled, isNotNull);
     expect(disabled!.evasion, 'off');
     expect(disabled.tlsEch, 'off');
+
+    // Malformed percent-encoding returns null instead of throwing FormatException.
+    expect(ParsedProfileUri.tryParse('porta://profile?name=%FF&token=tok'), isNull);
+
+    // Per-gateway origin=IP:PORT relay mappings do not pollute single-relay field.
+    final mappedRelay = ParsedProfileUri.tryParse(
+      'porta://profile?server=https://gw.example.com&token=tok&relay=https://gw.example.com=203.0.113.4:443',
+    );
+    expect(mappedRelay, isNotNull);
+    expect(mappedRelay!.relay, isEmpty);
   });
 
   test('PortaController tracks overlapping busy ops and tolerates early dispose',
