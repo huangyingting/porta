@@ -319,13 +319,37 @@ class MainActivity : FlutterActivity() {
 
         val token = rawToken.ifEmpty { existing?.token.orEmpty() }
         val server = rawServer.ifEmpty { existing?.server.orEmpty() }
+        val filteredBackups = rawBackups.filter(::isHttpsOrigin)
+        if (rawToken.isEmpty() && existing != null && existing.token.isNotEmpty()) {
+            val allowedOrigins = buildSet {
+                if (existing.server.isNotEmpty()) add(existing.server.trim().trimEnd('/').lowercase())
+                for (bk in existing.backupServers) {
+                    if (bk.isNotEmpty()) add(bk.trim().trimEnd('/').lowercase())
+                }
+            }
+            val nextOrigins = buildList {
+                if (server.isNotEmpty()) add(server.trim().trimEnd('/').lowercase())
+                for (bk in filteredBackups) {
+                    if (bk.isNotEmpty()) add(bk.trim().trimEnd('/').lowercase())
+                }
+            }
+            require(nextOrigins.all { it in allowedOrigins }) {
+                "Re-enter the access token when changing the gateway or adding backup servers."
+            }
+        }
+        val resolvedEvasion = when {
+            evasionArg == null -> existing?.evasion.orEmpty()
+            evasionArg.trim().equals("custom", ignoreCase = true) &&
+                existing?.evasion?.trim()?.startsWith("{") == true -> existing.evasion
+            else -> normalizeProfileEvasion(evasionArg)
+        }
         val profile = VpnProfile(
             id = existing?.id ?: UUID.randomUUID().toString(),
             name = rawName.ifEmpty { existing?.name ?: "Porta" },
             server = server,
             token = token,
             autoConnect = autoConnect,
-            backupServers = rawBackups.filter(::isHttpsOrigin),
+            backupServers = filteredBackups,
             allowLan = allowLan,
             appMode = existing?.appMode ?: AppMode.ALL,
             apps = existing?.apps.orEmpty(),
@@ -341,7 +365,7 @@ class MainActivity : FlutterActivity() {
             thumbprint = existing?.thumbprint.orEmpty(),
             bypassChina = bypassChinaArg ?: (existing?.bypassChina ?: false),
             excludeRoutes = existing?.excludeRoutes.orEmpty(),
-            evasion = if (evasionArg != null) normalizeProfileEvasion(evasionArg) else existing?.evasion.orEmpty(),
+            evasion = resolvedEvasion,
             tlsEch = if (tlsEchArg != null) normalizeProfileTlsEch(tlsEchArg) else existing?.tlsEch.orEmpty(),
             echConfig = normalizedEchConfig ?: existing?.echConfig.orEmpty(),
         )
@@ -414,7 +438,10 @@ class MainActivity : FlutterActivity() {
                     .put("allowLan", p.allowLan)
                     .put("connectAtLogin", p.autoConnect)
                     .put("relay", p.relay)
-                    .put("evasion", p.evasion.ifEmpty { "off" })
+                    .put(
+                        "evasion",
+                        if (p.evasion.trim().startsWith("{")) "custom" else p.evasion.ifEmpty { "off" },
+                    )
                     .put("tlsEch", p.tlsEch.ifEmpty { "off" })
                     .put("echConfig", p.echConfig)
                     .put("browser", "auto")
@@ -440,7 +467,7 @@ class MainActivity : FlutterActivity() {
         val versionName = try {
             packageManager.getPackageInfo(packageName, 0).versionName.orEmpty()
         } catch (_: Exception) {
-            "0.1.59"
+            "0.1.60"
         }
 
         val evasionTelemetry = runCatching { JSONObject(Portamobile.evasionTelemetry()) }.getOrNull()

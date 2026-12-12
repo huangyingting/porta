@@ -2095,6 +2095,15 @@ class AutomationTests(unittest.TestCase):
         foreign.unlink()
         tampered.unlink()
 
+        symlink_archive = archives / "symlink.tar.gz"
+        symlink_work = self.root / "scratch/symlink-tar"
+        symlink_work.mkdir()
+        (symlink_work / "evil").symlink_to("/etc/passwd")
+        subprocess.run(["tar", "-C", str(symlink_work), "-czf", str(symlink_archive), "evil"], check=True)
+        self.assertIn("unsafe file type or permissions",
+                      backup("verify", symlink_archive, success=False).stderr)
+        symlink_archive.unlink()
+
         (state / "clients.json").write_text("clients-v2")
         (state / "leases.json").unlink()
         (config / "added-later.conf").write_text("new")

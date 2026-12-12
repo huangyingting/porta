@@ -251,7 +251,7 @@ class PortaTrafficSample {
 class PortaSnapshot {
   const PortaSnapshot({
     this.platform = 'unknown',
-    this.version = '0.1.59',
+    this.version = '0.1.60',
     this.profiles = const <PortaProfile>[],
     this.selectedProfileId = '',
     this.activeProfileId = '',
@@ -337,7 +337,7 @@ class PortaSnapshot {
         : null;
     return PortaSnapshot(
       platform: _asString(json['platform'], fallback: 'unknown'),
-      version: _asString(json['version'], fallback: '0.1.59'),
+      version: _asString(json['version'], fallback: '0.1.60'),
       profiles: profiles,
       selectedProfileId: _asString(json['selectedProfileId']),
       activeProfileId: _asString(json['activeProfileId']),
@@ -446,7 +446,7 @@ class PortaSnapshot {
   }
 }
 
-/// Normalizes a transport value to one of the canonical UI codes (`auto`, `h3`, `h2`, `ws`).
+/// Normalizes a transport value to one of the canonical UI codes (`auto`, `prefer-h2`, `h3`, `h2`, `ws`).
 String normalizeTransport(String raw) {
   switch (raw.trim().toLowerCase()) {
     case 'h3':
@@ -454,11 +454,12 @@ String normalizeTransport(String raw) {
     case 'http/3':
     case 'quic':
       return 'h3';
+    case 'prefer-h2':
+    case 'prefer_h2':
+      return 'prefer-h2';
     case 'h2':
     case 'http2':
     case 'http/2':
-    case 'prefer-h2':
-    case 'prefer_h2':
       return 'h2';
     case 'ws':
     case 'websocket':
@@ -485,7 +486,11 @@ String normalizeBrowser(String raw) {
 
 /// Normalizes a DPI evasion mode to `off`, `auto`, `aggressive`, or `custom`.
 String normalizeEvasion(String raw) {
-  switch (raw.trim().toLowerCase()) {
+  final trimmed = raw.trim();
+  if (trimmed.startsWith('{') && trimmed.endsWith('}')) {
+    return 'custom';
+  }
+  switch (trimmed.toLowerCase()) {
     case 'off':
     case 'none':
     case 'disabled':

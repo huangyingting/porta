@@ -2376,10 +2376,77 @@ pub fn reserved_server_path(path: &str) -> bool {
     .any(|prefix| path.starts_with(prefix))
 }
 
+fn is_known_manifest_gateway_attr_key(key: &str) -> bool {
+    matches!(
+        key.trim().to_ascii_lowercase().as_str(),
+        "region"
+            | "weight"
+            | "transport"
+            | "dial"
+            | "thumbprint"
+            | "sni"
+            | "tls_sni"
+            | "tls-sni"
+            | "ws_path"
+            | "ws-path"
+            | "evasion"
+            | "tls_fragment"
+            | "tls-fragment"
+            | "tls_sni_evasion"
+            | "tls-sni-evasion"
+            | "tls_padding"
+            | "tls-padding"
+            | "quic_evasion"
+            | "quic-evasion"
+            | "tls_ech"
+            | "tls-ech"
+            | "ech"
+            | "ech_config"
+            | "ech-config"
+    )
+}
+
+fn split_manifest_gateway_spec(spec: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for chunk in spec.split([';', '|']) {
+        let mut current = String::new();
+        let mut in_ech_config = false;
+        for sub in chunk.split('+') {
+            if current.is_empty() {
+                current.push_str(sub);
+                let key = sub
+                    .split_once('=')
+                    .map(|(k, _)| k.trim().to_ascii_lowercase());
+                in_ech_config = matches!(key.as_deref(), Some("ech_config" | "ech-config"));
+                continue;
+            }
+            let starts_known_attr = sub
+                .split_once('=')
+                .is_some_and(|(k, _)| is_known_manifest_gateway_attr_key(k));
+            if in_ech_config && !starts_known_attr {
+                current.push('+');
+                current.push_str(sub);
+            } else {
+                out.push(std::mem::take(&mut current));
+                current.push_str(sub);
+                let key = sub
+                    .split_once('=')
+                    .map(|(k, _)| k.trim().to_ascii_lowercase());
+                in_ech_config = matches!(key.as_deref(), Some("ech_config" | "ech-config"));
+            }
+        }
+        if !current.is_empty() {
+            out.push(current);
+        }
+    }
+    out
+}
+
 pub fn parse_manifest_gateway_spec(
     spec: &str,
 ) -> std::result::Result<porta_wire::manifest::ManifestGateway, String> {
-    let mut parts = spec.split([';', '|', '+']);
+    let split_parts = split_manifest_gateway_spec(spec);
+    let mut parts = split_parts.iter().map(String::as_str);
     let raw_url = parts
         .next()
         .map(str::trim)
@@ -2670,14 +2737,18 @@ fn normalize_https_origin(value: &str) -> Result<String> {
     if uri.scheme_str() != Some("https")
         || !matches!(uri.path(), "" | "/")
         || uri.query().is_some()
+        || (authority.port().is_some() && authority.port_u16().is_none())
         || authority.port_u16() == Some(0)
     {
         bail!("not an HTTPS origin");
     }
-    Ok(format!(
-        "https://{}",
-        authority.as_str().to_ascii_lowercase()
-    ))
+    let normalized = format!("https://{}", authority.as_str().to_ascii_lowercase());
+    let parsed =
+        reqwest::Url::parse(&normalized).map_err(|_| anyhow::anyhow!("not an HTTPS origin"))?;
+    if parsed.host_str().is_none() {
+        bail!("not an HTTPS origin");
+    }
+    Ok(normalized)
 }
 
 fn valid_interface_name(value: &str) -> bool {
@@ -3450,6 +3521,32 @@ mod tests {
         assert_eq!(gw.evasion.tls_sni_mode, TlsSniMode::TrailingDot);
         assert_eq!(gw.evasion.tls_padding, 320);
         assert_eq!(gw.evasion.quic_evasion, QuicEvasionMode::DecoyCrypto);
+
+        // Standard Base64 ech_config containing '+' and '=' survives deploy.sh '+' joining.
+        let valid_ech_b64 = {
+            let mut raw = vec![0x00, 0x00, 0xfe, 0x0d, 0x00, 0x06];
+            raw.extend_from_slice(&[0xfb, 0xff, 0xbf, 0x00, 0x01, 0x02]);
+            let len = (raw.len() - 2) as u16;
+            raw[0..2].copy_from_slice(&len.to_be_bytes());
+            base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &raw)
+        };
+        assert!(valid_ech_b64.contains('+'));
+        let plus_gw = parse_manifest_gateway_spec(&format!(
+            "https://hk1.example.com+ech_config={valid_ech_b64}+region=hk"
+        ))
+        .unwrap();
+        assert_eq!(plus_gw.ech_config, valid_ech_b64);
+        assert_eq!(plus_gw.region, "hk");
+
+        // Out-of-range origin ports return an error instead of panicking.
+        assert!(Config::try_parse_and_validate_from([
+            "porta-server",
+            "--behind-proxy",
+            "--listen=127.0.0.1:8443",
+            "--admin-listen=",
+            "--public-origin=https://gw.example.com:65536",
+        ])
+        .is_err());
 
         assert!(Config::try_parse_and_validate_from([
             "porta-server",

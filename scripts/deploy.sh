@@ -1345,7 +1345,7 @@ if [[ -n $manifest_signing_key ]]; then
   if [[ -n $manifest_gateways ]]; then
     IFS=, read -ra manifest_gateway_list <<<"$manifest_gateways"
     for gw_spec in "${manifest_gateway_list[@]}"; do
-      [[ $gw_spec =~ ^https://[A-Za-z0-9.-]+(:[0-9]{1,5})?(\+[A-Za-z0-9_.-]+=[][A-Za-z0-9_.:/-]+)*$ ]] ||
+      [[ $gw_spec =~ ^https://[A-Za-z0-9.-]+(:[0-9]{1,5})?(\+[A-Za-z0-9_.-]+=[][A-Za-z0-9_.:/+=-]+)*$ ]] ||
         die "invalid --manifest-gateways entry: $gw_spec"
       distribution_arguments+=" --manifest-gateway $gw_spec"
     done
@@ -2202,8 +2202,8 @@ fi
 install -m 0644 deploy/porta-tmpfiles.conf /etc/tmpfiles.d/porta.conf
 systemd-tmpfiles --create /etc/tmpfiles.d/porta.conf
 if ! $build_local; then
-  downloads_stage=$(mktemp -d /var/lib/porta/downloads.new.XXXXXX)
-  chmod 0755 "$downloads_stage"
+  downloads_stage=$(mktemp -d "${TMPDIR:-/tmp}/porta-downloads-stage.XXXXXX")
+  chmod 0700 "$downloads_stage"
   for artifact in "${client_release_assets[@]}" \
     SHA256SUMS SHA256SUMS.sig release-signing-cert.der; do
     install -m 0644 "$release_download_directory/$artifact" \
@@ -2316,9 +2316,15 @@ chmod 0600 "$deploy_config.new"
 mv "$deploy_config.new" "$deploy_config"
 
 if [[ -n $downloads_stage ]]; then
-  rm -rf /var/lib/porta/downloads
-  mv "$downloads_stage" /var/lib/porta/downloads
+  chown root:root /var/lib/porta
+  chmod 0755 /var/lib/porta
+  local_downloads_stage=$(mktemp -d /var/lib/porta/downloads.new.XXXXXX)
+  cp -a "$downloads_stage/." "$local_downloads_stage/"
+  chmod 0755 "$local_downloads_stage"
+  rm -rf "$downloads_stage"
   downloads_stage=
+  rm -rf /var/lib/porta/downloads
+  mv "$local_downloads_stage" /var/lib/porta/downloads
 fi
 if $reset_leases && [[ -s $lease_state ]]; then
   leases_archive=$(mktemp "$lease_state.$(date -u +%Y%m%dT%H%M%SZ).XXXXXX.bak")
@@ -2462,6 +2468,7 @@ if systemctl cat docker.service >/dev/null 2>&1; then
   unit_wants+=" docker.service"
 fi
 
+systemd_distribution_arguments=${distribution_arguments//%/%%}
 cat >/etc/systemd/system/porta.service <<EOF
 [Unit]
 Description=Porta VPN gateway
@@ -2474,7 +2481,7 @@ User=$service_user
 Group=$service_user
 EnvironmentFile=/etc/porta/porta.env
 $tls_preflight
-ExecStart=/usr/local/bin/porta-server --listen :$port --admin-listen 127.0.0.1:$admin_port $tls_arguments $forward_proxy_argument $trust_proxy_argument $auto_mtu_argument $upstream_arguments --landing-template-dir /etc/porta/landing --client-downloads /var/lib/porta/downloads --client-registry /var/lib/porta/clients.json --interface $tun_interface --egress-interface $external_interface --pool $pool --lease-state /var/lib/porta/leases.json --dns $dns$route_arguments$resolver_arguments$client_to_client_argument$oidc_arguments$federation_arguments$ipv6_arguments$tpm_arguments$distribution_arguments --mtu $mtu --json-logs
+ExecStart=/usr/local/bin/porta-server --listen :$port --admin-listen 127.0.0.1:$admin_port $tls_arguments $forward_proxy_argument $trust_proxy_argument $auto_mtu_argument $upstream_arguments --landing-template-dir /etc/porta/landing --client-downloads /var/lib/porta/downloads --client-registry /var/lib/porta/clients.json --interface $tun_interface --egress-interface $external_interface --pool $pool --lease-state /var/lib/porta/leases.json --dns $dns$route_arguments$resolver_arguments$client_to_client_argument$oidc_arguments$federation_arguments$ipv6_arguments$tpm_arguments$systemd_distribution_arguments --mtu $mtu --json-logs
 ExecStartPost=!/bin/bash -c 'for i in \$(seq 1 50); do /usr/sbin/ip link show dev $tun_interface >/dev/null 2>&1 && exec /usr/local/libexec/porta/server-up.sh $tun_interface $gateway_cidr $pool $external_interface $port$network_up_options; sleep 0.1; done; exit 1'
 ExecStopPost=!/usr/local/libexec/porta/server-down.sh $tun_interface $external_interface
 # Restarts in place for upgrades, keeping sockets, interfaces and leases.

@@ -632,6 +632,7 @@ impl Resolver {
             };
             wire_query[0..2].copy_from_slice(&upstream_id);
             let mut used_fresh_opt = ecs_augmented.as_ref().is_some_and(|(_, fresh)| *fresh);
+            let mut effective_query = wire_query.clone();
             let mut response =
                 match tokio::time::timeout(UPSTREAM_TIMEOUT, forward_udp(upstream, &wire_query))
                     .await
@@ -641,9 +642,10 @@ impl Resolver {
                             used_fresh_opt = false;
                             let mut plain_query = query.to_vec();
                             plain_query[0..2].copy_from_slice(&upstream_id);
+                            effective_query = plain_query;
                             match tokio::time::timeout(
                                 UPSTREAM_TIMEOUT,
-                                forward_udp(upstream, &plain_query),
+                                forward_udp(upstream, &effective_query),
                             )
                             .await
                             {
@@ -687,11 +689,7 @@ impl Resolver {
             self.mark_upstream_healthy(upstream);
             let truncated = response[2] & 0x02 != 0;
             if truncated {
-                let mut tcp_wire = if used_fresh_opt || ecs_augmented.is_some() {
-                    wire_query.clone()
-                } else {
-                    query.to_vec()
-                };
+                let mut tcp_wire = effective_query;
                 tcp_wire[0..2].copy_from_slice(&upstream_id);
                 if let Ok(Ok(full)) =
                     tokio::time::timeout(UPSTREAM_TIMEOUT, forward_tcp(upstream, &tcp_wire)).await
@@ -1165,6 +1163,7 @@ fn query_cache_edns_profile(query: &[u8], question_end: usize) -> Option<(bool, 
         let opt = &query[question_end..];
         if opt[0] == 0
             && u16::from_be_bytes([opt[1], opt[2]]) == TYPE_OPT
+            && opt[6] == 0
             && u16::from_be_bytes([opt[9], opt[10]]) == 0
         {
             let do_bit = (opt[7] & 0x80) != 0;
@@ -1231,7 +1230,13 @@ fn inspect_cacheable_response(
         if next > response.len() {
             return None;
         }
-        if rtype != TYPE_OPT {
+        if rtype == TYPE_OPT {
+            // Reject responses carrying a non-zero EDNS extended RCODE (e.g. BADVERS)
+            // or non-zero EDNS version.
+            if response[after_name + 4] != 0 || response[after_name + 5] != 0 {
+                return None;
+            }
+        } else {
             if ttl == 0 {
                 return None;
             }
@@ -1263,7 +1268,7 @@ async fn forward_udp(upstream: SocketAddr, query: &[u8]) -> std::io::Result<Vec<
     let socket = UdpSocket::bind(local).await?;
     socket.connect(upstream).await?;
     socket.send(query).await?;
-    let mut buffer = vec![0_u8; 4096];
+    let mut buffer = vec![0_u8; 65_535];
     let length = socket.recv(&mut buffer).await?;
     buffer.truncate(length);
     Ok(buffer)

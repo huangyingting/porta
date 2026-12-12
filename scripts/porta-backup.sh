@@ -134,13 +134,42 @@ list_archives() {
 
 # Extracts and checks ARCHIVE into a new directory, printing its path.
 unpack() {
-  local archive=$1 directory
+  local archive=$1 preserve_modes=${2:-1} directory listing line mode rest member_path
   [[ -f $archive ]] || die "no archive $archive"
+  if ! listing=$(tar -tzvf "$archive" 2>/dev/null); then
+    die "cannot read $archive"
+  fi
+  while IFS= read -r line; do
+    [[ -n $line ]] || continue
+    mode=${line%% *}
+    # Reject symlinks, hardlinks, FIFOs, devices, sockets, and setuid/setgid/sticky bits.
+    [[ ${#mode} -eq 10 && $mode =~ ^[-d][-rwx]{9}$ ]] ||
+      die "$archive contains unsafe file type or permissions ($mode)"
+    # Extract path after the 5th whitespace-separated column (`mode owner size date time path`).
+    rest=$line
+    for _ in 1 2 3 4 5; do
+      rest=${rest#"${rest%%[[:space:]]*}"}
+      rest=${rest#"${rest%%[![:space:]]*}"}
+    done
+    member_path=$rest
+    [[ -n $member_path &&
+       $member_path != /* &&
+       ! $member_path =~ (^|/)\.\.(/|$) ]] ||
+      die "$archive contains unsafe member path ($member_path)"
+  done <<<"$listing"
   directory=$(mktemp -d "${TMPDIR:-/tmp}/porta-restore.XXXXXX")
-  if ! tar -C "$directory" -xzpf "$archive" 2>/dev/null; then
+  chmod 0700 "$directory"
+  local tar_flags=(--no-same-owner)
+  if [[ $preserve_modes == 0 ]]; then
+    tar_flags+=(--no-same-permissions)
+  else
+    tar_flags+=(-p)
+  fi
+  if ! tar -C "$directory" "${tar_flags[@]}" -xzf "$archive" 2>/dev/null; then
     rm -rf "$directory"
     die "cannot read $archive"
   fi
+  chmod 0700 "$directory"
   local member
   for member in MANIFEST SHA256SUMS config state; do
     [[ -e $directory/$member ]] || { rm -rf "$directory"; die "$archive is not a Porta backup"; }
@@ -156,7 +185,7 @@ unpack() {
 verify() {
   [[ $# -eq 1 ]] || usage 2
   local directory
-  directory=$(unpack "$1")
+  directory=$(unpack "$1" 0)
   cleanup+=("$directory")
   sed 's/^/  /' "$directory/MANIFEST"
   echo "$(grep -c . "$directory/SHA256SUMS") files verified"

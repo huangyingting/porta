@@ -1881,11 +1881,29 @@ async fn query_doh_pair(
         .then(|| doh_pool_key(resolver, &host, port, tls, browser));
 
     let exchange = async {
+        let timed_out = || ClientError::unavailable(format!("DoH resolver {resolver} timed out"));
         if let Some(ref key) = pool_key {
             if let Some(pooled) = get_pooled_doh_h2(key, tls) {
+                let pooled_deadline = Instant::now() + DOH_TIMEOUT;
+                let pooled_req_a = pooled.requests.clone();
+                let pooled_req_aaaa = pooled.requests;
                 let (ra, raaaa) = tokio::join!(
-                    send_doh_h2_stream(pooled.requests.clone(), resolver, query_a, browser),
-                    send_doh_h2_stream(pooled.requests, resolver, query_aaaa, browser),
+                    async move {
+                        tokio::time::timeout_at(
+                            pooled_deadline.into(),
+                            send_doh_h2_stream(pooled_req_a, resolver, query_a, browser),
+                        )
+                        .await
+                        .unwrap_or_else(|_| Err(timed_out()))
+                    },
+                    async move {
+                        tokio::time::timeout_at(
+                            pooled_deadline.into(),
+                            send_doh_h2_stream(pooled_req_aaaa, resolver, query_aaaa, browser),
+                        )
+                        .await
+                        .unwrap_or_else(|_| Err(timed_out()))
+                    },
                 );
                 if ra.is_ok() || raaaa.is_ok() {
                     crate::failover::record_verified_endpoint(
@@ -1898,41 +1916,57 @@ async fn query_doh_pair(
             }
         }
 
-        let addresses =
-            match resolve_doh_endpoint_addrs(&host, port, browser, protector, cancellation).await {
-                Ok(addrs) => addrs,
-                Err(err) => {
-                    let msg = err.to_string();
-                    return (Err(err), Err(ClientError::unavailable(msg)));
-                }
-            };
-        let (stream, dialed_addr) = match connect_doh_tls_stream(
-            &addresses,
-            server_name.clone(),
-            tls,
-            browser,
-            protector,
-            cancellation,
+        let deadline = Instant::now() + DOH_TIMEOUT;
+        let addresses = match tokio::time::timeout_at(
+            deadline.into(),
+            resolve_doh_endpoint_addrs(&host, port, browser, protector, cancellation),
         )
         .await
         {
-            Ok(s) => s,
-            Err(err) => {
+            Ok(Ok(addrs)) => addrs,
+            Ok(Err(err)) => {
                 let msg = err.to_string();
                 return (Err(err), Err(ClientError::unavailable(msg)));
             }
+            Err(_) => return (Err(timed_out()), Err(timed_out())),
+        };
+        let (stream, dialed_addr) = match tokio::time::timeout_at(
+            deadline.into(),
+            connect_doh_tls_stream(
+                &addresses,
+                server_name.clone(),
+                tls,
+                browser,
+                protector,
+                cancellation,
+            ),
+        )
+        .await
+        {
+            Ok(Ok(s)) => s,
+            Ok(Err(err)) => {
+                let msg = err.to_string();
+                return (Err(err), Err(ClientError::unavailable(msg)));
+            }
+            Err(_) => return (Err(timed_out()), Err(timed_out())),
         };
 
         let (ra, raaaa) = if stream.get_ref().1.alpn_protocol() == Some(b"h2") {
-            let (requests, connection) = match browser.h2_client().handshake(stream).await {
-                Ok(pair) => pair,
-                Err(err) => {
+            let (requests, connection) = match tokio::time::timeout_at(
+                deadline.into(),
+                browser.h2_client().handshake(stream),
+            )
+            .await
+            {
+                Ok(Ok(pair)) => pair,
+                Ok(Err(err)) => {
                     let msg = err.to_string();
                     return (
                         Err(ClientError::unavailable(err)),
                         Err(ClientError::unavailable(msg)),
                     );
                 }
+                Err(_) => return (Err(timed_out()), Err(timed_out())),
             };
             let driver = Arc::new(AbortOnDropHandle::new(tokio::spawn(connection)));
             if let Some(ref key) = pool_key {
@@ -1947,9 +1981,25 @@ async fn query_doh_pair(
                     },
                 );
             }
+            let req_a = requests.clone();
+            let req_aaaa = requests;
             let out = tokio::join!(
-                send_doh_h2_stream(requests.clone(), resolver, query_a, browser),
-                send_doh_h2_stream(requests, resolver, query_aaaa, browser),
+                async move {
+                    tokio::time::timeout_at(
+                        deadline.into(),
+                        send_doh_h2_stream(req_a, resolver, query_a, browser),
+                    )
+                    .await
+                    .unwrap_or_else(|_| Err(timed_out()))
+                },
+                async move {
+                    tokio::time::timeout_at(
+                        deadline.into(),
+                        send_doh_h2_stream(req_aaaa, resolver, query_aaaa, browser),
+                    )
+                    .await
+                    .unwrap_or_else(|_| Err(timed_out()))
+                },
             );
             if out.0.is_err() && out.1.is_err() {
                 if let Some(ref key) = pool_key {
@@ -1971,8 +2021,19 @@ async fn query_doh_pair(
                 query_doh_http1(stream2, resolver, &host, query_aaaa, browser).await
             };
             tokio::join!(
-                query_doh_http1(stream, resolver, &host, query_a, browser),
-                second_aaaa,
+                async {
+                    tokio::time::timeout_at(
+                        deadline.into(),
+                        query_doh_http1(stream, resolver, &host, query_a, browser),
+                    )
+                    .await
+                    .unwrap_or_else(|_| Err(timed_out()))
+                },
+                async {
+                    tokio::time::timeout_at(deadline.into(), second_aaaa)
+                        .await
+                        .unwrap_or_else(|_| Err(timed_out()))
+                },
             )
         };
         if ra.is_ok() || raaaa.is_ok() {
@@ -1983,10 +2044,7 @@ async fn query_doh_pair(
 
     tokio::select! {
         _ = cancellation.cancelled() => (Err(ClientError::Closed), Err(ClientError::Closed)),
-        result = timeout(DOH_TIMEOUT, exchange) => result.unwrap_or_else(|_| (
-            Err(ClientError::unavailable(format!("DoH resolver {resolver} timed out"))),
-            Err(ClientError::unavailable(format!("DoH resolver {resolver} timed out"))),
-        )),
+        result = exchange => result,
     }
 }
 

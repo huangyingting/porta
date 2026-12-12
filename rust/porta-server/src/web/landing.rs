@@ -331,14 +331,42 @@ impl CamouflageProxy {
                 let lc = cc.to_ascii_lowercase();
                 lc.contains("no-store") || lc.contains("no-cache") || lc.contains("private")
             });
+        let upstream_non_identity_encoding = upstream
+            .headers()
+            .get(reqwest::header::CONTENT_ENCODING)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|enc| {
+                !enc.trim().eq_ignore_ascii_case("identity") && !enc.trim().is_empty()
+            });
+        let upstream_varies_on_client_headers = upstream
+            .headers()
+            .get_all(reqwest::header::VARY)
+            .iter()
+            .any(|val| {
+                val.to_str().map_or(true, |raw| {
+                    raw.split(',')
+                        .map(str::trim)
+                        .filter(|field| !field.is_empty())
+                        .any(|field| !field.eq_ignore_ascii_case("accept-encoding"))
+                })
+            });
         let mut body = Vec::new();
         if request.method != "HEAD" {
-            while let Ok(Some(chunk)) = upstream.chunk().await {
-                if body.len().saturating_add(chunk.len()) > MAX_CAMOUFLAGE_RESPONSE_BYTES {
-                    tracing::debug!(%target, "camouflage upstream response exceeded 4 MiB cap");
-                    return None;
+            loop {
+                match upstream.chunk().await {
+                    Ok(Some(chunk)) => {
+                        if body.len().saturating_add(chunk.len()) > MAX_CAMOUFLAGE_RESPONSE_BYTES {
+                            tracing::debug!(%target, "camouflage upstream response exceeded 4 MiB cap");
+                            return None;
+                        }
+                        body.extend_from_slice(&chunk);
+                    }
+                    Ok(None) => break,
+                    Err(error) => {
+                        tracing::debug!(%error, %target, "camouflage upstream body stream interrupted; falling back to local template");
+                        return None;
+                    }
                 }
-                body.extend_from_slice(&chunk);
             }
         }
         let mut response = Response::new(status);
@@ -347,8 +375,9 @@ impl CamouflageProxy {
                 continue;
             };
             match name.as_str() {
-                "content-type" | "cache-control" | "etag" | "last-modified" | "expires"
-                | "vary" | "content-language" | "accept-ranges" | "content-range" | "allow" => {
+                "content-type" | "content-encoding" | "cache-control" | "etag"
+                | "last-modified" | "expires" | "vary" | "content-language" | "accept-ranges"
+                | "content-range" | "allow" => {
                     response.set_header(name.as_str(), val_str);
                 }
                 "location" | "content-location" => {
@@ -387,6 +416,8 @@ impl CamouflageProxy {
             if request_is_cacheable
                 && !upstream_has_set_cookie
                 && !upstream_disallows_cache
+                && !upstream_non_identity_encoding
+                && !upstream_varies_on_client_headers
                 && matches!(status, 200 | 301 | 302 | 307 | 308 | 404)
                 && response.body.len() <= MAX_CAMOUFLAGE_CACHEABLE_BODY_BYTES
             {

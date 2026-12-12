@@ -268,12 +268,24 @@ class TunnelService : VpnService() {
                         logEvent("The account requires a hardware-attested key; creating one for this device")
                         upgradeToAttestedKey(this)
                     } catch (error: DeviceIdentityUnavailableException) {
-                        finalStatus = "Connection rejected: ${error.message.orEmpty()}"
+                        val detail = safeErrorMessage(error, token)
+                        retainVpn = descriptor.get() != null
+                        finalStatus = if (retainVpn) {
+                            "Connection blocked: $detail"
+                        } else {
+                            "Connection rejected: $detail"
+                        }
                         logEvent(finalStatus)
                         break
                     }
                     if (deviceIdentity.attestation.isEmpty()) {
-                        finalStatus = "Connection rejected: ${getString(R.string.hardware_key_unavailable)}"
+                        val detail = getString(R.string.hardware_key_unavailable)
+                        retainVpn = descriptor.get() != null
+                        finalStatus = if (retainVpn) {
+                            "Connection blocked: $detail"
+                        } else {
+                            "Connection rejected: $detail"
+                        }
                         logEvent(finalStatus)
                         break
                     }

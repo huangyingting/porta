@@ -93,6 +93,24 @@ pub fn is_ca(certificate: &X509Certificate<'_>) -> bool {
     matches!(certificate.basic_constraints(), Ok(Some(constraints)) if constraints.value.ca)
 }
 
+/// Recognized extensions on issuing CA certificates. Any critical extension
+/// outside this set (including `NameConstraints`, which we do not evaluate)
+/// must cause path validation to fail per RFC 5280 §4.2.
+fn supported_ca_extension_oid(oid: &str) -> bool {
+    matches!(
+        oid,
+        "2.5.29.14" // SubjectKeyIdentifier
+            | "2.5.29.15" // KeyUsage
+            | "2.5.29.17" // SubjectAlternativeName
+            | "2.5.29.19" // BasicConstraints
+            | "2.5.29.31" // CRLDistributionPoints
+            | "2.5.29.32" // CertificatePolicies
+            | "2.5.29.35" // AuthorityKeyIdentifier
+            | "2.5.29.37" // ExtendedKeyUsage
+            | "1.3.6.1.5.5.7.1.1" // AuthorityInfoAccess
+    )
+}
+
 /// Checks that `chain` (leaf first) links up to one of `anchors`, given as
 /// DER `SubjectPublicKeyInfo`, and that every certificate after the leaf
 /// is a valid CA at `now`. The chain may end with the anchor's own
@@ -142,10 +160,49 @@ pub fn verify_chain(
         }
         &chain[1..]
     };
-    for issuer in issuers {
-        if !is_ca(issuer) {
+    for (offset, issuer) in issuers.iter().enumerate() {
+        let issuer_index = offset + 1;
+        let Ok(Some(constraints)) = issuer.basic_constraints() else {
             return Err(AttestationError::invalid(
                 "an issuing certificate is not a certificate authority",
+            ));
+        };
+        if !constraints.value.ca {
+            return Err(AttestationError::invalid(
+                "an issuing certificate is not a certificate authority",
+            ));
+        }
+        if let Some(max_path_len) = constraints.value.path_len_constraint {
+            let subordinate_cas = chain[1..issuer_index]
+                .iter()
+                .filter(|sub| sub.subject() != sub.issuer())
+                .count();
+            if subordinate_cas > usize::try_from(max_path_len).unwrap_or(usize::MAX) {
+                return Err(AttestationError::invalid(
+                    "an issuing certificate exceeds its path length constraint",
+                ));
+            }
+        }
+        match issuer.key_usage() {
+            Ok(Some(ku)) if !ku.value.key_cert_sign() => {
+                return Err(AttestationError::invalid(
+                    "an issuing certificate is not permitted to sign certificates",
+                ));
+            }
+            Err(_) => {
+                return Err(AttestationError::invalid(
+                    "an issuing certificate has a malformed key usage extension",
+                ));
+            }
+            Ok(_) => {}
+        }
+        if issuer
+            .extensions()
+            .iter()
+            .any(|ext| ext.critical && !supported_ca_extension_oid(&ext.oid.to_id_string()))
+        {
+            return Err(AttestationError::invalid(
+                "an issuing certificate has an unsupported critical extension",
             ));
         }
         if !valid_at(issuer, now) {
@@ -199,6 +256,56 @@ mod tests {
             .unwrap();
         let expired_der = expired_leaf.der().to_vec();
         let chain = [parse(&expired_der).unwrap(), parse(&root_der).unwrap()];
-        assert!(verify_chain(&chain, &[anchor], now).is_err());
+        assert!(verify_chain(&chain, std::slice::from_ref(&anchor), now).is_err());
+
+        // Intermediate with pathLenConstraint=0 cannot sign a sub-CA that signs a leaf.
+        let ca1_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
+        let mut ca1_params = CertificateParams::new(Vec::<String>::new()).unwrap();
+        ca1_params
+            .distinguished_name
+            .push(rcgen::DnType::CommonName, "CA1");
+        ca1_params.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));
+        let ca1_cert = ca1_params
+            .signed_by(&ca1_key, &Issuer::from_params(&root_params, &root_key))
+            .unwrap();
+        let ca2_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
+        let mut ca2_params = CertificateParams::new(Vec::<String>::new()).unwrap();
+        ca2_params
+            .distinguished_name
+            .push(rcgen::DnType::CommonName, "CA2");
+        ca2_params.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));
+        let ca2_cert = ca2_params
+            .signed_by(&ca2_key, &Issuer::from_params(&ca1_params, &ca1_key))
+            .unwrap();
+        let valid_leaf_params = CertificateParams::new(Vec::<String>::new()).unwrap();
+        let leaf_via_ca2 = valid_leaf_params
+            .signed_by(&leaf_key, &Issuer::from_params(&ca2_params, &ca2_key))
+            .unwrap();
+        let deep_chain = [
+            parse(leaf_via_ca2.der()).unwrap(),
+            parse(ca2_cert.der()).unwrap(),
+            parse(ca1_cert.der()).unwrap(),
+            parse(&root_der).unwrap(),
+        ];
+        assert!(verify_chain(&deep_chain, std::slice::from_ref(&anchor), now).is_err());
+
+        // Intermediate CA with KeyUsage omitting keyCertSign is rejected.
+        let bad_ku_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
+        let mut bad_ku_params = CertificateParams::new(Vec::<String>::new()).unwrap();
+        bad_ku_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        bad_ku_params.key_usages = vec![rcgen::KeyUsagePurpose::DigitalSignature];
+        let bad_ku_cert = bad_ku_params
+            .signed_by(&bad_ku_key, &Issuer::from_params(&root_params, &root_key))
+            .unwrap();
+        let leaf_via_bad_ku = CertificateParams::new(Vec::<String>::new())
+            .unwrap()
+            .signed_by(&leaf_key, &Issuer::from_params(&bad_ku_params, &bad_ku_key))
+            .unwrap();
+        let bad_ku_chain = [
+            parse(leaf_via_bad_ku.der()).unwrap(),
+            parse(bad_ku_cert.der()).unwrap(),
+            parse(&root_der).unwrap(),
+        ];
+        assert!(verify_chain(&bad_ku_chain, &[anchor], now).is_err());
     }
 }

@@ -150,6 +150,14 @@ pub struct ClientEnrollment {
     pub require_hardware: Option<bool>,
 }
 
+fn deserialize_required_option<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Option::<T>::deserialize(deserializer)
+}
+
 /// Account limits accepted by `PUT /api/clients/{id}/limits`. Every field
 /// is required so that `null` explicitly removes a limit.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
@@ -157,7 +165,9 @@ pub struct ClientEnrollment {
 pub struct ClientLimits {
     #[serde(with = "time::serde::rfc3339::option")]
     pub expires_at: Option<time::OffsetDateTime>,
+    #[serde(deserialize_with = "deserialize_required_option")]
     pub monthly_quota_bytes: Option<u64>,
+    #[serde(deserialize_with = "deserialize_required_option")]
     pub rate_limit_kbps: Option<u32>,
 }
 
@@ -207,6 +217,10 @@ pub trait ClientRegistry: Send + Sync {
     ) -> BoxFuture<'a, Result<(), RegistryError>>;
     fn authenticate_portal(&self, token: &str) -> Result<ClientIdentity, RegistryError>;
     fn portal_client_active(&self, client_id: &str, token_hash: &str) -> bool;
+
+    fn portal_client_token_matches(&self, client_id: &str, token_hash: &str) -> bool {
+        self.portal_client_active(client_id, token_hash)
+    }
     fn set_client_limits<'a>(
         &'a self,
         _id: &'a str,
@@ -784,7 +798,7 @@ impl AdminService {
                 "attachment; filename=\"porta-audit.jsonl\"",
             );
             response.set_header("Cache-Control", "no-store");
-            return response;
+            return response.without_body_for_head(request);
         }
         let limit = request
             .query
@@ -793,6 +807,7 @@ impl AdminService {
             .and_then(|value| value.parse().ok())
             .unwrap_or(200);
         json_response(200, &serde_json::json!({ "events": audit.recent(limit) }))
+            .without_body_for_head(request)
     }
 
     async fn client_action(&self, request: &RequestContext) -> Response {

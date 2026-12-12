@@ -111,7 +111,10 @@ class PortaController extends ChangeNotifier {
       await backend.initialize();
       if (_disposed) return;
       _snapSub?.cancel();
-      _snapSub = backend.snapshots.listen(_applySnapshot);
+      _snapSub = backend.snapshots.listen(
+        _applySnapshot,
+        onError: _onSnapshotError,
+      );
       _trafficSub?.cancel();
       _trafficSub = backend.traffic.listen(_applyTraffic);
       _initialized = true;
@@ -134,6 +137,27 @@ class PortaController extends ChangeNotifier {
         _notify();
       }
     });
+  }
+
+  void _onSnapshotError(Object error) {
+    if (_disposed) return;
+    if (error is PortaBackendException && error.isServiceUnavailable) {
+      _serviceUnavailable = true;
+      _errorMessage = error.message;
+      if (_snapshot.connected || _snapshot.running) {
+        _snapshot = PortaSnapshot(
+          platform: _snapshot.platform,
+          version: _snapshot.version,
+          profiles: _snapshot.profiles,
+          selectedProfileId: _snapshot.selectedProfileId,
+          status: 'Disconnected',
+          detail: error.message,
+          tone: PortaTone.danger,
+          activity: _snapshot.activity,
+        );
+      }
+      _notify();
+    }
   }
 
   void _applySnapshot(PortaSnapshot next) {
