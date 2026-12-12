@@ -469,39 +469,46 @@ internal fun resolveFineGrainedEvasion(
     if (tlsFragment == "off" && tlsSniMode == "normal" && tlsPadding == 0 && quicEvasion == "off") {
         return if (basePreset == "off") "off" else ""
     }
-    return JSONObject()
-        .put("tls_fragment", tlsFragment)
-        .put("tls_sni_mode", tlsSniMode)
-        .put("tls_padding", tlsPadding)
-        .put("quic_evasion", quicEvasion)
-        .put("tls_ech", tlsEch)
-        .toString()
+    return formatCanonicalEvasionJson(tlsFragment, tlsSniMode, tlsPadding, quicEvasion, tlsEch)
 }
+
+private val EVASION_JSON_PAIR_REGEX =
+    Regex("""^\s*"([a-z_]+)"\s*:\s*(?:"([A-Za-z0-9_-]*)"|([0-9]+))\s*$""")
+
+private fun formatCanonicalEvasionJson(
+    tlsFragment: String,
+    tlsSniMode: String,
+    tlsPadding: Int,
+    quicEvasion: String,
+    tlsEch: String,
+): String =
+    "{\"tls_fragment\":\"$tlsFragment\",\"tls_sni_mode\":\"$tlsSniMode\",\"tls_padding\":$tlsPadding,\"quic_evasion\":\"$quicEvasion\",\"tls_ech\":\"$tlsEch\"}"
 
 internal fun normalizeProfileEvasion(value: String?): String {
     val trimmed = value?.trim().orEmpty()
     val preset = normalizeProfileEvasionPreset(trimmed)
     if (preset.isNotEmpty()) return preset
     if (trimmed.startsWith("{") && trimmed.endsWith("}")) {
-        return try {
-            val obj = JSONObject(trimmed)
-            val frag = normalizeProfileTlsFragment(obj.optString("tls_fragment", "off")) ?: return ""
-            val sni = normalizeProfileTlsSniMode(obj.optString("tls_sni_mode", "normal")) ?: return ""
-            val pad = obj.optInt("tls_padding", 0)
-            if (pad !in 0..4096) return ""
-            val quic = normalizeProfileQuicEvasion(obj.optString("quic_evasion", "off")) ?: return ""
-            val echRaw = obj.optString("tls_ech", "off")
-            val ech = if (echRaw.isEmpty()) "off" else normalizeProfileTlsEch(echRaw).ifEmpty { return "" }
-            JSONObject()
-                .put("tls_fragment", frag)
-                .put("tls_sni_mode", sni)
-                .put("tls_padding", pad)
-                .put("quic_evasion", quic)
-                .put("tls_ech", ech)
-                .toString()
-        } catch (_: JSONException) {
-            ""
+        val inner = trimmed.substring(1, trimmed.length - 1).trim()
+        val fields = mutableMapOf<String, String>()
+        if (inner.isNotEmpty()) {
+            for (part in inner.split(',')) {
+                val match = EVASION_JSON_PAIR_REGEX.matchEntire(part) ?: return ""
+                val key = match.groupValues[1]
+                if (key in fields) return ""
+                fields[key] = match.groups[2]?.value ?: match.groupValues[3]
+            }
         }
+        val allowedKeys = setOf("tls_fragment", "tls_sni_mode", "tls_padding", "quic_evasion", "tls_ech")
+        if (!allowedKeys.containsAll(fields.keys)) return ""
+        val frag = normalizeProfileTlsFragment(fields["tls_fragment"] ?: "off") ?: return ""
+        val sni = normalizeProfileTlsSniMode(fields["tls_sni_mode"] ?: "normal") ?: return ""
+        val pad = (fields["tls_padding"] ?: "0").toIntOrNull() ?: return ""
+        if (pad !in 0..4096) return ""
+        val quic = normalizeProfileQuicEvasion(fields["quic_evasion"] ?: "off") ?: return ""
+        val echRaw = fields["tls_ech"] ?: "off"
+        val ech = if (echRaw.isEmpty()) "off" else normalizeProfileTlsEch(echRaw).ifEmpty { return "" }
+        return formatCanonicalEvasionJson(frag, sni, pad, quic, ech)
     }
     return ""
 }
