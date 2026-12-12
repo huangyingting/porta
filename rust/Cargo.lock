@@ -1870,7 +1870,7 @@ dependencies = [
  "quinn",
  "quinn-proto",
  "rand",
- "rcgen 0.14.10",
+ "rcgen 0.14.12",
  "rustls",
  "rustls-platform-verifier",
  "serde",
@@ -1899,7 +1899,7 @@ dependencies = [
  "clap",
  "porta-wire",
  "rand",
- "rcgen 0.14.10",
+ "rcgen 0.14.12",
  "serde",
  "serde_json",
  "tempfile",
@@ -1954,7 +1954,7 @@ dependencies = [
  "porta-wire",
  "quinn",
  "rand",
- "rcgen 0.14.10",
+ "rcgen 0.14.12",
  "reqwest",
  "rustls",
  "rustls-acme",
@@ -2185,9 +2185,9 @@ dependencies = [
 
 [[package]]
 name = "rcgen"
-version = "0.14.10"
+version = "0.14.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8774e05a7d0de114588e6a28fe7e71694b82614ed569d86d8b389dfbc98b8ad8"
+checksum = "583c44c2a24fa99b42f798a62fb22a13ec819d1d381d58a424453ebfda8e724e"
 dependencies = [
  "aws-lc-rs",
  "pem 4.0.0",
@@ -2550,9 +2550,9 @@ dependencies = [
 
 [[package]]
 name = "sha2"
-version = "0.11.1"
+version = "0.11.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "47d7069beb7d6ac7b9acd1039986e73443f24234f41074da099d6f994ac9ad19"
+checksum = "820083d430c52864bf834423fc988cbcf61685d6f9d22a765a64e3f6cfe3521c"
 dependencies = [
  "cfg-if",
  "cpufeatures",
