@@ -32,7 +32,8 @@ const NATIVE_MTU_STATE_VERSION: i32 = 3;
 const MAX_STATE_SIZE: u64 = 1024 * 1024;
 const MAX_GUARD_FILTERS: usize = 128;
 const MAX_SPLIT_PREFIXES: usize = 65;
-const MAX_BYPASS_PREFIXES: usize = 576;
+const MAX_BYPASS_PREFIXES: usize = 2048;
+const MAX_TUNNEL_COMPLEMENT_PREFIXES: usize = 4096;
 const MAX_NRPT_DOMAINS: usize = 16;
 #[cfg(windows)]
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(20);
@@ -552,6 +553,7 @@ impl NetworkManager {
             next.split_prefixes = split_prefixes;
         }
         let guarded = parse_split_prefixes(&next.split_prefixes)?;
+        validate_state(&next)?;
 
         let previous = std::mem::replace(&mut self.state, next);
         if let Err(error) = self.persist() {
@@ -1004,7 +1006,7 @@ fn validate_state(state: &NetworkState) -> Result<(), NetworkError> {
     }
     parse_split_prefixes(&state.split_prefixes)?;
     parse_bypass_prefixes(&state.excluded_routes)?;
-    parse_bypass_prefixes(&state.tunnel_prefixes)?;
+    parse_tunnel_complement_prefixes(&state.tunnel_prefixes)?;
     if state.nrpt_domains.len() > MAX_NRPT_DOMAINS
         || state
             .nrpt_domains
@@ -1092,6 +1094,24 @@ fn parse_bypass_prefixes(values: &[String]) -> Result<Vec<IpNet>, NetworkError> 
     if values.len() > MAX_BYPASS_PREFIXES {
         return Err(NetworkError::Invalid(
             "too many full-tunnel bypass prefixes".to_owned(),
+        ));
+    }
+    values
+        .iter()
+        .map(|value| {
+            value
+                .parse::<IpNet>()
+                .ok()
+                .filter(|prefix| prefix.prefix_len() > 0 && prefix.trunc() == *prefix)
+                .ok_or_else(|| NetworkError::Invalid("invalid bypass prefix".to_owned()))
+        })
+        .collect()
+}
+
+fn parse_tunnel_complement_prefixes(values: &[String]) -> Result<Vec<IpNet>, NetworkError> {
+    if values.len() > MAX_TUNNEL_COMPLEMENT_PREFIXES {
+        return Err(NetworkError::Invalid(
+            "too many derived tunnel complement prefixes".to_owned(),
         ));
     }
     values

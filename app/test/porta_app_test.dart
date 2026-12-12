@@ -17,7 +17,7 @@ class _FakeBackend extends PortaBackend {
 
   PortaSnapshot state = const PortaSnapshot(
     platform: 'linux',
-    version: '0.1.59',
+    version: '0.1.60',
     selectedProfileId: 'p1',
     status: 'Disconnected',
     detail: 'Choose a profile to connect securely.',
@@ -375,11 +375,13 @@ void main() {
     expect(normalizeTransport('HTTP3'), 'h3');
     expect(normalizeTransport('quic'), 'h3');
     expect(normalizeTransport('http/2'), 'h2');
-    expect(normalizeTransport('prefer-h2'), 'h2');
+    expect(normalizeTransport('prefer-h2'), 'prefer-h2');
+    expect(normalizeTransport('prefer_h2'), 'prefer-h2');
     expect(normalizeTransport('WebSocket'), 'ws');
     expect(normalizeTransport('unknown-proto'), 'auto');
 
     expect(normalizeBrowser('Chrome'), 'chrome');
+    expect(normalizeBrowser('Edge'), 'edge');
     expect(normalizeBrowser('FIREFOX'), 'firefox');
     expect(normalizeBrowser('safari'), 'auto');
 

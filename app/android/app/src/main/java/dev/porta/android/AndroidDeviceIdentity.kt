@@ -118,11 +118,17 @@ private fun loadOrCreateSigningKey(context: Context): Pair<String, PrivateKey> {
  * Replaces a key from an older install with an attested one. The device then
  * enrolls again, as a new device, with a key it can prove.
  */
-internal fun upgradeToAttestedKey(context: Context): AndroidDeviceIdentity {
+internal fun upgradeToAttestedKey(context: Context): AndroidDeviceIdentity = try {
     val store = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
     if (!store.containsAlias(ATTESTED_KEY_ALIAS)) createAttestedKey(context)
     if (store.containsAlias(KEY_ALIAS)) store.deleteEntry(KEY_ALIAS)
-    return androidDeviceIdentity(context)
+    androidDeviceIdentity(context)
+} catch (error: DeviceIdentityUnavailableException) {
+    throw error
+} catch (error: Exception) {
+    throw DeviceIdentityUnavailableException(
+        error.message?.takeIf { it.isNotBlank() } ?: "Hardware security key is unavailable",
+    )
 }
 
 private fun createAttestedKey(context: Context) {

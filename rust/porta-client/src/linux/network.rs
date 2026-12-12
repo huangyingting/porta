@@ -504,6 +504,10 @@ impl NetworkManager {
                 destinations.extend(routing.routes6.iter().map(ToString::to_string));
             }
         }
+        self.cleanup_matching(|action| {
+            action.kind == "dns-route" && destinations.contains(&action.destination)
+        })
+        .await?;
         for destination in &destinations {
             let mut action = link_action("route", &link, &alias);
             action.family = if destination.contains(':') { 6 } else { 4 };
@@ -515,13 +519,16 @@ impl NetworkManager {
                 .dns
                 .expect("validated automatic Linux lease includes DNS");
             let dns_destination = format!("{dns}/32");
-            let mut dns_route = link_action("dns-route", &link, &alias);
-            dns_route.family = 4;
-            dns_route.destination = dns_destination.clone();
-            self.ensure_route(dns_route).await?;
+            let already_routed = destinations.contains(&dns_destination);
+            if !already_routed {
+                let mut dns_route = link_action("dns-route", &link, &alias);
+                dns_route.family = 4;
+                dns_route.destination = dns_destination.clone();
+                self.ensure_route(dns_route).await?;
+            }
             self.configure_dns(interface, &link, &alias, dns, routing)
                 .await?;
-            Some(dns_destination)
+            (!already_routed).then_some(dns_destination)
         } else {
             self.cleanup_matching(|action| matches!(action.kind.as_str(), "dns" | "dns-route"))
                 .await?;
@@ -1015,8 +1022,43 @@ impl NetworkManager {
             ));
         }
         if let Some(route) = routes.first() {
-            self.validate_physical_route(route, family).await?;
-            return Ok(());
+            let owned_escape = self.state.undo.iter().any(|action| {
+                action.kind == "escape"
+                    && action.family == family
+                    && action.destination == destination
+                    && self.owned_route(route, action)
+            });
+            let mut stale_owned = false;
+            if owned_escape {
+                let mut defaults: Vec<RouteInfo> = self
+                    .routes(family, Some(("default", "")))
+                    .await?
+                    .into_iter()
+                    .filter(|candidate| candidate.device != self.state.interface)
+                    .collect();
+                defaults.sort_by_key(|candidate| candidate.metric);
+                if let Some(best) = defaults.first() {
+                    let unique = !defaults
+                        .get(1)
+                        .is_some_and(|second| second.metric == best.metric);
+                    if unique
+                        && (best.device != route.device || best.gateway != route.gateway)
+                        && self.validate_physical_route(best, family).await.is_ok()
+                    {
+                        stale_owned = true;
+                    }
+                }
+            }
+            if !stale_owned {
+                self.validate_physical_route(route, family).await?;
+                return Ok(());
+            }
+            self.cleanup_matching(|action| {
+                action.kind == "escape"
+                    && action.family == family
+                    && action.destination == destination
+            })
+            .await?;
         }
         let family_argument = format!("-{family}");
         let output = self

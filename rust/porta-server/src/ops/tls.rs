@@ -397,14 +397,19 @@ pub fn extract_dns_only_certificate_sans(key: &CertifiedKey) -> Vec<String> {
     dns_names
 }
 
+struct ActiveCertificate {
+    key: Arc<CertifiedKey>,
+    allowed_sni: Vec<String>,
+}
+
 pub struct StaticCertificateResolver {
     certificate_path: PathBuf,
     private_key_path: PathBuf,
     expiry: Arc<CertificateExpiry>,
-    current: ArcSwap<CertifiedKey>,
+    active: ArcSwap<ActiveCertificate>,
     digest: Mutex<[u8; 32]>,
     stamps: Mutex<FileStamps>,
-    allowed_sni: ArcSwap<Vec<String>>,
+    explicit_sni: Vec<String>,
     auto_derive_sni: bool,
 }
 
@@ -483,8 +488,8 @@ impl StaticCertificateResolver {
     ) -> Result<Arc<Self>> {
         let certificate_path = certificate_path.into();
         let private_key_path = private_key_path.into();
-        let loaded = load_key_pair(&certificate_path, &private_key_path)?;
         let stamps = file_stamps(&certificate_path, &private_key_path)?;
+        let loaded = load_key_pair(&certificate_path, &private_key_path)?;
         let expiry = Arc::new(CertificateExpiry::default());
         expiry.record(&loaded.key);
         let initial_sni = if auto_derive_sni {
@@ -497,22 +502,25 @@ impl StaticCertificateResolver {
             }
             derived
         } else {
-            explicit_sni
+            explicit_sni.clone()
         };
         Ok(Arc::new(Self {
             certificate_path,
             private_key_path,
             expiry,
-            current: ArcSwap::from(loaded.key),
+            active: ArcSwap::from_pointee(ActiveCertificate {
+                key: loaded.key,
+                allowed_sni: initial_sni,
+            }),
             digest: Mutex::new(loaded.digest),
             stamps: Mutex::new(stamps),
-            allowed_sni: ArcSwap::from_pointee(initial_sni),
+            explicit_sni,
             auto_derive_sni,
         }))
     }
 
     pub fn allowed_sni(&self) -> Vec<String> {
-        self.allowed_sni.load().as_ref().clone()
+        self.active.load().allowed_sni.clone()
     }
 
     pub fn expiry(&self) -> Arc<CertificateExpiry> {
@@ -579,11 +587,15 @@ impl StaticCertificateResolver {
             return Ok(false);
         }
         self.expiry.record(&loaded.key);
-        if self.auto_derive_sni {
-            let derived = extract_dns_only_certificate_sans(&loaded.key);
-            self.allowed_sni.store(Arc::new(derived));
-        }
-        self.current.store(loaded.key);
+        let allowed_sni = if self.auto_derive_sni {
+            extract_dns_only_certificate_sans(&loaded.key)
+        } else {
+            self.explicit_sni.clone()
+        };
+        self.active.store(Arc::new(ActiveCertificate {
+            key: loaded.key,
+            allowed_sni,
+        }));
         *digest = loaded.digest;
         *self.stamps.lock().expect("TLS reload stamp mutex poisoned") = stamps;
         tracing::info!("TLS certificate reloaded");
@@ -595,13 +607,14 @@ impl ResolvesServerCert for StaticCertificateResolver {
     fn resolve(&self, client_hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
         let server_name = client_hello.server_name();
         let trailing_dot = client_hello.server_name_had_trailing_dot();
-        let allowed = self.allowed_sni.load();
-        if !allowed.is_empty() {
+        let active = self.active.load();
+        if !active.allowed_sni.is_empty() {
             let Some(sni) = server_name else {
                 self.expiry.record_client_hello_sni(None, false, false);
                 return None;
             };
-            if !allowed
+            if !active
+                .allowed_sni
                 .iter()
                 .any(|pattern| sni_matches_pattern(sni, pattern))
             {
@@ -612,7 +625,7 @@ impl ResolvesServerCert for StaticCertificateResolver {
         }
         self.expiry
             .record_client_hello_sni(server_name, trailing_dot, true);
-        Some(self.current.load_full())
+        Some(active.key.clone())
     }
 }
 
@@ -785,19 +798,19 @@ mod tests {
         let resolver =
             StaticCertificateResolver::open(&certificate_path, &private_key_path).unwrap();
         resolver.quinn_server_config().unwrap();
-        let first = resolver.current.load().cert[0].as_ref().to_vec();
+        let first = resolver.active.load().key.cert[0].as_ref().to_vec();
         assert!(!resolver.reload_if_changed().unwrap());
 
         let (certificate, private_key) = generate("second.example");
         replace(&certificate_path, certificate);
         replace(&private_key_path, private_key);
         assert!(resolver.reload_if_changed().unwrap());
-        let second = resolver.current.load().cert[0].as_ref().to_vec();
+        let second = resolver.active.load().key.cert[0].as_ref().to_vec();
         assert_ne!(first, second);
 
         replace(&certificate_path, "invalid certificate");
         assert!(resolver.reload_if_changed().is_err());
-        assert_eq!(resolver.current.load().cert[0].as_ref(), second);
+        assert_eq!(resolver.active.load().key.cert[0].as_ref(), second);
     }
 
     #[tokio::test]

@@ -49,18 +49,22 @@ pub fn translate(
     }
     let header_length = info.header_length;
     let fragment = u16::from_be_bytes([packet[6], packet[7]]);
-    let first_fragment = fragment & 0x1fff == 0;
+    let fragment_offset_bytes = usize::from(fragment & 0x1fff) * 8;
+    let first_fragment = fragment_offset_bytes == 0;
     let unfragmented = first_fragment && fragment & 0x2000 == 0;
     let protocol = packet[9];
     packet[outer..outer + 4].copy_from_slice(&to.octets());
     set_ipv4_header_checksum(packet).map_err(|_| TranslateError::Invalid)?;
-    if !first_fragment {
-        return Ok(());
-    }
     let transport = &mut packet[header_length..];
     match protocol {
-        PROTOCOL_TCP => adjust_checksum_at(transport, 16, from, to, false),
-        PROTOCOL_UDP => adjust_checksum_at(transport, 6, from, to, true),
+        PROTOCOL_TCP => {
+            if fragment_offset_bytes <= 16
+                && fragment_offset_bytes.saturating_add(transport.len()) >= 18
+            {
+                adjust_checksum_at(transport, 16 - fragment_offset_bytes, from, to, false);
+            }
+        }
+        PROTOCOL_UDP if first_fragment => adjust_checksum_at(transport, 6, from, to, true),
         PROTOCOL_ICMP if unfragmented => translate_icmp_error(transport, direction, from, to),
         _ => {}
     }
@@ -284,5 +288,43 @@ mod tests {
             translate(&mut [0x45, 0, 0], Direction::Inbound, LEASE, LOCAL),
             Err(TranslateError::Invalid)
         );
+    }
+
+    #[test]
+    fn adjusts_tcp_checksum_across_tiny_ipv4_fragments() {
+        let mut tcp = vec![
+            0x9c, 0x40, 0x01, 0xbb, 0, 0, 0, 1, 0, 0, 0, 0, 0x50, 0x02, 0x40, 0, 0, 0, 0, 0, 1, 2,
+            3, 4,
+        ];
+        let full = packet(PROTOCOL_TCP, LOCAL, REMOTE, &tcp);
+        tcp.copy_from_slice(&full[20..]);
+
+        // Fragment 0 carries TCP bytes 0..16 (more-fragments set, offset 0).
+        let mut frag0 = vec![0_u8; 20 + 16];
+        frag0[..20].copy_from_slice(&full[..20]);
+        frag0[2..4].copy_from_slice(&36_u16.to_be_bytes());
+        frag0[6..8].copy_from_slice(&0x2000_u16.to_be_bytes());
+        frag0[20..].copy_from_slice(&tcp[..16]);
+        set_ipv4_header_checksum(&mut frag0).unwrap();
+
+        // Fragment 1 carries TCP bytes 16..24 (offset = 2 * 8 = 16, holding TCP checksum at 0..2).
+        let mut frag1 = vec![0_u8; 20 + 8];
+        frag1[..20].copy_from_slice(&full[..20]);
+        frag1[2..4].copy_from_slice(&28_u16.to_be_bytes());
+        frag1[6..8].copy_from_slice(&0x0002_u16.to_be_bytes());
+        frag1[20..].copy_from_slice(&tcp[16..]);
+        set_ipv4_header_checksum(&mut frag1).unwrap();
+
+        translate(&mut frag0, Direction::Outbound, LOCAL, LEASE).unwrap();
+        translate(&mut frag1, Direction::Outbound, LOCAL, LEASE).unwrap();
+
+        let mut reassembled = vec![0_u8; 20 + tcp.len()];
+        reassembled[..20].copy_from_slice(&frag0[..20]);
+        reassembled[2..4].copy_from_slice(&44_u16.to_be_bytes());
+        reassembled[6..8].fill(0);
+        set_ipv4_header_checksum(&mut reassembled).unwrap();
+        reassembled[20..36].copy_from_slice(&frag0[20..]);
+        reassembled[36..].copy_from_slice(&frag1[20..]);
+        assert_valid(&reassembled);
     }
 }

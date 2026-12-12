@@ -188,7 +188,7 @@ impl TpmVerifier {
             .iter()
             .filter_map(|der| x509::parse(der).ok())
             .collect::<Vec<_>>();
-        let chain = self.build_chain(leaf, &extra, &known);
+        let chain = self.build_chain(leaf, &extra, &known, now);
         x509::verify_chain(&chain, &self.anchors, now)?;
         let vendor = manufacturer(&chain[0]);
         let ek_spki = chain[0].public_key().raw.to_vec();
@@ -265,6 +265,7 @@ impl TpmVerifier {
         leaf: X509Certificate<'a>,
         extra: &[X509Certificate<'a>],
         known: &[X509Certificate<'a>],
+        now: OffsetDateTime,
     ) -> Vec<X509Certificate<'a>> {
         let mut chain = vec![leaf];
         while chain.len() < MAX_CHAIN {
@@ -276,14 +277,19 @@ impl TpmVerifier {
             if anchored {
                 break;
             }
+            let matches_current = |candidate: &&X509Certificate<'a>| {
+                !chain.iter().any(|seen| seen.as_raw() == candidate.as_raw())
+                    && candidate.subject().to_string() == current.issuer().to_string()
+                    && x509::signed_by(current, candidate.public_key())
+            };
+            // Prefer currently valid CA certificates so an expired renewed
+            // intermediate does not shadow its active replacement.
             let Some(issuer) = extra
                 .iter()
                 .chain(known)
-                .find(|candidate| {
-                    // Names may differ in encoding; the signature decides.
-                    candidate.subject().to_string() == current.issuer().to_string()
-                        && x509::signed_by(current, candidate.public_key())
-                })
+                .filter(matches_current)
+                .find(|candidate| x509::is_ca(candidate) && x509::valid_at(candidate, now))
+                .or_else(|| extra.iter().chain(known).find(matches_current))
                 .cloned()
             else {
                 break;

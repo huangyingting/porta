@@ -119,9 +119,11 @@ fn persist(path: &Path, users: &[SsoUser]) -> Result<(), SsoUserError> {
         file.sync_all()?;
     }
     std::fs::rename(&temporary, path)?;
-    if let Some(parent) = path.parent() {
-        std::fs::File::open(parent)?.sync_all()?;
-    }
+    let parent = match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    };
+    std::fs::File::open(parent)?.sync_all()?;
     Ok(())
 }
 

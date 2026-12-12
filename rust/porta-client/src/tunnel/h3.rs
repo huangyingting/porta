@@ -233,6 +233,12 @@ async fn connect_quic_once(
             .browser
             .quic_client(&mut quinn_config, &mut transport);
     }
+    if remote_address.is_ipv6() {
+        // IPv6 minimum link MTU (1280) carries at most 1232 bytes of UDP payload
+        // (1280 - 40 IPv6 - 8 UDP); clamp initial and floor MTU for IPv6 targets.
+        transport.min_mtu(1200);
+        transport.initial_mtu(1232);
+    }
     transport.congestion_controller_factory(Arc::new(quinn::congestion::BbrConfig::default()));
     transport.send_window(16 << 20);
     transport.keep_alive_interval(Some(jittered_quic_keepalive_interval()));

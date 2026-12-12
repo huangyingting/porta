@@ -841,9 +841,38 @@ impl TunnelRouting {
                 })
                 .collect::<Vec<_>>()
         };
-        // IPv4 ranges precede IPv6 ranges, each in address order.
-        routes.sort_by_key(|route| (route.start.is_ipv6(), route.start));
-        routes
+        // IPv4 ranges precede IPv6 ranges, each in address order, coalescing
+        // overlapping or adjacent intervals so MASQUE ROUTE_ADVERTISEMENT
+        // serialization never fails when e.g. 10.0.0.0/8 contains 10.66.0.0/24.
+        routes.sort_by_key(|route| (route.start.is_ipv6(), route.start, route.end));
+        let mut merged: Vec<crate::wire::masque::Route> = Vec::with_capacity(routes.len());
+        for route in routes {
+            if let Some(prev) = merged.last_mut() {
+                if prev.protocol == route.protocol {
+                    match (&mut prev.end, route.start, route.end) {
+                        (IpAddr::V4(prev_end), IpAddr::V4(start), IpAddr::V4(end))
+                            if u32::from(start) <= u32::from(*prev_end).saturating_add(1) =>
+                        {
+                            if end > *prev_end {
+                                *prev_end = end;
+                            }
+                            continue;
+                        }
+                        (IpAddr::V6(prev_end), IpAddr::V6(start), IpAddr::V6(end))
+                            if u128::from(start) <= u128::from(*prev_end).saturating_add(1) =>
+                        {
+                            if end > *prev_end {
+                                *prev_end = end;
+                            }
+                            continue;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            merged.push(route);
+        }
+        merged
     }
 
     pub fn set_headers(&self, headers: &mut http::HeaderMap) {
@@ -2051,6 +2080,18 @@ mod tests {
             TunnelRouting::default().for_device(&policy, Some("fd66::2/64".parse().unwrap()));
         assert_eq!(full.advertisement().len(), 2);
         assert!(full.routes.is_empty());
+
+        // Overlapping split-tunnel routes and published subnets coalesce cleanly for MASQUE.
+        let overlapping = TunnelRouting {
+            routes: vec![
+                "10.0.0.0/8".parse().unwrap(),
+                "10.66.0.0/24".parse().unwrap(),
+            ],
+            ..TunnelRouting::default()
+        }
+        .for_device(&policy, Some("fd66::2/64".parse().unwrap()));
+        let coalesced = overlapping.advertisement();
+        assert!(crate::wire::masque::encode_route_advertisement(&coalesced).is_ok());
 
         let bypass = TunnelRouting {
             exclude_routes: vec!["36.0.0.0/8".parse().unwrap(), "240e::/18".parse().unwrap()],

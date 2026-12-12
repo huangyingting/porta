@@ -622,10 +622,47 @@ fn rfc1624_update(old_check: u16, old_word: u16, new_word: u16) -> u16 {
     !(sum as u16)
 }
 
+fn ipv6_has_auth_header(packet: &[u8]) -> bool {
+    if packet.len() < IPV6_HEADER_LENGTH {
+        return false;
+    }
+    let mut next = packet[6];
+    let mut offset = IPV6_HEADER_LENGTH;
+    for _ in 0..MAX_IPV6_EXTENSION_HEADERS {
+        if next == 51 {
+            return true;
+        }
+        match next {
+            0 | 43 | 60 | 135 | 139 | 140 if packet.len() >= offset + 8 => {
+                let len = (usize::from(packet[offset + 1]) + 1) * 8;
+                let Some(next_offset) = offset.checked_add(len) else {
+                    break;
+                };
+                if next_offset > packet.len() {
+                    break;
+                }
+                next = packet[offset];
+                offset = next_offset;
+            }
+            PROTOCOL_FRAGMENT if packet.len() >= offset + 8 => {
+                let first =
+                    u16::from_be_bytes([packet[offset + 2], packet[offset + 3]]) & 0xfff8 == 0;
+                next = packet[offset];
+                offset += 8;
+                if !first {
+                    break;
+                }
+            }
+            _ => break,
+        }
+    }
+    next == 51
+}
+
 /// Locates the TCP MSS option value offset (`idx + 2`) and returns
 /// `(value_offset, tcp_offset, current_mss, max_mss)` when `packet` is an
-/// unfragmented IPv4 or IPv6 TCP `SYN` (without `RST`) whose advertised MSS
-/// exceeds `mtu - tcp_offset - 20`.
+/// unfragmented IPv4 or IPv6 TCP `SYN` (without `RST` or IPsec `AH`) whose
+/// advertised MSS exceeds `mtu - tcp_offset - 20`.
 fn locate_oversized_tcp_mss(packet: &[u8], mtu: usize) -> Option<(usize, usize, u16, u16)> {
     // Fast-path reject for 99.9%+ non-SYN packets before full validation.
     let first = *packet.first()?;
@@ -640,7 +677,7 @@ fn locate_oversized_tcp_mss(packet: &[u8], mtu: usize) -> Option<(usize, usize, 
             }
         }
         6 => {
-            if packet.len() < IPV6_HEADER_LENGTH + 24 {
+            if packet.len() < IPV6_HEADER_LENGTH + 24 || ipv6_has_auth_header(packet) {
                 return None;
             }
         }
@@ -1149,6 +1186,8 @@ pub(crate) mod tests {
         assert!(!ah_transport.obscured);
         assert_eq!(ah_transport.protocol, 6);
         assert_eq!(ah_transport.ports, Some((0xc002, 443)));
+        // MSS clamping must never mutate TCP options inside an IPsec AH-authenticated packet.
+        assert!(clamped_tcp_mss(&ah_pkt, 1280).is_none());
 
         let trunc_ah_pkt = ipv6_packet(src, dst, 51, &[6, 4, 0, 0, 0, 0, 0, 0]);
         assert!(transport(&trunc_ah_pkt).obscured);

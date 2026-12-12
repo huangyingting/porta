@@ -979,6 +979,19 @@ impl ClientRegistry {
             })
     }
 
+    pub fn portal_client_token_matches(&self, client_id: &str, token_hash: &str) -> bool {
+        let state = self.inner.state.lock();
+        state
+            .clients
+            .iter()
+            .find(|client| client.id == client_id)
+            .is_some_and(|client| {
+                client.enabled
+                    && client.token_hash.len() == token_hash.len()
+                    && bool::from(client.token_hash.as_bytes().ct_eq(token_hash.as_bytes()))
+            })
+    }
+
     pub async fn create(
         &self,
         name: impl AsRef<str>,

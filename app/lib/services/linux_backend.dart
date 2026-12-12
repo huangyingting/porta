@@ -21,6 +21,8 @@ class LinuxSocketBackend extends PortaBackend {
   Timer? _pollTimer;
   bool _disposed = false;
   bool _pollInFlight = false;
+  int _consecutivePollFailures = 0;
+  String _lastStatusSignature = '';
 
   @override
   String get platformName => 'linux';
@@ -48,6 +50,13 @@ class LinuxSocketBackend extends PortaBackend {
     try {
       final snap = await _request(<String, dynamic>{'command': 'snapshot'});
       if (!_disposed) {
+        final sig =
+            '${snap.status}|${snap.detail}|${snap.activeProfileId}|${snap.connected}';
+        if (_consecutivePollFailures > 0 || sig != _lastStatusSignature) {
+          _lastStatusSignature = sig;
+          _snapshotController.add(snap);
+        }
+        _consecutivePollFailures = 0;
         if (snap.connected || snap.uploadRate > 0 || snap.downloadRate > 0) {
           _trafficController.add(
             PortaTrafficSample(
@@ -60,8 +69,18 @@ class LinuxSocketBackend extends PortaBackend {
           );
         }
       }
-    } catch (_) {
-      // Errors are surfaced via explicit calls or next fetchSnapshot retry.
+    } catch (error) {
+      _consecutivePollFailures += 1;
+      if (!_disposed && _consecutivePollFailures == 3) {
+        _snapshotController.addError(
+          error is PortaBackendException
+              ? error
+              : PortaBackendException(
+                  error.toString(),
+                  isServiceUnavailable: true,
+                ),
+        );
+      }
     } finally {
       _pollInFlight = false;
     }

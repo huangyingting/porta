@@ -938,6 +938,11 @@ impl WebRegistry for WebRegistryAdapter {
         self.registry.portal_client_active(client_id, token_hash)
     }
 
+    fn portal_client_token_matches(&self, client_id: &str, token_hash: &str) -> bool {
+        self.registry
+            .portal_client_token_matches(client_id, token_hash)
+    }
+
     fn set_client_limits<'a>(
         &'a self,
         id: &'a str,
@@ -3429,6 +3434,8 @@ mod tests {
 
         for invalid in [
             r#"{"monthly_quota_bytes":1}"#,
+            r#"{"expires_at":null}"#,
+            r#"{"expires_at":null,"monthly_quota_bytes":null}"#,
             r#"{"expires_at":"tomorrow","monthly_quota_bytes":null,"rate_limit_kbps":null}"#,
             r#"{"expires_at":null,"monthly_quota_bytes":null,"rate_limit_kbps":8}"#,
         ] {

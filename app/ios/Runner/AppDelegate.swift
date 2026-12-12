@@ -33,8 +33,24 @@ private enum PortaKeychain {
     accessGroup: String?,
     service: String = tokenService
   ) throws -> Data {
-    delete(profileID: profileID, accessGroup: accessGroup, service: service)
-    var attributes = query(profileID: profileID, accessGroup: accessGroup, service: service)
+    let matchQuery = query(profileID: profileID, accessGroup: accessGroup, service: service)
+    let updateAttributes: [String: Any] = [
+      kSecValueData as String: Data(token.utf8),
+      kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
+    ]
+    let updateStatus = SecItemUpdate(matchQuery as CFDictionary, updateAttributes as CFDictionary)
+    if updateStatus == errSecSuccess {
+      var copyQuery = matchQuery
+      copyQuery[kSecReturnPersistentRef as String] = true
+      var existingRef: CFTypeRef?
+      let copyStatus = SecItemCopyMatching(copyQuery as CFDictionary, &existingRef)
+      if copyStatus == errSecSuccess, let data = existingRef as? Data {
+        return data
+      }
+    } else if updateStatus != errSecItemNotFound {
+      delete(profileID: profileID, accessGroup: accessGroup, service: service)
+    }
+    var attributes = matchQuery
     attributes[kSecValueData as String] = Data(token.utf8)
     attributes[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
     attributes[kSecReturnPersistentRef as String] = true
@@ -702,7 +718,7 @@ private final class PortaAppleBridge: NSObject, FlutterStreamHandler {
     let running = [.connecting, .connected, .reasserting].contains(activeStatus)
     let disconnecting = activeStatus == .disconnecting
     let tone = connected ? "connected" : (running || disconnecting ? "working" : "offline")
-    let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.1.59"
+    let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.1.60"
     let connectedAt = (connected ? activeConnectedDate : nil).map { isoFormatter.string(from: $0) } ?? ""
     let reportInfo = connected ? latestReportInfo : nil
 

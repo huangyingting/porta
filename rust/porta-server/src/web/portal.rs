@@ -1229,7 +1229,12 @@ impl Portal {
                 .find_map(|(key, value)| (key == name).then(|| value.trim().to_owned()))
                 .unwrap_or_default()
         };
-        let (username, password, code) = (field("username"), field("password"), field("code"));
+        let raw_field = |name: &str| {
+            form.iter()
+                .find_map(|(key, value)| (key == name).then(|| value.clone()))
+                .unwrap_or_default()
+        };
+        let (username, password, code) = (field("username"), raw_field("password"), field("code"));
         let reservation = match self.reserve_authentication(request, Surface::Portal) {
             Ok(reservation) => reservation,
             Err(_) => {
@@ -1606,7 +1611,7 @@ impl Portal {
                     .map(Zeroizing::new);
                 if let Some(token) = sealed.filter(|token| {
                     self.registry
-                        .portal_client_active(&user.client_id, &hash_token(token))
+                        .portal_client_token_matches(&user.client_id, &hash_token(token))
                 }) {
                     if user.email != email {
                         store(&user.client_id, &token, user.created_at)?;
@@ -1962,6 +1967,8 @@ impl Portal {
             || self.profile_options.ws_path.is_some()
             || self.profile_options.tls_sni.is_some()
             || self.profile_options.thumbprint.is_some()
+            || self.profile_options.evasion != porta_wire::evasion::EvasionConfig::default()
+            || self.profile_options.ech_config.is_some()
             || self.manifest.is_some()
             || mirrored_snap.is_some();
         if !has_extra {

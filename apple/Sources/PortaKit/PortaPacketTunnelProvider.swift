@@ -356,7 +356,15 @@ open class PortaPacketTunnelProvider: NEPacketTunnelProvider {
         let transport = TunnelTransport.from(code: rawTransport)
         let profileWsPath = (options["wsPath"] as? String).flatMap { Profile.isWsPath($0) ? $0 : nil }
         let profileTlsSni = (options["tlsSni"] as? String).flatMap(Profile.normalizeTlsSni)
-        let profileThumbprint = (options["thumbprint"] as? String).flatMap(Profile.normalizeThumbprint)
+        let rawThumbprint = (options["thumbprint"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let profileThumbprint: String?
+        if rawThumbprint.isEmpty {
+            profileThumbprint = nil
+        } else if let normalized = Profile.normalizeThumbprint(rawThumbprint) {
+            profileThumbprint = normalized
+        } else {
+            throw PortaError.permanent("invalid server certificate thumbprint")
+        }
         let profileEvasion = (options["evasion"] as? String).flatMap(Profile.normalizeEvasion)
         let profileTlsEch = (options["tlsEch"] as? String).flatMap(Profile.normalizeTlsEch)
         let profileEchConfig = (options["echConfig"] as? String).flatMap(Profile.normalizeEchConfig)

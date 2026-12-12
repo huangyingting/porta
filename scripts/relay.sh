@@ -154,7 +154,11 @@ else
   if [[ -n $egress_if && $egress_if =~ ^[A-Za-z0-9_.:-]{1,15}$ ]]; then
     ra_key="net.ipv6.conf.$egress_if.accept_ra"
     cur_ra=$(sysctl -n "$ra_key" 2>/dev/null || echo 1)
-    if [[ $cur_ra == 1 ]]; then
+    saved_ra_was_one=false
+    if [[ -f $state_dir/sysctl.prev ]] && grep -qx "$ra_key=1" "$state_dir/sysctl.prev"; then
+      saved_ra_was_one=true
+    fi
+    if [[ $cur_ra == 1 || ($cur_ra == 2 && $saved_ra_was_one == true) ]]; then
       sysctl -qw "$ra_key=2"
       extra_sysctl_line="$ra_key = 2"
       extra_exec_start="ExecStart=/usr/sbin/sysctl -qw $ra_key=2"

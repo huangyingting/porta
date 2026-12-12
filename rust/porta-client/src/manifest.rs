@@ -1005,9 +1005,14 @@ pub async fn resolve_manifest_with_protector_and_evasion(
                 }));
             }
 
-            let if_none_match = cache_opt.as_ref().and_then(|c| {
-                c.conditional_etag_for(trimmed_source, &key, sec.as_deref(), now_unix)
-            });
+            let if_none_match = cache_opt
+                .as_ref()
+                .filter(|c| {
+                    min_sequence.is_none_or(|min_seq| c.highest_sequence() >= Some(min_seq))
+                })
+                .and_then(|c| {
+                    c.conditional_etag_for(trimmed_source, &key, sec.as_deref(), now_unix)
+                });
             let origin_hint =
                 normalized_https_origin(trimmed_source).and_then(|orig| hints.get(&orig));
             match fetch_https_manifest(
@@ -1026,6 +1031,16 @@ pub async fn resolve_manifest_with_protector_and_evasion(
                 HttpsManifestOutcome::NotModified { dialed_addr } => {
                     if let Some(c) = cache_opt.as_ref() {
                         if let Ok(cached) = c.load_verified(&key, sec.as_deref(), now_unix) {
+                            if let Some(min_seq) = min_sequence {
+                                if cached.sequence < min_seq {
+                                    return Err(ManifestClientError::Wire(
+                                        ManifestError::Rollback {
+                                            got: cached.sequence,
+                                            min: min_seq,
+                                        },
+                                    ));
+                                }
+                            }
                             crate::failover::record_verified_endpoint(trimmed_source, dialed_addr);
                             return Ok(SourceRaceOutcome::NotModified { manifest: cached });
                         }
@@ -1128,7 +1143,9 @@ pub async fn resolve_manifest_with_protector_and_evasion(
     );
     if let Some(cache) = cache {
         if let Ok(cached) = cache.load_verified(trusted_public_key_b64, secret, now_unix) {
-            return Ok(cached);
+            if min_sequence.is_none_or(|min_seq| cached.sequence >= min_seq) {
+                return Ok(cached);
+            }
         }
         if !disallow_stale {
             if let Ok(stale) = cache.load_verified_stale_if_error(
@@ -1137,14 +1154,19 @@ pub async fn resolve_manifest_with_protector_and_evasion(
                 now_unix,
                 MAX_STALE_MANIFEST_AGE_SECS,
             ) {
-                return Ok(stale);
+                if min_sequence.is_none_or(|min_seq| stale.sequence >= min_seq) {
+                    return Ok(stale);
+                }
             }
         }
     }
     if !disallow_stale {
         if let Ok(Some((seed_manifest, seed_raw))) = inline_seed {
             if let Some(cache) = cache {
-                if cache.highest_sequence().is_none() {
+                if cache
+                    .highest_sequence()
+                    .is_none_or(|highest| seed_manifest.sequence > highest)
+                {
                     let _ = cache.save_with_etag(seed_manifest.sequence, &seed_raw, None);
                 }
             }
@@ -2471,5 +2493,36 @@ mod tests {
         );
         assert_eq!(refreshed.sequence, 2);
         assert_eq!(observed_sni.lock().unwrap().as_deref(), Some(decoy_sni));
+
+        // A stale disk cache (seq=1) cannot undercut a newer verified inline seed (seq=2).
+        let dir = tempfile::tempdir().unwrap();
+        let cache = ManifestCache::beside(&dir.path().join("network-state.json"), &pub_b64);
+        let mut stale_m1 = sample_manifest(1);
+        stale_m1.issued_at = now - 60;
+        stale_m1.expires_at = now + 3600;
+        let stale_doc1 = encode_manifest_document(&stale_m1, &signing, None).unwrap();
+        cache
+            .save_with_etag(1, &stale_doc1, Some(("\"v1\"", "https://localhost:1/dead")))
+            .unwrap();
+
+        let mut newer_seed_m2 = sample_manifest(2);
+        newer_seed_m2.issued_at = now - 30;
+        newer_seed_m2.expires_at = now + 3600;
+        let newer_seed_doc2 = encode_manifest_document(&newer_seed_m2, &signing, None).unwrap();
+        let newer_inline = encode_inline_manifest_source(newer_seed_doc2.as_bytes()).unwrap();
+        let rescued = resolve_manifest(
+            &["https://localhost:1/dead".to_owned(), newer_inline],
+            &pub_b64,
+            None,
+            Some(&cache),
+            &[],
+            &empty_webpki_tls,
+            Browser::platform_default(),
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(rescued.sequence, 2);
+        assert_eq!(cache.highest_sequence(), Some(2));
     }
 }

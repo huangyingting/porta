@@ -77,6 +77,14 @@ impl DownloadService {
         response.set_header("Accept-Ranges", "bytes");
         if let Some(modified) = modified {
             response.set_header("Last-Modified", httpdate::fmt_http_date(modified));
+        }
+        if let Some(if_match) = request.header("if-match") {
+            let satisfied = if_match.split(',').any(|tag| tag.trim() == "*");
+            if !satisfied {
+                response.status = 412;
+                return Some(response);
+            }
+        } else if let Some(modified) = modified {
             if request
                 .header("if-unmodified-since")
                 .and_then(parse_http_date)
@@ -85,6 +93,13 @@ impl DownloadService {
                 response.status = 412;
                 return Some(response);
             }
+        }
+        if let Some(if_none_match) = request.header("if-none-match") {
+            if if_none_match.split(',').any(|tag| tag.trim() == "*") {
+                response.status = 304;
+                return Some(response);
+            }
+        } else if let Some(modified) = modified {
             if request
                 .header("if-modified-since")
                 .and_then(parse_http_date)
@@ -96,7 +111,10 @@ impl DownloadService {
         }
         let mut start = 0_u64;
         let mut end = size.saturating_sub(1);
-        let use_range = request.header("range").is_some()
+        let use_range = request.method == "GET"
+            && request
+                .header("range")
+                .is_some_and(|range| range.starts_with("bytes="))
             && request.header("if-range").is_none_or(|condition| {
                 modified.is_some_and(|modified| {
                     parse_http_date(condition)
