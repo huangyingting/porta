@@ -1400,12 +1400,41 @@ struct PeerUdpFlowKey {
     peer_port: u16,
 }
 
+const MAX_PEER_UDP_PINHOLES_PER_SENDER: usize = 256;
+const PEER_UDP_PINHOLE_PRUNE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
+
 #[derive(Default)]
 struct PeerUdpPinholeTable {
     entries: HashMap<PeerUdpFlowKey, std::time::Instant>,
+    per_peer_counts: HashMap<IpAddr, usize>,
+    last_prune: Option<std::time::Instant>,
 }
 
 impl PeerUdpPinholeTable {
+    fn prune_expired(&mut self, now: std::time::Instant) {
+        if self
+            .last_prune
+            .is_some_and(|t| now.saturating_duration_since(t) < PEER_UDP_PINHOLE_PRUNE_INTERVAL)
+        {
+            return;
+        }
+        self.last_prune = Some(now);
+        let counts = &mut self.per_peer_counts;
+        self.entries.retain(|key, &mut expires_at| {
+            if expires_at > now {
+                true
+            } else {
+                if let Some(count) = counts.get_mut(&key.peer_ip) {
+                    *count = count.saturating_sub(1);
+                    if *count == 0 {
+                        counts.remove(&key.peer_ip);
+                    }
+                }
+                false
+            }
+        });
+    }
+
     fn allow_or_record(
         &mut self,
         source: IpAddr,
@@ -1416,18 +1445,28 @@ impl PeerUdpPinholeTable {
     ) -> bool {
         let (src_port, dst_port) = ports;
         if directly_permitted {
-            if self.entries.len() >= MAX_PEER_UDP_PINHOLES {
-                self.entries.retain(|_, &mut expires_at| expires_at > now);
-            }
             let reverse_key = PeerUdpFlowKey {
                 sender_ip: destination,
                 sender_port: dst_port,
                 peer_ip: source,
                 peer_port: src_port,
             };
-            if self.entries.len() < MAX_PEER_UDP_PINHOLES || self.entries.contains_key(&reverse_key)
+            if let Some(existing) = self.entries.get_mut(&reverse_key) {
+                *existing = now + PEER_UDP_PINHOLE_TTL;
+                return true;
+            }
+            let sender_count = self.per_peer_counts.get(&source).copied().unwrap_or(0);
+            if self.entries.len() >= MAX_PEER_UDP_PINHOLES
+                || sender_count >= MAX_PEER_UDP_PINHOLES_PER_SENDER
+            {
+                self.prune_expired(now);
+            }
+            let sender_count = self.per_peer_counts.get(&source).copied().unwrap_or(0);
+            if self.entries.len() < MAX_PEER_UDP_PINHOLES
+                && sender_count < MAX_PEER_UDP_PINHOLES_PER_SENDER
             {
                 self.entries.insert(reverse_key, now + PEER_UDP_PINHOLE_TTL);
+                *self.per_peer_counts.entry(source).or_insert(0) += 1;
             }
             return true;
         }
@@ -1443,6 +1482,12 @@ impl PeerUdpPinholeTable {
                 return true;
             }
             self.entries.remove(&reply_key);
+            if let Some(count) = self.per_peer_counts.get_mut(&destination) {
+                *count = count.saturating_sub(1);
+                if *count == 0 {
+                    self.per_peer_counts.remove(&destination);
+                }
+            }
         }
         false
     }
@@ -1492,6 +1537,9 @@ pub struct SwitchConfig {
     pub exits: Option<Arc<ExitRules>>,
     /// Device names for the built-in resolver.
     pub names: Option<Arc<dyn NameSource>>,
+    /// Configured subnet registry so offline subnet-router prefixes fail closed
+    /// instead of falling through to the gateway exit.
+    pub subnet_registry: Option<Arc<StateRegistry>>,
 }
 
 impl std::fmt::Debug for dyn NameSource {
@@ -1745,30 +1793,120 @@ impl PeerState {
         Box::new(members.into_iter())
     }
 
-    /// The first `MAX_PEERS` devices, by address, that the device at
-    /// `address` and they may both reach.
+    /// Up to `MAX_PEERS` reciprocal devices that `address` and they may both
+    /// reach. Selects the symmetric ring neighborhood (`MAX_PEERS/2` nearest
+    /// successors and `MAX_PEERS/2` nearest predecessors in sorted address
+    /// order) using `BTreeMap`/`BTreeSet` range scans in `O(log N + MAX_PEERS)`
+    /// time so mutual listing stays reciprocal and fast even at thousands of
+    /// devices.
     fn list_for(&self, client_to_client: bool, address: Ipv4Addr, entry: &Announced) -> Vec<Peer> {
+        use std::ops::Bound::{Excluded, Unbounded};
         let own = &entry.context;
-        self.candidates(client_to_client, own)
-            .filter(|other| *other != address)
-            .filter_map(|other| {
-                let peer = self.announced.get(&other)?;
-                (may_peer(client_to_client, own, &peer.context)
-                    && own.network.permits_fully(IpAddr::V4(other))
-                    && peer.context.network.permits_fully(IpAddr::V4(address)))
-                .then(|| Peer {
-                    address: other,
-                    address6: own.ipv6.zip(peer.context.ipv6).and_then(|(mine, theirs)| {
-                        (own.network.permits_fully(IpAddr::V6(theirs))
-                            && peer.context.network.permits_fully(IpAddr::V6(mine)))
-                        .then_some(theirs)
-                    }),
-                    endpoint: peer.endpoint,
-                    fingerprint: peer.fingerprint,
-                })
+        let to_peer = |other: Ipv4Addr| -> Option<Peer> {
+            if other == address {
+                return None;
+            }
+            let peer = self.announced.get(&other)?;
+            (may_peer(client_to_client, own, &peer.context)
+                && own.network.permits_fully(IpAddr::V4(other))
+                && peer.context.network.permits_fully(IpAddr::V4(address)))
+            .then(|| Peer {
+                address: other,
+                address6: own.ipv6.zip(peer.context.ipv6).and_then(|(mine, theirs)| {
+                    (own.network.permits_fully(IpAddr::V6(theirs))
+                        && peer.context.network.permits_fully(IpAddr::V6(mine)))
+                    .then_some(theirs)
+                }),
+                endpoint: peer.endpoint,
+                fingerprint: peer.fingerprint,
             })
-            .take(MAX_PEERS)
-            .collect()
+        };
+
+        let after_limit = MAX_PEERS / 2;
+        let before_limit = MAX_PEERS - after_limit;
+        let mut selected = Vec::with_capacity(MAX_PEERS);
+
+        if client_to_client {
+            for (&other, _) in self
+                .announced
+                .range((Excluded(address), Unbounded))
+                .chain(self.announced.range(..address))
+            {
+                if let Some(peer) = to_peer(other) {
+                    selected.push(peer);
+                    if selected.len() == after_limit {
+                        break;
+                    }
+                }
+            }
+            let mut added_before = 0;
+            for (&other, _) in self
+                .announced
+                .range(..address)
+                .rev()
+                .chain(self.announced.range((Excluded(address), Unbounded)).rev())
+            {
+                if selected.iter().any(|p| p.address == other) {
+                    continue;
+                }
+                if let Some(peer) = to_peer(other) {
+                    selected.push(peer);
+                    added_before += 1;
+                    if added_before == before_limit || selected.len() == MAX_PEERS {
+                        break;
+                    }
+                }
+            }
+        } else {
+            let mut merged;
+            let set: &std::collections::BTreeSet<Ipv4Addr> = match (
+                self.by_account.get(&own.account_id),
+                own.network
+                    .group
+                    .as_ref()
+                    .and_then(|group| self.by_group.get(group)),
+            ) {
+                (Some(acct), None) => acct,
+                (None, Some(grp)) => grp,
+                (Some(acct), Some(grp)) => {
+                    merged = acct.clone();
+                    merged.extend(grp.iter().copied());
+                    &merged
+                }
+                (None, None) => return Vec::new(),
+            };
+            for &other in set
+                .range((Excluded(address), Unbounded))
+                .chain(set.range(..address))
+            {
+                if let Some(peer) = to_peer(other) {
+                    selected.push(peer);
+                    if selected.len() == after_limit {
+                        break;
+                    }
+                }
+            }
+            let mut added_before = 0;
+            for &other in set
+                .range(..address)
+                .rev()
+                .chain(set.range((Excluded(address), Unbounded)).rev())
+            {
+                if selected.iter().any(|p| p.address == other) {
+                    continue;
+                }
+                if let Some(peer) = to_peer(other) {
+                    selected.push(peer);
+                    added_before += 1;
+                    if added_before == before_limit || selected.len() == MAX_PEERS {
+                        break;
+                    }
+                }
+            }
+        }
+
+        selected.sort_by_key(|p| p.address);
+        selected
     }
 }
 
@@ -1906,6 +2044,18 @@ impl RouterAdapter {
                 Verdict::Drop(DropReason::PolicyDenied)
             });
         }
+        // Traffic addressed to a configured device subnet whose subnet router
+        // is currently offline must fail closed instead of escaping to the exit.
+        if let IpAddr::V4(dst_v4) = destination {
+            if self
+                .switching
+                .subnet_registry
+                .as_ref()
+                .is_some_and(|reg| reg.is_configured_subnet(dst_v4))
+            {
+                return Ok(Verdict::Drop(DropReason::NoSession));
+            }
+        }
         // Hosts behind a subnet router only exchange traffic with clients.
         if from_subnet {
             return Ok(Verdict::Drop(DropReason::PolicyDenied));
@@ -1919,17 +2069,26 @@ impl RouterAdapter {
         }
     }
 
-    fn uplink_allowed(&self, lease: Ipv4Addr, bytes: usize) -> bool {
+    fn account_uplink_allowed(&self, lease: Ipv4Addr, bytes: usize) -> bool {
+        if !self.limiters.any_account_limited() {
+            return true;
+        }
+        let allowed = self
+            .uplink
+            .read()
+            .get(&lease)
+            .is_none_or(|limiter| limiter.allow(RateDirection::Uplink, bytes));
+        if !allowed {
+            self.limiters.record_drop();
+        }
+        allowed
+    }
+
+    fn node_egress_allowed(&self, bytes: usize) -> bool {
         if !self.limiters.any_limited() {
             return true;
         }
-        let account_allowed = !self.limiters.any_account_limited()
-            || self
-                .uplink
-                .read()
-                .get(&lease)
-                .is_none_or(|limiter| limiter.allow(RateDirection::Uplink, bytes));
-        let allowed = account_allowed && self.limiters.allow_node(bytes);
+        let allowed = self.limiters.allow_node(bytes);
         if !allowed {
             self.limiters.record_drop();
         }
@@ -2215,11 +2374,17 @@ impl PacketRouter for RouterAdapter {
         lease: Ipv4Addr,
         packet: Bytes,
     ) -> BoxFuture<'static, Result<(), RouteError>> {
+        if !self.account_uplink_allowed(lease, packet.len()) {
+            return Box::pin(async { Ok(()) });
+        }
         let router = self.router.clone();
-        let allowed = self.uplink_allowed(lease, packet.len());
         let verdict = self.classify(lease, &packet);
+        let egress_ok = match &verdict {
+            Ok(Verdict::Kernel) => self.node_egress_allowed(packet.len()),
+            _ => true,
+        };
         Box::pin(async move {
-            if !allowed {
+            if !egress_ok {
                 return Ok(());
             }
             match verdict.map_err(map_route_error)? {
@@ -3010,6 +3175,7 @@ mod tests {
                     always_reachable: vec![IpAddr::V4(gateway)],
                     exits: None,
                     names: None,
+                    subnet_registry: None,
                 },
             );
             (router, adapter)
@@ -3715,6 +3881,72 @@ mod tests {
         assert!(!adapter.contexts.read().contains_key(&lease_a.address));
         assert!(!adapter.uplink.read().contains_key(&lease_a.address));
         peer_b.cleanup.close();
+    }
+
+    #[test]
+    fn peer_udp_pinholes_bound_per_sender_capacity() {
+        let mut table = PeerUdpPinholeTable::default();
+        let now = std::time::Instant::now();
+        let noisy: IpAddr = "10.66.0.2".parse().unwrap();
+        let victim: IpAddr = "10.66.0.3".parse().unwrap();
+        let dst: IpAddr = "10.66.0.4".parse().unwrap();
+
+        for port in 1000..1500_u16 {
+            assert!(table.allow_or_record(noisy, dst, (port, 5353), true, now));
+        }
+        assert_eq!(table.entries.len(), MAX_PEER_UDP_PINHOLES_PER_SENDER);
+        assert!(table.allow_or_record(victim, dst, (40000, 5353), true, now));
+        assert!(table.allow_or_record(dst, victim, (5353, 40000), false, now));
+    }
+
+    #[test]
+    fn peer_directory_ring_listing_is_reciprocal_past_max_peers() {
+        let dir = Arc::new(PeerDirectory {
+            client_to_client: true,
+            state: Mutex::default(),
+            publisher: std::sync::OnceLock::new(),
+        });
+        let mut addrs = Vec::new();
+        for i in 2..=70_u8 {
+            let ip = Ipv4Addr::new(10, 66, 0, i);
+            addrs.push(ip);
+            let ctx = Arc::new(RouteContext {
+                account_id: "acct".into(),
+                device_id: format!("dev-{i}"),
+                network: NetworkPolicy::default(),
+                ipv6: None,
+                client_ip: None,
+            });
+            dir.announce(
+                ip,
+                ctx,
+                SocketAddr::from(([198, 51, 100, i], 50000 + u16::from(i))),
+                [i; 32],
+            )
+            .unwrap();
+        }
+        let state = dir.state.lock();
+        let lists: HashMap<Ipv4Addr, std::collections::HashSet<Ipv4Addr>> = addrs
+            .iter()
+            .map(|&ip| {
+                let entry = &state.announced[&ip];
+                let peers = state
+                    .list_for(true, ip, entry)
+                    .into_iter()
+                    .map(|p| p.address)
+                    .collect();
+                (ip, peers)
+            })
+            .collect();
+        for &a in &addrs {
+            assert_eq!(lists[&a].len(), MAX_PEERS);
+            for &b in &lists[&a] {
+                assert!(
+                    lists[&b].contains(&a),
+                    "expected reciprocal introduction between {a} and {b}"
+                );
+            }
+        }
     }
 
     fn ipv4_packet(source: Ipv4Addr) -> Bytes {

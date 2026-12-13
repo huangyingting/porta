@@ -195,6 +195,11 @@ impl Peers {
         self.updates.send_replace(peers);
     }
 
+    /// Conservative fallback MTU cap for direct peer datagrams before the
+    /// remote peer's MTU advertisement stream completes, preventing silent
+    /// drops on heterogeneous-MTU peer links.
+    const UNKNOWN_PEER_MTU: u16 = 1100;
+
     /// Sends `packet` directly when a path to `destination` is up and the
     /// packet fits both local/peer tunnel MTUs and the QUIC datagram budget.
     pub(super) fn send(&self, destination: IpAddr, packet: &[u8]) -> bool {
@@ -205,10 +210,8 @@ impl Peers {
         let Some(link) = links.get(&destination) else {
             return false;
         };
-        if link
-            .peer_mtu
-            .is_some_and(|mtu| packet.len() > usize::from(mtu))
-        {
+        let remote_mtu = link.peer_mtu.unwrap_or(Self::UNKNOWN_PEER_MTU);
+        if packet.len() > usize::from(remote_mtu) {
             return false;
         }
         link.connection
@@ -441,7 +444,9 @@ impl Peers {
         });
     }
 
-    /// Carries packets from `link` until it or `token` ends.
+    /// Carries packets from `link` until it or `token` ends. If `peer_mtu` did
+    /// not arrive within the initial 250 ms window, keeps awaiting the peer's
+    /// unidirectional MTU stream in parallel and upgrades the link's MTU cap.
     async fn carry(
         &self,
         peer: Peer,
@@ -450,11 +455,19 @@ impl Peers {
         token: &CancellationToken,
     ) {
         self.attach(&peer, &link, peer_mtu);
+        let mut waiting_mtu = peer_mtu.is_none();
         loop {
             let datagram = tokio::select! {
                 _ = token.cancelled() => {
                     link.close(0_u32.into(), b"peer removed");
                     break;
+                }
+                delayed = read_peer_mtu(&link), if waiting_mtu => {
+                    waiting_mtu = false;
+                    if let Some(Some(mtu)) = delayed {
+                        self.update_peer_mtu(&peer, &link, mtu);
+                    }
+                    continue;
                 }
                 datagram = link.read_datagram() => datagram,
             };
@@ -514,6 +527,22 @@ impl Peers {
         };
         if let Some(old) = replaced {
             old.connection.close(0_u32.into(), b"peer replaced");
+        }
+    }
+
+    fn update_peer_mtu(&self, peer: &Peer, link: &quinn::Connection, mtu: u16) {
+        let mut links = self.links.write().expect("peer links lock poisoned");
+        if let Some(existing) = links.get_mut(&IpAddr::V4(peer.address)) {
+            if existing.connection.stable_id() == link.stable_id() {
+                existing.peer_mtu = Some(mtu);
+            }
+        }
+        if let Some(address) = peer.address6 {
+            if let Some(existing) = links.get_mut(&IpAddr::V6(address)) {
+                if existing.connection.stable_id() == link.stable_id() {
+                    existing.peer_mtu = Some(mtu);
+                }
+            }
         }
     }
 

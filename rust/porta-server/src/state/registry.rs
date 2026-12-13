@@ -723,6 +723,14 @@ impl Drop for AuthenticationAttempt {
     }
 }
 
+impl std::fmt::Debug for ClientRegistry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ClientRegistry")
+            .field("path", &self.inner.path)
+            .finish()
+    }
+}
+
 impl ClientRegistry {
     pub async fn open(
         path: impl Into<PathBuf>,
@@ -1897,6 +1905,18 @@ impl ClientRegistry {
     /// `device.account`, by account and device ID.
     pub fn dns_names(&self) -> HashMap<(String, String), String> {
         dns_labels(&self.inner.state.lock().clients)
+    }
+
+    /// Returns `true` when `destination` falls inside any configured device
+    /// subnet in the registry, even when the owning subnet router is offline.
+    pub fn is_configured_subnet(&self, destination: std::net::Ipv4Addr) -> bool {
+        let state = self.inner.state.lock();
+        state.clients.iter().any(|client| {
+            client
+                .devices
+                .iter()
+                .any(|device| device.subnets.iter().any(|net| net.contains(&destination)))
+        })
     }
 
     /// Every subnet routed to a device, with its owner.
