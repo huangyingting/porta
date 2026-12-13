@@ -102,6 +102,11 @@ impl AndroidVerifier {
             .load(std::sync::atomic::Ordering::Acquire)
     }
 
+    /// Returns a snapshot of currently loaded revoked certificate serial numbers.
+    pub fn revoked_serials_snapshot(&self) -> HashSet<String> {
+        self.revoked.read().clone()
+    }
+
     pub fn set_revoked(&self, revoked: HashSet<String>) {
         *self.revoked.write() = revoked;
         self.revocations_loaded
@@ -188,6 +193,18 @@ impl AndroidVerifier {
         device_key: &[u8],
         now: OffsetDateTime,
     ) -> Result<AttestationResult, AttestationError> {
+        self.verify_with_serials(chain, device_key, now)
+            .map(|(result, _)| result)
+    }
+
+    /// Verifies an Android Keystore attestation chain and also returns the
+    /// lowercase hex serial numbers of every certificate in the verified chain.
+    pub fn verify_with_serials(
+        &self,
+        chain: &[Vec<u8>],
+        device_key: &[u8],
+        now: OffsetDateTime,
+    ) -> Result<(AttestationResult, Vec<String>), AttestationError> {
         if chain.len() < 2 {
             return Err(AttestationError::invalid(
                 "the key has no attestation certificate chain",
@@ -287,16 +304,20 @@ impl AndroidVerifier {
                 "the app signing certificate does not match Porta",
             ));
         }
-        Ok(AttestationResult {
-            platform: "android".to_owned(),
-            level: if description.key_level == STRONGBOX {
-                "strongbox"
-            } else {
-                "tee"
-            }
-            .to_owned(),
-            vendor: description.brand.unwrap_or_default(),
-        })
+        let cert_serials = certificates.iter().map(x509::serial_hex).collect();
+        Ok((
+            AttestationResult {
+                platform: "android".to_owned(),
+                level: if description.key_level == STRONGBOX {
+                    "strongbox"
+                } else {
+                    "tee"
+                }
+                .to_owned(),
+                vendor: description.brand.unwrap_or_default(),
+            },
+            cert_serials,
+        ))
     }
 }
 

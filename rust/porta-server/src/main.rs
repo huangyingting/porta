@@ -235,7 +235,18 @@ async fn run() -> Result<Stop> {
             tracing::info!(%primary, "mirroring accounts from the primary gateway");
             ClientRegistry::open_replica(&config.client_registry).await?
         }
-        None => ClientRegistry::open(&config.client_registry, bootstrap_token.as_str()).await?,
+        None => {
+            let reg =
+                ClientRegistry::open(&config.client_registry, bootstrap_token.as_str()).await?;
+            if !config.admin_token.is_empty() {
+                reg.enable_token_vault(
+                    config.admin_token.as_bytes(),
+                    Some(bootstrap_token.as_str()),
+                )
+                .await?;
+            }
+            reg
+        }
     });
     drop(bootstrap_token);
     let federation_token = Zeroizing::new(std::mem::take(&mut config.federation_token));
@@ -528,6 +539,8 @@ async fn run() -> Result<Stop> {
                 path = %path.display(),
                 "restored cached Android attestation revocation list"
             );
+            let revoked = android_attestation.revoked_serials_snapshot();
+            let _ = registry.revoke_hardware_serials(&revoked).await;
         }
     }
     {
@@ -535,6 +548,7 @@ async fn run() -> Result<Stop> {
         // every 30s on cold boot until loaded) and keep the last good copy.
         let verifier = android_attestation.clone();
         let crl_cache_path = crl_cache_path.clone();
+        let revocation_registry = registry.clone();
         let shutdown = drain.cancellation();
         tokio::spawn(async move {
             let Ok(http) = reqwest::Client::builder()
@@ -548,6 +562,19 @@ async fn run() -> Result<Stop> {
                     Ok(count) => {
                         if let Some(path) = &crl_cache_path {
                             let _ = verifier.save_cached_revocations(path);
+                        }
+                        let revoked = verifier.revoked_serials_snapshot();
+                        match revocation_registry.revoke_hardware_serials(&revoked).await {
+                            Ok(revoked_devices) if revoked_devices > 0 => {
+                                tracing::warn!(
+                                    revoked_devices,
+                                    "invalidated previously attested Android devices matching revocation list"
+                                );
+                            }
+                            Ok(_) => {}
+                            Err(error) => {
+                                tracing::warn!(%error, "could not apply Android revocation list to enrolled devices");
+                            }
                         }
                         tracing::info!(
                             revoked = count,

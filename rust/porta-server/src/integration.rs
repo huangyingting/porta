@@ -640,6 +640,7 @@ pub struct AccountPolicyEnforcer {
     registry: Arc<StateRegistry>,
     usage: Arc<usage::Store>,
     limiters: Arc<RateLimiters>,
+    enforce_lock: tokio::sync::Mutex<()>,
 }
 
 /// How often limits are evaluated; quota overshoot is bounded by the
@@ -656,6 +657,7 @@ impl AccountPolicyEnforcer {
             registry,
             usage,
             limiters,
+            enforce_lock: tokio::sync::Mutex::new(()),
         }
     }
 
@@ -671,6 +673,7 @@ impl AccountPolicyEnforcer {
     }
 
     pub async fn enforce(&self, now: time::OffsetDateTime) {
+        let _guard = self.enforce_lock.lock().await;
         let policies = self.registry.account_policies();
         self.limiters.configure(
             policies
@@ -679,6 +682,7 @@ impl AccountPolicyEnforcer {
         );
         let snapshot = self.usage.snapshot();
         let month = usage_month(now);
+        let mut usage_checkpointed = false;
         for policy in policies {
             if policy.limits.expired_at(now) {
                 if policy.active_sessions > 0 {
@@ -701,6 +705,13 @@ impl AccountPolicyEnforcer {
             let period = match policy.usage_period {
                 Some(period) if period.month == month => period,
                 _ => {
+                    // Persist usage counters before recording a new baseline so
+                    // crash recovery never restores counters behind the baseline.
+                    if !usage_checkpointed {
+                        let usage_store = self.usage.clone();
+                        let _ = tokio::task::spawn_blocking(move || usage_store.checkpoint()).await;
+                        usage_checkpointed = true;
+                    }
                     // A new month, or a newly configured quota, counts from now.
                     let period = UsagePeriod {
                         month: month.clone(),

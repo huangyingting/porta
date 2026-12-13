@@ -962,17 +962,29 @@ impl Portal {
                 if !not_modified && is_gzip {
                     response.set_header("Content-Encoding", "gzip");
                 }
+                let ttl = publisher.ttl_seconds.max(1);
+                let client_max_age = (ttl / 3).clamp(1, 60);
+                let client_swr = (ttl / 2).clamp(1, 300);
+                let cdn_max_age = (ttl / 2).clamp(1, 120);
+                let cdn_swr = (ttl / 2).clamp(1, 600);
+                let cdn_sie = ttl.min(86_400);
                 response.set_header(
                     "Cache-Control",
-                    "public, max-age=60, stale-while-revalidate=300",
+                    format!(
+                        "public, max-age={client_max_age}, stale-while-revalidate={client_swr}"
+                    ),
                 );
                 response.set_header(
                     "CDN-Cache-Control",
-                    "public, max-age=120, stale-while-revalidate=600, stale-if-error=86400",
+                    format!(
+                        "public, max-age={cdn_max_age}, stale-while-revalidate={cdn_swr}, stale-if-error={cdn_sie}"
+                    ),
                 );
                 response.set_header(
                     "Surrogate-Control",
-                    "max-age=120, stale-while-revalidate=600, stale-if-error=86400",
+                    format!(
+                        "max-age={cdn_max_age}, stale-while-revalidate={cdn_swr}, stale-if-error={cdn_sie}"
+                    ),
                 );
                 response.set_header("Vary", "Accept-Encoding");
                 response.set_header("ETag", etag);
@@ -1642,6 +1654,17 @@ impl Portal {
                     }
                     return Ok(token);
                 }
+                if let Ok((_, Some(vaulted), true)) =
+                    self.registry.client_access_token(&user.client_id)
+                {
+                    if self
+                        .registry
+                        .portal_client_token_matches(&user.client_id, &hash_token(&vaulted))
+                    {
+                        store(&user.client_id, &vaulted, user.created_at)?;
+                        return Ok(vaulted);
+                    }
+                }
                 let token =
                     Zeroizing::new(self.registry.rotate_client_token(&user.client_id).await?);
                 store(&user.client_id, &token, user.created_at)?;
@@ -1655,7 +1678,10 @@ impl Portal {
             .create_client(&name, sign_in.max_devices)
             .await?;
         let token = Zeroizing::new(token);
-        store(&account.id, &token, time::OffsetDateTime::now_utc())?;
+        if let Err(err) = store(&account.id, &token, time::OffsetDateTime::now_utc()) {
+            let _ = self.registry.delete_client(&account.id).await;
+            return Err(err);
+        }
         self.record(
             AuditEvent::new(
                 Actor {
@@ -1853,8 +1879,14 @@ impl Portal {
                 }
             });
             obj.insert("profile_uri".into(), serde_json::Value::String(payload));
-            if let Ok(qr_img) = qr {
-                obj.insert("profile_qr".into(), serde_json::Value::String(qr_img));
+            match qr {
+                Ok(qr_img) => {
+                    obj.insert("profile_qr".into(), serde_json::Value::String(qr_img));
+                }
+                Err(_) => {
+                    // Never leave an unenriched/unpinned fallback QR when the enriched URI exceeds QR capacity.
+                    obj.remove("profile_qr");
+                }
             }
             if let Ok(mut encoded) = serde_json::to_vec(&body_json) {
                 encoded.push(b'\n');
@@ -1965,10 +1997,24 @@ impl Portal {
             }
             profile = Some(value);
         }
-        let mut artifacts = available_downloads(&self.downloads_directory);
-        if artifacts.is_empty() && self.download_base_url.is_some() {
-            artifacts = catalog_downloads();
-        }
+        let local_artifacts = available_downloads(&self.downloads_directory);
+        let artifacts = if self.download_base_url.is_some() {
+            let local_sizes: std::collections::HashMap<String, u64> = local_artifacts
+                .into_iter()
+                .map(|a| (a.name, a.size))
+                .collect();
+            catalog_downloads()
+                .into_iter()
+                .map(|mut a| {
+                    if let Some(&sz) = local_sizes.get(&a.name) {
+                        a.size = sz;
+                    }
+                    a
+                })
+                .collect()
+        } else {
+            local_artifacts
+        };
         let rows = artifacts
             .iter()
             .map(|artifact| {

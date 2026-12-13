@@ -121,7 +121,7 @@ pub fn take_socket(kind: Type, address: SocketAddr) -> Option<Socket> {
                         return local.ip() == address.ip();
                     }
                     match (address.is_ipv4(), local.is_ipv4()) {
-                        (true, true) | (false, false) => true,
+                        (true, true) | (false, false) => local.ip().is_unspecified(),
                         // Dual-stack `[::]:port` (`IPV6_V6ONLY == false`) also covers `0.0.0.0:port`.
                         (true, false) => {
                             local.ip().is_unspecified() && matches!(socket.only_v6(), Ok(false))
@@ -271,11 +271,22 @@ mod tests {
         )
         .is_none());
         let wildcard = SocketAddr::from(([0, 0, 0, 0], address.port()));
-        let udp = take_socket(Type::DGRAM, wildcard).unwrap();
+        // Loopback socket must NOT be claimed by a wildcard request.
+        assert!(take_socket(Type::DGRAM, wildcard).is_none());
+        let udp = take_socket(Type::DGRAM, address).unwrap();
         assert_eq!(udp.r#type().unwrap(), Type::DGRAM);
         let tcp = take_socket(Type::STREAM, address).unwrap();
         assert_eq!(tcp.local_addr().unwrap().as_socket(), Some(address));
         assert!(take_socket(Type::STREAM, address).is_none());
+
+        // An actual wildcard socket IS claimed by a wildcard request.
+        let wildcard_udp = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP)).unwrap();
+        wildcard_udp
+            .bind(&SocketAddr::from(([0, 0, 0, 0], 0)).into())
+            .unwrap();
+        let wc_addr = wildcard_udp.local_addr().unwrap().as_socket().unwrap();
+        state().lock().sockets.push(wildcard_udp);
+        assert!(take_socket(Type::DGRAM, wc_addr).is_some());
 
         pass_socket(tcp.as_fd()).unwrap();
         pass_tun("porta0", udp.as_fd()).unwrap();

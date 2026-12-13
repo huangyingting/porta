@@ -215,14 +215,21 @@ impl AttestationService {
         };
         let result = match body {
             AttestationRequest::Android { certificates } => decode_certificates(&certificates)
-                .and_then(|chain| self.android.verify(&chain, &key, OffsetDateTime::now_utc())),
+                .and_then(|chain| {
+                    self.android
+                        .verify_with_serials(&chain, &key, OffsetDateTime::now_utc())
+                }),
             AttestationRequest::Tpm { challenge, secret } => match &self.tpm {
-                Some(tpm) => tpm.answer(&account, &device, &challenge, &secret),
+                Some(tpm) => tpm
+                    .answer(&account, &device, &challenge, &secret)
+                    .map(|res| (res, Vec::new())),
                 None => return Some(error(404, "this gateway does not verify TPM keys")),
             },
         };
         Some(match result {
-            Ok(result) => self.record(&account, &device, result).await,
+            Ok((result, cert_serials)) => {
+                self.record(&account, &device, result, cert_serials).await
+            }
             Err(AttestationError::Unavailable(message)) => {
                 let mut response = error(503, message);
                 response.set_header("Retry-After", "5");
@@ -235,12 +242,19 @@ impl AttestationService {
         })
     }
 
-    async fn record(&self, account: &str, device: &str, result: AttestationResult) -> Response {
+    async fn record(
+        &self,
+        account: &str,
+        device: &str,
+        result: AttestationResult,
+        cert_serials: Vec<String>,
+    ) -> Response {
         let hardware = HardwareAttestation {
             platform: result.platform.clone(),
             level: result.level.clone(),
             vendor: result.vendor.clone(),
             verified_at: OffsetDateTime::now_utc(),
+            cert_serials,
         };
         match self
             .registry
