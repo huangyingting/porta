@@ -298,6 +298,14 @@ class ProfileQrTest {
         assertNull(ProfileQr.parse(uri() + "&tls_ech=auto&ech=off"))
         assertNull(ProfileQr.parse(uri() + "&ech_config=not-valid-b64!!!"))
         assertNull(ProfileQr.parse(uri() + "&ech_config=AAAA"))
+
+        // allow_lan and browser parameters produced by Flutter profile links.
+        val lanAndBrowser = ProfileQr.parse(uri() + "&allow_lan=1&browser=firefox")!!.newProfile()
+        assertTrue(lanAndBrowser.allowLan)
+        val lanOff = ProfileQr.parse(uri() + "&allow_lan=0&browser=chrome")!!.newProfile()
+        assertFalse(lanOff.allowLan)
+        assertNull(ProfileQr.parse(uri() + "&allow_lan=maybe"))
+        assertNull(ProfileQr.parse(uri() + "&browser=ie6"))
     }
 
     @Test

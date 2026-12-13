@@ -283,7 +283,13 @@ internal class VpnProfileStore(private val context: Context) {
                 GCMParameterSpec(128, Base64.decode(entry.getString(KEY_IV), Base64.NO_WRAP)),
             )
             cipher.updateAAD(ProfileTokenFormat.associatedData(profile.id, profile.server))
-            val decryptedManifestSecret = if (entry.has(KEY_MANIFEST_SECRET) && entry.has(KEY_MANIFEST_SECRET_IV)) {
+            val hasManifestSecret = entry.has(KEY_MANIFEST_SECRET)
+            val hasManifestSecretIv = entry.has(KEY_MANIFEST_SECRET_IV)
+            if (hasManifestSecret != hasManifestSecretIv) {
+                Log.e(TAG, "Profile has mismatched manifest secret ciphertext/IV fields")
+                return null
+            }
+            val decryptedManifestSecret = if (hasManifestSecret) {
                 val secretCipher = Cipher.getInstance(TRANSFORMATION)
                 secretCipher.init(
                     Cipher.DECRYPT_MODE,

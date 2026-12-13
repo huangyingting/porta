@@ -447,6 +447,7 @@ class TunnelService : VpnService() {
         var session: Session? = null
         var unavailable: Exception? = null
         var retryable: Exception? = null
+        var intercepted: Exception? = null
         var connected = false
         var connectedServerUrl = ""
         var manifestRefreshBuilder: ((String) -> String)? = null
@@ -732,6 +733,9 @@ class TunnelService : VpnService() {
                     val message = error.message.orEmpty()
                     when {
                         Portamobile.isTransportUnavailable(message) -> unavailable = error
+                        // TLS interception (e.g., captive portal) may affect one gateway or the
+                        // whole network; try remaining gateways before deciding whether to retry.
+                        Portamobile.isIntercepted(message) -> intercepted = error
                         // Fail over to the next gateway or endpoint.
                         Portamobile.isRetryable(message) -> retryable = error
                         else -> throw PermanentTunnelException(message.ifBlank { "Native tunnel rejected" })
@@ -757,7 +761,16 @@ class TunnelService : VpnService() {
         }
         val activeSession = session
             ?: retryable?.let { throw IOException(it.message, it) }
-            ?: throw IOException(unavailable?.message ?: "No supported tunnel transport is available")
+            ?: unavailable?.let { throw IOException(it.message, it) }
+            ?: intercepted?.let { err ->
+                // If leak protection is already established, keep retrying so the tunnel
+                // recovers once the user signs in instead of permanently blackholing.
+                if (descriptor.get() != null) {
+                    throw IOException(err.message ?: "Network sign-in required", err)
+                }
+                throw PermanentTunnelException(err.message ?: "Network sign-in required")
+            }
+            ?: throw IOException("No supported tunnel transport is available")
         synchronized(this) {
             if (!isRunActive(runGeneration) || !nativeSession.compareAndSet(null, activeSession)) {
                 nativeDialer.compareAndSet(dialer, null)
@@ -971,7 +984,8 @@ class TunnelService : VpnService() {
         return when (nativeFailureKind(message)) {
             NativeFailureKind.PERMANENT -> PermanentTunnelException(message, error)
             NativeFailureKind.RETRYABLE,
-            NativeFailureKind.TRANSPORT_UNAVAILABLE -> IOException("$context: $message", error)
+            NativeFailureKind.TRANSPORT_UNAVAILABLE,
+            NativeFailureKind.INTERCEPTED -> IOException("$context: $message", error)
         }
     }
 
@@ -1006,8 +1020,14 @@ class TunnelService : VpnService() {
             throw PermanentTunnelException("Gateway returned an invalid IPv4 address")
         }
         val dns = dnsHeader.orEmpty().takeIf { routing.usesTunnelDns }.orEmpty()
-        if (!routing.isFullTunnel && routing.dnsDomains.isNotEmpty() && parseIPv4Address(dns) == null) {
-            throw PermanentTunnelException("Gateway advertised split DNS without a resolver")
+        if (routing.usesTunnelDns && parseIPv4Address(dns) == null) {
+            throw PermanentTunnelException(
+                if (routing.isFullTunnel) {
+                    "Gateway returned a full-tunnel lease without a valid IPv4 DNS resolver"
+                } else {
+                    "Gateway advertised split DNS without a resolver"
+                },
+            )
         }
         if (address6.isNotEmpty() && (parseIPv6Address(address6) == null || mtu < 1280)) {
             throw PermanentTunnelException("Gateway returned an invalid IPv6 address")

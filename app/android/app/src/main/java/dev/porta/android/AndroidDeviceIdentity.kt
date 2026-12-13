@@ -105,8 +105,19 @@ private fun loadOrCreateSigningKey(context: Context): Pair<String, PrivateKey> {
         store.containsAlias(ATTESTED_KEY_ALIAS) -> ATTESTED_KEY_ALIAS
         store.containsAlias(KEY_ALIAS) -> KEY_ALIAS
         else -> {
-            createAttestedKey(context)
-            ATTESTED_KEY_ALIAS
+            try {
+                createAttestedKey(context)
+                ATTESTED_KEY_ALIAS
+            } catch (error: ProviderException) {
+                // Devices with unprovisioned or broken key attestation still get a
+                // regular Keystore key for accounts that do not require attestation;
+                // hardware-required accounts still invoke upgradeToAttestedKey().
+                ClientLogStore(context).add(
+                    "Key attestation unavailable during initial key generation; using unattested Keystore key (${error.message ?: error.javaClass.simpleName})",
+                )
+                createUnattestedKey()
+                KEY_ALIAS
+            }
         }
     }
     val key = store.getKey(alias, null)
@@ -114,6 +125,18 @@ private fun loadOrCreateSigningKey(context: Context): Pair<String, PrivateKey> {
         key as? PrivateKey
             ?: throw DeviceIdentityUnavailableException("The saved device security key is invalid")
         )
+}
+
+private fun createUnattestedKey() {
+    val spec = KeyGenParameterSpec.Builder(KEY_ALIAS, KeyProperties.PURPOSE_SIGN)
+        .setAlgorithmParameterSpec(ECGenParameterSpec("secp256r1"))
+        .setDigests(KeyProperties.DIGEST_SHA256)
+        .setUserAuthenticationRequired(false)
+        .build()
+    KeyPairGenerator.getInstance(KeyProperties.KEY_ALGORITHM_EC, ANDROID_KEYSTORE).run {
+        initialize(spec)
+        generateKeyPair()
+    }
 }
 
 /**

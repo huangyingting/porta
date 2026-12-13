@@ -34,15 +34,19 @@ enum BridgeError {
 
 impl From<ClientError> for BridgeError {
     fn from(error: ClientError) -> Self {
-        // A stable code prefix lets the app localize account denials.
-        match error.denial() {
-            Some(denial) => Self::Message(format!(
+        // Stable prefixes let the Android layer localize denials and distinguish
+        // captive-portal TLS interception from permanent configuration errors.
+        if let Some(denial) = error.denial() {
+            return Self::Message(format!(
                 "account-denied:{}: {}",
                 denial.code(),
                 denial.message()
-            )),
-            None => Self::Message(error.to_string()),
+            ));
         }
+        if error.is_intercepted() {
+            return Self::Message(format!("intercepted: {error}"));
+        }
+        Self::Message(error.to_string())
     }
 }
 
@@ -84,6 +88,7 @@ struct DialerHandle {
 
 struct SessionHandle {
     connection: Arc<Connection>,
+    cancellation: CancellationToken,
 }
 
 struct AndroidSocketProtector {
@@ -580,6 +585,7 @@ fn dial_with_transport(
         .map(ToOwned::to_owned);
     let evasion = parse_evasion_settings(evasion_raw, tls_ech_raw)?;
     let ech_config = parse_ech_config(ech_config_raw)?;
+    let session_cancellation = dialer.cancellation.child_token();
     let config = ClientConfig {
         url: server,
         token,
@@ -592,7 +598,7 @@ fn dial_with_transport(
         dial_address: Some(remote),
         proof: proof_provider,
         socket_protector: Some(socket_protector),
-        cancellation: dialer.cancellation.clone(),
+        cancellation: session_cancellation.clone(),
         browser: porta_client::fingerprint::Browser::platform_default(),
         evasion,
         ech_config,
@@ -607,6 +613,7 @@ fn dial_with_transport(
         id,
         Arc::new(SessionHandle {
             connection: Arc::new(connection),
+            cancellation: session_cancellation,
         }),
     );
     Ok(id)
@@ -1493,7 +1500,12 @@ pub extern "system" fn Java_portamobile_Portamobile_nativeCloseSession(
 ) {
     env.with_env(|_env| -> Result<(), BridgeError> {
         if let Some(session) = lock(&handles().sessions)?.remove(&id) {
-            runtime()?.block_on(session.connection.close());
+            // Cancel synchronously so active send/receive calls unblock immediately,
+            // then drain QUIC/HTTP2 off the Android main/lifecycle thread to avoid ANRs.
+            session.cancellation.cancel();
+            runtime()?.spawn(async move {
+                session.connection.close().await;
+            });
         }
         Ok(())
     })
@@ -1530,5 +1542,15 @@ mod tests {
             Some(vec![0x00, 0x04, 0xfe, 0x0d, 0x00, 0x00])
         );
         assert!(parse_ech_config(Some("not-valid-base64!!!")).is_err());
+    }
+
+    #[test]
+    fn bridge_error_preserves_intercepted_prefix_for_android_failover() {
+        let intercepted = ClientError::intercepted("captive portal certificate mismatch");
+        let bridged = BridgeError::from(intercepted);
+        assert!(
+            bridged.to_string().starts_with("intercepted: "),
+            "expected intercepted prefix, got: {bridged}"
+        );
     }
 }

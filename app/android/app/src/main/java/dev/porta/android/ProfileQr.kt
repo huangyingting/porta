@@ -22,6 +22,7 @@ internal class ProfileQr private constructor(
     val wsPath: String = "",
     val tlsSni: String = "",
     val thumbprint: String = "",
+    val allowLan: Boolean? = null,
     val bypassChina: Boolean = false,
     val excludeRoutes: List<String> = emptyList(),
     val evasion: String = "",
@@ -35,6 +36,7 @@ internal class ProfileQr private constructor(
         token = token,
         autoConnect = false,
         backupServers = backupServers,
+        allowLan = allowLan ?: false,
         relay = relay,
         transport = transport,
         relays = relays,
@@ -57,7 +59,7 @@ internal class ProfileQr private constructor(
 
         private val SINGLE_KEYS = setOf(
             "v", "server", "token", "name", "manifest_secret", "transport",
-            "ws_path", "sni", "thumbprint", "bypass_china",
+            "ws_path", "sni", "thumbprint", "allow_lan", "bypass_china", "browser",
             "evasion", "tls_fragment", "tls_sni_mode", "tls_padding", "quic_evasion",
             "tls_ech", "ech", "ech_config",
         )
@@ -195,6 +197,18 @@ internal class ProfileQr private constructor(
             } else {
                 ""
             }
+            val allowLan = when (parameters["allow_lan"]) {
+                null -> null
+                "0", "false" -> false
+                "1", "true" -> true
+                else -> return null
+            }
+            if ("browser" in parameters) {
+                when (parameters.getValue("browser").lowercase()) {
+                    "auto", "chrome", "firefox", "safari", "edge" -> {}
+                    else -> return null
+                }
+            }
             val bypassChina = when (parameters["bypass_china"]) {
                 null, "0", "false" -> false
                 "1", "true" -> true
@@ -273,6 +287,7 @@ internal class ProfileQr private constructor(
                 wsPath = wsPath,
                 tlsSni = tlsSni,
                 thumbprint = thumbprint,
+                allowLan = allowLan,
                 bypassChina = bypassChina,
                 excludeRoutes = excludeRoutes,
                 evasion = evasion,
