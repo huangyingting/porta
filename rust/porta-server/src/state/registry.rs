@@ -340,6 +340,136 @@ pub struct DeviceNetwork {
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+pub struct SealedClientToken {
+    pub token_hash: String,
+    pub ciphertext: String,
+}
+
+struct TokenVault {
+    key_b64: String,
+    cipher: crate::web::session::CredentialCipher,
+    entries: Mutex<std::collections::BTreeMap<String, SealedClientToken>>,
+    dirty: AtomicBool,
+}
+
+impl TokenVault {
+    fn from_loaded(
+        existing_key_b64: String,
+        entries: std::collections::BTreeMap<String, SealedClientToken>,
+    ) -> (Self, bool) {
+        let (key_bytes, key_b64, generated_new_key) = match URL_SAFE_NO_PAD
+            .decode(existing_key_b64.trim())
+            .ok()
+            .filter(|b| b.len() == 32)
+        {
+            Some(decoded) => (zeroize::Zeroizing::new(decoded), existing_key_b64, false),
+            None => {
+                let mut generated = zeroize::Zeroizing::new(vec![0_u8; 32]);
+                rand::rng().fill_bytes(&mut generated);
+                let encoded = URL_SAFE_NO_PAD.encode(&*generated);
+                (generated, encoded, true)
+            }
+        };
+        let cipher =
+            crate::web::session::CredentialCipher::derive(&key_bytes, "client-token-vault-v1");
+        (
+            Self {
+                key_b64,
+                cipher,
+                entries: Mutex::new(entries),
+                dirty: AtomicBool::new(false),
+            },
+            generated_new_key,
+        )
+    }
+
+    fn snapshot(
+        &self,
+    ) -> (
+        String,
+        std::collections::BTreeMap<String, SealedClientToken>,
+    ) {
+        (self.key_b64.clone(), self.entries.lock().clone())
+    }
+
+    fn has_matching(&self, client_id: &str, token_hash: &str) -> bool {
+        let guard = self.entries.lock();
+        guard.get(client_id).is_some_and(|entry| {
+            entry.token_hash.len() == token_hash.len()
+                && bool::from(entry.token_hash.as_bytes().ct_eq(token_hash.as_bytes()))
+        })
+    }
+
+    fn put(&self, client_id: &str, token_hash: &str, token: &str) -> bool {
+        let binding = format!("{client_id}\n{token_hash}");
+        let Ok(ciphertext) = self.cipher.seal(token.as_bytes(), &binding) else {
+            return false;
+        };
+        self.entries.lock().insert(
+            client_id.to_owned(),
+            SealedClientToken {
+                token_hash: token_hash.to_owned(),
+                ciphertext,
+            },
+        );
+        true
+    }
+
+    fn put_if_missing(&self, client_id: &str, token_hash: &str, token: &str) -> bool {
+        if self.has_matching(client_id, token_hash) {
+            return false;
+        }
+        let binding = format!("{client_id}\n{token_hash}");
+        let Ok(ciphertext) = self.cipher.seal(token.as_bytes(), &binding) else {
+            return false;
+        };
+        let mut guard = self.entries.lock();
+        if guard.get(client_id).is_some_and(|entry| {
+            entry.token_hash.len() == token_hash.len()
+                && bool::from(entry.token_hash.as_bytes().ct_eq(token_hash.as_bytes()))
+        }) {
+            return false;
+        }
+        guard.insert(
+            client_id.to_owned(),
+            SealedClientToken {
+                token_hash: token_hash.to_owned(),
+                ciphertext,
+            },
+        );
+        true
+    }
+
+    fn remove(&self, client_id: &str) -> bool {
+        self.entries.lock().remove(client_id).is_some()
+    }
+
+    fn open_token(
+        &self,
+        client_id: &str,
+        expected_hash: &str,
+    ) -> Option<zeroize::Zeroizing<String>> {
+        let entry = self.entries.lock().get(client_id)?.clone();
+        if entry.token_hash.len() != expected_hash.len()
+            || !bool::from(entry.token_hash.as_bytes().ct_eq(expected_hash.as_bytes()))
+        {
+            return None;
+        }
+        let binding = format!("{client_id}\n{expected_hash}");
+        let raw =
+            zeroize::Zeroizing::new(self.cipher.open(&entry.ciphertext, &binding, 1024).ok()?);
+        let text = zeroize::Zeroizing::new(String::from_utf8(raw.to_vec()).ok()?);
+        let actual_hash = hash_token(&text);
+        if actual_hash.len() != expected_hash.len()
+            || !bool::from(actual_hash.as_bytes().ct_eq(expected_hash.as_bytes()))
+        {
+            return None;
+        }
+        Some(text)
+    }
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 struct ReplicaQuotaSidecar {
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     quota_used_bytes: std::collections::BTreeMap<String, u64>,
@@ -363,6 +493,10 @@ pub struct RegistryFile {
     pub quota_blocked: Vec<String>,
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub quota_used_bytes: std::collections::BTreeMap<String, u64>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub vault_key: String,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub sealed_tokens: std::collections::BTreeMap<String, SealedClientToken>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
@@ -401,6 +535,9 @@ pub struct ClientSummary {
     /// Standard CONNECT-IP clients may connect with the token alone.
     pub standard_clients: bool,
     pub require_hardware: bool,
+    /// Whether the gateway holds a recoverable encrypted copy of the client's token.
+    #[serde(default)]
+    pub has_saved_token: bool,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
@@ -526,6 +663,7 @@ struct RegistryInner {
     metadata_debounce: Mutex<Duration>,
     metadata_stop: CancellationToken,
     metadata_worker: Mutex<Option<JoinHandle<()>>>,
+    vault: Option<Arc<TokenVault>>,
     /// Accounts are mirrored from a primary gateway and read-only here.
     replica: AtomicBool,
     /// Set once a replica has either loaded non-empty accounts from disk or
@@ -594,17 +732,28 @@ impl ClientRegistry {
         path: impl Into<PathBuf>,
         bootstrap_token: impl AsRef<str>,
     ) -> Result<Self, RegistryError> {
-        let path = path.into();
+        Self::open_with_mode(path.into(), bootstrap_token.as_ref(), false).await
+    }
+
+    async fn open_with_mode(
+        path: PathBuf,
+        bootstrap_token: &str,
+        is_replica: bool,
+    ) -> Result<Self, RegistryError> {
         if path.as_os_str().is_empty() {
             return Err(RegistryError::InvalidInput(
                 "client registry path is required".into(),
             ));
         }
 
-        let bootstrap_token = bootstrap_token.as_ref();
-        let (clients, persisted_quota_blocked, persisted_quota_used) = match tokio::fs::read(&path)
-            .await
-        {
+        let (
+            clients,
+            persisted_quota_blocked,
+            persisted_quota_used,
+            persisted_vault_key,
+            persisted_sealed_tokens,
+            file_existed,
+        ) = match tokio::fs::read(&path).await {
             Ok(data) => {
                 let file: RegistryFile = serde_json::from_slice(&data)?;
                 if file.version != REGISTRY_VERSION {
@@ -618,7 +767,14 @@ impl ClientRegistry {
                         ))
                     })?;
                 }
-                (file.clients, file.quota_blocked, file.quota_used_bytes)
+                (
+                    file.clients,
+                    file.quota_blocked,
+                    file.quota_used_bytes,
+                    file.vault_key,
+                    file.sealed_tokens,
+                    true,
+                )
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 if bootstrap_token.trim().is_empty() {
@@ -645,6 +801,9 @@ impl ClientRegistry {
                     }],
                     Vec::new(),
                     std::collections::BTreeMap::new(),
+                    String::new(),
+                    std::collections::BTreeMap::new(),
+                    false,
                 )
             }
             Err(error) => return Err(error.into()),
@@ -669,6 +828,34 @@ impl ClientRegistry {
             ..RegistryState::default()
         };
         rebuild_token_index(&mut state);
+        let mut vault_dirty = false;
+        let vault = if is_replica {
+            None
+        } else {
+            let (opened, generated_new_key) =
+                TokenVault::from_loaded(persisted_vault_key, persisted_sealed_tokens);
+            vault_dirty = generated_new_key;
+            Some(Arc::new(opened))
+        };
+        if let Some(vault_ref) = &vault {
+            let trimmed_boot = bootstrap_token.trim();
+            if !trimmed_boot.is_empty() {
+                let boot_hash = hash_token(trimmed_boot);
+                if let Some(matching_id) = state
+                    .clients
+                    .iter()
+                    .find(|c| {
+                        c.token_hash.len() == boot_hash.len()
+                            && bool::from(c.token_hash.as_bytes().ct_eq(boot_hash.as_bytes()))
+                    })
+                    .map(|c| c.id.clone())
+                {
+                    if vault_ref.put_if_missing(&matching_id, &boot_hash, trimmed_boot) {
+                        vault_dirty = true;
+                    }
+                }
+            }
+        }
         let registry = Self {
             inner: Arc::new(RegistryInner {
                 path,
@@ -685,12 +872,13 @@ impl ClientRegistry {
                 metadata_debounce: Mutex::new(DEFAULT_METADATA_DEBOUNCE),
                 metadata_stop: CancellationToken::new(),
                 metadata_worker: Mutex::new(None),
-                replica: AtomicBool::new(false),
-                replica_synced: AtomicBool::new(true),
+                vault,
+                replica: AtomicBool::new(is_replica),
+                replica_synced: AtomicBool::new(!is_replica),
             }),
         };
 
-        if !tokio::fs::try_exists(&registry.inner.path).await? {
+        if !file_existed || vault_dirty {
             let _mutation = registry.inner.mutations.lock().await;
             registry.persist_current().await?;
         }
@@ -717,7 +905,7 @@ impl ClientRegistry {
                 .await
                 .map_err(|error| io::Error::other(error.to_string()))??;
         }
-        let registry = Self::open(path.clone(), "").await?;
+        let registry = Self::open_with_mode(path.clone(), "", true).await?;
         if let Ok(raw) = tokio::fs::read(replica_quota_sidecar_path(&path)).await {
             if let Ok(sidecar) = serde_json::from_slice::<ReplicaQuotaSidecar>(&raw) {
                 let mut state = registry.inner.state.lock();
@@ -768,12 +956,81 @@ impl ClientRegistry {
         state: &RegistryState,
         token: &str,
     ) -> Result<usize, RegistryError> {
+        if let Some(matched_index) = matched_token_index(state, token) {
+            if self.capture_verified_token_in_memory(
+                &state.clients[matched_index].id,
+                &state.clients[matched_index].token_hash,
+                token,
+            ) {
+                if let Some(vault) = &self.inner.vault {
+                    vault.dirty.store(true, Ordering::Release);
+                }
+                if tokio::runtime::Handle::try_current().is_ok() {
+                    self.start_metadata_worker();
+                }
+            }
+        }
         match client_index_for_token(state, token) {
             Err(RegistryError::Unauthorized) if !self.is_ready() => {
                 Err(RegistryError::ReplicaSyncing)
             }
             other => other,
         }
+    }
+
+    fn capture_verified_token_in_memory(
+        &self,
+        client_id: &str,
+        token_hash: &str,
+        token: &str,
+    ) -> bool {
+        if self.is_replica() {
+            return false;
+        }
+        let Some(vault) = &self.inner.vault else {
+            return false;
+        };
+        vault.put_if_missing(client_id, token_hash, token)
+    }
+
+    fn has_saved_token(&self, client: &ClientRecord) -> bool {
+        !self.is_replica()
+            && self
+                .inner
+                .vault
+                .as_ref()
+                .is_some_and(|v| v.has_matching(&client.id, &client.token_hash))
+    }
+
+    /// Returns `(PortalIdentity, saved_token, enabled)` for an existing client
+    /// without rotating its token. Read-only replicas return `Err(ReadOnly)`.
+    pub fn client_access_token(
+        &self,
+        id: &str,
+    ) -> Result<(PortalIdentity, Option<zeroize::Zeroizing<String>>, bool), RegistryError> {
+        self.ensure_writable()?;
+        let (identity, token_hash, enabled) = {
+            let state = self.inner.state.lock();
+            let client = state
+                .clients
+                .iter()
+                .find(|client| client.id == id)
+                .ok_or(RegistryError::NotFound)?;
+            (
+                PortalIdentity {
+                    id: client.id.clone(),
+                    name: client.name.clone(),
+                },
+                client.token_hash.clone(),
+                client.enabled,
+            )
+        };
+        let saved = self
+            .inner
+            .vault
+            .as_ref()
+            .and_then(|vault| vault.open_token(&identity.id, &token_hash));
+        Ok((identity, saved, enabled))
     }
 
     fn ensure_writable(&self) -> Result<(), RegistryError> {
@@ -794,6 +1051,8 @@ impl ClientRegistry {
             clients: state.clients.clone(),
             quota_blocked,
             quota_used_bytes: state.federated_quota_used.clone(),
+            vault_key: String::new(),
+            sealed_tokens: std::collections::BTreeMap::new(),
         }
     }
 
@@ -1022,6 +1281,7 @@ impl ClientRegistry {
                     snapshot,
                     state.quota_blocked.contains(&client.id),
                     effective_fed_used,
+                    self.has_saved_token(client),
                 )
             })
             .collect::<Vec<_>>();
@@ -1101,13 +1361,28 @@ impl ClientRegistry {
             clients.push(client.clone());
             clients
         };
-        self.persist_clients(&candidate).await?;
+        if let Some(vault) = &self.inner.vault {
+            vault.put(&client.id, &client.token_hash, &token);
+        }
+        if let Err(err) = self.persist_clients(&candidate).await {
+            if let Some(vault) = &self.inner.vault {
+                vault.remove(&client.id);
+            }
+            return Err(err);
+        }
         let mut state = self.inner.state.lock();
         state.clients.push(client.clone());
         rebuild_token_index(&mut state);
         drop(state);
         Ok((
-            summarize_client(&client, &self.inner.sessions, None, false, None),
+            summarize_client(
+                &client,
+                &self.inner.sessions,
+                None,
+                false,
+                None,
+                self.has_saved_token(&client),
+            ),
             token,
         ))
     }
@@ -1176,6 +1451,7 @@ impl ClientRegistry {
             None,
             state.quota_blocked.contains(id),
             state.federated_quota_used.get(id).copied(),
+            self.has_saved_token(client),
         ))
     }
 
@@ -1235,6 +1511,7 @@ impl ClientRegistry {
             None,
             state.quota_blocked.contains(id),
             state.federated_quota_used.get(id).copied(),
+            self.has_saved_token(client),
         ))
     }
 
@@ -1315,6 +1592,18 @@ impl ClientRegistry {
         self.ensure_open()?;
         {
             let state = self.inner.state.lock();
+            if let Some(matched_index) = matched_token_index(&state, token) {
+                if self.capture_verified_token_in_memory(
+                    &state.clients[matched_index].id,
+                    &state.clients[matched_index].token_hash,
+                    token,
+                ) {
+                    if let Some(vault) = &self.inner.vault {
+                        vault.dirty.store(true, Ordering::Release);
+                    }
+                    self.start_metadata_worker();
+                }
+            }
             let client_index = client_index_for_token(&state, token)?;
             let client = &state.clients[client_index];
             let device = client
@@ -1492,7 +1781,14 @@ impl ClientRegistry {
             }
         }
         let client = find_client_mut(&mut state, id)?;
-        let summary = summarize_client(client, &self.inner.sessions, None, blocked, fed_used);
+        let summary = summarize_client(
+            client,
+            &self.inner.sessions,
+            None,
+            blocked,
+            fed_used,
+            self.has_saved_token(client),
+        );
         drop(state);
         Ok(summary)
     }
@@ -2002,7 +2298,25 @@ impl ClientRegistry {
                 .clone_from(&new_hash);
             clients
         };
-        self.persist_clients(&candidate).await?;
+        let prev_vault_entry = self
+            .inner
+            .vault
+            .as_ref()
+            .and_then(|v| v.entries.lock().get(id).cloned());
+        if let Some(vault) = &self.inner.vault {
+            vault.put(id, &new_hash, &token);
+        }
+        if let Err(err) = self.persist_clients(&candidate).await {
+            if let Some(vault) = &self.inner.vault {
+                let mut entries = vault.entries.lock();
+                if let Some(prev) = prev_vault_entry {
+                    entries.insert(id.to_owned(), prev);
+                } else {
+                    entries.remove(id);
+                }
+            }
+            return Err(err);
+        }
         {
             let mut state = self.inner.state.lock();
             find_client_mut(&mut state, id)?
@@ -2035,7 +2349,17 @@ impl ClientRegistry {
             clients.remove(index);
             (index, clients)
         };
-        self.persist_clients(&candidate).await?;
+        let prev_vault_entry = self
+            .inner
+            .vault
+            .as_ref()
+            .and_then(|v| v.entries.lock().remove(id));
+        if let Err(err) = self.persist_clients(&candidate).await {
+            if let (Some(vault), Some(prev)) = (&self.inner.vault, prev_vault_entry) {
+                vault.entries.lock().insert(id.to_owned(), prev);
+            }
+            return Err(err);
+        }
         {
             let mut state = self.inner.state.lock();
             if state
@@ -2650,7 +2974,12 @@ impl ClientRegistry {
 
     fn retire_metadata_worker_if_clean(&self) -> bool {
         let mut worker = self.inner.metadata_worker.lock();
-        if self.inner.state.lock().metadata_dirty {
+        let vault_dirty = self
+            .inner
+            .vault
+            .as_ref()
+            .is_some_and(|v| v.dirty.load(Ordering::Acquire));
+        if self.inner.state.lock().metadata_dirty || vault_dirty {
             return false;
         }
         // Producers must see no cached worker once it has decided to stop.
@@ -2660,14 +2989,26 @@ impl ClientRegistry {
 
     async fn flush_metadata(&self) -> Result<(), RegistryError> {
         let _mutation = self.inner.mutations.lock().await;
+        let vault_dirty = self
+            .inner
+            .vault
+            .as_ref()
+            .is_some_and(|v| v.dirty.swap(false, Ordering::AcqRel));
         let (version, clients) = {
             let state = self.inner.state.lock();
-            if !state.metadata_dirty {
+            if !state.metadata_dirty && !vault_dirty {
                 return Ok(());
             }
             (state.metadata_version, state.clients.clone())
         };
-        self.persist_clients(&clients).await?;
+        if let Err(err) = self.persist_clients(&clients).await {
+            if vault_dirty {
+                if let Some(vault) = &self.inner.vault {
+                    vault.dirty.store(true, Ordering::Release);
+                }
+            }
+            return Err(err);
+        }
         let mut state = self.inner.state.lock();
         if state.metadata_version == version {
             state.metadata_dirty = false;
@@ -2692,11 +3033,20 @@ impl ClientRegistry {
                 state.federated_quota_used.clone(),
             )
         };
+        let (vault_key, sealed_tokens) = self
+            .inner
+            .vault
+            .as_ref()
+            .filter(|_| !self.is_replica())
+            .map(|v| v.snapshot())
+            .unwrap_or_default();
         let mut data = serde_json::to_vec_pretty(&RegistryFile {
             version: REGISTRY_VERSION,
             clients: clients.to_vec(),
             quota_blocked,
             quota_used_bytes,
+            vault_key,
+            sealed_tokens,
         })?;
         data.push(b'\n');
 
@@ -2753,7 +3103,7 @@ impl ClientRegistry {
     }
 }
 
-fn client_index_for_token(state: &RegistryState, token: &str) -> Result<usize, RegistryError> {
+fn matched_token_index(state: &RegistryState, token: &str) -> Option<usize> {
     let digest: [u8; 32] = Sha256::digest(token.as_bytes()).into();
     let index = state.token_index.get(&digest).copied();
     let mut indexed_digest = [0_u8; 32];
@@ -2761,9 +3111,11 @@ fn client_index_for_token(state: &RegistryState, token: &str) -> Result<usize, R
         let _ = hex::decode_to_slice(&client.token_hash, &mut indexed_digest);
     }
     let matches = bool::from(indexed_digest.ct_eq(&digest));
-    let index = index
-        .filter(|_| matches)
-        .ok_or(RegistryError::Unauthorized)?;
+    index.filter(|_| matches)
+}
+
+fn client_index_for_token(state: &RegistryState, token: &str) -> Result<usize, RegistryError> {
+    let index = matched_token_index(state, token).ok_or(RegistryError::Unauthorized)?;
     let client = &state.clients[index];
     if !client.enabled {
         return Err(RegistryError::Disabled);
@@ -3029,6 +3381,7 @@ fn summarize_client(
     snapshot: Option<&usage::Snapshot>,
     quota_blocked: bool,
     federated_quota_used: Option<u64>,
+    has_saved_token: bool,
 ) -> ClientSummary {
     let mut devices = client.devices.clone();
     devices.sort_by_key(|device| std::cmp::Reverse(device.last_seen));
@@ -3116,6 +3469,7 @@ fn summarize_client(
         access: client.access.clone(),
         standard_clients: client.standard_clients,
         require_hardware: client.require_hardware,
+        has_saved_token,
     }
 }
 
@@ -5128,6 +5482,135 @@ mod tests {
             reopened.effective_federated_quota_used(&client_id, Some(750), Some("2027-02")),
             Some(750)
         );
+        reopened.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn token_vault_recovers_existing_tokens_without_rotation_and_excludes_replicas() {
+        let dir = tempfile::tempdir().unwrap();
+        let primary_path = dir.path().join("primary.json");
+        let replica_path = dir.path().join("replica.json");
+
+        // Pre-seed a legacy clients.json without .tokens.json to test both
+        // bootstrap backfill and live-auth capture.
+        let legacy_boot_tok = "legacy-bootstrap-token-0123456789";
+        let legacy_live_tok = "legacy-live-auth-token-0123456789";
+        let preseeded = RegistryFile {
+            version: REGISTRY_VERSION,
+            clients: vec![
+                ClientRecord {
+                    id: "aaaa000000000001".into(),
+                    name: "Default client".into(),
+                    token_hash: hash_token(legacy_boot_tok),
+                    max_devices: 5,
+                    enabled: true,
+                    created_at: OffsetDateTime::now_utc(),
+                    devices: Vec::new(),
+                    limits: AccountLimits::default(),
+                    usage_period: None,
+                    enrollment: EnrollmentPolicy::Open,
+                    enrollment_open_until: None,
+                    access: AccessPolicy::default(),
+                    standard_clients: false,
+                    require_hardware: false,
+                },
+                ClientRecord {
+                    id: "bbbb000000000002".into(),
+                    name: "Legacy Mobile".into(),
+                    token_hash: hash_token(legacy_live_tok),
+                    max_devices: 5,
+                    enabled: true,
+                    created_at: OffsetDateTime::now_utc(),
+                    devices: Vec::new(),
+                    limits: AccountLimits::default(),
+                    usage_period: None,
+                    enrollment: EnrollmentPolicy::Open,
+                    enrollment_open_until: None,
+                    access: AccessPolicy::default(),
+                    standard_clients: false,
+                    require_hardware: false,
+                },
+            ],
+            ..RegistryFile::default()
+        };
+        std::fs::write(&primary_path, serde_json::to_vec(&preseeded).unwrap()).unwrap();
+
+        let primary = ClientRegistry::open(&primary_path, legacy_boot_tok)
+            .await
+            .unwrap();
+        // Bootstrap client is captured immediately on open; legacy client is None until it authenticates.
+        assert_eq!(
+            primary
+                .client_access_token("aaaa000000000001")
+                .unwrap()
+                .1
+                .as_deref()
+                .map(String::as_str),
+            Some(legacy_boot_tok)
+        );
+        assert!(primary
+            .client_access_token("bbbb000000000002")
+            .unwrap()
+            .1
+            .is_none());
+
+        // Authenticating with `legacy_live_tok` captures it without rotation.
+        primary.authenticate_portal(legacy_live_tok).unwrap();
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        assert_eq!(
+            primary
+                .client_access_token("bbbb000000000002")
+                .unwrap()
+                .1
+                .as_deref()
+                .map(String::as_str),
+            Some(legacy_live_tok)
+        );
+
+        // Newly created and rotated clients are persisted across reopen, and deleted ones are purged.
+        let (created, created_tok) = primary.create("Team Ops", 3).await.unwrap();
+        assert!(created.has_saved_token);
+        primary.close().await.unwrap();
+
+        let reopened = ClientRegistry::open(&primary_path, "").await.unwrap();
+        assert_eq!(
+            reopened
+                .client_access_token(&created.id)
+                .unwrap()
+                .1
+                .as_deref()
+                .map(String::as_str),
+            Some(created_tok.as_str())
+        );
+        let rotated_tok = reopened.rotate_token(&created.id).await.unwrap();
+        assert_ne!(rotated_tok, created_tok);
+        assert_eq!(
+            reopened
+                .client_access_token(&created.id)
+                .unwrap()
+                .1
+                .as_deref()
+                .map(String::as_str),
+            Some(rotated_tok.as_str())
+        );
+
+        // Keyless replicas never receive vault_key or sealed_tokens.
+        let exported = reopened.export();
+        assert!(exported.vault_key.is_empty());
+        assert!(exported.sealed_tokens.is_empty());
+        let replica = ClientRegistry::open_replica(&replica_path).await.unwrap();
+        replica.replace_from_primary(exported).await.unwrap();
+        assert!(matches!(
+            replica.client_access_token(&created.id),
+            Err(RegistryError::ReadOnly)
+        ));
+
+        reopened.delete(&created.id).await.unwrap();
+        assert!(matches!(
+            reopened.client_access_token(&created.id),
+            Err(RegistryError::NotFound)
+        ));
+        replica.close().await.unwrap();
         reopened.close().await.unwrap();
     }
 }

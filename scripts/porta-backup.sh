@@ -42,7 +42,8 @@ umask 077
 # (downloads, deploy rollback leftovers) is reproducible.
 state_entries() {
   local entry path
-  for entry in clients.json clients.json.replica-quota.json leases.json usage.json \
+  for entry in clients.json clients.json.replica-quota.json \
+    leases.json usage.json \
     federation-usage.json federation-usage.json.replica-ack.json \
     mirrored-manifest.json replica.id *.seq \
     admins.json sso-users.json audit.log audit.log.* \

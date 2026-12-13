@@ -103,6 +103,9 @@ pub struct ClientSummary {
     /// Only devices with a verified hardware key may connect.
     #[serde(default)]
     pub require_hardware: bool,
+    /// Whether the gateway holds a recoverable encrypted copy of the client's token.
+    #[serde(default)]
+    pub has_saved_token: bool,
 }
 
 /// Network access rules of an account, as returned in summaries and
@@ -291,6 +294,19 @@ pub trait ClientRegistry: Send + Sync {
             ))
         })
     }
+    /// Reads an existing client's recoverable token without rotating it.
+    fn client_access_token(
+        &self,
+        _id: &str,
+    ) -> Result<(ClientIdentity, Option<Zeroizing<String>>, bool), RegistryError> {
+        Err(RegistryError::NotFound)
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ClientShareInput {
+    origin: String,
 }
 
 #[derive(Deserialize)]
@@ -919,6 +935,31 @@ impl AdminService {
                 Ok(token) => json_response(200, &serde_json::json!({ "token": token })),
                 Err(error) => registry_error(error),
             },
+            ("POST", [_, "share"]) => {
+                let input: ClientShareInput = match decode_json(request) {
+                    Ok(input) => input,
+                    Err(response) => return response,
+                };
+                match self.registry.client_access_token(&client_id) {
+                    Ok((identity, Some(token), enabled)) => {
+                        super::portal::create_existing_client_access(
+                            identity,
+                            token.as_str(),
+                            enabled,
+                            std::str::from_utf8(self.admin_token.as_slice()).unwrap_or_default(),
+                            &input.origin,
+                        )
+                    }
+                    Ok((_, None, _)) => json_response(
+                        409,
+                        &serde_json::json!({
+                            "error": "This client was created before encrypted token recovery was enabled and has not connected yet. Its link and QR will appear automatically after its next connection, or rotate its token now.",
+                            "missing_saved_token": true,
+                        }),
+                    ),
+                    Err(error) => registry_error(error),
+                }
+            }
             ("POST", [_, "disconnect"]) => {
                 disconnect_response(self.registry.disconnect(&client_id, None).await)
             }
@@ -1163,6 +1204,24 @@ mod tests {
         fn portal_client_active(&self, _client_id: &str, _token_hash: &str) -> bool {
             true
         }
+        fn client_access_token(
+            &self,
+            id: &str,
+        ) -> Result<(ClientIdentity, Option<Zeroizing<String>>, bool), RegistryError> {
+            let guard = self.clients.lock().unwrap();
+            let client = guard
+                .iter()
+                .find(|c| c.id == id)
+                .ok_or(RegistryError::NotFound)?;
+            Ok((
+                ClientIdentity {
+                    id: client.id.clone(),
+                    name: client.name.clone(),
+                },
+                Some(Zeroizing::new("client-token-0123456789".to_owned())),
+                client.enabled,
+            ))
+        }
     }
 
     #[tokio::test]
@@ -1202,8 +1261,19 @@ mod tests {
             "Client overview",
             "Search clients or devices",
             "Disconnect now",
+            "id=\"confirm-dialog\"",
+            "id=\"subnets-dialog\"",
+            "id=\"password-dialog\"",
+            "id=\"access-qr\"",
+            "data-action=\"access\"",
         ] {
-            assert!(body.contains(text));
+            assert!(body.contains(text), "missing {text}");
+        }
+        for forbidden_popup in ["confirm(", "prompt(", "alert("] {
+            assert!(
+                !body.contains(forbidden_popup),
+                "found native popup {forbidden_popup}"
+            );
         }
         assert!(!body.contains("admin-token-0123456789"));
         assert!(response
@@ -1348,5 +1418,68 @@ mod tests {
             describe_request("POST", "/api/clients"),
             ("POST /api/clients".to_owned(), String::new())
         );
+        assert_eq!(
+            describe_request("POST", "/api/clients/c1/share"),
+            (
+                "POST /api/clients/{client}/share".to_owned(),
+                "c1".to_owned()
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn existing_client_share_returns_link_and_qr_without_rotating_and_denies_viewers() {
+        let registry = Arc::new(MemoryRegistry::default());
+        let service = AdminService::new(registry, b"admin-token-0123456789".to_vec());
+        let create = RequestContext::new("POST", "/api/clients")
+            .with_header("Authorization", "Bearer admin-token-0123456789")
+            .with_body(br#"{"name":"Operations","max_devices":4}"#.to_vec());
+        let created_resp = service.handle(&create, None).await.unwrap();
+        let created_json: serde_json::Value = serde_json::from_slice(&created_resp.body).unwrap();
+        let id = created_json["client"]["id"].as_str().unwrap();
+
+        let viewer = AdminActor {
+            kind: "admin",
+            id: "v1".into(),
+            name: "viewer".into(),
+            role: AdminRole::Viewer,
+        };
+        let share_req = RequestContext::new("POST", format!("/api/clients/{id}/share"))
+            .with_body(br#"{"origin":"https://porta.example.com:8443"}"#.to_vec());
+        assert_eq!(
+            service
+                .handle(&share_req, Some(viewer))
+                .await
+                .unwrap()
+                .status,
+            403
+        );
+
+        let operator = AdminActor {
+            kind: "admin",
+            id: "o1".into(),
+            name: "operator".into(),
+            role: AdminRole::Operator,
+        };
+        let shared = service.handle(&share_req, Some(operator)).await.unwrap();
+        assert_eq!(shared.status, 200);
+        let payload: serde_json::Value = serde_json::from_slice(&shared.body).unwrap();
+        assert!(payload["url"]
+            .as_str()
+            .unwrap()
+            .starts_with("https://porta.example.com:8443/join#invite="));
+        assert!(payload["image"]
+            .as_str()
+            .unwrap()
+            .starts_with("data:image/png;base64,"));
+        assert!(payload["profile_uri"]
+            .as_str()
+            .unwrap()
+            .starts_with("porta://profile?"));
+        assert!(payload["profile_qr"]
+            .as_str()
+            .unwrap()
+            .starts_with("data:image/png;base64,"));
+        assert_eq!(payload["token"].as_str(), Some("client-token-0123456789"));
     }
 }
