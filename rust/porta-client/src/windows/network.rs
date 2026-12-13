@@ -31,12 +31,14 @@ const EXACT_OWNERSHIP_STATE_VERSION: i32 = 2;
 const NATIVE_MTU_STATE_VERSION: i32 = 3;
 const MAX_STATE_SIZE: u64 = 1024 * 1024;
 const MAX_GUARD_FILTERS: usize = 128;
+const MAX_BOOT_FILTERS: usize = 32;
+const MAX_RECOVERY_ENDPOINTS: usize = 32;
 const MAX_SPLIT_PREFIXES: usize = 65;
 const MAX_BYPASS_PREFIXES: usize = 2048;
 const MAX_TUNNEL_COMPLEMENT_PREFIXES: usize = 4096;
 const MAX_NRPT_DOMAINS: usize = 16;
 #[cfg(windows)]
-const COMMAND_TIMEOUT: Duration = Duration::from_secs(20);
+const COMMAND_TIMEOUT: Duration = Duration::from_secs(60);
 #[cfg(windows)]
 const NETWORK_SCRIPT: &str = include_str!("network.ps1");
 #[cfg(windows)]
@@ -120,6 +122,10 @@ struct DnsState {
     original: Vec<String>,
     applied: String,
     pending: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    original_metric: Option<i32>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    automatic_metric: bool,
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
@@ -138,7 +144,13 @@ struct NetworkState {
     server_ip: String,
     #[serde(skip_serializing_if = "String::is_empty")]
     guard_key: String,
+    /// True once WFP guard filters were successfully committed in BFE.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    guard_active: bool,
     endpoint: EndpointState,
+    /// Additional pinned gateway endpoints persisted for crash recovery failover.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    recovery_endpoints: Vec<EndpointState>,
     #[serde(skip_serializing_if = "String::is_empty")]
     application: String,
     #[serde(skip_serializing_if = "is_zero_u64")]
@@ -269,7 +281,126 @@ impl NetworkManager {
         if self.state.guard_key.is_empty() {
             return Ok(Vec::new());
         }
-        Ok(vec![endpoint_socket(&self.state.endpoint)?])
+        let mut endpoints = Vec::new();
+        if self.state.endpoint.port != 0 {
+            endpoints.push(endpoint_socket(&self.state.endpoint)?);
+        }
+        for extra in &self.state.recovery_endpoints {
+            let addr = endpoint_socket(extra)?;
+            if !endpoints.contains(&addr) {
+                endpoints.push(addr);
+            }
+        }
+        Ok(endpoints)
+    }
+
+    /// Reads persisted protected endpoints from `path` without taking the
+    /// exclusive lock, for capturing active endpoints before pausing for sign-in.
+    pub fn peek_recovery_endpoints(path: &Path) -> Vec<SocketAddr> {
+        let Ok(Some(state)) = read_state(path) else {
+            return Vec::new();
+        };
+        if validate_state(&state).is_err() || state.guard_key.is_empty() {
+            return Vec::new();
+        }
+        let mut endpoints = Vec::new();
+        if state.endpoint.port != 0 {
+            if let Ok(addr) = endpoint_socket(&state.endpoint) {
+                endpoints.push(addr);
+            }
+        }
+        for extra in &state.recovery_endpoints {
+            if let Ok(addr) = endpoint_socket(extra) {
+                if !endpoints.contains(&addr) {
+                    endpoints.push(addr);
+                }
+            }
+        }
+        endpoints
+    }
+
+    /// Records candidate endpoints in the journal so crash recovery retains
+    /// failover alternatives if the primary pinned IP becomes unreachable.
+    pub fn record_recovery_endpoints(&mut self, endpoints: &[SocketAddr]) {
+        let mut parsed = Vec::new();
+        for addr in endpoints.iter().take(MAX_RECOVERY_ENDPOINTS) {
+            if let Ok(ep) = parse_endpoint(addr) {
+                if !parsed.contains(&ep) {
+                    parsed.push(ep);
+                }
+            }
+        }
+        self.state.recovery_endpoints = parsed;
+    }
+
+    /// Installs the fail-closed WFP guard with loopback-only permit when
+    /// protection must resume before any gateway endpoint can be resolved
+    /// (for example after a sign-in pause expires on an offline network).
+    pub async fn lockdown(&mut self, interface_name: &str) -> Result<(), NetworkError> {
+        let interface_name = interface_name.trim();
+        if interface_name.is_empty() || interface_name.contains('\0') {
+            return Err(NetworkError::Invalid(
+                "tunnel interface name is required".to_owned(),
+            ));
+        }
+        self.acquire()?;
+        if !self.state.interface.is_empty() && self.state.interface != interface_name {
+            return Err(NetworkError::Invalid(
+                "saved network state belongs to a different interface; explicitly disconnect it first"
+                    .to_owned(),
+            ));
+        }
+        let had_existing_state = self.state.guard_active
+            || !self.state.routes.is_empty()
+            || !self.state.addresses.is_empty();
+        let mut next = self.state.clone();
+        if next.version == 0 {
+            next.version = EXACT_OWNERSHIP_STATE_VERSION;
+        }
+        next.interface = interface_name.to_owned();
+        next.server_ip = Ipv4Addr::UNSPECIFIED.to_string();
+        next.endpoint = EndpointState {
+            ip: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+            port: 0,
+        };
+        if next.guard_key.is_empty() {
+            next.guard_key = object_key(&self.state_path.to_string_lossy().to_lowercase(), -2);
+        }
+        next.application = std::env::current_exe()
+            .map_err(|source| NetworkError::Io {
+                action: "determine transport executable",
+                source,
+            })?
+            .to_string_lossy()
+            .into_owned();
+        let previous = std::mem::replace(&mut self.state, next);
+        if let Err(error) = self.persist() {
+            self.state = previous;
+            return Err(error);
+        }
+        let spec = GuardSpec {
+            key: self.state.guard_key.clone(),
+            interface_luid: 0,
+            endpoint: self.state.endpoint.clone(),
+            application: self.state.application.clone(),
+            split_prefixes: Vec::new(),
+            ipv6: false,
+            local_networks: Vec::new(),
+            excluded_routes: Vec::new(),
+        };
+        if let Err(error) = replace_guard(&spec) {
+            if !had_existing_state {
+                let _ = remove_if_exists(&self.state_path, "rollback unconfirmed network state");
+                self.state = NetworkState::default();
+            }
+            return Err(NetworkError::Combined(format!(
+                "activate fail-closed Windows leak protection: {error}"
+            )));
+        }
+        self.state.guard_active = true;
+        let _ = self.persist();
+        self.protected = true;
+        Ok(())
     }
 
     pub fn protected(&self) -> bool {
@@ -567,6 +698,11 @@ impl NetworkManager {
         let guarded = parse_split_prefixes(&next.split_prefixes)?;
         validate_state(&next)?;
 
+        let had_existing_state = self.state.guard_active
+            || !self.state.routes.is_empty()
+            || !self.state.addresses.is_empty()
+            || self.state.dns.is_some()
+            || self.state.mtu.is_some();
         let previous = std::mem::replace(&mut self.state, next);
         if let Err(error) = self.persist() {
             self.state = previous;
@@ -582,11 +718,24 @@ impl NetworkManager {
             local_networks: parse_split_prefixes(&self.state.local_networks)?,
             excluded_routes: parse_bypass_prefixes(&self.state.excluded_routes)?,
         };
-        replace_guard(&spec).map_err(|error| {
-            NetworkError::Combined(format!(
+        if let Err(error) = replace_guard(&spec) {
+            if !had_existing_state {
+                // First WFP install aborted in BFE before any filter or route
+                // existed; clear the pending journal so we do not falsely
+                // claim leak protection is retained.
+                let _ = remove_if_exists(&self.state_path, "rollback unconfirmed network state");
+                self.state = NetworkState::default();
+                let _ = self.release();
+                return Err(NetworkError::Combined(format!(
+                    "activate persistent Windows leak protection: {error}"
+                )));
+            }
+            return Err(NetworkError::Combined(format!(
                 "activate persistent Windows leak protection (explicit Disconnect restores owned state): {error}"
-            ))
-        })?;
+            )));
+        }
+        self.state.guard_active = true;
+        let _ = self.persist();
         self.protected = true;
 
         let prepare = self
@@ -954,12 +1103,25 @@ fn validate_state(state: &NetworkState) -> Result<(), NetworkError> {
             "missing interface or guard ownership".to_owned(),
         ));
     }
-    let endpoint = endpoint_socket(&state.endpoint)?;
-    if endpoint.ip() != state.endpoint.ip
-        || state.server_ip != state.endpoint.ip.to_string()
-        || parse_endpoint(&endpoint)? != state.endpoint
-    {
-        return Err(NetworkError::Invalid("invalid pinned endpoint".to_owned()));
+    let is_lockdown = state.endpoint.port == 0
+        && state.endpoint.ip == IpAddr::V4(Ipv4Addr::UNSPECIFIED)
+        && state.server_ip == Ipv4Addr::UNSPECIFIED.to_string();
+    if !is_lockdown {
+        let endpoint = endpoint_socket(&state.endpoint)?;
+        if endpoint.ip() != state.endpoint.ip
+            || state.server_ip != state.endpoint.ip.to_string()
+            || parse_endpoint(&endpoint)? != state.endpoint
+        {
+            return Err(NetworkError::Invalid("invalid pinned endpoint".to_owned()));
+        }
+    }
+    if state.recovery_endpoints.len() > MAX_RECOVERY_ENDPOINTS {
+        return Err(NetworkError::Invalid(
+            "too many recovery endpoints".to_owned(),
+        ));
+    }
+    for extra in &state.recovery_endpoints {
+        endpoint_socket(extra)?;
     }
     if state.interface_luid != 0 && !valid_journal_guid(&state.interface_guid) {
         return Err(NetworkError::Invalid(
@@ -1195,7 +1357,7 @@ fn guard_filters(spec: &GuardSpec) -> Vec<Filter> {
                     conditions: vec![Condition::Interface(spec.interface_luid)],
                 });
             }
-            if (family == 4) == spec.endpoint.ip.is_ipv4() {
+            if spec.endpoint.port != 0 && (family == 4) == spec.endpoint.ip.is_ipv4() {
                 let endpoint = IpNet::new(spec.endpoint.ip, if family == 4 { 32 } else { 128 })
                     .expect("valid endpoint prefix");
                 if kind == "packet" {
@@ -1222,7 +1384,9 @@ fn guard_filters(spec: &GuardSpec) -> Vec<Filter> {
                     }
                 }
             }
-            if family == 6 && spec.endpoint.ip.is_ipv6() {
+            let need_ipv6_ndp = (spec.endpoint.port != 0 && spec.endpoint.ip.is_ipv6())
+                || spec.excluded_routes.iter().any(|r| r.addr().is_ipv6());
+            if family == 6 && need_ipv6_ndp {
                 for prefix in ["fe80::/10", "ff02::/16"] {
                     let address = Condition::Address(prefix.parse().expect("static IPv6 prefix"));
                     if kind == "packet" {
@@ -1297,6 +1461,38 @@ fn guard_filters(spec: &GuardSpec) -> Vec<Filter> {
             if let Some(permit) = excluded_route_permit(spec, kind, family, layer) {
                 filters.push(permit);
             }
+            filters.push(Filter {
+                layer,
+                permit: false,
+                conditions: Vec::new(),
+            });
+        }
+        filters.push(Filter {
+            layer: if family == 4 { "forward4" } else { "forward6" },
+            permit: false,
+            conditions: Vec::new(),
+        });
+    }
+    filters
+}
+
+/// Boot-time filters installed alongside persistent full-tunnel filters so
+/// early TCP/IP traffic during Windows startup before BFE initializes cannot
+/// escape outside the tunnel. Boot-time filters disallow ALE app-id conditions
+/// and use 8-bit weights per WFP rules.
+fn boot_guard_filters(spec: &GuardSpec) -> Vec<Filter> {
+    if !spec.split_prefixes.is_empty() {
+        return Vec::new();
+    }
+    let mut filters = Vec::new();
+    for family in [4_u8, 6_u8] {
+        for kind in ["packet", "transport", "connect", "accept"] {
+            let layer = layer_name(kind, family);
+            filters.push(Filter {
+                layer,
+                permit: true,
+                conditions: vec![Condition::Loopback],
+            });
             filters.push(Filter {
                 layer,
                 permit: false,
@@ -2246,7 +2442,7 @@ fn delete_filters(
 ) -> Result<(), NetworkError> {
     use windows_sys::Win32::NetworkManagement::WindowsFilteringPlatform::FwpmFilterDeleteByKey0;
 
-    for index in 0..MAX_GUARD_FILTERS {
+    for index in 0..(MAX_GUARD_FILTERS + MAX_BOOT_FILTERS) {
         let key = guid_from_key(&object_key(owner, index as i32));
         let code = unsafe { FwpmFilterDeleteByKey0(engine, &key) };
         if code != 0 && code != 0x8032_0003 {
@@ -2338,7 +2534,80 @@ fn install_guard(
             NetworkError::Combined(format!("install {} filter {index}: {error}", filter.layer))
         })?;
     }
+    let boot_policy = boot_guard_filters(spec);
+    if boot_policy.len() > MAX_BOOT_FILTERS {
+        return Err(NetworkError::Invalid(
+            "too many boot-time guard filters".to_owned(),
+        ));
+    }
+    for (offset, filter) in boot_policy.iter().enumerate() {
+        let index = MAX_GUARD_FILTERS + offset;
+        add_boot_guard_filter(engine, &spec.key, index, filter, name.as_mut_ptr()).map_err(
+            |error| {
+                NetworkError::Combined(format!(
+                    "install {} boot-time filter {index}: {error}",
+                    filter.layer
+                ))
+            },
+        )?;
+    }
     drop(_app_id_guard);
+    Ok(())
+}
+
+#[cfg(windows)]
+fn add_boot_guard_filter(
+    engine: windows_sys::Win32::Foundation::HANDLE,
+    owner: &str,
+    index: usize,
+    rule: &Filter,
+    name: *mut u16,
+) -> Result<(), NetworkError> {
+    use std::ptr::null_mut;
+    use windows_sys::Win32::NetworkManagement::WindowsFilteringPlatform::{
+        FwpmFilterAdd0, FWPM_ACTION0, FWPM_DISPLAY_DATA0, FWPM_FILTER0, FWPM_FILTER_FLAG_BOOTTIME,
+        FWP_ACTION_BLOCK, FWP_ACTION_PERMIT, FWP_UINT8, FWP_VALUE0, FWP_VALUE0_0,
+    };
+
+    let mut conditions = NativeConditions::new(&rule.conditions, null_mut());
+    let filter = FWPM_FILTER0 {
+        filterKey: guid_from_key(&object_key(owner, index as i32)),
+        displayData: FWPM_DISPLAY_DATA0 {
+            name,
+            description: null_mut(),
+        },
+        flags: FWPM_FILTER_FLAG_BOOTTIME,
+        layerKey: layer_guid(rule.layer),
+        subLayerKey: guid_from_key(&object_key(owner, -1)),
+        weight: FWP_VALUE0 {
+            r#type: FWP_UINT8,
+            Anonymous: FWP_VALUE0_0 {
+                uint8: if rule.permit { 15 } else { 1 },
+            },
+        },
+        numFilterConditions: conditions.values.len() as u32,
+        filterCondition: if conditions.values.is_empty() {
+            null_mut()
+        } else {
+            conditions.values.as_mut_ptr()
+        },
+        action: FWPM_ACTION0 {
+            r#type: if rule.permit {
+                FWP_ACTION_PERMIT
+            } else {
+                FWP_ACTION_BLOCK
+            },
+            ..FWPM_ACTION0::default()
+        },
+        ..Default::default()
+    };
+    let code = unsafe { FwpmFilterAdd0(engine, &filter, null_mut(), null_mut()) };
+    if code != 0 {
+        return Err(NetworkError::Windows {
+            action: "FwpmFilterAdd0(boottime)",
+            code,
+        });
+    }
     Ok(())
 }
 
@@ -2742,6 +3011,8 @@ mod tests {
                 original: vec!["9.9.9.9".to_owned()],
                 applied: "1.1.1.1".to_owned(),
                 pending: String::new(),
+                original_metric: None,
+                automatic_metric: false,
             }),
             mtu: Some(MtuState {
                 original: 1500,
@@ -2754,6 +3025,8 @@ mod tests {
             local_networks: Vec::new(),
             excluded_routes: Vec::new(),
             tunnel_prefixes: Vec::new(),
+            guard_active: true,
+            recovery_endpoints: Vec::new(),
         }
     }
 
@@ -3079,7 +3352,7 @@ mod tests {
                 "native WFP sublayer exists or absence query failed with {code:#x}"
             )));
         }
-        for index in 0..MAX_GUARD_FILTERS {
+        for index in 0..(MAX_GUARD_FILTERS + MAX_BOOT_FILTERS) {
             native_filter_absent(engine, owner, index)?;
         }
         Ok(())
@@ -3351,6 +3624,61 @@ mod tests {
         }
         for index in policy.len()..MAX_GUARD_FILTERS {
             native_filter_absent(engine, &spec.key, index)?;
+        }
+        let boot_policy = boot_guard_filters(spec);
+        for (offset, filter) in boot_policy.iter().enumerate() {
+            native_staged_boot_filter(engine, &spec.key, MAX_GUARD_FILTERS + offset, filter)?;
+        }
+        for index in (MAX_GUARD_FILTERS + boot_policy.len())..(MAX_GUARD_FILTERS + MAX_BOOT_FILTERS)
+        {
+            native_filter_absent(engine, &spec.key, index)?;
+        }
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    fn native_staged_boot_filter(
+        engine: windows_sys::Win32::Foundation::HANDLE,
+        owner: &str,
+        index: usize,
+        expected: &Filter,
+    ) -> Result<(), NetworkError> {
+        use std::ptr::null_mut;
+        use windows_sys::Win32::NetworkManagement::WindowsFilteringPlatform::{
+            FwpmFilterGetByKey0, FWPM_FILTER0, FWPM_FILTER_FLAG_BOOTTIME, FWP_ACTION_BLOCK,
+            FWP_ACTION_PERMIT, FWP_UINT8,
+        };
+
+        let key = guid_from_key(&object_key(owner, index as i32));
+        let mut filter: *mut FWPM_FILTER0 = null_mut();
+        let code = unsafe { FwpmFilterGetByKey0(engine, &key, &mut filter) };
+        if code != 0 {
+            return Err(NetworkError::Windows {
+                action: "read staged native boot-time WFP filter",
+                code,
+            });
+        }
+        let allocation = WfpAllocation(filter);
+        let actual = allocation.get()?;
+        let sublayer = guid_from_key(&object_key(owner, -1));
+        let action = if expected.permit {
+            FWP_ACTION_PERMIT
+        } else {
+            FWP_ACTION_BLOCK
+        };
+        let expected_weight = if expected.permit { 15_u8 } else { 1_u8 };
+        if !same_guid(&actual.filterKey, &key)
+            || !same_guid(&actual.layerKey, &layer_guid(expected.layer))
+            || !same_guid(&actual.subLayerKey, &sublayer)
+            || actual.flags & !0x40 != FWPM_FILTER_FLAG_BOOTTIME
+            || actual.action.r#type != action
+            || actual.weight.r#type != FWP_UINT8
+            || unsafe { actual.weight.Anonymous.uint8 } != expected_weight
+            || actual.numFilterConditions != expected.conditions.len() as u32
+        {
+            return Err(NetworkError::Invalid(format!(
+                "BFE changed native boot-time WFP filter {index} identity or policy"
+            )));
         }
         Ok(())
     }
@@ -3753,6 +4081,85 @@ mod tests {
         ] {
             assert!(parse_endpoint(&endpoint).is_err(), "{endpoint}");
         }
+    }
+
+    #[test]
+    fn boot_time_policy_guards_full_tunnels_without_app_id_and_skips_split_tunnels() {
+        let mut spec = test_spec("192.0.2.1");
+        let boot = boot_guard_filters(&spec);
+        assert!(!boot.is_empty());
+        assert!(boot.len() <= MAX_BOOT_FILTERS);
+        assert!(boot.iter().all(|f| {
+            !f.conditions
+                .iter()
+                .any(|c| matches!(c, Condition::Application(_)))
+        }));
+        assert!(boot.iter().any(|f| f.layer == "packet4"
+            && f.permit
+            && f.conditions == vec![Condition::Loopback]));
+        assert!(boot
+            .iter()
+            .any(|f| f.layer == "forward6" && !f.permit && f.conditions.is_empty()));
+
+        spec.split_prefixes = vec!["10.20.0.0/16".parse().unwrap()];
+        assert!(boot_guard_filters(&spec).is_empty());
+    }
+
+    #[test]
+    fn ipv4_gateway_with_ipv6_bypass_permits_scoped_ndp_and_lockdown_blocks_all_endpoints() {
+        let mut spec = test_spec("192.0.2.1");
+        spec.excluded_routes = vec!["2400:3200::/32".parse().unwrap()];
+        let filters = guard_filters(&spec);
+        assert!(filters.iter().any(|f| {
+            f.layer == "transport6"
+                && f.permit
+                && f.conditions.contains(&Condition::Protocol(58))
+                && f.conditions.contains(&Condition::LocalPort(135))
+        }));
+
+        // Pure lockdown (port 0, 0.0.0.0) omits all transport endpoint permits.
+        let mut lockdown = test_spec("192.0.2.1");
+        lockdown.interface_luid = 0;
+        lockdown.endpoint = EndpointState {
+            ip: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+            port: 0,
+        };
+        let lockdown_filters = guard_filters(&lockdown);
+        assert!(!lockdown_filters.iter().any(|f| {
+            f.permit
+                && f.conditions
+                    .iter()
+                    .any(|c| matches!(c, Condition::RemotePort(443)))
+        }));
+
+        // Lockdown journal state validates cleanly alongside multi-endpoint recovery.
+        let mut state = test_state();
+        state.server_ip = "0.0.0.0".to_owned();
+        state.endpoint = EndpointState {
+            ip: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+            port: 0,
+        };
+        state.recovery_endpoints = vec![
+            EndpointState {
+                ip: "198.51.100.1".parse().unwrap(),
+                port: 443,
+            },
+            EndpointState {
+                ip: "198.51.100.2".parse().unwrap(),
+                port: 8443,
+            },
+        ];
+        validate_state(&state).unwrap();
+    }
+
+    #[test]
+    fn windows_helper_batches_routes_deduplicates_dns_and_prioritizes_full_tunnel_dns() {
+        let script = include_str!("network.ps1");
+        assert!(script.contains("Test-RouteIdentity"));
+        assert!(script.contains("$pendingNewRoutes"));
+        assert!(script.contains("-WeakHostSend Disabled -WeakHostReceive Disabled"));
+        assert!(script.contains("-InterfaceMetric 1"));
+        assert!(script.contains("original_metric"));
     }
 
     #[cfg(windows)]

@@ -10,9 +10,14 @@ use base64::Engine as _;
 use chrono::{SecondsFormat, Utc};
 use rand::Rng as _;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest as _, Sha256};
 use thiserror::Error;
+use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, WAIT_ABANDONED, WAIT_OBJECT_0};
 use windows_sys::Win32::Storage::FileSystem::{
     MoveFileExW, ReplaceFileW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
+};
+use windows_sys::Win32::System::Threading::{
+    CreateMutexW, ReleaseMutex, WaitForSingleObject, INFINITE,
 };
 use zeroize::Zeroizing;
 
@@ -155,6 +160,8 @@ struct Record {
     #[serde(flatten)]
     profile: Profile,
     protected_token: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    protected_manifest_secret: String,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -199,34 +206,113 @@ pub enum ProfileError {
     Persist(#[source] std::io::Error),
 }
 
+struct StoreProcessLock(HANDLE);
+
+impl Drop for StoreProcessLock {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                let _ = ReleaseMutex(self.0);
+                let _ = CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+fn lock_store_file(path: &Path) -> Result<StoreProcessLock, ProfileError> {
+    let normalized = fs::canonicalize(path)
+        .unwrap_or_else(|_| path.to_path_buf())
+        .to_string_lossy()
+        .to_lowercase();
+    let digest = hex::encode(Sha256::digest(normalized.as_bytes()));
+    let name: Vec<u16> = format!("Local\\PortaProfileStore-{digest}")
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let handle = unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
+    if handle.is_null() {
+        return Err(ProfileError::Persist(std::io::Error::last_os_error()));
+    }
+    let wait = unsafe { WaitForSingleObject(handle, INFINITE) };
+    if wait != WAIT_OBJECT_0 && wait != WAIT_ABANDONED {
+        let error = std::io::Error::last_os_error();
+        unsafe {
+            let _ = CloseHandle(handle);
+        }
+        return Err(ProfileError::Persist(error));
+    }
+    Ok(StoreProcessLock(handle))
+}
+
+fn load_state_from_disk(path: &Path) -> Result<State, ProfileError> {
+    match fs::read(path) {
+        Ok(data) => {
+            if data.len() as u64 > MAX_STORE_SIZE {
+                return Err(ProfileError::TooLarge);
+            }
+            let state: State = serde_json::from_slice(&data)?;
+            if state.version != STATE_VERSION {
+                return Err(ProfileError::UnsupportedVersion(state.version));
+            }
+            for (index, record) in state.profiles.iter().enumerate() {
+                validate(&record.profile).map_err(|error| ProfileError::InvalidRecord {
+                    index: index + 1,
+                    message: error.to_string(),
+                })?;
+            }
+            Ok(state)
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(State {
+            version: STATE_VERSION,
+            profiles: Vec::new(),
+        }),
+        Err(error) => Err(ProfileError::Read(error)),
+    }
+}
+
+fn unprotect_manifest_secret(record: &Record) -> Result<String, ProfileError> {
+    if !record.protected_manifest_secret.is_empty() {
+        let protected = Zeroizing::new(
+            STANDARD_NO_PAD
+                .decode(&record.protected_manifest_secret)
+                .map_err(|_| ProfileError::CorruptToken)?,
+        );
+        let plain = Zeroizing::new(dpapi::unprotect(&protected).map_err(ProfileError::Unprotect)?);
+        return String::from_utf8(plain.to_vec()).map_err(|_| ProfileError::CorruptToken);
+    }
+    // Transparent migration for pre-DPAPI legacy records.
+    Ok(record.profile.manifest_secret.clone())
+}
+
 impl Store {
     pub fn open(path: PathBuf) -> Result<Self, ProfileError> {
         if path.as_os_str().is_empty() {
             return Err(ProfileError::MissingPath);
         }
-        let state = match fs::read(&path) {
-            Ok(data) => {
-                if data.len() as u64 > MAX_STORE_SIZE {
-                    return Err(ProfileError::TooLarge);
-                }
-                let state: State = serde_json::from_slice(&data)?;
-                if state.version != STATE_VERSION {
-                    return Err(ProfileError::UnsupportedVersion(state.version));
-                }
-                for (index, record) in state.profiles.iter().enumerate() {
-                    validate(&record.profile).map_err(|error| ProfileError::InvalidRecord {
-                        index: index + 1,
-                        message: error.to_string(),
-                    })?;
-                }
-                state
+        let _file_lock = lock_store_file(&path)?;
+        let mut state = load_state_from_disk(&path)?;
+        // Migrate any legacy plaintext manifest_secret entries to DPAPI immediately.
+        let mut migrated = false;
+        for record in &mut state.profiles {
+            if record.protected_manifest_secret.is_empty()
+                && !record.profile.manifest_secret.is_empty()
+            {
+                let protected = Zeroizing::new(
+                    dpapi::protect(
+                        record.profile.manifest_secret.as_bytes(),
+                        false,
+                        "Porta client manifest secret",
+                    )
+                    .map_err(ProfileError::Protect)?,
+                );
+                record.protected_manifest_secret = STANDARD_NO_PAD.encode(&protected);
+                record.profile.manifest_secret.clear();
+                migrated = true;
             }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => State {
-                version: STATE_VERSION,
-                profiles: Vec::new(),
-            },
-            Err(error) => return Err(ProfileError::Read(error)),
-        };
+        }
+        if migrated {
+            persist(&path, &state).map_err(ProfileError::Persist)?;
+        }
         Ok(Self {
             path,
             state: Mutex::new(state),
@@ -234,12 +320,15 @@ impl Store {
     }
 
     pub fn list(&self) -> Result<Vec<Profile>, ProfileError> {
-        let state = self.state.lock().map_err(|_| ProfileError::Poisoned)?;
-        let mut profiles = state
-            .profiles
-            .iter()
-            .map(|record| record.profile.clone())
-            .collect::<Vec<_>>();
+        let mut state = self.state.lock().map_err(|_| ProfileError::Poisoned)?;
+        let _file_lock = lock_store_file(&self.path)?;
+        *state = load_state_from_disk(&self.path)?;
+        let mut profiles = Vec::with_capacity(state.profiles.len());
+        for record in &state.profiles {
+            let mut profile = record.profile.clone();
+            profile.manifest_secret = unprotect_manifest_secret(record)?;
+            profiles.push(profile);
+        }
         profiles.sort_by_cached_key(|profile| profile.name.to_lowercase());
         Ok(profiles)
     }
@@ -263,6 +352,8 @@ impl Store {
         validate(&profile)?;
 
         let mut state = self.state.lock().map_err(|_| ProfileError::Poisoned)?;
+        let _file_lock = lock_store_file(&self.path)?;
+        *state = load_state_from_disk(&self.path)?;
         let index = state
             .profiles
             .iter()
@@ -285,10 +376,28 @@ impl Store {
             ));
         }
 
+        let plain_manifest_secret = Zeroizing::new(profile.manifest_secret.trim().to_owned());
+        let protected_manifest_secret = if plain_manifest_secret.is_empty() {
+            String::new()
+        } else {
+            let protected = Zeroizing::new(
+                dpapi::protect(
+                    plain_manifest_secret.as_bytes(),
+                    false,
+                    "Porta client manifest secret",
+                )
+                .map_err(ProfileError::Protect)?,
+            );
+            STANDARD_NO_PAD.encode(&protected)
+        };
+        let mut disk_profile = profile.clone();
+        disk_profile.manifest_secret.clear();
+
         let previous = state.clone();
         let record = Record {
-            profile: profile.clone(),
+            profile: disk_profile,
             protected_token,
+            protected_manifest_secret,
         };
         if let Some(index) = index {
             state.profiles[index] = record;
@@ -299,11 +408,14 @@ impl Store {
             *state = previous;
             return Err(ProfileError::Persist(error));
         }
+        profile.manifest_secret = plain_manifest_secret.to_string();
         Ok(profile)
     }
 
     pub fn token(&self, id: &str) -> Result<String, ProfileError> {
-        let state = self.state.lock().map_err(|_| ProfileError::Poisoned)?;
+        let mut state = self.state.lock().map_err(|_| ProfileError::Poisoned)?;
+        let _file_lock = lock_store_file(&self.path)?;
+        *state = load_state_from_disk(&self.path)?;
         let record = state
             .profiles
             .iter()
@@ -320,6 +432,8 @@ impl Store {
 
     pub fn delete(&self, id: &str) -> Result<(), ProfileError> {
         let mut state = self.state.lock().map_err(|_| ProfileError::Poisoned)?;
+        let _file_lock = lock_store_file(&self.path)?;
+        *state = load_state_from_disk(&self.path)?;
         let index = state
             .profiles
             .iter()
@@ -582,6 +696,7 @@ mod tests {
                     ..Profile::new("Office", "https://porta.example", Transport::Auto)
                 },
                 protected_token: "unused".to_owned(),
+                protected_manifest_secret: String::new(),
             }],
         };
         let length = serde_json::to_vec_pretty(&state).unwrap().len() + 1;
@@ -597,5 +712,35 @@ mod tests {
         );
         assert_eq!(fs::metadata(&path).unwrap().len(), MAX_STORE_SIZE);
         Store::open(path).unwrap();
+    }
+
+    #[test]
+    fn manifest_secret_is_dpapi_protected_and_concurrent_handles_preserve_profiles() {
+        let directory = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+        let path = directory.path().join("profiles.json");
+        let store_a = Store::open(path.clone()).unwrap();
+        let store_b = Store::open(path.clone()).unwrap();
+
+        let mut p1 = Profile::new("First", "https://one.example", Transport::Auto);
+        p1.manifest_secret = "super-secret-manifest-key-0123456789".to_owned();
+        store_a.save(p1, "token-one").unwrap();
+
+        let raw = fs::read_to_string(&path).unwrap();
+        assert!(
+            !raw.contains("super-secret-manifest-key-0123456789"),
+            "manifest_secret must not be stored in plaintext"
+        );
+        assert!(raw.contains("protected_manifest_secret"));
+
+        // Second handle opened before p1 was saved must reload and preserve p1.
+        let p2 = Profile::new("Second", "https://two.example", Transport::Auto);
+        store_b.save(p2, "token-two").unwrap();
+        let listed = store_a.list().unwrap();
+        assert_eq!(listed.len(), 2);
+        assert_eq!(
+            listed[0].manifest_secret,
+            "super-secret-manifest-key-0123456789"
+        );
+        assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 1);
     }
 }

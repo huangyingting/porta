@@ -236,10 +236,16 @@ jobs:
       - name: Smoke test desktop startup
         shell: pwsh
         run: |
-          $process = Start-Process -FilePath .\package\porta.exe -PassThru
-          Start-Sleep -Seconds 3
-          if ($process.HasExited) { throw "Porta desktop client exited during startup" }
-          Stop-Process -Id $process.Id
+          $smokeDir = Join-Path $env:RUNNER_TEMP ("porta-smoke-" + [Guid]::NewGuid().ToString("N"))
+          Expand-Archive -LiteralPath .\porta-client-windows-amd64.zip -DestinationPath $smokeDir
+          try {
+            $process = Start-Process -FilePath (Join-Path $smokeDir "porta.exe") -PassThru
+            Start-Sleep -Seconds 3
+            if ($process.HasExited) { throw "Porta desktop client exited during startup" }
+            Stop-Process -Id $process.Id
+          } finally {
+            Remove-Item -LiteralPath $smokeDir -Recurse -Force -ErrorAction SilentlyContinue
+          }
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: porta-client-windows-amd64

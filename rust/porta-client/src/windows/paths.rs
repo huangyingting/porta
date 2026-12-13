@@ -11,26 +11,28 @@ use windows_sys::Win32::Foundation::{
     CloseHandle, GetLastError, LocalFree, ERROR_ALREADY_EXISTS, ERROR_INSUFFICIENT_BUFFER, HANDLE,
     INVALID_HANDLE_VALUE,
 };
+use windows_sys::Win32::Foundation::{GENERIC_ALL, GENERIC_WRITE};
 use windows_sys::Win32::Security::Authorization::{
-    ConvertStringSecurityDescriptorToSecurityDescriptorW, GetSecurityInfo, SetSecurityInfo,
-    SE_FILE_OBJECT,
+    ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
+    ConvertStringSidToSidW, GetSecurityInfo, SetSecurityInfo, SE_FILE_OBJECT,
 };
 use windows_sys::Win32::Security::{
     AclSizeInformation, EqualSid, GetAce, GetAclInformation, GetSecurityDescriptorControl,
     GetSecurityDescriptorDacl, GetSecurityDescriptorOwner, GetSecurityDescriptorSacl,
     GetTokenInformation, IsValidAcl, IsWellKnownSid, TokenUser, WinBuiltinAdministratorsSid,
     WinHighLabelSid, WinLocalSystemSid, ACCESS_ALLOWED_ACE, ACL, ACL_SIZE_INFORMATION,
-    CONTAINER_INHERIT_ACE, DACL_SECURITY_INFORMATION, INHERITED_ACE, LABEL_SECURITY_INFORMATION,
-    OBJECT_INHERIT_ACE, OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION,
-    PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES, SE_DACL_PROTECTED, SYSTEM_MANDATORY_LABEL_ACE,
-    TOKEN_QUERY, TOKEN_USER,
+    CONTAINER_INHERIT_ACE, DACL_SECURITY_INFORMATION, INHERITED_ACE, INHERIT_ONLY_ACE,
+    LABEL_SECURITY_INFORMATION, OBJECT_INHERIT_ACE, OWNER_SECURITY_INFORMATION,
+    PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES,
+    SE_DACL_PROTECTED, SYSTEM_MANDATORY_LABEL_ACE, TOKEN_QUERY, TOKEN_USER,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    CreateDirectoryW, CreateFileW, GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
-    FILE_ALL_ACCESS, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
-    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_LIST_DIRECTORY,
-    FILE_READ_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING, READ_CONTROL,
-    WRITE_DAC, WRITE_OWNER,
+    CreateDirectoryW, CreateFileW, GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, DELETE,
+    FILE_ALL_ACCESS, FILE_APPEND_DATA, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
+    FILE_DELETE_CHILD, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+    FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA, FILE_WRITE_EA, OPEN_EXISTING, READ_CONTROL, WRITE_DAC,
+    WRITE_OWNER,
 };
 use windows_sys::Win32::System::Com::CoTaskMemFree;
 use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
@@ -137,6 +139,165 @@ pub fn validate_single_link_file(file: &File) -> std::io::Result<()> {
         ));
     }
     Ok(())
+}
+
+/// Returns the current process token user SID in canonical string form
+/// (e.g. `S-1-5-21-...`), used to scope per-user Windows scheduled tasks.
+pub fn current_user_sid_string() -> std::io::Result<String> {
+    let mut token = null_mut();
+    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let token = Handle(token);
+    let mut length = 0;
+    unsafe { GetTokenInformation(token.0, TokenUser, null_mut(), 0, &mut length) };
+    if unsafe { GetLastError() } != ERROR_INSUFFICIENT_BUFFER || length == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let words = (length as usize).div_ceil(size_of::<usize>());
+    let mut buffer = vec![0_usize; words];
+    if unsafe {
+        GetTokenInformation(
+            token.0,
+            TokenUser,
+            buffer.as_mut_ptr().cast(),
+            length,
+            &mut length,
+        )
+    } == 0
+    {
+        return Err(std::io::Error::last_os_error());
+    }
+    let user = unsafe { &*(buffer.as_ptr().cast::<TOKEN_USER>()) };
+    let mut raw: *mut u16 = null_mut();
+    if unsafe { ConvertSidToStringSidW(user.User.Sid, &mut raw) } == 0 || raw.is_null() {
+        return Err(std::io::Error::last_os_error());
+    }
+    struct LocalWide(*mut u16);
+    impl Drop for LocalWide {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    LocalFree(self.0.cast());
+                }
+            }
+        }
+    }
+    let raw = LocalWide(raw);
+    let mut len = 0_usize;
+    while unsafe { *raw.0.add(len) } != 0 {
+        len += 1;
+    }
+    let slice = unsafe { std::slice::from_raw_parts(raw.0, len) };
+    String::from_utf16(slice)
+        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))
+}
+
+/// Verifies that an installation directory (e.g. `C:\Program Files\Porta`) is
+/// a non-reparse directory owned by Administrators/SYSTEM/TrustedInstaller and
+/// grants write/modify permissions only to those privileged principals, so an
+/// elevated login task cannot be hijacked by replacing executables or DLLs.
+pub fn validate_elevated_install_directory(path: &Path) -> std::io::Result<()> {
+    let dir = open_admin_probe(path, true)?;
+    validate_directory_type(&dir)?;
+    let mut owner = null_mut();
+    let mut dacl = null_mut();
+    let mut descriptor = null_mut();
+    let status = unsafe {
+        GetSecurityInfo(
+            dir.as_raw_handle().cast(),
+            SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+            &mut owner,
+            null_mut(),
+            &mut dacl,
+            null_mut(),
+            &mut descriptor,
+        )
+    };
+    if status != 0 {
+        return Err(std::io::Error::from_raw_os_error(status as i32));
+    }
+    let _descriptor = SecurityDescriptor(descriptor);
+    let trusted_installer =
+        string_sid("S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464")?;
+    let is_privileged_sid = |sid: PSID| -> bool {
+        !sid.is_null()
+            && (unsafe { IsWellKnownSid(sid, WinBuiltinAdministratorsSid) } != 0
+                || unsafe { IsWellKnownSid(sid, WinLocalSystemSid) } != 0
+                || unsafe { EqualSid(sid, trusted_installer.0) } != 0)
+    };
+    if !is_privileged_sid(owner) || dacl.is_null() || unsafe { IsValidAcl(dacl) } == 0 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "install Porta in an administrator-protected directory such as Program Files before enabling elevated connect-at-login",
+        ));
+    }
+    let mut info = ACL_SIZE_INFORMATION::default();
+    if unsafe {
+        GetAclInformation(
+            dacl,
+            (&mut info as *mut ACL_SIZE_INFORMATION).cast(),
+            size_of::<ACL_SIZE_INFORMATION>() as u32,
+            AclSizeInformation,
+        )
+    } == 0
+    {
+        return Err(std::io::Error::last_os_error());
+    }
+    const WRITE_MASK: u32 = FILE_WRITE_DATA
+        | FILE_APPEND_DATA
+        | FILE_WRITE_EA
+        | FILE_WRITE_ATTRIBUTES
+        | DELETE
+        | FILE_DELETE_CHILD
+        | WRITE_DAC
+        | WRITE_OWNER
+        | GENERIC_WRITE
+        | GENERIC_ALL;
+    for index in 0..info.AceCount {
+        let mut raw: *mut c_void = null_mut();
+        if unsafe { GetAce(dacl, index, &mut raw) } == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let ace = unsafe { &*(raw.cast::<ACCESS_ALLOWED_ACE>()) };
+        if ace.Header.AceType != ACCESS_ALLOWED_ACE_TYPE as u8 {
+            continue;
+        }
+        if ace.Header.AceFlags & INHERIT_ONLY_ACE as u8 != 0 {
+            continue;
+        }
+        if ace.Mask & WRITE_MASK != 0 {
+            let sid = (&ace.SidStart as *const u32).cast_mut().cast();
+            if !is_privileged_sid(sid) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "install Porta in an administrator-protected directory such as Program Files before enabling elevated connect-at-login",
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+struct OwnedSid(PSID);
+impl Drop for OwnedSid {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                LocalFree(self.0.cast());
+            }
+        }
+    }
+}
+
+fn string_sid(text: &str) -> std::io::Result<OwnedSid> {
+    let encoded: Vec<u16> = text.encode_utf16().chain(Some(0)).collect();
+    let mut sid = null_mut();
+    if unsafe { ConvertStringSidToSidW(encoded.as_ptr(), &mut sid) } == 0 || sid.is_null() {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(OwnedSid(sid))
 }
 
 fn validate_directory_type(file: &File) -> std::io::Result<()> {

@@ -1004,6 +1004,8 @@ mod windows {
                 gateway_evasions: Vec::new(),
                 gateway_ech_configs: Vec::new(),
                 exclude_routes,
+                protect_before_connect: false,
+                fallback_endpoints: Vec::new(),
             },
             cancellation,
             Arc::new(print_event),

@@ -2,6 +2,7 @@ use std::collections::VecDeque;
 use std::ffi::{c_char, CStr, CString};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read as _, Write};
+use std::net::SocketAddr;
 use std::os::windows::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
 use std::ptr;
@@ -27,9 +28,9 @@ use windows_sys::Win32::Storage::FileSystem::{
 
 const MAX_ACTIVITY_LINES: usize = 200;
 const MAX_QUEUED_EVENTS: usize = 256;
-const NETWORK_ACTION_TIMEOUT: Duration = Duration::from_secs(20);
-/// The scheduled task that connects a profile when the user signs in.
-const LOGIN_TASK: &str = "Porta";
+const NETWORK_ACTION_TIMEOUT: Duration = Duration::from_secs(65);
+/// Prefix for the per-user scheduled task that connects a profile at logon.
+const LOGIN_TASK_PREFIX: &str = "Porta";
 
 static LAST_INIT_ERROR: Mutex<Option<String>> = Mutex::new(None);
 
@@ -185,8 +186,8 @@ struct DesktopState {
     direct_peers: Vec<porta_client::tunnel::DirectPeer>,
     /// The end of a network sign-in pause, and its cancellation.
     sign_in: Option<(String, CancellationToken)>,
-    /// The profile to pause for sign-in once the running session stops.
-    sign_in_after_stop: Option<String>,
+    /// The profile and pre-pause endpoints to pause for sign-in once the running session stops.
+    sign_in_after_stop: Option<(String, Vec<SocketAddr>)>,
     sign_in_suggested: bool,
     last_sample_at: Option<Instant>,
     last_uploaded: u64,
@@ -641,7 +642,7 @@ impl Controller {
         self.snapshot()
     }
 
-    /// Keeps the "Porta" logon task in step with the profiles.
+    /// Keeps this user's per-SID logon task in step with the profiles.
     fn sync_login_task(&self) -> Result<(), String> {
         use std::os::windows::process::CommandExt as _;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -651,6 +652,14 @@ impl Controller {
             .map_err(|error| error.to_string())?
             .iter()
             .any(|profile| profile.connect_at_login);
+        let task_name = match paths::current_user_sid_string() {
+            Ok(sid) => format!("{LOGIN_TASK_PREFIX}-{sid}"),
+            Err(error) => {
+                return Err(format!(
+                    "could not determine current Windows user SID for login task: {error}"
+                ))
+            }
+        };
         let schtasks = std::path::Path::new(
             &std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into()),
         )
@@ -660,10 +669,15 @@ impl Controller {
         command.creation_flags(CREATE_NO_WINDOW);
         if enabled {
             let executable = std::env::current_exe().map_err(|error| error.to_string())?;
+            let install_dir = executable
+                .parent()
+                .ok_or_else(|| "could not locate Porta installation directory".to_owned())?;
+            paths::validate_elevated_install_directory(install_dir)
+                .map_err(|error| error.to_string())?;
             command.args([
                 "/Create",
                 "/TN",
-                LOGIN_TASK,
+                &task_name,
                 "/TR",
                 &format!("\"{}\" --connect-at-login", executable.display()),
                 "/SC",
@@ -680,7 +694,7 @@ impl Controller {
                 ));
             }
         } else {
-            command.args(["/Delete", "/TN", LOGIN_TASK, "/F"]);
+            command.args(["/Delete", "/TN", &task_name, "/F"]);
             let _ = command.output();
         }
         Ok(())
@@ -690,6 +704,17 @@ impl Controller {
         self: &Arc<Self>,
         rt: &tokio::runtime::Handle,
         id: &str,
+    ) -> Result<DesktopSnapshot, String> {
+        self.connect_internal(rt, id, false, Vec::new(), None)
+    }
+
+    fn connect_internal(
+        self: &Arc<Self>,
+        rt: &tokio::runtime::Handle,
+        id: &str,
+        protect_before_connect: bool,
+        fallback_endpoints: Vec<SocketAddr>,
+        expected_sign_in_gen: Option<u64>,
     ) -> Result<DesktopSnapshot, String> {
         self.ensure_operational()?;
         let selected = if id.trim().is_empty() {
@@ -709,6 +734,11 @@ impl Controller {
             if state.quitting {
                 return Err("Porta is shutting down".to_owned());
             }
+            if let Some(expected_gen) = expected_sign_in_gen {
+                if state.op_generation != expected_gen || state.running || state.restoring {
+                    return self.snapshot();
+                }
+            }
             if state.running || state.restoring {
                 return Err("Porta is already connecting or restoring the network".to_owned());
             }
@@ -716,6 +746,9 @@ impl Controller {
             state.sign_in_after_stop = None;
             if let Some((_, pause)) = state.sign_in.take() {
                 pause.cancel();
+                if expected_sign_in_gen.is_some() {
+                    let _ = add_activity(&mut state, "Network sign-in pause ended");
+                }
             }
             state.sign_in_suggested = false;
             state.selected_id = profile.id.clone();
@@ -745,7 +778,14 @@ impl Controller {
         let handle = rt.clone();
         rt.spawn(async move {
             controller
-                .run_connection(handle, profile, token, cancellation)
+                .run_connection(
+                    handle,
+                    profile,
+                    token,
+                    cancellation,
+                    protect_before_connect,
+                    fallback_endpoints,
+                )
                 .await;
         });
         self.snapshot()
@@ -753,34 +793,41 @@ impl Controller {
 
     fn disconnect(&self) -> Result<DesktopSnapshot, String> {
         self.ensure_operational()?;
-        let cancellation = {
+        let (cancellation, pause_line) = {
             let mut state = self.lock_state()?;
             if state.restoring {
                 return Err("network restoration is already in progress".to_owned());
             }
             state.op_generation = state.op_generation.wrapping_add(1);
             state.sign_in_after_stop = None;
-            if let Some((_, pause)) = state.sign_in.take() {
+            let pause_line = if let Some((_, pause)) = state.sign_in.take() {
                 pause.cancel();
-                state.status = "Disconnected".to_owned();
-                state.detail = "Choose a profile to reconnect securely.".to_owned();
-                state.tone = "offline".to_owned();
-                let line = add_activity(&mut state, "Network sign-in pause ended");
-                drop(state);
-                self.write_activity(line);
-                self.publish();
-                return self.snapshot();
-            }
+                add_activity(&mut state, "Network sign-in pause ended")
+            } else {
+                None
+            };
             let Some(cancellation) = state.cancellation.clone() else {
+                if pause_line.is_some() {
+                    state.status = "Disconnected".to_owned();
+                    state.detail = "Choose a profile to reconnect securely.".to_owned();
+                    state.tone = "offline".to_owned();
+                }
                 drop(state);
+                if let Some(line) = pause_line {
+                    self.write_activity(Some(line));
+                    self.publish();
+                }
                 return self.snapshot();
             };
             state.disconnecting = true;
             state.status = "Disconnecting".to_owned();
             state.detail = "Restoring normal network access...".to_owned();
             state.tone = "warning".to_owned();
-            cancellation
+            (cancellation, pause_line)
         };
+        if let Some(line) = pause_line {
+            self.write_activity(Some(line));
+        }
         self.publish();
         cancellation.cancel();
         self.snapshot()
@@ -792,6 +839,8 @@ impl Controller {
         profile: Profile,
         token: String,
         cancellation: CancellationToken,
+        protect_before_connect: bool,
+        fallback_endpoints: Vec<SocketAddr>,
     ) {
         let result = async {
             let servers = std::iter::once(&profile.server_url)
@@ -855,6 +904,8 @@ impl Controller {
                     gateway_evasions: Vec::new(),
                     gateway_ech_configs: Vec::new(),
                     exclude_routes,
+                    protect_before_connect,
+                    fallback_endpoints,
                 },
                 cancellation,
                 Arc::new(move |event| {
@@ -878,6 +929,7 @@ impl Controller {
         let line;
         let should_exit;
         let sign_in;
+        let sign_in_gen;
         {
             let mut state = match self.lock_state() {
                 Ok(state) => state,
@@ -896,6 +948,7 @@ impl Controller {
                 .sign_in_after_stop
                 .take()
                 .filter(|_| result.is_ok() && !recovery && !state.quitting);
+            sign_in_gen = state.op_generation;
             if let Err((error, denial)) = result {
                 state.quitting = false;
                 state.status = "Connection error".to_owned();
@@ -911,8 +964,8 @@ impl Controller {
             }
         }
         self.write_activity(line);
-        if let Some(id) = sign_in {
-            self.start_sign_in(&rt, &id);
+        if let Some((id, endpoints)) = sign_in {
+            self.start_sign_in(&rt, &id, endpoints, sign_in_gen);
         }
         self.publish();
         if should_exit {
@@ -1067,6 +1120,7 @@ impl Controller {
         rt: &tokio::runtime::Handle,
     ) -> Result<DesktopSnapshot, String> {
         self.ensure_operational()?;
+        let pre_pause_endpoints = NetworkManager::peek_recovery_endpoints(&self.network_state);
         let mut state = self.lock_state()?;
         if state.quitting {
             return Err("Porta is shutting down".to_owned());
@@ -1085,7 +1139,7 @@ impl Controller {
                 return Err("Porta is busy; try again in a moment".to_owned());
             };
             state.op_generation = state.op_generation.wrapping_add(1);
-            state.sign_in_after_stop = Some(state.active_id.clone());
+            state.sign_in_after_stop = Some((state.active_id.clone(), pre_pause_endpoints));
             state.disconnecting = true;
             state.status = "Pausing protection".to_owned();
             state.detail = "Lifting leak protection for network sign-in...".to_owned();
@@ -1151,7 +1205,7 @@ impl Controller {
                 }
             };
             if allow_pause {
-                controller.start_sign_in(&handle, &selected);
+                controller.start_sign_in(&handle, &selected, pre_pause_endpoints, expected_gen);
             }
             controller.write_activity(line);
             controller.publish();
@@ -1159,7 +1213,13 @@ impl Controller {
         self.snapshot()
     }
 
-    fn start_sign_in(self: &Arc<Self>, rt: &tokio::runtime::Handle, id: &str) {
+    fn start_sign_in(
+        self: &Arc<Self>,
+        rt: &tokio::runtime::Handle,
+        id: &str,
+        pre_pause_endpoints: Vec<SocketAddr>,
+        expected_gen: u64,
+    ) {
         let result = (|| {
             let profile = self.profile(id)?;
             let ca_path = (!profile.ca_path.is_empty()).then(|| Path::new(&profile.ca_path));
@@ -1176,16 +1236,21 @@ impl Controller {
             }
         };
         let pause = CancellationToken::new();
-        let expected_gen;
+        let pause_gen;
         let line = {
             let Ok(mut state) = self.lock_state() else {
                 return;
             };
-            if state.quitting || state.running {
+            if state.quitting
+                || state.running
+                || state.restoring
+                || state.sign_in.is_some()
+                || state.op_generation != expected_gen
+            {
                 return;
             }
             state.op_generation = state.op_generation.wrapping_add(1);
-            expected_gen = state.op_generation;
+            pause_gen = state.op_generation;
             let until =
                 Utc::now() + chrono::Duration::from_std(captive::SIGN_IN_PAUSE).unwrap_or_default();
             state.sign_in = Some((
@@ -1237,18 +1302,19 @@ impl Controller {
             {
                 return;
             }
-            let line = {
-                let Ok(mut state) = controller.lock_state() else {
-                    return;
-                };
-                if pause.is_cancelled() || state.quitting || state.op_generation != expected_gen {
-                    return;
-                }
-                state.sign_in = None;
-                add_activity(&mut state, "Network sign-in pause ended")
-            };
-            controller.write_activity(line);
-            if let Err(error) = controller.connect(&handle, &profile.id) {
+            if pause.is_cancelled() {
+                return;
+            }
+            // Atomically check `pause_gen` and transition directly into a
+            // fail-closed reconnect under a single state lock so a concurrent
+            // disconnect cannot race between clearing `sign_in` and connecting.
+            if let Err(error) = controller.connect_internal(
+                &handle,
+                &profile.id,
+                true,
+                pre_pause_endpoints,
+                Some(pause_gen),
+            ) {
                 controller.record_error("Could not reconnect after network sign-in", &error);
             }
         });
@@ -1717,7 +1783,10 @@ pub unsafe extern "C" fn porta_win_destroy(handle: *mut PortaWinHandle) {
                     cancel.cancel();
                 }
             }
-            let deadline = Instant::now() + Duration::from_secs(5);
+            // Allow up to NETWORK_ACTION_TIMEOUT so an in-flight network.down()
+            // completes instead of being killed mid-cleanup and leaving WFP
+            // filters behind.
+            let deadline = Instant::now() + NETWORK_ACTION_TIMEOUT;
             while Instant::now() < deadline {
                 let busy = handle
                     .controller
@@ -1730,7 +1799,7 @@ pub unsafe extern "C" fn porta_win_destroy(handle: *mut PortaWinHandle) {
                 }
                 std::thread::sleep(Duration::from_millis(50));
             }
-            handle.runtime.shutdown_timeout(Duration::from_secs(2));
+            handle.runtime.shutdown_timeout(Duration::from_secs(5));
         }
     }));
 }

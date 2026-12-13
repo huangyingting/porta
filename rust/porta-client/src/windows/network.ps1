@@ -93,13 +93,19 @@ function Test-Prefix($address, $prefix) {
     }
     return $true
 }
-function Remove-OwnedRoute($owned) {
-    Get-Routes | Where-Object { Test-Route $_ $owned } | Remove-NetRoute -Confirm:$false -ErrorAction Stop
+function Test-RouteIdentity($route, $prefix, $index, $nextHop) {
+    $route.DestinationPrefix -eq $prefix -and
+    $route.InterfaceIndex -eq $index -and
+    [string]$route.NextHop -eq $nextHop
 }
-function Retire-OwnedRoute($owned) {
-    Remove-OwnedRoute $owned
+function Remove-OwnedRoute($owned, $cachedRoutes = $null) {
+    $source = if ($null -ne $cachedRoutes) { $cachedRoutes } else { Get-Routes }
+    @($source | Where-Object { Test-Route $_ $owned }) | Remove-NetRoute -Confirm:$false -ErrorAction Stop
+}
+function Retire-OwnedRoute($owned, [switch]$DeferSave, $cachedRoutes = $null) {
+    Remove-OwnedRoute $owned $cachedRoutes
     Set-StateField "routes" @($state.routes | Where-Object { $_ -ne $owned })
-    Save-State
+    if (-not $DeferSave) { Save-State }
 }
 function Restore-InterfaceDns($restoreIndex) {
     $interfaces = @(Get-DnsClientServerAddress -AddressFamily IPv4 -ErrorAction Stop | Where-Object { $_.InterfaceIndex -eq $restoreIndex })
@@ -110,6 +116,16 @@ function Restore-InterfaceDns($restoreIndex) {
                 $interfaces[0] | Set-DnsClientServerAddress -ResetServerAddresses -ErrorAction Stop
             } else {
                 $interfaces[0] | Set-DnsClientServerAddress -ServerAddresses @($state.dns.original) -ErrorAction Stop
+            }
+        }
+    }
+    if ($null -ne $state.dns.original_metric -and [int]$state.dns.original_metric -ge 0) {
+        $ipIf = @(Get-NetIPInterface -InterfaceIndex $restoreIndex -AddressFamily IPv4 -ErrorAction SilentlyContinue)
+        if ($ipIf.Count -eq 1 -and [int]$ipIf[0].InterfaceMetric -eq 1) {
+            if ($state.dns.automatic_metric) {
+                Set-NetIPInterface -InterfaceIndex $restoreIndex -AddressFamily IPv4 -AutomaticMetric Enabled -ErrorAction Stop
+            } elseif ([int]$state.dns.original_metric -gt 0) {
+                Set-NetIPInterface -InterfaceIndex $restoreIndex -AddressFamily IPv4 -InterfaceMetric ([int]$state.dns.original_metric) -ErrorAction Stop
             }
         }
     }
@@ -126,20 +142,25 @@ function Remove-OwnedNrpt {
         Save-State
     }
 }
-function Add-OwnedRoute($kind, $prefix, $index, $nextHop, $metric) {
+function Add-OwnedRoute($kind, $prefix, $index, $nextHop, $metric, [switch]$DeferSave, $cachedRoutes = $null) {
     $owner = @($adapters | Where-Object { $_.InterfaceIndex -eq $index })
     if ($owner.Count -ne 1) { throw "Cannot determine escape/tunnel route interface ownership." }
     $record = [PSCustomObject]@{
         kind=$kind; prefix=$prefix; interface_index=[int]$index; next_hop=[string]$nextHop; metric=[int]$metric
         interface_guid=([guid]$owner[0].InterfaceGuid).ToString("B")
     }
-    $existing = @(Get-Routes | Where-Object { Test-Route $_ $record })
-    if ($existing.Count -gt 0) { return }
-    if (@($state.routes | Where-Object { $_ -and $_.prefix -eq $prefix -and $_.interface_index -eq $index -and $_.interface_guid -eq $record.interface_guid -and $_.next_hop -eq $nextHop -and $_.metric -eq $metric }).Count -eq 0) {
+    $source = if ($null -ne $cachedRoutes) { $cachedRoutes } else { Get-Routes }
+    # Windows route identity is (DestinationPrefix, InterfaceIndex, NextHop) regardless of metric.
+    $existing = @($source | Where-Object { Test-RouteIdentity $_ $prefix ([int]$index) ([string]$nextHop) })
+    if ($existing.Count -gt 0) { return $null }
+    if (@($state.routes | Where-Object { $_ -and $_.prefix -eq $prefix -and $_.interface_index -eq $index -and $_.interface_guid -eq $record.interface_guid -and $_.next_hop -eq $nextHop }).Count -eq 0) {
         Set-StateField "routes" (@($state.routes | Where-Object { $_ }) + @($record))
-        Save-State
+        if (-not $DeferSave) { Save-State }
     }
-    New-NetRoute -DestinationPrefix $prefix -InterfaceIndex $index -NextHop $nextHop -RouteMetric $metric -PolicyStore ActiveStore -ErrorAction Stop | Out-Null
+    if (-not $DeferSave) {
+        New-NetRoute -DestinationPrefix $prefix -InterfaceIndex $index -NextHop $nextHop -RouteMetric $metric -PolicyStore ActiveStore -ErrorAction Stop | Out-Null
+    }
+    return $record
 }
 
 $adapters = @(Get-NetAdapter -IncludeHidden -ErrorAction Stop)
@@ -149,8 +170,9 @@ if ($Operation -eq "retire-interface") {
     }).Count -gt 0) {
         throw "The previous tunnel adapter still exists or its identity is unknown; explicit Disconnect is required."
     }
+    $cachedRoutes = @(Get-Routes)
     foreach ($owned in @($state.routes | Where-Object { $_.kind -in @("tunnel", "dns") })) {
-        Retire-OwnedRoute $owned
+        Retire-OwnedRoute $owned -DeferSave -cachedRoutes $cachedRoutes
     }
     Set-StateField "interface_luid" 0
     Set-StateField "interface_index" 0
@@ -165,6 +187,8 @@ if ($Operation -eq "retire-interface") {
 }
 if ($Operation -eq "down") {
     Remove-OwnedNrpt
+    $cachedRoutes = @(Get-Routes)
+    $remainingRoutes = @()
     foreach ($owned in @($state.routes | Where-Object { $_ })) {
         $owner = @($adapters | Where-Object { ([guid]$_.InterfaceGuid).ToString("B") -eq $owned.interface_guid })
         if ($owner.Count -eq 1) {
@@ -172,11 +196,11 @@ if ($Operation -eq "down") {
                 prefix=$owned.prefix; interface_index=[int]$owner[0].InterfaceIndex
                 next_hop=$owned.next_hop; metric=$owned.metric
             }
-            Remove-OwnedRoute $record
+            Remove-OwnedRoute $record $cachedRoutes
         }
-        Set-StateField "routes" @($state.routes | Where-Object { $_ -ne $owned })
-        Save-State
     }
+    Set-StateField "routes" $remainingRoutes
+    Save-State
     $restoreAdapters = @($adapters | Where-Object {
         ([guid]$_.InterfaceGuid).ToString("B") -eq $state.interface_guid
     })
@@ -281,10 +305,13 @@ if ($existing.Count -eq 0) {
     Save-State
     New-NetIPAddress -InterfaceIndex $index -IPAddress $parts[0] -PrefixLength ([int]$parts[1]) -ErrorAction Stop | Out-Null
 }
+# Enforce strong-host sending on the tunnel interface so tunnel-sourced packets
+# cannot egress a physical adapter even if weak-host routing is enabled globally.
+Set-NetIPInterface -InterfaceIndex $index -AddressFamily IPv4 -WeakHostSend Disabled -WeakHostReceive Disabled -ErrorAction Stop
 if ($AddressCidr6) {
     # Porta's own adapter has no neighbors: skip duplicate address detection
     # and router discovery so the address is usable at once.
-    Set-NetIPInterface -InterfaceIndex $index -AddressFamily IPv6 -DadTransmits 0 -RouterDiscovery Disabled -ErrorAction Stop
+    Set-NetIPInterface -InterfaceIndex $index -AddressFamily IPv6 -DadTransmits 0 -RouterDiscovery Disabled -WeakHostSend Disabled -WeakHostReceive Disabled -ErrorAction Stop
     $parts6 = $AddressCidr6.Split("/")
     $existing6 = @(Get-NetIPAddress -AddressFamily IPv6 -ErrorAction Stop |
         Where-Object { $_.InterfaceIndex -eq $index -and $_.IPAddress -eq $parts6[0] -and $_.PrefixLength -eq 128 })
@@ -344,7 +371,13 @@ $tunnelPrefixes = @("0.0.0.0/1", "128.0.0.0/1")
 if ($AddressCidr6) { $tunnelPrefixes += @("::/1", "8000::/1") }
 if ($split) { $tunnelPrefixes = $SplitRoutes }
 elseif ($state.tunnel_prefixes -and @($state.tunnel_prefixes).Count -gt 0) { $tunnelPrefixes = @($state.tunnel_prefixes) }
-if ($DnsServer) { Add-OwnedRoute "dns" "$DnsServer/32" $index "0.0.0.0" 1 }
+$cachedRoutes = @(Get-Routes)
+$dnsPrefix = if ($DnsServer) { "$DnsServer/32" } else { "" }
+$pendingNewRoutes = @()
+if ($dnsPrefix) {
+    $addedDns = Add-OwnedRoute "dns" $dnsPrefix $index "0.0.0.0" 1 -DeferSave -cachedRoutes $cachedRoutes
+    if ($null -ne $addedDns) { $pendingNewRoutes += $addedDns }
+}
 if ($split) {
     # A split tunnel never takes over the host resolver: names under the
     # advertised domains reach the tunnel resolver through NRPT only.
@@ -365,6 +398,7 @@ if ($split) {
     Remove-OwnedNrpt
     if (-not $state.dns) {
         $current = @(Get-DnsClientServerAddress -InterfaceIndex $index -AddressFamily IPv4 -ErrorAction Stop)
+        $ipIf = Get-NetIPInterface -InterfaceIndex $index -AddressFamily IPv4 -ErrorAction Stop
         $adapterGuid = ([guid]$tun[0].InterfaceGuid).ToString("B")
         $key = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey("SYSTEM\CurrentControlSet\Services\Tcpip\Parameters\Interfaces\$adapterGuid")
         if (-not $key) { throw "Cannot snapshot the tunnel interface DNS configuration." }
@@ -372,6 +406,8 @@ if ($split) {
         Set-StateField "dns" ([PSCustomObject]@{
             interface_index=$index; automatic=[string]::IsNullOrWhiteSpace($static)
             original=@($current[0].ServerAddresses); applied=""; pending=$DnsServer
+            original_metric=[int]$ipIf.InterfaceMetric
+            automatic_metric=([string]$ipIf.AutomaticMetric -eq "Enabled")
         })
     } else {
         $state.dns.pending = $DnsServer
@@ -379,27 +415,48 @@ if ($split) {
     Save-State
     Get-DnsClientServerAddress -InterfaceIndex $index -AddressFamily IPv4 -ErrorAction Stop |
         Set-DnsClientServerAddress -ServerAddresses @($DnsServer) -ErrorAction Stop
+    # Prioritize the tunnel adapter for full-tunnel DNS resolution so Windows
+    # does not stall querying blocked physical resolvers first.
+    Set-NetIPInterface -InterfaceIndex $index -AddressFamily IPv4 -InterfaceMetric 1 -ErrorAction Stop
     $state.dns.applied = $DnsServer
     $state.dns.pending = ""
     Save-State
 }
+$seenRouteKeys = @{}
+if ($dnsPrefix) { $seenRouteKeys["$dnsPrefix|0.0.0.0"] = $true }
 foreach ($prefix in $tunnelPrefixes) {
     $nextHop = "0.0.0.0"
     if ($prefix.Contains(":")) { $nextHop = "::" }
-    Add-OwnedRoute "tunnel" $prefix $index $nextHop 5
+    $routeKey = "$prefix|$nextHop"
+    if ($seenRouteKeys.ContainsKey($routeKey)) { continue }
+    $seenRouteKeys[$routeKey] = $true
+    $addedTunnel = Add-OwnedRoute "tunnel" $prefix $index $nextHop 5 -DeferSave -cachedRoutes $cachedRoutes
+    if ($null -ne $addedTunnel) { $pendingNewRoutes += $addedTunnel }
 }
+if ($pendingNewRoutes.Count -gt 0) {
+    # Persist all new route journal entries in one atomic save before installing,
+    # keeping crash recovery exact without spawning icacls hundreds of times.
+    Save-State
+    foreach ($routeToAdd in $pendingNewRoutes) {
+        New-NetRoute -DestinationPrefix $routeToAdd.prefix -InterfaceIndex $routeToAdd.interface_index -NextHop $routeToAdd.next_hop -RouteMetric $routeToAdd.metric -PolicyStore ActiveStore -ErrorAction Stop | Out-Null
+    }
+}
+$retiredAny = $false
 foreach ($owned in @($state.routes | Where-Object {
     $_ -and $_.kind -eq "tunnel" -and
-    ($_.prefix -notin $tunnelPrefixes -or $_.interface_index -ne $index -or $_.interface_guid -ne $state.interface_guid)
+    ($_.prefix -notin $tunnelPrefixes -or $_.prefix -eq $dnsPrefix -or $_.interface_index -ne $index -or $_.interface_guid -ne $state.interface_guid)
 })) {
-    Retire-OwnedRoute $owned
+    Retire-OwnedRoute $owned -DeferSave -cachedRoutes $cachedRoutes
+    $retiredAny = $true
 }
 foreach ($owned in @($state.routes | Where-Object {
     $_ -and $_.kind -eq "dns" -and
-    (-not $DnsServer -or $_.prefix -ne "$DnsServer/32" -or $_.interface_index -ne $index -or $_.interface_guid -ne $state.interface_guid)
+    (-not $DnsServer -or $_.prefix -ne $dnsPrefix -or $_.interface_index -ne $index -or $_.interface_guid -ne $state.interface_guid)
 })) {
-    Retire-OwnedRoute $owned
+    Retire-OwnedRoute $owned -DeferSave -cachedRoutes $cachedRoutes
+    $retiredAny = $true
 }
+if ($retiredAny) { Save-State }
 foreach ($old in @($state.addresses | Where-Object { $_ -and $_ -ne $AddressCidr -and $_ -ne $AddressCidr6 })) {
     Remove-OwnedAddress $old $index
     Set-StateField "addresses" @($state.addresses | Where-Object { $_ -ne $old })
