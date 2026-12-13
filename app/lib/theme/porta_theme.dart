@@ -150,5 +150,21 @@ ThemeData buildPortaTheme(Brightness brightness) {
         side: BorderSide(color: palette.borderStrong),
       ),
     ),
+    navigationRailTheme: NavigationRailThemeData(
+      backgroundColor: palette.surface,
+      indicatorColor: palette.accentSoft,
+      selectedIconTheme: IconThemeData(color: palette.accent),
+      unselectedIconTheme: IconThemeData(color: palette.textSecondary),
+      selectedLabelTextStyle: TextStyle(
+        fontSize: 12.5,
+        fontWeight: FontWeight.w600,
+        color: palette.accent,
+      ),
+      unselectedLabelTextStyle: TextStyle(
+        fontSize: 12.5,
+        fontWeight: FontWeight.w500,
+        color: palette.textSecondary,
+      ),
+    ),
   );
 }

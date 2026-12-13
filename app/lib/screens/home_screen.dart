@@ -4,6 +4,7 @@ import '../l10n/strings.dart';
 import '../models/porta_models.dart';
 import '../services/porta_controller.dart';
 import '../theme/porta_theme.dart';
+import '../theme/responsive.dart';
 import '../widgets/activity_log_view.dart';
 import '../widgets/profile_card.dart';
 import '../widgets/profile_editor_sheet.dart';
@@ -25,6 +26,37 @@ class _HomeScreenState extends State<HomeScreen> {
   PortaController get _ctrl => widget.controller;
 
   Future<void> _openEditor({PortaProfile? existing}) async {
+    final screenWidth = MediaQuery.sizeOf(context).width;
+    if (PortaLayout.useDialogEditor(screenWidth)) {
+      await showDialog<bool>(
+        context: context,
+        useSafeArea: true,
+        builder: (ctx) => Dialog(
+          backgroundColor: Colors.transparent,
+          elevation: 0,
+          insetPadding: const EdgeInsets.symmetric(horizontal: 24, vertical: 24),
+          child: ConstrainedBox(
+            constraints: BoxConstraints(
+              maxWidth: 560,
+              maxHeight: MediaQuery.sizeOf(ctx).height * 0.88,
+            ),
+            child: ProfileEditorSheet(
+              strings: _ctrl.strings,
+              supportsConnectAtLogin: _ctrl.backend.supportsConnectAtLogin,
+              supportsQrScan: _ctrl.backend.supportsQrScan,
+              supportsBrowserFingerprint: _ctrl.backend.supportsBrowserFingerprint,
+              asDialog: true,
+              onScanQr: _ctrl.scanQrCode,
+              onSave: _ctrl.saveProfile,
+              getError: () => _ctrl.errorMessage,
+              existing: existing,
+            ),
+          ),
+        ),
+      );
+      return;
+    }
+
     await showModalBottomSheet<bool>(
       context: context,
       isScrollControlled: true,
@@ -83,6 +115,45 @@ class _HomeScreenState extends State<HomeScreen> {
         final palette = PortaPalette.of(context);
         final s = _ctrl.strings;
         final snap = _ctrl.snapshot;
+        final layout = PortaLayout.of(context);
+        final useRail = layout != PortaLayoutClass.compact;
+        final extendedRail = layout == PortaLayoutClass.expanded;
+
+        final maxContentWidth = switch (layout) {
+          PortaLayoutClass.compact => 680.0,
+          PortaLayoutClass.medium => 960.0,
+          PortaLayoutClass.expanded => 1200.0,
+        };
+        final contentPadding = switch (layout) {
+          PortaLayoutClass.compact => const EdgeInsets.fromLTRB(16, 4, 16, 12),
+          PortaLayoutClass.medium => const EdgeInsets.fromLTRB(20, 12, 20, 16),
+          PortaLayoutClass.expanded => const EdgeInsets.fromLTRB(24, 14, 24, 20),
+        };
+
+        final mainContent = Center(
+          child: ConstrainedBox(
+            constraints: BoxConstraints(maxWidth: maxContentWidth),
+            child: Padding(
+              padding: contentPadding,
+              child: Column(
+                children: <Widget>[
+                  if (_ctrl.errorMessage != null)
+                    _ErrorBanner(
+                      message: _ctrl.errorMessage!,
+                      serviceUnavailable: _ctrl.serviceUnavailable,
+                      strings: s,
+                      palette: palette,
+                      onRetry: _ctrl.refresh,
+                      onDismiss: _ctrl.clearError,
+                    ),
+                  Expanded(
+                    child: _buildTabContent(snap, palette),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        );
 
         return Scaffold(
           appBar: AppBar(
@@ -158,66 +229,183 @@ class _HomeScreenState extends State<HomeScreen> {
             ],
           ),
           body: SafeArea(
-            child: Center(
-              child: ConstrainedBox(
-                constraints: const BoxConstraints(maxWidth: 680),
-                child: Padding(
-                  padding: const EdgeInsets.fromLTRB(16, 4, 16, 12),
-                  child: Column(
+            child: useRail
+                ? Row(
                     children: <Widget>[
-                      if (_ctrl.errorMessage != null)
-                        _ErrorBanner(
-                          message: _ctrl.errorMessage!,
-                          serviceUnavailable: _ctrl.serviceUnavailable,
-                          strings: s,
-                          palette: palette,
-                          onRetry: _ctrl.refresh,
-                          onDismiss: _ctrl.clearError,
-                        ),
-                      Expanded(
-                        child: _buildTabContent(snap, palette),
+                      NavigationRail(
+                        selectedIndex: _tabIndex,
+                        extended: extendedRail,
+                        minWidth: 80,
+                        minExtendedWidth: 204,
+                        labelType: extendedRail
+                            ? NavigationRailLabelType.none
+                            : NavigationRailLabelType.all,
+                        backgroundColor: palette.surface,
+                        indicatorColor: palette.accentSoft,
+                        onDestinationSelected: (i) =>
+                            setState(() => _tabIndex = i),
+                        destinations: <NavigationRailDestination>[
+                          NavigationRailDestination(
+                            icon: const Icon(Icons.dashboard_outlined),
+                            selectedIcon: Icon(
+                              Icons.dashboard_rounded,
+                              color: palette.accent,
+                            ),
+                            label: Text(s.navHome),
+                          ),
+                          NavigationRailDestination(
+                            icon: const Icon(Icons.dns_outlined),
+                            selectedIcon: Icon(
+                              Icons.dns_rounded,
+                              color: palette.accent,
+                            ),
+                            label: Text(s.navProfiles),
+                          ),
+                          NavigationRailDestination(
+                            icon: const Icon(Icons.receipt_long_outlined),
+                            selectedIcon: Icon(
+                              Icons.receipt_long_rounded,
+                              color: palette.accent,
+                            ),
+                            label: Text(s.navLogs),
+                          ),
+                        ],
                       ),
+                      VerticalDivider(
+                        width: 1,
+                        thickness: 1,
+                        color: palette.border,
+                      ),
+                      Expanded(child: mainContent),
                     ],
-                  ),
+                  )
+                : mainContent,
+          ),
+          bottomNavigationBar: useRail
+              ? null
+              : NavigationBar(
+                  selectedIndex: _tabIndex,
+                  backgroundColor: palette.surface,
+                  indicatorColor: palette.accentSoft,
+                  height: 64,
+                  onDestinationSelected: (i) => setState(() => _tabIndex = i),
+                  destinations: <NavigationDestination>[
+                    NavigationDestination(
+                      icon: const Icon(Icons.dashboard_outlined),
+                      selectedIcon:
+                          Icon(Icons.dashboard_rounded, color: palette.accent),
+                      label: s.navHome,
+                    ),
+                    NavigationDestination(
+                      icon: const Icon(Icons.dns_outlined),
+                      selectedIcon:
+                          Icon(Icons.dns_rounded, color: palette.accent),
+                      label: s.navProfiles,
+                    ),
+                    NavigationDestination(
+                      icon: const Icon(Icons.receipt_long_outlined),
+                      selectedIcon: Icon(
+                        Icons.receipt_long_rounded,
+                        color: palette.accent,
+                      ),
+                      label: s.navLogs,
+                    ),
+                  ],
+                ),
+        );
+      },
+    );
+  }
+
+  Widget _buildProfileCard(PortaProfile profile, PortaSnapshot snap) {
+    return ProfileCard(
+      profile: profile,
+      strings: _ctrl.strings,
+      isConnected: snap.connected,
+      activeStatusLabel: snap.status,
+      onSelect: () => _ctrl.selectProfile(profile.id),
+      onConnect: () => _ctrl.connectProfile(profile.id),
+      onEdit: () => _openEditor(existing: profile),
+      onDelete: () => _confirmDelete(profile),
+    );
+  }
+
+  Widget _buildEmptyProfilesCard(PortaPalette palette) {
+    final s = _ctrl.strings;
+    return Center(
+      child: ConstrainedBox(
+        constraints: const BoxConstraints(maxWidth: 420),
+        child: Container(
+          padding: const EdgeInsets.all(24),
+          decoration: BoxDecoration(
+            color: palette.surface,
+            borderRadius: BorderRadius.circular(20),
+            border: Border.all(color: palette.border),
+          ),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: <Widget>[
+              Icon(Icons.dns_outlined, size: 40, color: palette.textMuted),
+              const SizedBox(height: 12),
+              Text(
+                s.noProfilesTitle,
+                style: TextStyle(
+                  fontSize: 16,
+                  fontWeight: FontWeight.w600,
+                  color: palette.textPrimary,
                 ),
               ),
-            ),
-          ),
-          bottomNavigationBar: NavigationBar(
-            selectedIndex: _tabIndex,
-            backgroundColor: palette.surface,
-            indicatorColor: palette.accentSoft,
-            height: 64,
-            onDestinationSelected: (i) => setState(() => _tabIndex = i),
-            destinations: <NavigationDestination>[
-              NavigationDestination(
-                icon: const Icon(Icons.dashboard_outlined),
-                selectedIcon: Icon(Icons.dashboard_rounded, color: palette.accent),
-                label: s.navHome,
+              const SizedBox(height: 6),
+              Text(
+                s.noProfilesBody,
+                textAlign: TextAlign.center,
+                style: TextStyle(fontSize: 13, color: palette.textSecondary),
               ),
-              NavigationDestination(
-                icon: const Icon(Icons.dns_outlined),
-                selectedIcon: Icon(Icons.dns_rounded, color: palette.accent),
-                label: s.navProfiles,
-              ),
-              NavigationDestination(
-                icon: const Icon(Icons.receipt_long_outlined),
-                selectedIcon: Icon(Icons.receipt_long_rounded, color: palette.accent),
-                label: s.navLogs,
+              const SizedBox(height: 16),
+              FilledButton.icon(
+                onPressed: () => _openEditor(),
+                icon: const Icon(Icons.add_rounded, size: 18),
+                label: Text(s.addProfile),
+                style: FilledButton.styleFrom(
+                  backgroundColor: palette.accent,
+                  foregroundColor: Colors.white,
+                ),
               ),
             ],
           ),
-        );
-      },
+        ),
+      ),
+    );
+  }
+
+  Widget _buildProfilesHeader(PortaPalette palette) {
+    final s = _ctrl.strings;
+    return Row(
+      children: <Widget>[
+        Text(
+          s.profilesTitle,
+          style: TextStyle(
+            fontSize: 14,
+            fontWeight: FontWeight.w600,
+            color: palette.textSecondary,
+          ),
+        ),
+        const Spacer(),
+        TextButton.icon(
+          onPressed: () => _openEditor(),
+          icon: const Icon(Icons.add_rounded, size: 16),
+          label: Text(s.addProfile),
+        ),
+      ],
     );
   }
 
   Widget _buildTabContent(PortaSnapshot snap, PortaPalette palette) {
     final s = _ctrl.strings;
     if (_tabIndex == 0) {
-      return ListView(
-        children: <Widget>[
-          StatusHeroCard(
+      return LayoutBuilder(
+        builder: (context, constraints) {
+          final statusCard = StatusHeroCard(
             snapshot: snap,
             strings: s,
             sessionDuration: _ctrl.sessionDuration,
@@ -226,111 +414,105 @@ class _HomeScreenState extends State<HomeScreen> {
             onRestoreNetwork: _ctrl.restoreNetwork,
             onSignInNetwork: _ctrl.signInNetwork,
             onAddProfile: () => _openEditor(),
-          ),
-          const SizedBox(height: 14),
-          TrafficCard(
+          );
+          final trafficCard = TrafficCard(
             snapshot: snap,
             samples: _ctrl.trafficHistory,
             peakRate: _ctrl.peakRate,
             strings: s,
-          ),
-          if (snap.profiles.isNotEmpty) ...<Widget>[
-            const SizedBox(height: 18),
-            Row(
+          );
+
+          if (PortaLayout.useTwoPaneOverview(constraints.maxWidth)) {
+            return Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
               children: <Widget>[
-                Text(
-                  s.profilesTitle,
-                  style: TextStyle(
-                    fontSize: 14,
-                    fontWeight: FontWeight.w600,
-                    color: palette.textSecondary,
+                Expanded(
+                  flex: 11,
+                  child: ListView(
+                    children: <Widget>[
+                      statusCard,
+                      const SizedBox(height: 14),
+                      trafficCard,
+                    ],
                   ),
                 ),
-                const Spacer(),
-                TextButton.icon(
-                  onPressed: () => _openEditor(),
-                  icon: const Icon(Icons.add_rounded, size: 16),
-                  label: Text(s.addProfile),
+                const SizedBox(width: 18),
+                Expanded(
+                  flex: 10,
+                  child: snap.profiles.isEmpty
+                      ? _buildEmptyProfilesCard(palette)
+                      : ListView(
+                          children: <Widget>[
+                            _buildProfilesHeader(palette),
+                            const SizedBox(height: 6),
+                            for (final profile in snap.profiles) ...<Widget>[
+                              _buildProfileCard(profile, snap),
+                              const SizedBox(height: 10),
+                            ],
+                          ],
+                        ),
                 ),
               ],
-            ),
-            const SizedBox(height: 6),
-            for (final profile in snap.profiles) ...<Widget>[
-              ProfileCard(
-                profile: profile,
-                strings: s,
-                isConnected: snap.connected,
-                activeStatusLabel: snap.status,
-                onSelect: () => _ctrl.selectProfile(profile.id),
-                onConnect: () => _ctrl.connectProfile(profile.id),
-                onEdit: () => _openEditor(existing: profile),
-                onDelete: () => _confirmDelete(profile),
-              ),
-              const SizedBox(height: 10),
+            );
+          }
+
+          final columns = PortaLayout.profileGridColumns(constraints.maxWidth);
+          return ListView(
+            children: <Widget>[
+              statusCard,
+              const SizedBox(height: 14),
+              trafficCard,
+              if (snap.profiles.isNotEmpty) ...<Widget>[
+                const SizedBox(height: 18),
+                _buildProfilesHeader(palette),
+                const SizedBox(height: 6),
+                _ResponsiveProfileRows(
+                  profiles: snap.profiles,
+                  columns: columns,
+                  itemBuilder: (profile) => _buildProfileCard(profile, snap),
+                ),
+              ],
             ],
-          ],
-        ],
+          );
+        },
       );
     }
 
     if (_tabIndex == 1) {
       if (snap.profiles.isEmpty) {
-        return Center(
-          child: Container(
-            padding: const EdgeInsets.all(24),
-            decoration: BoxDecoration(
-              color: palette.surface,
-              borderRadius: BorderRadius.circular(20),
-              border: Border.all(color: palette.border),
-            ),
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              children: <Widget>[
-                Icon(Icons.dns_outlined, size: 40, color: palette.textMuted),
-                const SizedBox(height: 12),
-                Text(
-                  s.noProfilesTitle,
-                  style: TextStyle(
-                    fontSize: 16,
-                    fontWeight: FontWeight.w600,
-                    color: palette.textPrimary,
-                  ),
-                ),
-                const SizedBox(height: 6),
-                Text(
-                  s.noProfilesBody,
-                  textAlign: TextAlign.center,
-                  style: TextStyle(fontSize: 13, color: palette.textSecondary),
-                ),
-                const SizedBox(height: 16),
-                FilledButton.icon(
-                  onPressed: () => _openEditor(),
-                  icon: const Icon(Icons.add_rounded, size: 18),
-                  label: Text(s.addProfile),
-                  style: FilledButton.styleFrom(
-                    backgroundColor: palette.accent,
-                    foregroundColor: Colors.white,
-                  ),
-                ),
-              ],
-            ),
-          ),
-        );
+        return _buildEmptyProfilesCard(palette);
       }
-      return ListView.separated(
-        itemCount: snap.profiles.length,
-        separatorBuilder: (_, _) => const SizedBox(height: 10),
-        itemBuilder: (context, index) {
-          final profile = snap.profiles[index];
-          return ProfileCard(
-            profile: profile,
-            strings: s,
-            isConnected: snap.connected,
-            activeStatusLabel: snap.status,
-            onSelect: () => _ctrl.selectProfile(profile.id),
-            onConnect: () => _ctrl.connectProfile(profile.id),
-            onEdit: () => _openEditor(existing: profile),
-            onDelete: () => _confirmDelete(profile),
+      return LayoutBuilder(
+        builder: (context, constraints) {
+          final columns = PortaLayout.profileGridColumns(constraints.maxWidth);
+          if (columns <= 1) {
+            return ListView.separated(
+              itemCount: snap.profiles.length,
+              separatorBuilder: (_, _) => const SizedBox(height: 10),
+              itemBuilder: (context, index) =>
+                  _buildProfileCard(snap.profiles[index], snap),
+            );
+          }
+          final rowCount = (snap.profiles.length + columns - 1) ~/ columns;
+          return ListView.separated(
+            itemCount: rowCount,
+            separatorBuilder: (_, _) => const SizedBox(height: 12),
+            itemBuilder: (context, rowIndex) {
+              final start = rowIndex * columns;
+              return Row(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: <Widget>[
+                  for (var col = 0; col < columns; col++) ...<Widget>[
+                    if (col > 0) const SizedBox(width: 12),
+                    Expanded(
+                      child: start + col < snap.profiles.length
+                          ? _buildProfileCard(snap.profiles[start + col], snap)
+                          : const SizedBox.shrink(),
+                    ),
+                  ],
+                ],
+              );
+            },
           );
         },
       );
@@ -347,6 +529,53 @@ class _HomeScreenState extends State<HomeScreen> {
       onExport: _ctrl.exportActivityLog,
       onClear: _ctrl.requestClearActivity,
       onRestoreNetwork: _ctrl.restoreNetwork,
+    );
+  }
+}
+
+class _ResponsiveProfileRows extends StatelessWidget {
+  const _ResponsiveProfileRows({
+    required this.profiles,
+    required this.columns,
+    required this.itemBuilder,
+  });
+
+  final List<PortaProfile> profiles;
+  final int columns;
+  final Widget Function(PortaProfile profile) itemBuilder;
+
+  @override
+  Widget build(BuildContext context) {
+    if (columns <= 1) {
+      return Column(
+        children: <Widget>[
+          for (final profile in profiles) ...<Widget>[
+            itemBuilder(profile),
+            const SizedBox(height: 10),
+          ],
+        ],
+      );
+    }
+    final rowCount = (profiles.length + columns - 1) ~/ columns;
+    return Column(
+      children: <Widget>[
+        for (var row = 0; row < rowCount; row++) ...<Widget>[
+          Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: <Widget>[
+              for (var col = 0; col < columns; col++) ...<Widget>[
+                if (col > 0) const SizedBox(width: 12),
+                Expanded(
+                  child: row * columns + col < profiles.length
+                      ? itemBuilder(profiles[row * columns + col])
+                      : const SizedBox.shrink(),
+                ),
+              ],
+            ],
+          ),
+          const SizedBox(height: 12),
+        ],
+      ],
     );
   }
 }

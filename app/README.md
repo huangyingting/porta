@@ -28,6 +28,13 @@ flowchart LR
 
 ## Runtime Invariants & Safety
 
+- **Adaptive phone, tablet & desktop layout (`app/lib/theme/responsive.dart`, `app/lib/screens/home_screen.dart`):**
+  Uses Material 3 size classes (`compact` `<720px`, `medium` `720–1079px`,
+  `expanded` `>=1080px`). Phones use a bottom `NavigationBar` and modal bottom
+  sheet editor; tablets and wide desktop windows switch to a `NavigationRail`
+  (extended at `>=1080px`), centered `Dialog` profile editor, two-pane Overview
+  dashboard (`StatusHeroCard` + `TrafficCard` alongside Profiles), 2–3 column
+  responsive Profiles grid, and a single-row Activity toolbar.
 - **Controller lifecycle (`app/lib/state/porta_controller.dart`):** Tracks
   concurrent operations with a reference-counted busy counter so overlapping
   actions never prematurely clear busy state, and guards asynchronous updates
