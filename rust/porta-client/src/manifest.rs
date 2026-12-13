@@ -626,9 +626,9 @@ impl ManifestCache {
         }
     }
 
-    /// Returns the highest sequence observed either in `self` or in any
-    /// per-key sibling cache when rotating from a single key (`K1`) to a
-    /// multi-key set (`K1,K2`).
+    /// Returns the highest sequence observed either in `self`, in any
+    /// per-key sibling cache, or in any per-key rotation floor sidecar so
+    /// key rotation (`K1 -> K1,K2 -> K2`) preserves rollback protection.
     pub fn highest_sequence_for_keys(&self, trusted_public_key_b64: &str) -> Option<u64> {
         let mut best = self.highest_sequence();
         let keys: Vec<&str> = trusted_public_key_b64
@@ -636,15 +636,79 @@ impl ManifestCache {
             .map(str::trim)
             .filter(|k| !k.is_empty())
             .collect();
-        if keys.len() > 1 {
-            for key in keys {
-                let single = Self::beside(&self.path, key);
+        for key in &keys {
+            let single = Self::beside(&self.path, key);
+            if single.path != self.path {
                 if let Some(seq) = single.highest_sequence() {
                     best = Some(best.map_or(seq, |cur| cur.max(seq)));
                 }
             }
+            if let Some(seq) = self.read_key_floor(key) {
+                best = Some(best.map_or(seq, |cur| cur.max(seq)));
+            }
         }
         best
+    }
+
+    fn key_floor_path(&self, single_key: &str) -> PathBuf {
+        let canonical = canonical_manifest_key_id(single_key);
+        let digest = Sha256::digest(canonical.as_bytes());
+        let suffix = hex::encode(&digest[..8]);
+        let dir = self
+            .path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        dir.join(format!("manifest-floor-{suffix}.seq"))
+    }
+
+    fn read_key_floor(&self, single_key: &str) -> Option<u64> {
+        let path = self.key_floor_path(single_key);
+        let mem = MANIFEST_SEQUENCE_FLOORS
+            .lock()
+            .ok()
+            .and_then(|floors| floors.get(&path).copied());
+        let disk = fs::read_to_string(&path)
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok());
+        match (mem, disk) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        }
+    }
+
+    /// Propagates the monotonic sequence floor to every individual verifying
+    /// key so retiring an old key (`K1,K2 -> K2`) retains the floor.
+    pub fn record_key_floors(&self, trusted_public_key_b64: &str, sequence: u64) {
+        let keys: Vec<&str> = trusted_public_key_b64
+            .split([',', ' ', '\t', '\r', '\n'])
+            .map(str::trim)
+            .filter(|k| !k.is_empty())
+            .collect();
+        if keys.len() <= 1 {
+            return;
+        }
+        let _guard = MANIFEST_SAVE_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        for key in keys {
+            let floor_path = self.key_floor_path(key);
+            let next = self
+                .read_key_floor(key)
+                .map_or(sequence, |prev| prev.max(sequence));
+            if let Ok(mut floors) = MANIFEST_SEQUENCE_FLOORS.lock() {
+                floors
+                    .entry(floor_path.clone())
+                    .and_modify(|cur| *cur = (*cur).max(next))
+                    .or_insert(next);
+            }
+            if let Some(parent) = floor_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+                let _ = fs::create_dir_all(parent);
+            }
+            let _ = fs::write(&floor_path, format!("{next}\n"));
+        }
     }
 
     pub fn load_verified(
@@ -771,9 +835,41 @@ impl ManifestCache {
         raw_document: &str,
         etag_and_source: Option<(&str, &str)>,
     ) -> Result<(), ManifestClientError> {
+        self.save_inner(sequence, raw_document, etag_and_source, false)
+    }
+
+    /// Atomically verifies `sequence >= highest_sequence` under the save lock
+    /// before overwriting the cached manifest document so concurrent fetches
+    /// can never clobber a newer manifest with a stale slower response.
+    pub fn save_fresh_with_etag(
+        &self,
+        sequence: u64,
+        raw_document: &str,
+        etag_and_source: Option<(&str, &str)>,
+    ) -> Result<(), ManifestClientError> {
+        self.save_inner(sequence, raw_document, etag_and_source, true)
+    }
+
+    fn save_inner(
+        &self,
+        sequence: u64,
+        raw_document: &str,
+        etag_and_source: Option<(&str, &str)>,
+        reject_rollback: bool,
+    ) -> Result<(), ManifestClientError> {
         let _guard = MANIFEST_SAVE_LOCK
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if reject_rollback {
+            if let Some(prev) = self.highest_sequence() {
+                if sequence < prev {
+                    return Err(ManifestClientError::Wire(ManifestError::Rollback {
+                        got: sequence,
+                        min: prev,
+                    }));
+                }
+            }
+        }
         let highest_sequence = self
             .highest_sequence()
             .map_or(sequence, |prev| prev.max(sequence));
@@ -1179,11 +1275,29 @@ pub async fn resolve_manifest_with_protector_and_evasion(
                         race_cancel.cancel();
                         tasks.abort_all();
                         if let Some(cache) = cache {
-                            cache.record_memory_floor(manifest.sequence);
+                            if let Some(current_floor) =
+                                cache.highest_sequence_for_keys(trusted_public_key_b64)
+                            {
+                                if manifest.sequence < current_floor {
+                                    last_error = Some(ManifestClientError::Wire(
+                                        ManifestError::Rollback {
+                                            got: manifest.sequence,
+                                            min: current_floor,
+                                        },
+                                    ));
+                                    continue;
+                                }
+                            }
                             let meta_ref = etag_meta
                                 .as_ref()
                                 .map(|(tag, src)| (tag.as_str(), src.as_str()));
-                            let _ = cache.save_with_etag(manifest.sequence, &raw, meta_ref);
+                            if let Err(err @ ManifestClientError::Wire(ManifestError::Rollback { .. })) =
+                                cache.save_fresh_with_etag(manifest.sequence, &raw, meta_ref)
+                            {
+                                last_error = Some(err);
+                                continue;
+                            }
+                            cache.record_key_floors(trusted_public_key_b64, manifest.sequence);
                         }
                         return Ok(manifest);
                     }
@@ -2334,11 +2448,12 @@ mod tests {
         m.expires_at = now + 3600;
         let doc = encode_manifest_document(&m, &signing, None).unwrap();
 
+        let dead_doh = vec![Url::parse("https://127.0.0.1:1/dns-query").unwrap()];
         if let Some(rst) = rst_listener.as_ref() {
             let rst_ip = rst.local_addr().unwrap().ip();
-            crate::doh::seed_system_dns_cache_for_test(host, &[rst_ip, healthy_addr.ip()]);
+            crate::doh::seed_doh_dns_cache_for_test(&dead_doh, host, &[rst_ip, healthy_addr.ip()]);
         } else {
-            crate::doh::seed_system_dns_cache_for_test(host, &[healthy_addr.ip()]);
+            crate::doh::seed_doh_dns_cache_for_test(&dead_doh, host, &[healthy_addr.ip()]);
         }
         if let Some(rst) = rst_listener {
             tokio::spawn(async move {
@@ -2375,7 +2490,6 @@ mod tests {
                 .with_root_certificates(root_store)
                 .with_no_client_auth(),
         );
-        let dead_doh = vec![Url::parse("https://127.0.0.1:1/dns-query").unwrap()];
         let source = format!("https://{host}:{port}/v1/manifest");
         let _allow_loopback_lkg = crate::failover::AllowLoopbackLkgGuard::enable();
 

@@ -791,9 +791,12 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for TlsFragmentStream<S> {
                 FragmentState::Passthrough => {
                     return Pin::new(&mut self.inner).poll_write(cx, buf);
                 }
-                FragmentState::Flushing { .. } => {
-                    return self.poll_drain_queue(cx);
-                }
+                FragmentState::Flushing { .. } => match self.poll_drain_queue(cx) {
+                    Poll::Pending => return Poll::Pending,
+                    Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
+                    Poll::Ready(Ok(0)) => continue,
+                    Poll::Ready(Ok(n)) => return Poll::Ready(Ok(n.min(buf.len()))),
+                },
                 FragmentState::Inspecting { mode, buf: acc } => {
                     let mode = *mode;
                     if acc.is_empty() && buf[0] != TLS_RECORD_HANDSHAKE {
@@ -885,7 +888,8 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for TlsFragmentStream<S> {
                 };
             }
         }
-        if matches!(self.state, FragmentState::Flushing { .. }) {
+        if let FragmentState::Flushing { pending_return, .. } = &mut self.state {
+            *pending_return = 0;
             match self.poll_drain_queue(cx) {
                 Poll::Pending => return Poll::Pending,
                 Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),

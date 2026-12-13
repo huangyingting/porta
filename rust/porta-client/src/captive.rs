@@ -371,24 +371,54 @@ async fn wait_targets(
         if Instant::now() >= deadline {
             return true;
         }
-        for target in targets {
-            let timeout = PROBE_TIMEOUT.min(deadline.saturating_duration_since(Instant::now()));
-            if crate::tunnel::probe_with_dial_options_and_evasion(
-                &target.url,
-                &target.tls,
-                target.tls_sni.as_deref(),
-                &target.dial_addresses,
-                doh_opt,
-                target.evasion,
-                target.ech_config.as_deref(),
-                browser,
-                timeout,
-                cancellation,
-            )
-            .await
-            .is_ok()
-            {
-                return !cancellation.is_cancelled();
+        let probe_cancel = cancellation.child_token();
+        let mut in_flight = tokio::task::JoinSet::new();
+        let mut next_idx = 0_usize;
+        const MAX_CAPTIVE_PROBE_CONCURRENCY: usize = 6;
+        while next_idx < targets.len() || !in_flight.is_empty() {
+            while next_idx < targets.len() && in_flight.len() < MAX_CAPTIVE_PROBE_CONCURRENCY {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    break;
+                }
+                let target = targets[next_idx].clone();
+                next_idx += 1;
+                let doh_owned = doh_opt.map(|d| d.to_vec());
+                let probe_timeout = PROBE_TIMEOUT.min(remaining);
+                let token = probe_cancel.clone();
+                in_flight.spawn(async move {
+                    crate::tunnel::probe_with_dial_options_and_evasion(
+                        &target.url,
+                        &target.tls,
+                        target.tls_sni.as_deref(),
+                        &target.dial_addresses,
+                        doh_owned.as_deref(),
+                        target.evasion,
+                        target.ech_config.as_deref(),
+                        browser,
+                        probe_timeout,
+                        &token,
+                    )
+                    .await
+                    .is_ok()
+                });
+            }
+            if in_flight.is_empty() {
+                break;
+            }
+            tokio::select! {
+                _ = cancellation.cancelled() => {
+                    probe_cancel.cancel();
+                    in_flight.abort_all();
+                    return false;
+                }
+                Some(joined) = in_flight.join_next() => {
+                    if matches!(joined, Ok(true)) {
+                        probe_cancel.cancel();
+                        in_flight.abort_all();
+                        return !cancellation.is_cancelled();
+                    }
+                }
             }
         }
     }

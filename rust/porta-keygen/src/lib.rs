@@ -217,6 +217,27 @@ pub fn sign_manifest_file(options: SignManifestOptions<'_>) -> Result<Manifest, 
         })?;
     let parsed: UnsignedManifestInput = serde_json::from_str(&raw_input)
         .map_err(|err| GenerateError::Manifest(format!("parse unsigned manifest JSON: {err}")))?;
+    let mut protected_inputs: Vec<&Path> = vec![options.signing_key_path];
+    protected_inputs.extend(
+        options
+            .extra_signing_key_paths
+            .iter()
+            .map(std::path::PathBuf::as_path),
+    );
+    if let Some(secret_path) = options.secret_path {
+        protected_inputs.push(secret_path);
+    }
+    let out_canon = fs::canonicalize(options.output_path).ok();
+    for protected in protected_inputs {
+        let same_raw = protected == options.output_path;
+        let same_canon = out_canon.is_some() && fs::canonicalize(protected).ok() == out_canon;
+        if same_raw || same_canon {
+            return Err(GenerateError::Manifest(format!(
+                "refusing to overwrite key/secret input file {}",
+                options.output_path.display()
+            )));
+        }
+    }
     let key_pem =
         fs::read_to_string(options.signing_key_path).map_err(|source| GenerateError::Read {
             path: options.signing_key_path.display().to_string(),

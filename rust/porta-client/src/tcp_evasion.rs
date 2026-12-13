@@ -561,8 +561,11 @@ pub fn decide_packet_action(packet: &[u8], config: &TcpEvasionConfig) -> PacketD
             }
             if decoy_sent {
                 // If segmentation was disabled or payload was too short to split,
-                // emit the decoy AND re-emit the original packet cleanly.
-                out.push(packet[..view.total_len].to_vec());
+                // emit the decoy AND re-emit the original packet with complete
+                // IP/TCP checksums (safe even when kernel checksum offload is on).
+                let mut reinject = packet[..view.total_len].to_vec();
+                recompute_checksums(&mut reinject, &view);
+                out.push(reinject);
                 return PacketDecision::ReplaceWithRaw {
                     packets: out,
                     decoy_sent,
@@ -1053,6 +1056,18 @@ mod platform {
         is_v6: bool,
     ) -> Result<(), String> {
         cleanup_iptables_family(bin, config.drop_inbound_rst);
+        let res = install_iptables_family_inner(bin, config, is_v6);
+        if res.is_err() {
+            cleanup_iptables_family(bin, config.drop_inbound_rst);
+        }
+        res
+    }
+
+    fn install_iptables_family_inner(
+        bin: &str,
+        config: &TcpEvasionConfig,
+        is_v6: bool,
+    ) -> Result<(), String> {
         let mark_hex = format!("0x{RAW_SOCKET_MARK:08x}");
         let queue_str = config.queue_num.to_string();
 

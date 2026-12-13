@@ -319,6 +319,9 @@ pub(crate) fn clear_lkg_endpoints() {
 /// gateway `SocketAddr`s are persisted (`porta-lkg-endpoints.json`) and merges
 /// any unexpired entries from disk into memory.
 pub fn set_lkg_cache_dir(dir: Option<&std::path::Path>) {
+    let _persist_guard = LKG_PERSIST_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let Some(dir) = dir.filter(|p| !p.as_os_str().is_empty()) else {
         if let Ok(mut guard) = LKG_CACHE_PATH.lock() {
             *guard = None;
@@ -618,29 +621,24 @@ pub fn record_endpoint_failure(origin_url: &str, address: Option<SocketAddr>) {
         return;
     };
     map.retain(|_, entry| entry.expires_at > now);
-    for key in [
-        endpoint_key(origin_url, address),
-        address.and_then(|_| endpoint_key(origin_url, None)),
-    ]
-    .into_iter()
-    .flatten()
-    {
-        if !map.contains_key(&key) && map.len() >= MAX_PENALTY_ENTRIES {
-            if let Some(oldest) = map
-                .iter()
-                .min_by_key(|(_, entry)| entry.expires_at)
-                .map(|(k, _)| k.clone())
-            {
-                map.remove(&oldest);
-            }
+    let Some(key) = endpoint_key(origin_url, address) else {
+        return;
+    };
+    if !map.contains_key(&key) && map.len() >= MAX_PENALTY_ENTRIES {
+        if let Some(oldest) = map
+            .iter()
+            .min_by_key(|(_, entry)| entry.expires_at)
+            .map(|(k, _)| k.clone())
+        {
+            map.remove(&oldest);
         }
-        let entry = map.entry(key).or_insert(EndpointPenalty {
-            failures: 0,
-            expires_at: now + ENDPOINT_PENALTY_TTL,
-        });
-        entry.failures = entry.failures.saturating_add(1);
-        entry.expires_at = now + ENDPOINT_PENALTY_TTL;
     }
+    let entry = map.entry(key).or_insert(EndpointPenalty {
+        failures: 0,
+        expires_at: now + ENDPOINT_PENALTY_TTL,
+    });
+    entry.failures = entry.failures.saturating_add(1);
+    entry.expires_at = now + ENDPOINT_PENALTY_TTL;
 }
 
 /// Clears any active failure cooldown on `origin_url` / `address` once a

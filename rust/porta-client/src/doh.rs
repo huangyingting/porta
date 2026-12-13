@@ -329,26 +329,25 @@ fn lookup_cached_ips(doh_urls: &[Url], host: &str) -> Option<Vec<IpAddr>> {
 
 fn lookup_stale_cached_ips(doh_urls: &[Url], host: &str) -> Option<Vec<IpAddr>> {
     let host_lower = host.to_ascii_lowercase();
-    let exact_key = (cache_resolver_key(doh_urls), host_lower.clone());
+    let exact_key = (cache_resolver_key(doh_urls), host_lower);
     let now = Instant::now();
     let mut guard = dns_ip_cache().lock().ok()?;
     guard.retain(|_, entry| entry.stale_until > now);
-    if let Some(entry) = guard.get(&exact_key) {
-        return Some(entry.ips.clone());
-    }
-    guard
-        .iter()
-        .filter(|((_, h), _)| h == &host_lower)
-        .max_by_key(|(_, entry)| entry.stale_until)
-        .map(|(_, entry)| entry.ips.clone())
+    guard.get(&exact_key).map(|entry| entry.ips.clone())
 }
 
 fn store_cached_ips(doh_urls: &[Url], host: &str, ips: &[IpAddr], min_ttl_secs: Option<u32>) {
     if ips.is_empty() {
         return;
     }
+    let key = (cache_resolver_key(doh_urls), host.to_ascii_lowercase());
     let ttl = match min_ttl_secs {
-        Some(0) => Duration::ZERO,
+        Some(0) => {
+            if let Ok(mut guard) = dns_ip_cache().lock() {
+                guard.remove(&key);
+            }
+            return;
+        }
         Some(secs) => Duration::from_secs(u64::from(secs)).min(MAX_CACHE_TTL),
         None => DEFAULT_CACHE_TTL,
     };
@@ -373,7 +372,7 @@ fn store_cached_ips(doh_urls: &[Url], host: &str, ips: &[IpAddr], min_ttl_secs: 
         }
     }
     guard.insert(
-        (cache_resolver_key(doh_urls), host.to_ascii_lowercase()),
+        key,
         CachedDnsIps {
             ips: ips.to_vec(),
             expires_at,
@@ -415,6 +414,11 @@ pub fn evict_system_dns_cache(host: &str) {
     if let Ok(mut guard) = dns_ip_cache().lock() {
         guard.remove(&(cache_resolver_key(&[]), clean));
     }
+}
+
+#[cfg(test)]
+pub(crate) fn seed_doh_dns_cache_for_test(doh_urls: &[Url], host: &str, ips: &[IpAddr]) {
+    store_cached_ips(doh_urls, host, ips, Some(60));
 }
 
 #[cfg(test)]
@@ -2512,9 +2516,9 @@ pub(crate) fn decode_dns_https_ech_for_domain_with_ttl(
     expected_domain: Option<&str>,
 ) -> Result<(Vec<Vec<u8>>, Option<u32>), ClientError> {
     let records = parse_dns_answers(message, expected_domain, QTYPE_HTTPS)?;
-    let mut configs = Vec::new();
+    let mut configs: Vec<(u16, usize, Vec<u8>)> = Vec::new();
     let mut min_ttl: Option<u32> = None;
-    for (rtype, rclass, ttl, rdata) in records {
+    for (rec_idx, (rtype, rclass, ttl, rdata)) in records.into_iter().enumerate() {
         if rclass != QCLASS_IN || rtype != QTYPE_HTTPS || rdata.len() < 3 {
             continue;
         }
@@ -2573,11 +2577,13 @@ pub(crate) fn decode_dns_https_ech_for_domain_with_ttl(
         if params_valid {
             if let Some(ech_bytes) = record_ech {
                 min_ttl = Some(min_ttl.map_or(ttl, |cur| cur.min(ttl)));
-                configs.push(ech_bytes);
+                configs.push((priority, rec_idx, ech_bytes));
             }
         }
     }
-    Ok((configs, min_ttl))
+    configs.sort_by_key(|(priority, rec_idx, _)| (*priority, *rec_idx));
+    let ordered = configs.into_iter().map(|(_, _, bytes)| bytes).collect();
+    Ok((ordered, min_ttl))
 }
 
 type DnsAnswer<'a> = (u16, u16, u32, &'a [u8]);
@@ -2592,9 +2598,13 @@ fn parse_dns_answers<'a>(
     }
     let flags = u16::from_be_bytes([message[2], message[3]]);
     let qr = (flags >> 15) & 1;
+    let tc = (flags >> 9) & 1;
     let rcode = flags & 0x000f;
     if qr != 1 {
         return Err(ClientError::unavailable("DNS message is not a response"));
+    }
+    if tc != 0 {
+        return Err(ClientError::unavailable("DNS response is truncated (TC=1)"));
     }
     // NXDOMAIN (3) or NOERROR (0) with 0 answers are valid empty results; other rcodes fail.
     if rcode != 0 && rcode != 3 {
