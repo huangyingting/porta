@@ -703,6 +703,7 @@ impl NetworkManager {
             || !self.state.addresses.is_empty()
             || self.state.dns.is_some()
             || self.state.mtu.is_some();
+        let journal_existed = self.state_path.exists();
         let previous = std::mem::replace(&mut self.state, next);
         if let Err(error) = self.persist() {
             self.state = previous;
@@ -719,7 +720,7 @@ impl NetworkManager {
             excluded_routes: parse_bypass_prefixes(&self.state.excluded_routes)?,
         };
         if let Err(error) = replace_guard(&spec) {
-            if !had_existing_state {
+            if !had_existing_state && !journal_existed {
                 // First WFP install aborted in BFE before any filter or route
                 // existed; clear the pending journal so we do not falsely
                 // claim leak protection is retained.
@@ -735,8 +736,12 @@ impl NetworkManager {
             )));
         }
         self.state.guard_active = true;
-        let _ = self.persist();
         self.protected = true;
+        self.persist().map_err(|error| {
+            NetworkError::Combined(format!(
+                "record active Windows leak protection state (explicit Disconnect restores owned state): {error}"
+            ))
+        })?;
 
         let prepare = self
             .invoke([

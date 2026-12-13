@@ -65,7 +65,10 @@ cleanup() {
 			fi
 		fi
 		if [ -n "$generation" ]; then
-			rm -rf "${destination_directory:?}/${generation:?}"
+			live_gen=$(readlink "$destination_directory/current" 2>/dev/null || true)
+			if [ "$live_gen" != "$generation" ]; then
+				rm -rf "${destination_directory:?}/${generation:?}"
+			fi
 		fi
 	fi
 	rm -rf "$stage"

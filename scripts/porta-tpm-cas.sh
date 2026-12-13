@@ -59,13 +59,17 @@ chmod -R u=rwX,go=rX "$stage"
 parent_dir=$(dirname "$directory")
 base_name=$(basename "$directory")
 mkdir -p "$parent_dir"
+if command -v flock >/dev/null 2>&1; then
+  exec 9>"$parent_dir/.${base_name}.lock"
+  flock -x 9
+fi
 gen_path=$(mktemp -d "$parent_dir/.${base_name}.gen.XXXXXX")
 gen_name=$(basename "$gen_path")
 new_link="$parent_dir/.${base_name}.link.$$"
 legacy_backup=
 committed=false
 cleanup_tpm_cas() {
-  local rc=$?
+  local rc=$? live_target
   trap - EXIT
   rm -rf -- "$work"
   rm -f -- "$new_link"
@@ -73,11 +77,16 @@ cleanup_tpm_cas() {
     if [[ -n $legacy_backup && -d $legacy_backup && ! -e $directory && ! -L $directory ]]; then
       mv -- "$legacy_backup" "$directory" || true
     fi
-    rm -rf -- "$gen_path"
+    live_target=$(readlink "$directory" 2>/dev/null || true)
+    if [[ $live_target != "$gen_name" ]]; then
+      rm -rf -- "$gen_path"
+    fi
   fi
   exit "$rc"
 }
 trap cleanup_tpm_cas EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 cp -a -- "$stage/." "$gen_path/"
 ln -s -- "$gen_name" "$new_link"

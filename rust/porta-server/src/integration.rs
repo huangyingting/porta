@@ -709,8 +709,27 @@ impl AccountPolicyEnforcer {
                     // crash recovery never restores counters behind the baseline.
                     if !usage_checkpointed {
                         let usage_store = self.usage.clone();
-                        let _ = tokio::task::spawn_blocking(move || usage_store.checkpoint()).await;
-                        usage_checkpointed = true;
+                        match tokio::task::spawn_blocking(move || usage_store.checkpoint()).await {
+                            Ok(Ok(())) => {
+                                usage_checkpointed = true;
+                            }
+                            Ok(Err(error)) => {
+                                tracing::warn!(
+                                    %error,
+                                    account_id = %policy.id,
+                                    "usage checkpoint failed before starting quota period"
+                                );
+                                continue;
+                            }
+                            Err(error) => {
+                                tracing::warn!(
+                                    %error,
+                                    account_id = %policy.id,
+                                    "usage checkpoint task failed before starting quota period"
+                                );
+                                continue;
+                            }
+                        }
                     }
                     // A new month, or a newly configured quota, counts from now.
                     let period = UsagePeriod {

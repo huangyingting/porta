@@ -17,7 +17,7 @@ class _FakeBackend extends PortaBackend {
 
   PortaSnapshot state = const PortaSnapshot(
     platform: 'linux',
-    version: '0.1.72',
+    version: '0.1.73',
     selectedProfileId: 'p1',
     status: 'Disconnected',
     detail: 'Choose a profile to connect securely.',
@@ -543,6 +543,27 @@ void main() {
     expect(syncedParams['tls_sni_mode'], 'hex_punycode');
     expect(syncedParams['tls_padding'], '256');
     expect(syncedParams['quic_evasion'], 'ack_prefix');
+
+    // Switching from custom back to auto must clear stale fine-grained params.
+    final backToAuto = ParsedProfileUri.syncFormOverrides(
+      synced,
+      name: 'Custom',
+      backupServers: const <String>[],
+      transport: 'auto',
+      token: 'tok',
+      allowLan: false,
+      bypassChina: false,
+      relay: '',
+      browser: 'auto',
+      evasion: 'auto',
+      tlsEch: 'auto',
+      echConfig: '',
+    );
+    final autoParams = Uri.parse(backToAuto).queryParameters;
+    expect(autoParams.containsKey('tls_fragment'), isFalse);
+    expect(autoParams.containsKey('tls_sni_mode'), isFalse);
+    expect(autoParams.containsKey('tls_padding'), isFalse);
+    expect(autoParams.containsKey('quic_evasion'), isFalse);
   });
 
   testWidgets('ProfileCard renders Connecting instead of Connected while establishing',

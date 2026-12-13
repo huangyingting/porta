@@ -251,7 +251,7 @@ class PortaTrafficSample {
 class PortaSnapshot {
   const PortaSnapshot({
     this.platform = 'unknown',
-    this.version = '0.1.72',
+    this.version = '0.1.73',
     this.profiles = const <PortaProfile>[],
     this.selectedProfileId = '',
     this.activeProfileId = '',
@@ -337,7 +337,7 @@ class PortaSnapshot {
         : null;
     return PortaSnapshot(
       platform: _asString(json['platform'], fallback: 'unknown'),
-      version: _asString(json['version'], fallback: '0.1.72'),
+      version: _asString(json['version'], fallback: '0.1.73'),
       profiles: profiles,
       selectedProfileId: _asString(json['selectedProfileId']),
       activeProfileId: _asString(json['activeProfileId']),
@@ -812,12 +812,14 @@ class ParsedProfileUri {
       if (existing.containsKey('evasion')) {
         out['evasion'] = List<String>.from(existing['evasion']!);
       }
-    } else if (normEvasion != 'auto' || existing.containsKey('evasion')) {
+    } else {
       out.remove('tls_fragment');
       out.remove('tls_sni_mode');
       out.remove('tls_padding');
       out.remove('quic_evasion');
-      out['evasion'] = <String>[normEvasion];
+      if (normEvasion != 'auto' || existing.containsKey('evasion')) {
+        out['evasion'] = <String>[normEvasion];
+      }
     }
     if (normEch != 'auto' ||
         existing.containsKey('tls_ech') ||

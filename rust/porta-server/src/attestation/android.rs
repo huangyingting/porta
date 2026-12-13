@@ -107,6 +107,15 @@ impl AndroidVerifier {
         self.revoked.read().clone()
     }
 
+    /// Returns `true` if any certificate serial in `serials` is currently revoked.
+    pub fn is_any_revoked(&self, serials: &[String]) -> bool {
+        if serials.is_empty() {
+            return false;
+        }
+        let revoked = self.revoked.read();
+        serials.iter().any(|serial| revoked.contains(serial))
+    }
+
     pub fn set_revoked(&self, revoked: HashSet<String>) {
         *self.revoked.write() = revoked;
         self.revocations_loaded

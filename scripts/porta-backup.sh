@@ -91,11 +91,23 @@ stage_config_copy() {
       # server.key files so backups contain zero symlinks and always verify.
       mkdir -p "$dest_dir/tls"
       chmod --reference="$item" "$dest_dir/tls" 2>/dev/null || chmod 0750 "$dest_dir/tls"
-      for tls_file in server.crt server.key; do
-        if [[ -f $item/$tls_file ]]; then
-          cp -pL "$item/$tls_file" "$dest_dir/tls/$tls_file"
-        fi
-      done
+      if [[ -e $item/.sync.lock ]] && command -v flock >/dev/null 2>&1; then
+        (
+          exec 8<"$item/.sync.lock"
+          flock -s 8
+          for tls_file in server.crt server.key; do
+            if [[ -f $item/$tls_file ]]; then
+              cp -pL "$item/$tls_file" "$dest_dir/tls/$tls_file"
+            fi
+          done
+        )
+      else
+        for tls_file in server.crt server.key; do
+          if [[ -f $item/$tls_file ]]; then
+            cp -pL "$item/$tls_file" "$dest_dir/tls/$tls_file"
+          fi
+        done
+      fi
     else
       cp -aL "$item" "$dest_dir/$name"
     fi
@@ -325,11 +337,6 @@ restore() {
   # What the restore replaces is kept, so a mistaken or failed restore can roll back.
   mkdir -p "$restore_aside/config" "$restore_aside/state"
   cp -a "$config_directory/." "$restore_aside/config/"
-  local entry
-  while IFS= read -r entry; do
-    mkdir -p "$restore_aside/state/$(dirname "$entry")"
-    mv "$state_directory/$entry" "$restore_aside/state/$entry"
-  done < <(state_entries)
   if [[ -f $directory/systemd/$service ]]; then
     mkdir -p "$restore_aside/systemd"
     if [[ -f $systemd_unit_path ]]; then
@@ -342,6 +349,11 @@ restore() {
     done
   fi
   restore_mutated=true
+  local entry
+  while IFS= read -r entry; do
+    mkdir -p "$restore_aside/state/$(dirname "$entry")"
+    mv "$state_directory/$entry" "$restore_aside/state/$entry"
+  done < <(state_entries)
   # The configuration directory becomes exactly the backed-up one.
   find "$config_directory" -mindepth 1 -delete
   cp -a "$directory/config/." "$config_directory/"
