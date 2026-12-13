@@ -93,6 +93,10 @@ class NativeDialRecoveryTest {
         )
         assertEquals(NativeFailureKind.RETRYABLE, nativeFailureKind("tunnel is closed"))
         assertEquals(
+            NativeFailureKind.INTERCEPTED,
+            nativeFailureKind("intercepted: captive portal certificate mismatch"),
+        )
+        assertEquals(
             NativeFailureKind.PERMANENT,
             nativeFailureKind("gateway returned an invalid tunnel response"),
         )

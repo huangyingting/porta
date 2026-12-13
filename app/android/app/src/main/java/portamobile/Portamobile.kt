@@ -15,6 +15,7 @@ fun interface ProofProvider {
 internal enum class NativeFailureKind {
     TRANSPORT_UNAVAILABLE,
     RETRYABLE,
+    INTERCEPTED,
     PERMANENT,
 }
 
@@ -23,6 +24,8 @@ internal fun nativeFailureKind(message: String): NativeFailureKind {
     return when {
         normalized.startsWith("transport unavailable: ") ->
             NativeFailureKind.TRANSPORT_UNAVAILABLE
+        normalized.startsWith("intercepted: ") ->
+            NativeFailureKind.INTERCEPTED
         normalized.startsWith("retryable: ") || normalized == "tunnel is closed" ->
             NativeFailureKind.RETRYABLE
         else -> NativeFailureKind.PERMANENT
@@ -262,8 +265,13 @@ object Portamobile {
     fun isTransportUnavailable(message: String): Boolean =
         nativeFailureKind(message) == NativeFailureKind.TRANSPORT_UNAVAILABLE
 
+    fun isIntercepted(message: String): Boolean =
+        nativeFailureKind(message) == NativeFailureKind.INTERCEPTED
+
     fun isRetryable(message: String): Boolean =
-        nativeFailureKind(message) != NativeFailureKind.PERMANENT
+        nativeFailureKind(message).let {
+            it == NativeFailureKind.RETRYABLE || it == NativeFailureKind.TRANSPORT_UNAVAILABLE
+        }
 
     internal fun <T> callNative(block: () -> T): T =
         try {

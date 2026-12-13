@@ -303,6 +303,9 @@ class MainActivity : FlutterActivity() {
 
         val existing = if (id.isNotEmpty()) store.profiles().firstOrNull { it.id == id } else null
         val parsedUri = ProfileQr.parse(rawServer)
+        if (rawServer.startsWith("porta://", ignoreCase = true) && parsedUri == null) {
+            throw IllegalArgumentException("Enter a valid porta://profile link.")
+        }
         if (parsedUri != null) {
             val imported = parsedUri.newProfile()
             val mergedEvasion = if (evasionArg != null) {
@@ -334,7 +337,11 @@ class MainActivity : FlutterActivity() {
                 id = existing?.id ?: imported.id,
                 name = rawName.ifEmpty { imported.name },
                 token = rawToken.ifEmpty { imported.token.ifEmpty { existing?.token.orEmpty() } },
-                allowLan = allowLan,
+                allowLan = if (existing == null) {
+                    allowLan || (parsedUri.allowLan == true)
+                } else {
+                    allowLan
+                },
                 autoConnect = autoConnect,
                 bypassChina = if (existing == null) {
                     (bypassChinaArg == true) || imported.bypassChina
@@ -354,6 +361,9 @@ class MainActivity : FlutterActivity() {
 
         val token = rawToken.ifEmpty { existing?.token.orEmpty() }
         val server = rawServer.ifEmpty { existing?.server.orEmpty() }
+        require(server.isEmpty() || isHttpsOrigin(server)) {
+            "Enter a valid https:// gateway URL or porta://profile link."
+        }
         val filteredBackups = rawBackups.filter(::isHttpsOrigin)
         if (rawToken.isEmpty() && existing != null && existing.token.isNotEmpty()) {
             val allowedOrigins = buildSet {
@@ -534,7 +544,7 @@ class MainActivity : FlutterActivity() {
         val versionName = try {
             packageManager.getPackageInfo(packageName, 0).versionName.orEmpty()
         } catch (_: Exception) {
-            "0.1.69"
+            "0.1.70"
         }
 
         val evasionTelemetry = runCatching { JSONObject(Portamobile.evasionTelemetry()) }.getOrNull()
