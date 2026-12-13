@@ -4,6 +4,7 @@
 //! signs in again sees their setup without a new token. The file alone does
 //! not reveal tokens.
 
+use aws_lc_rs::rand::SecureRandom;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use std::io::Write;
@@ -110,18 +111,28 @@ fn persist_into(
         version: STORE_VERSION,
         users: candidate.clone(),
     })?;
-    let temporary = path.with_extension("json.new");
-    {
+    let mut nonce = [0_u8; 8];
+    aws_lc_rs::rand::SystemRandom::new()
+        .fill(&mut nonce)
+        .map_err(|_| std::io::Error::other("generate temporary filename suffix"))?;
+    let temporary = path.with_extension(format!("json.pending-{}", hex::encode(nonce)));
+    let write_result = (|| -> std::io::Result<()> {
         let mut file = std::fs::OpenOptions::new()
             .write(true)
-            .create(true)
-            .truncate(true)
+            .create_new(true)
             .mode(0o600)
+            .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW)
             .open(&temporary)?;
         file.write_all(&data)?;
         file.sync_all()?;
+        drop(file);
+        std::fs::rename(&temporary, path)?;
+        Ok(())
+    })();
+    if let Err(error) = write_result {
+        let _ = std::fs::remove_file(&temporary);
+        return Err(error.into());
     }
-    std::fs::rename(&temporary, path)?;
     *in_memory = candidate;
     let parent = match path.parent() {
         Some(parent) if !parent.as_os_str().is_empty() => parent,

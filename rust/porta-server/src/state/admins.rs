@@ -75,6 +75,9 @@ pub struct AdminRecord {
     pub disabled: bool,
     #[serde(with = "time::serde::rfc3339")]
     pub created_at: OffsetDateTime,
+    /// Persisted last accepted TOTP 30-second step to prevent replay across restarts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_totp_step: Option<i64>,
 }
 
 /// What the admin API reports about an administrator.
@@ -166,10 +169,14 @@ impl AdminStore {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
             Err(error) => return Err(error.into()),
         };
+        let used_steps: HashMap<String, i64> = admins
+            .iter()
+            .filter_map(|admin| admin.last_totp_step.map(|step| (admin.id.clone(), step)))
+            .collect();
         Ok(Self {
             path,
             admins: Mutex::new(admins),
-            used_steps: Mutex::new(HashMap::new()),
+            used_steps: Mutex::new(used_steps),
             issuer: issuer.into(),
         })
     }
@@ -218,6 +225,7 @@ impl AdminStore {
                 sso_email: sso_email.clone(),
                 disabled: input.disabled.unwrap_or(false),
                 created_at: OffsetDateTime::now_utc(),
+                last_totp_step: None,
             };
             let summary = summarize(&record);
             admins.push(record);
@@ -342,6 +350,8 @@ impl AdminStore {
                 return Err(AdminError::InvalidCredentials);
             }
             admin.totp_secret = std::mem::take(&mut admin.pending_totp_secret);
+            admin.last_totp_step = None;
+            self.used_steps.lock().remove(&admin.id);
             Ok(())
         })
     }
@@ -354,6 +364,8 @@ impl AdminStore {
                 .ok_or(AdminError::NotFound)?;
             admin.totp_secret.clear();
             admin.pending_totp_secret.clear();
+            admin.last_totp_step = None;
+            self.used_steps.lock().remove(id);
             Ok(())
         })
     }
@@ -389,11 +401,20 @@ impl AdminStore {
             }
             let secret = base32_decode(&admin.totp_secret).ok_or(AdminError::InvalidCredentials)?;
             let step = totp_step(&secret, code, now).ok_or(AdminError::InvalidCredentials)?;
-            let mut used = self.used_steps.lock();
-            if used.get(&admin.id).is_some_and(|last| step <= *last) {
-                return Err(AdminError::InvalidCredentials);
+            {
+                let mut used = self.used_steps.lock();
+                if used.get(&admin.id).is_some_and(|last| step <= *last) {
+                    return Err(AdminError::InvalidCredentials);
+                }
+                used.insert(admin.id.clone(), step);
             }
-            used.insert(admin.id.clone(), step);
+            let admin_id = admin.id.clone();
+            let _ = self.mutate(|admins| {
+                if let Some(record) = admins.iter_mut().find(|r| r.id == admin_id) {
+                    record.last_totp_step = Some(step);
+                }
+                Ok(())
+            });
         }
         Ok(identity(&admin))
     }
@@ -509,18 +530,25 @@ fn persist_into(
         version: STORE_VERSION,
         admins: candidate.clone(),
     })?;
-    let temporary = path.with_extension("json.new");
-    {
+    let suffix = random_hex(8)?;
+    let temporary = path.with_extension(format!("json.pending-{suffix}"));
+    let write_result = (|| -> std::io::Result<()> {
         let mut file = std::fs::OpenOptions::new()
             .write(true)
-            .create(true)
-            .truncate(true)
+            .create_new(true)
             .mode(0o600)
+            .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW)
             .open(&temporary)?;
         file.write_all(&data)?;
         file.sync_all()?;
+        drop(file);
+        std::fs::rename(&temporary, path)?;
+        Ok(())
+    })();
+    if let Err(error) = write_result {
+        let _ = std::fs::remove_file(&temporary);
+        return Err(error.into());
     }
-    std::fs::rename(&temporary, path)?;
     *in_memory = candidate;
     let parent = match path.parent() {
         Some(parent) if !parent.as_os_str().is_empty() => parent,
@@ -776,9 +804,13 @@ mod tests {
             Err(AdminError::InvalidCredentials)
         ));
 
-        // The store survives a restart; disabled administrators cannot sign in.
+        // The store survives a restart; previously accepted TOTP step stays rejected and disabled admins cannot sign in.
         let store = AdminStore::open(&path, "Porta").unwrap();
         assert!(store.list()[0].totp);
+        assert!(matches!(
+            store.authenticate("alice", "correct horse battery", &code(now), now),
+            Err(AdminError::InvalidCredentials)
+        ));
         store
             .update(
                 &alice.id,
