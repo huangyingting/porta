@@ -1959,6 +1959,92 @@ class AutomationTests(unittest.TestCase):
         self.assertEqual((destination / "server.key").read_text(), "key:gen2")
         self.assertEqual(len(list(destination.glob(".gen.*"))), 1)
 
+    def test_backup_dereferences_sync_cert_symlinks_includes_tpm_ca_and_rolls_back_failed_restore(self):
+        cfg = self.root / "etc/porta"
+        st = self.root / "var/lib/porta"
+        bak = self.root / "var/backups/porta"
+        cfg.mkdir(parents=True)
+        st.mkdir(parents=True)
+        (cfg / "porta.env").write_text("PORTA_TOKEN=tok-orig\n")
+        (st / "clients.json").write_text('{"clients":[{"id":"orig"}]}')
+        (st / "tpm-ca/Infineon/RootCA").mkdir(parents=True)
+        (st / "tpm-ca/Infineon/RootCA/root.cer").write_text("root-ca-cert")
+
+        # Install static TLS via generation symlinks (sync-cert.sh).
+        cert, key = self.certificate_pair("source", "tls1")
+        self.run_script("sync-cert.sh", cert, key, cfg / "tls")
+        self.assertTrue((cfg / "tls/server.crt").is_symlink())
+
+        backup_env = {
+            **self.env,
+            "PORTA_CONFIG_DIR": str(cfg),
+            "PORTA_STATE_DIR": str(st),
+            "PORTA_BACKUP_DIR": str(bak),
+            "PORTA_SYSTEMD_UNIT_PATH": str(self.root / "etc/systemd/system/porta.service"),
+            "PORTA_READY_URL": "http://127.0.0.1:9090/readyz",
+        }
+        # Two rapid same-second backups produce distinct archives and both verify cleanly.
+        first = subprocess.run(
+            ["bash", str(ROOT / "scripts/porta-backup.sh"), "create", "--no-prune"],
+            cwd=self.root, env=backup_env, text=True, capture_output=True, check=True,
+        ).stdout.strip()
+        second = subprocess.run(
+            ["bash", str(ROOT / "scripts/porta-backup.sh"), "create", "--no-prune"],
+            cwd=self.root, env=backup_env, text=True, capture_output=True, check=True,
+        ).stdout.strip()
+        self.assertNotEqual(first, second)
+        verified = subprocess.run(
+            ["bash", str(ROOT / "scripts/porta-backup.sh"), "verify", first],
+            cwd=self.root, env=backup_env, text=True, capture_output=True, check=True,
+        )
+        self.assertIn("files verified", verified.stdout)
+        listing = subprocess.run(
+            ["tar", "-tzf", first], text=True, capture_output=True, check=True,
+        ).stdout
+        self.assertIn("config/tls/server.crt", listing)
+        self.assertIn("state/tpm-ca/Infineon/RootCA/root.cer", listing)
+
+        # Mutate live state, simulate readiness failure during restore -> automatic rollback!
+        unit_path = self.root / "system/etc/systemd/system/porta.service"
+        unit_path.parent.mkdir(parents=True, exist_ok=True)
+        unit_path.write_text("[Unit]\nDescription=Existing Porta\n")
+        (cfg / "porta.env").write_text("PORTA_TOKEN=tok-live\n")
+        (st / "clients.json").write_text('{"clients":[{"id":"live"}]}')
+        self.update_state(active={"porta.service": True}, fail_ready=True)
+        failed_restore = subprocess.run(
+            ["bash", str(ROOT / "scripts/porta-backup.sh"), "restore", first],
+            cwd=self.root, env=backup_env, text=True, capture_output=True,
+        )
+        self.assertNotEqual(failed_restore.returncode, 0)
+        self.assertEqual((cfg / "porta.env").read_text(), "PORTA_TOKEN=tok-live\n")
+        self.assertEqual((st / "clients.json").read_text(), '{"clients":[{"id":"live"}]}')
+        self.assertTrue(self.state()["active"]["porta.service"])
+
+    def test_deploy_escapes_systemd_secrets_and_rejects_unroundtrippable_manifest_urls(self):
+        deploy = self.prepare_deploy(timer=False)
+        # Manifest URL with `!` (outside deploy.conf safe charset) must be rejected upfront.
+        self.run_deploy(
+            deploy, "--build-local",
+            "--upstream-manifest", "https://cdn.example/m!bad",
+            "--upstream-manifest-key", "A" * 64,
+            success=False,
+        )
+        # Systemd EnvironmentFile secret containing quotes & backslash round-trips across upgrades.
+        tricky_secret = 'sec"ret\\with\'quotes-0123456789'
+        self.env["PORTA_OIDC_CLIENT_SECRET"] = tricky_secret
+        self.run_deploy(
+            deploy, "--build-local",
+            "--oidc-issuer", "https://idp.example",
+            "--oidc-client-id", "porta-client",
+        )
+        env_text = (self.root / "system/etc/porta/porta.env").read_text()
+        self.assertIn(r'PORTA_OIDC_CLIENT_SECRET="sec\"ret\\with' + "'quotes-0123456789\"", env_text)
+        del self.env["PORTA_OIDC_CLIENT_SECRET"]
+        # Subsequent upgrade without PORTA_OIDC_CLIENT_SECRET reuses the exact unescaped secret.
+        self.run_deploy(deploy, "--build-local")
+        env_text2 = (self.root / "system/etc/porta/porta.env").read_text()
+        self.assertIn(r'PORTA_OIDC_CLIENT_SECRET="sec\"ret\\with' + "'quotes-0123456789\"", env_text2)
+
     def test_download_checksum_failure_leaves_installation_untouched(self):
         deploy = self.prepare_deploy()
         before = self.snapshot()

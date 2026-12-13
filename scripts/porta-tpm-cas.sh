@@ -54,15 +54,48 @@ done
 ((roots > 0)) || die "TrustedTpm.cab has no vendor root certificates"
 chmod -R u=rwX,go=rX "$stage"
 
-# Replace the previous set in one step.
-mkdir -p "$(dirname "$directory")"
-next=$directory.new
-previous=$directory.old
-rm -rf -- "$next" "$previous"
-cp -a -- "$stage" "$next"
-if [[ -d $directory ]]; then
-  mv -- "$directory" "$previous"
+# Publish into a sibling generation directory and swap an atomic symlink so a
+# crash or signal can never leave $directory missing.
+parent_dir=$(dirname "$directory")
+base_name=$(basename "$directory")
+mkdir -p "$parent_dir"
+gen_path=$(mktemp -d "$parent_dir/.${base_name}.gen.XXXXXX")
+gen_name=$(basename "$gen_path")
+new_link="$parent_dir/.${base_name}.link.$$"
+legacy_backup=
+committed=false
+cleanup_tpm_cas() {
+  local rc=$?
+  trap - EXIT
+  rm -rf -- "$work"
+  rm -f -- "$new_link"
+  if ! $committed; then
+    if [[ -n $legacy_backup && -d $legacy_backup && ! -e $directory && ! -L $directory ]]; then
+      mv -- "$legacy_backup" "$directory" || true
+    fi
+    rm -rf -- "$gen_path"
+  fi
+  exit "$rc"
+}
+trap cleanup_tpm_cas EXIT
+
+cp -a -- "$stage/." "$gen_path/"
+ln -s -- "$gen_name" "$new_link"
+if [[ -L $directory || ! -e $directory ]]; then
+  mv -Tf -- "$new_link" "$directory"
+else
+  # One-time migration from a legacy plain directory to a generation symlink.
+  legacy_backup=$(mktemp -u "$parent_dir/.${base_name}.legacy.XXXXXX")
+  mv -- "$directory" "$legacy_backup"
+  mv -Tf -- "$new_link" "$directory"
 fi
-mv -- "$next" "$directory"
-rm -rf -- "$previous"
+committed=true
+if [[ -n $legacy_backup ]]; then
+  rm -rf -- "$legacy_backup"
+fi
+for entry in "$parent_dir"/."$base_name".gen.*; do
+  [[ -d $entry ]] || continue
+  [[ $(basename "$entry") == "$gen_name" ]] && continue
+  rm -rf -- "$entry"
+done
 echo "installed $roots TPM vendor roots and $intermediates intermediates in $directory"

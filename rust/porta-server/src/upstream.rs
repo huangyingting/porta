@@ -791,6 +791,9 @@ impl Upstream {
             device_name = %identity.name,
             "cascade relay enabled; enroll this device on the next-hop gateway if it is new"
         );
+        if track_default_metric {
+            metrics.set_upstream_configured(true);
+        }
         Ok(Self {
             config,
             display_url,

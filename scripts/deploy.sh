@@ -867,7 +867,7 @@ if [[ -n $upstream_manifest ]]; then
   IFS=, read -ra raw_upstream_manifests <<<"$upstream_manifest"
   for um_source in "${raw_upstream_manifests[@]}"; do
     [[ -n $um_source ]] || continue
-    [[ $um_source =~ ^https://([A-Za-z0-9.-]+|\[[0-9A-Fa-f:]+\])(:[0-9]{1,5})?(/[A-Za-z0-9._~:/?#@!$&()*+=-]*)?$ ||
+    [[ $um_source =~ ^https://([A-Za-z0-9.-]+|\[[0-9A-Fa-f:]+\])(:[0-9]{1,5})?(/[A-Za-z0-9._~:/?@+,=*&%-]*)?$ ||
        $um_source =~ ^dns:[A-Za-z0-9_.-]+$ ||
        $um_source =~ ^inline:[A-Za-z0-9+/=_-]{32,12288}$ ]] ||
       die "invalid --upstream-manifest entry: $um_source"
@@ -1237,6 +1237,30 @@ if [[ $tls_mode == static ]]; then
   done
 fi
 
+# Escape values for systemd EnvironmentFile= only when needed (backslash,
+# quotes, or whitespace) so ordinary tokens remain plain KEY=VALUE lines.
+write_env_var() {
+  local key=$1 value=$2 escaped
+  if [[ $value == *[\'\"\\$'\t ']* ]]; then
+    escaped=${value//\\/\\\\}
+    escaped=${escaped//\"/\\\"}
+    printf '%s="%s"\n' "$key" "$escaped"
+  else
+    printf '%s=%s\n' "$key" "$value"
+  fi
+}
+
+read_env_var() {
+  local key=$1 file=$2 raw
+  raw=$(sed -n "s/^${key}=//p" "$file" | tail -n 1)
+  if [[ $raw == \"*\" && ${#raw} -ge 2 ]]; then
+    raw=${raw:1:${#raw}-2}
+    raw=${raw//\\\"/\"}
+    raw=${raw//\\\\/\\}
+  fi
+  printf '%s' "$raw"
+}
+
 upstream_token=
 upstream_manifest_secret=${PORTA_UPSTREAM_MANIFEST_SECRET:-}
 if $has_upstream; then
@@ -1245,7 +1269,7 @@ if $has_upstream; then
     upstream_token=$(<"$upstream_token_file")
   fi
   if [[ -z $upstream_token && -f /etc/porta/porta.env ]]; then
-    upstream_token=$(sed -n 's/^PORTA_UPSTREAM_TOKEN=//p' /etc/porta/porta.env | tail -n 1)
+    upstream_token=$(read_env_var PORTA_UPSTREAM_TOKEN /etc/porta/porta.env)
   fi
   if [[ -z $upstream_token && -t 0 ]]; then
     read -rsp "Client token issued by ${upstream:-$upstream_manifest}: " upstream_token
@@ -1259,7 +1283,7 @@ if $has_upstream; then
     upstream_manifest_secret=${upstream_manifest_secret//[$'\r\n\t ']/}
   fi
   if [[ -z $upstream_manifest_secret && -n $upstream_manifest && -f /etc/porta/porta.env ]]; then
-    upstream_manifest_secret=$(sed -n 's/^PORTA_UPSTREAM_MANIFEST_SECRET=//p' /etc/porta/porta.env | tail -n 1)
+    upstream_manifest_secret=$(read_env_var PORTA_UPSTREAM_MANIFEST_SECRET /etc/porta/porta.env)
   fi
 elif [[ -n $upstream_manifest_secret ]]; then
   die "PORTA_UPSTREAM_MANIFEST_SECRET requires --upstream-manifest"
@@ -1269,7 +1293,7 @@ if [[ -n $upstream_manifest_secret && ( ${#upstream_manifest_secret} -lt 12 || !
 fi
 federation_token=${PORTA_FEDERATION_TOKEN:-}
 if [[ -z $federation_token ]] && ! $disable_federation && [[ -f /etc/porta/porta.env ]]; then
-  federation_token=$(sed -n 's/^PORTA_FEDERATION_TOKEN=//p' /etc/porta/porta.env | tail -n 1)
+  federation_token=$(read_env_var PORTA_FEDERATION_TOKEN /etc/porta/porta.env)
 fi
 if $disable_federation; then
   [[ -z $federation_primary ]] || die "--disable-federation cannot be combined with --federation-primary"
@@ -1289,7 +1313,7 @@ if $generate_manifest_key && [[ -z $manifest_signing_key ]]; then
 fi
 manifest_secret=${PORTA_MANIFEST_SECRET:-}
 if [[ -z $manifest_secret && -n $manifest_signing_key && -f /etc/porta/porta.env ]]; then
-  manifest_secret=$(sed -n 's/^PORTA_MANIFEST_SECRET=//p' /etc/porta/porta.env | tail -n 1)
+  manifest_secret=$(read_env_var PORTA_MANIFEST_SECRET /etc/porta/porta.env)
 fi
 if $encrypt_manifest; then
   [[ -n $manifest_signing_key ]] ||
@@ -2017,14 +2041,17 @@ rollback() {
       rollback_run restore_file porta-tmpfiles.conf /etc/tmpfiles.d/porta.conf
       rollback_run restore_directory configuration /etc/porta
       rollback_run restore_directory downloads /var/lib/porta/downloads
-      for state in leases clients usage federation-usage; do
-        rollback_run restore_file "$state.json" "/var/lib/porta/$state.json"
-      done
-      rollback_run restore_file replica.id /var/lib/porta/replica.id
+      if ! $in_place; then
+        for state in leases clients usage federation-usage; do
+          rollback_run restore_file "$state.json" "/var/lib/porta/$state.json"
+        done
+        rollback_run restore_file replica.id /var/lib/porta/replica.id
+      fi
       if [[ -n $leases_archive ]]; then
         rollback_run rm -f "$leases_archive"
       fi
-      # Nothing changed, so the backup this run took is not needed.
+      # Pre-upgrade backup was created with --no-prune, so removing it on
+      # rollback leaves all older retained backups intact.
       if [[ -n $pre_upgrade_backup ]]; then
         rollback_run rm -f "$pre_upgrade_backup"
       fi
@@ -2137,10 +2164,11 @@ if $had_active_service && ! $in_place; then
   systemctl stop porta.service
 fi
 # A complete backup to restore when rolling back to an older release later
-# (docs/operations.md); the rollback below only covers this run.
+# (docs/operations.md); defer pruning until the upgrade succeeds so repeated
+# failed upgrades never erode older backups.
 if [[ -f /var/lib/porta/clients.json ]]; then
   pre_upgrade_backup=$(PORTA_CONFIG_DIR=/etc/porta PORTA_STATE_DIR=/var/lib/porta \
-    PORTA_BACKUP_DIR=/var/backups/porta bash scripts/porta-backup.sh create --keep 14) ||
+    PORTA_BACKUP_DIR=/var/backups/porta bash scripts/porta-backup.sh create --no-prune --keep 14) ||
     die "could not back up the gateway before upgrading it"
   echo "deploy: backed up the current gateway to $pre_upgrade_backup"
 fi
@@ -2232,30 +2260,30 @@ if ! grep -q '^PORTA_ADMIN_TOKEN=' "$environment_file"; then
 fi
 if $has_upstream; then
   grep -v '^PORTA_UPSTREAM_TOKEN=' "$environment_file" >"$environment_file.new" || true
-  printf 'PORTA_UPSTREAM_TOKEN=%s\n' "$upstream_token" >>"$environment_file.new"
+  write_env_var PORTA_UPSTREAM_TOKEN "$upstream_token" >>"$environment_file.new"
   chmod 0600 "$environment_file.new"
   mv "$environment_file.new" "$environment_file"
   unset upstream_token
 fi
 oidc_client_secret=${PORTA_OIDC_CLIENT_SECRET:-}
 if [[ -z $oidc_client_secret && -n $oidc_arguments ]]; then
-  oidc_client_secret=$(sed -n 's/^PORTA_OIDC_CLIENT_SECRET=//p' "$environment_file" | tail -n 1)
+  oidc_client_secret=$(read_env_var PORTA_OIDC_CLIENT_SECRET "$environment_file")
 fi
 grep -v '^PORTA_EXIT_TOKEN_\|^PORTA_OIDC_CLIENT_SECRET=\|^PORTA_FEDERATION_TOKEN=\|^PORTA_MANIFEST_SECRET=\|^PORTA_UPSTREAM_MANIFEST_SECRET=' "$environment_file" >"$environment_file.new" || true
 if [[ -n $federation_token ]]; then
-  printf 'PORTA_FEDERATION_TOKEN=%s\n' "$federation_token" >>"$environment_file.new"
+  write_env_var PORTA_FEDERATION_TOKEN "$federation_token" >>"$environment_file.new"
 fi
 unset federation_token
 if [[ -n $manifest_signing_key && -n $manifest_secret ]]; then
-  printf 'PORTA_MANIFEST_SECRET=%s\n' "$manifest_secret" >>"$environment_file.new"
+  write_env_var PORTA_MANIFEST_SECRET "$manifest_secret" >>"$environment_file.new"
 fi
 unset manifest_secret
 if [[ -n $upstream_manifest && -n $upstream_manifest_secret ]]; then
-  printf 'PORTA_UPSTREAM_MANIFEST_SECRET=%s\n' "$upstream_manifest_secret" >>"$environment_file.new"
+  write_env_var PORTA_UPSTREAM_MANIFEST_SECRET "$upstream_manifest_secret" >>"$environment_file.new"
 fi
 unset upstream_manifest_secret
 if [[ -n $oidc_arguments && -n $oidc_client_secret ]]; then
-  printf 'PORTA_OIDC_CLIENT_SECRET=%s\n' "$oidc_client_secret" >>"$environment_file.new"
+  write_env_var PORTA_OIDC_CLIENT_SECRET "$oidc_client_secret" >>"$environment_file.new"
 fi
 unset oidc_client_secret
 for exit_token in "${exit_tokens[@]}"; do
@@ -2586,16 +2614,40 @@ if ! curl --silent --show-error --fail --noproxy '*' --connect-timeout 5 --max-t
   die "gateway started but did not become ready; see: sudo journalctl -u porta -n 50"
 fi
 landing_tls_arguments=()
+landing_probe_attempts=1
 if [[ $tls_mode == static ]]; then
   landing_tls_arguments+=(--cacert /etc/porta/tls/server.crt)
+else
+  # Fresh ACME deployments can take several seconds to complete TLS-ALPN-01 /
+  # HTTP-01 issuance after /readyz reports ready; retry before rolling back.
+  landing_probe_attempts=30
 fi
+landing_probe=
+for attempt in $(seq 1 "$landing_probe_attempts"); do
+  if $disable_public_portal || [[ -n $camouflage_upstream ]]; then
+    if landing_probe=$(curl --silent --show-error --noproxy '*' --head --output /dev/null \
+      --write-out '%{http_code}|%{content_type}' --connect-timeout 5 --max-time 30 \
+      "${landing_tls_arguments[@]}" \
+      --resolve "$domain:$port:127.0.0.1" "https://$domain:$port/"); then
+      break
+    fi
+  else
+    if landing_probe=$(curl --silent --show-error --fail --noproxy '*' --head --output /dev/null \
+      --write-out '%{http_code}|%{content_type}' --connect-timeout 5 --max-time 30 \
+      "${landing_tls_arguments[@]}" \
+      --resolve "$domain:$port:127.0.0.1" "https://$domain:$port/"); then
+      break
+    fi
+  fi
+  landing_probe=
+  if (( attempt < landing_probe_attempts )); then
+    sleep 2
+  fi
+done
+[[ -n $landing_probe ]] ||
+  die "gateway admin endpoint is ready but public TLS is unavailable"
+landing_status=${landing_probe%%|*}
 if $disable_public_portal || [[ -n $camouflage_upstream ]]; then
-  landing_probe=$(curl --silent --show-error --noproxy '*' --head --output /dev/null \
-    --write-out '%{http_code}|%{content_type}' --connect-timeout 5 --max-time 30 \
-    "${landing_tls_arguments[@]}" \
-    --resolve "$domain:$port:127.0.0.1" "https://$domain:$port/") ||
-    die "gateway admin endpoint is ready but public TLS is unavailable"
-  landing_status=${landing_probe%%|*}
   if $disable_public_portal && [[ -z $camouflage_upstream ]]; then
     [[ $landing_status == 404 || $landing_status == 200 ]] ||
       die "public endpoint returned unexpected HTTP $landing_status with --disable-public-portal"
@@ -2604,12 +2656,6 @@ if $disable_public_portal || [[ -n $camouflage_upstream ]]; then
       die "public camouflage endpoint returned unexpected HTTP $landing_status"
   fi
 else
-  landing_probe=$(curl --silent --show-error --fail --noproxy '*' --head --output /dev/null \
-    --write-out '%{http_code}|%{content_type}' --connect-timeout 5 --max-time 30 \
-    "${landing_tls_arguments[@]}" \
-    --resolve "$domain:$port:127.0.0.1" "https://$domain:$port/") ||
-    die "gateway admin endpoint is ready but public TLS is unavailable"
-  landing_status=${landing_probe%%|*}
   landing_content_type=${landing_probe#*|}
   [[ $landing_status == 200 ]] ||
     die "public endpoint returned HTTP $landing_status instead of the landing page"
@@ -2623,6 +2669,9 @@ ss -H -ltnp "sport = :$port" | grep -q '"porta-server"' ||
 ss -H -lunp "sport = :$port" | grep -q '"porta-server"' ||
   die "gateway is not listening on public UDP port $port"
 deployment_complete=true
+if [[ -n $pre_upgrade_backup ]]; then
+  PORTA_BACKUP_DIR=/var/backups/porta bash scripts/porta-backup.sh prune --keep 14 || true
+fi
 
 if [[ -n $download_base_url ]]; then
   client_download_summary="Client downloads: redirected after portal sign-in to $download_base_url"

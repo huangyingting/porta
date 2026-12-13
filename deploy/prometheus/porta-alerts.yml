@@ -46,8 +46,8 @@ groups:
           summary: "TLS certificate chain of {{ $labels.instance }} includes an ECDSA P-256 CA certificate that Chrome will distrust starting March 15, 2027"
 
       - alert: PortaUpstreamDisconnected
-        # Fires once a relay has connected at least once or is dropping relayed traffic.
-        expr: porta_upstream_connected == 0 and (porta_upstream_connections_total > 0 or porta_upstream_packets_total{direction="dropped"} > 0)
+        # Fires whenever a configured cascade relay cannot establish or loses its next-hop tunnel.
+        expr: porta_upstream_configured == 1 and porta_upstream_connected == 0
         for: 5m
         labels:
           severity: critical
