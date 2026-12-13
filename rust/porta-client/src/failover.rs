@@ -1073,6 +1073,8 @@ pub struct ResolvedCandidate {
     pub evasion: porta_wire::evasion::EvasionConfig,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub ech_config: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub doh_urls: Vec<String>,
     #[serde(default = "default_candidate_weight")]
     pub weight: u16,
 }
@@ -1487,6 +1489,8 @@ pub async fn resolve_profile_candidates(
                 .get(cand.gateway)
                 .copied()
                 .unwrap_or_else(default_candidate_weight);
+            let effective_doh_urls: Vec<String> =
+                doh_urls.iter().map(ToString::to_string).collect();
             ResolvedCandidate {
                 server: effective_urls[cand.gateway].clone(),
                 remote_address: cand.address.to_string(),
@@ -1496,6 +1500,7 @@ pub async fn resolve_profile_candidates(
                 ws_path: effective_ws_path,
                 evasion: effective_evasion,
                 ech_config: effective_ech_config,
+                doh_urls: effective_doh_urls,
                 weight: effective_weight,
             }
         })

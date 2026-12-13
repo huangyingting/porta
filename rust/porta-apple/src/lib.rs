@@ -149,6 +149,10 @@ struct ExternalSigner {
     public_key: String,
     sign: unsafe extern "C" fn(*mut c_void, *const u8, usize, *mut u8, usize, *mut usize) -> i32,
     context: usize,
+    /// Guards `context` lifetime across orphaned background workers: signing
+    /// holds a read lock while `porta_identity_free` takes a write lock and
+    /// marks `alive = false` before returning to the caller.
+    alive: std::sync::RwLock<bool>,
 }
 
 /// A connected tunnel.
@@ -260,8 +264,16 @@ impl ExternalSigner {
         let message = signature_payload(&proof, token, method, path);
         let mut signature = [0_u8; MAX_SIGNATURE];
         let mut length = 0_usize;
-        // SAFETY: the callback receives valid buffers of the stated sizes and
-        // the context the app registered with the identity.
+        let alive = self
+            .alive
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if !*alive {
+            return Err(ClientError::Closed);
+        }
+        // SAFETY: `alive` is true and held under a read lock, so
+        // `porta_identity_free` cannot return and let the caller free `context`
+        // until this callback returns.
         let status = unsafe {
             (self.sign)(
                 self.context as *mut c_void,
@@ -272,6 +284,7 @@ impl ExternalSigner {
                 &mut length,
             )
         };
+        drop(alive);
         if status != 0 || length == 0 || length > signature.len() {
             return Err(ClientError::permanent("the device key could not sign"));
         }
@@ -350,6 +363,7 @@ pub unsafe extern "C" fn porta_identity_external(
             public_key: URL_SAFE_NO_PAD.encode(key),
             sign,
             context: context as usize,
+            alive: std::sync::RwLock::new(true),
         })
     })();
     match result {
@@ -382,7 +396,17 @@ pub unsafe extern "C" fn porta_identity_device_id(identity: *const PortaIdentity
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn porta_identity_free(identity: *mut PortaIdentity) {
     if !identity.is_null() {
-        drop(Box::from_raw(identity));
+        let identity = Box::from_raw(identity);
+        if let IdentityKind::External(ref signer) = *identity.inner {
+            // Wait for any in-flight sign callback to finish and block future
+            // calls before returning so the caller can safely drop `context`.
+            let mut alive = signer
+                .alive
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            *alive = false;
+        }
+        drop(identity);
     }
 }
 
@@ -503,7 +527,11 @@ unsafe fn connect(
         false,
     )
     .map_err(|error| permanent(error.to_string()))?;
-    let cancellation = pending_child_token();
+    // Keep the established session's cancellation token decoupled from
+    // `PENDING_CANCELLATION` so cancelling future pending resolves/dials never
+    // terminates an already-connected session.
+    let pending = pending_child_token();
+    let session_cancellation = CancellationToken::new();
     let client = ClientConfig {
         url: server,
         token: token.clone(),
@@ -523,21 +551,30 @@ unsafe fn connect(
             token,
         }),
         socket_protector: None,
-        cancellation: cancellation.clone(),
+        cancellation: session_cancellation.clone(),
         browser: porta_client::fingerprint::Browser::platform_default(),
         evasion,
         ech_config,
     };
     let runtime = runtime().map_err(permanent)?;
     let mut connection = runtime
-        .block_on(porta_client::tunnel::connect(client))
+        .block_on(async {
+            let cancel_for_pending = session_cancellation.clone();
+            tokio::select! {
+                _ = pending.cancelled() => {
+                    cancel_for_pending.cancel();
+                    Err(ClientError::Closed)
+                }
+                result = porta_client::tunnel::connect(client) => result,
+            }
+        })
         .map_err(|error| classify(&error))?;
     if !client_excludes.is_empty() {
         connection.routing = connection.routing.with_exclusions(&client_excludes);
     }
     Ok(PortaSession {
         connection: Arc::new(connection),
-        cancellation,
+        cancellation: session_cancellation,
     })
 }
 
@@ -744,21 +781,27 @@ fn parse_evasion_settings(
     evasion_raw: Option<&str>,
     tls_ech_raw: Option<&str>,
 ) -> Result<porta_wire::evasion::EvasionConfig, String> {
+    let mut json_specified_ech = false;
     let mut evasion = match evasion_raw.map(str::trim) {
         None | Some("") => porta_wire::evasion::EvasionConfig::default(),
         Some(raw) if raw.starts_with('{') => {
-            let parsed = serde_json::from_str::<porta_wire::evasion::EvasionConfig>(raw)
+            let value: serde_json::Value = serde_json::from_str(raw)
                 .map_err(|error| format!("invalid evasion config JSON: {error}"))?;
-            parsed.validate().map_err(|error| error.to_string())?;
-            return Ok(parsed);
+            json_specified_ech = value
+                .as_object()
+                .is_some_and(|obj| obj.contains_key("tls_ech"));
+            serde_json::from_value::<porta_wire::evasion::EvasionConfig>(value)
+                .map_err(|error| format!("invalid evasion config JSON: {error}"))?
         }
         Some(preset) => porta_wire::evasion::EvasionConfig::from_preset(preset)
             .map_err(|error| error.to_string())?,
     };
-    if let Some(raw_ech) = tls_ech_raw.map(str::trim).filter(|s| !s.is_empty()) {
-        evasion.tls_ech = raw_ech
-            .parse()
-            .map_err(|error: porta_wire::evasion::EvasionParseError| error.to_string())?;
+    if !json_specified_ech {
+        if let Some(raw_ech) = tls_ech_raw.map(str::trim).filter(|s| !s.is_empty()) {
+            evasion.tls_ech = raw_ech
+                .parse()
+                .map_err(|error: porta_wire::evasion::EvasionParseError| error.to_string())?;
+        }
     }
     evasion.validate().map_err(|error| error.to_string())?;
     Ok(evasion)
@@ -995,7 +1038,6 @@ mod tests {
             identity: unsafe { (*identity).inner.clone() },
             token: "token-0123456789abcdef".to_owned(),
         };
-        unsafe { porta_identity_free(identity) };
         let proof = bound
             .proof("CONNECT", "/.well-known/masque/ip/*/*/")
             .unwrap();
@@ -1009,6 +1051,13 @@ mod tests {
             time::OffsetDateTime::now_utc(),
         )
         .unwrap();
+
+        // Once the caller frees the external identity (before freeing `context`),
+        // any orphaned background signer must fail closed without invoking `sign`.
+        unsafe { porta_identity_free(identity) };
+        drop(key);
+        let after_free = bound.proof("CONNECT", "/.well-known/masque/ip/*/*/");
+        assert!(matches!(after_free, Err(ClientError::Closed)));
     }
 
     #[test]
@@ -1150,6 +1199,11 @@ mod tests {
         assert_eq!(roundtrip, auto);
         let preserved = parse_evasion_settings(Some(&serialized), Some("off")).unwrap();
         assert_eq!(preserved.tls_ech, porta_wire::evasion::TlsEchMode::Require);
+
+        // JSON omitting tls_ech still applies an explicit tls_ech parameter.
+        let partial_json = r#"{"tls_fragment":"sni"}"#;
+        let merged = parse_evasion_settings(Some(partial_json), Some("require")).unwrap();
+        assert_eq!(merged.tls_ech, porta_wire::evasion::TlsEchMode::Require);
 
         assert!(parse_evasion_settings(Some("bogus"), None).is_err());
         assert!(parse_evasion_settings(Some("auto"), Some("bogus")).is_err());

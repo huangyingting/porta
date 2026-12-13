@@ -25,6 +25,10 @@ abstract class PortaBackend {
   /// True when the native platform supports connect-at-login scheduling.
   bool get supportsConnectAtLogin => false;
 
+  /// True when the native platform applies per-profile browser fingerprint selection.
+  bool get supportsBrowserFingerprint =>
+      platformName == 'linux' || platformName == 'windows';
+
   Stream<PortaSnapshot> get snapshots;
   Stream<PortaTrafficSample> get traffic;
 

@@ -30,7 +30,7 @@ class MethodChannelBackend extends PortaBackend {
   bool get supportsQrScan => Platform.isAndroid;
 
   @override
-  bool get supportsConnectAtLogin => Platform.isMacOS;
+  bool get supportsConnectAtLogin => Platform.isMacOS || Platform.isIOS;
 
   @override
   Stream<PortaSnapshot> get snapshots => _snapshotController.stream;
@@ -67,13 +67,31 @@ class MethodChannelBackend extends PortaBackend {
           }
         } catch (_) {}
       },
-      onError: (_) {},
+      onError: (Object error) {
+        if (_disposed) return;
+        _snapshotController.addError(
+          PortaBackendException(
+            'Live tunnel status stream error: $error',
+            isServiceUnavailable: true,
+          ),
+        );
+      },
+      onDone: () {
+        if (_disposed) return;
+        _snapshotController.addError(
+          const PortaBackendException(
+            'Live tunnel status updates stopped unexpectedly.',
+            isServiceUnavailable: true,
+          ),
+        );
+      },
     );
   }
 
   Future<PortaSnapshot> _invokeSnapshot(
     String method, [
     Map<String, dynamic>? args,
+    bool publish = true,
   ]) async {
     try {
       final raw = await _methodChannel.invokeMethod<dynamic>(method, args);
@@ -91,7 +109,7 @@ class MethodChannelBackend extends PortaBackend {
       final snapRaw = map['snapshot'];
       final snapMap = snapRaw is Map ? Map<String, dynamic>.from(snapRaw) : map;
       final snap = PortaSnapshot.fromJson(snapMap);
-      if (!_disposed) {
+      if (publish && !_disposed) {
         _snapshotController.add(snap);
       }
       return snap;
@@ -106,7 +124,7 @@ class MethodChannelBackend extends PortaBackend {
   }
 
   @override
-  Future<PortaSnapshot> fetchSnapshot() => _invokeSnapshot('snapshot');
+  Future<PortaSnapshot> fetchSnapshot() => _invokeSnapshot('snapshot', null, false);
 
   @override
   Future<PortaSnapshot> selectProfile(String id) =>

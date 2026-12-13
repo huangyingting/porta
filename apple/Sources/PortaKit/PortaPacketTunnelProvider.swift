@@ -345,7 +345,7 @@ open class PortaPacketTunnelProvider: NEPacketTunnelProvider {
         let manifestPublicKey = options["manifestPublicKey"] as? String
         let manifestSecret: String?
         if let secretRef = options["manifestSecretReference"] as? Data {
-            manifestSecret = try? Self.token(reference: secretRef)
+            manifestSecret = try Self.token(reference: secretRef)
         } else {
             manifestSecret = options["manifestSecret"] as? String
         }
@@ -440,6 +440,7 @@ open class PortaPacketTunnelProvider: NEPacketTunnelProvider {
             let candidateWsPath = candidate.wsPath.isEmpty ? profileWsPath : candidate.wsPath
             let candidateEchConfig = candidate.echConfig.isEmpty ? profileEchConfig : candidate.echConfig
             let candidateEvasion = candidate.evasionJson.isEmpty ? profileEvasion : candidate.evasionJson
+            let candidateDohUrls = candidate.dohUrls.isEmpty ? dohUrls : candidate.dohUrls
             record("Connecting to \(candidate.server) (\(candidate.remoteAddress))")
             do {
                 let session = try TunnelSession.connect(
@@ -451,7 +452,7 @@ open class PortaPacketTunnelProvider: NEPacketTunnelProvider {
                     tlsSni: candidateSni,
                     wsPath: candidateWsPath,
                     excludeRoutes: excludeRoutes,
-                    dohUrls: dohUrls,
+                    dohUrls: candidateDohUrls,
                     bypassChina: bypassChina,
                     transport: candidateTransport,
                     evasion: candidateEvasion,
