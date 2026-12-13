@@ -12,6 +12,7 @@ class ProfileEditorSheet extends StatefulWidget {
     required this.supportsConnectAtLogin,
     required this.supportsQrScan,
     this.supportsBrowserFingerprint = true,
+    this.asDialog = false,
     required this.onScanQr,
     required this.onSave,
     this.getError,
@@ -22,6 +23,7 @@ class ProfileEditorSheet extends StatefulWidget {
   final bool supportsConnectAtLogin;
   final bool supportsQrScan;
   final bool supportsBrowserFingerprint;
+  final bool asDialog;
   final Future<String?> Function() onScanQr;
   final Future<bool> Function(ProfileDraft draft) onSave;
   final String? Function()? getError;
@@ -243,15 +245,22 @@ class _ProfileEditorSheetState extends State<ProfileEditorSheet> {
   Widget build(BuildContext context) {
     final palette = PortaPalette.of(context);
     final s = widget.strings;
-    final bottomInset = MediaQuery.of(context).viewInsets.bottom;
+    final bottomInset =
+        widget.asDialog ? 0.0 : MediaQuery.of(context).viewInsets.bottom;
 
     return Container(
       decoration: BoxDecoration(
         color: palette.surface,
-        borderRadius: const BorderRadius.vertical(top: Radius.circular(24)),
-        border: Border(top: BorderSide(color: palette.borderStrong)),
+        borderRadius: widget.asDialog
+            ? BorderRadius.circular(24)
+            : const BorderRadius.vertical(top: Radius.circular(24)),
+        border: widget.asDialog
+            ? Border.all(color: palette.borderStrong)
+            : Border(top: BorderSide(color: palette.borderStrong)),
       ),
-      padding: EdgeInsets.fromLTRB(20, 14, 20, 20 + bottomInset),
+      padding: widget.asDialog
+          ? const EdgeInsets.fromLTRB(24, 20, 24, 24)
+          : EdgeInsets.fromLTRB(20, 14, 20, 20 + bottomInset),
       child: SingleChildScrollView(
         child: Form(
           key: _formKey,
@@ -259,33 +268,49 @@ class _ProfileEditorSheetState extends State<ProfileEditorSheet> {
             mainAxisSize: MainAxisSize.min,
             crossAxisAlignment: CrossAxisAlignment.start,
             children: <Widget>[
-              Center(
-                child: Container(
-                  width: 36,
-                  height: 4,
-                  decoration: BoxDecoration(
-                    color: palette.borderStrong,
-                    borderRadius: BorderRadius.circular(999),
-                  ),
-                ),
-              ),
-              const SizedBox(height: 14),
-              Row(
-                children: <Widget>[
-                  Text(
-                    _isEdit ? s.editProfile : s.addProfile,
-                    style: TextStyle(
-                      fontSize: 18,
-                      fontWeight: FontWeight.w700,
-                      color: palette.textPrimary,
+              if (!widget.asDialog) ...<Widget>[
+                Center(
+                  child: Container(
+                    width: 36,
+                    height: 4,
+                    decoration: BoxDecoration(
+                      color: palette.borderStrong,
+                      borderRadius: BorderRadius.circular(999),
                     ),
                   ),
-                  const Spacer(),
+                ),
+                const SizedBox(height: 14),
+              ],
+              Row(
+                children: <Widget>[
+                  Expanded(
+                    child: Text(
+                      _isEdit ? s.editProfile : s.addProfile,
+                      style: TextStyle(
+                        fontSize: 18,
+                        fontWeight: FontWeight.w700,
+                        color: palette.textPrimary,
+                      ),
+                    ),
+                  ),
                   if (widget.supportsQrScan)
                     TextButton.icon(
                       onPressed: _handleScanQr,
                       icon: const Icon(Icons.qr_code_scanner_rounded, size: 18),
                       label: Text(s.scanQr),
+                    ),
+                  if (widget.asDialog)
+                    IconButton(
+                      tooltip: s.cancel,
+                      onPressed: _saving
+                          ? null
+                          : () => Navigator.of(context).pop(false),
+                      icon: Icon(
+                        Icons.close_rounded,
+                        size: 20,
+                        color: palette.textSecondary,
+                      ),
+                      visualDensity: VisualDensity.compact,
                     ),
                 ],
               ),

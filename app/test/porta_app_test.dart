@@ -9,7 +9,10 @@ import 'package:porta_app/models/porta_models.dart';
 import 'package:porta_app/services/porta_backend.dart';
 import 'package:porta_app/services/porta_controller.dart';
 import 'package:porta_app/theme/porta_theme.dart';
+import 'package:porta_app/theme/responsive.dart';
+import 'package:porta_app/widgets/profile_card.dart';
 import 'package:porta_app/widgets/profile_editor_sheet.dart';
+import 'package:porta_app/widgets/status_hero_card.dart';
 
 class _FakeBackend extends PortaBackend {
   final _snapCtrl = StreamController<PortaSnapshot>.broadcast();
@@ -17,7 +20,7 @@ class _FakeBackend extends PortaBackend {
 
   PortaSnapshot state = const PortaSnapshot(
     platform: 'linux',
-    version: '0.1.74',
+    version: '0.1.75',
     selectedProfileId: 'p1',
     status: 'Disconnected',
     detail: 'Choose a profile to connect securely.',
@@ -750,6 +753,163 @@ void main() {
     await controller.togglePrimaryConnection();
     expect(controller.snapshot.connected, isFalse);
     expect(controller.snapshot.disconnecting, isTrue);
+
+    controller.dispose();
+  });
+
+  test('PortaLayout classifies phone, tablet portrait, and tablet landscape widths', () {
+    expect(PortaLayout.ofWidth(390), PortaLayoutClass.compact);
+    expect(PortaLayout.ofWidth(719), PortaLayoutClass.compact);
+    expect(PortaLayout.ofWidth(720), PortaLayoutClass.medium);
+    expect(PortaLayout.ofWidth(768), PortaLayoutClass.medium);
+    expect(PortaLayout.ofWidth(1079), PortaLayoutClass.medium);
+    expect(PortaLayout.ofWidth(1080), PortaLayoutClass.expanded);
+    expect(PortaLayout.ofWidth(1280), PortaLayoutClass.expanded);
+
+    expect(PortaLayout.profileGridColumns(520), 1);
+    expect(PortaLayout.profileGridColumns(600), 2);
+    expect(PortaLayout.profileGridColumns(1000), 3);
+
+    expect(PortaLayout.useTwoPaneOverview(680), isFalse);
+    expect(PortaLayout.useTwoPaneOverview(840), isTrue);
+
+    expect(PortaLayout.useDialogEditor(520), isFalse);
+    expect(PortaLayout.useDialogEditor(768), isTrue);
+  });
+
+  testWidgets('Tablet portrait uses NavigationRail, 2-column profile grid, and Dialog editor',
+      (WidgetTester tester) async {
+    tester.view.physicalSize = const Size(768, 1024);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(() {
+      tester.view.resetPhysicalSize();
+      tester.view.resetDevicePixelRatio();
+    });
+
+    final backend = _FakeBackend();
+    backend.state = const PortaSnapshot(
+      platform: 'ios',
+      selectedProfileId: 'p1',
+      status: 'Disconnected',
+      detail: 'Choose a profile to connect securely.',
+      tone: PortaTone.offline,
+      profiles: <PortaProfile>[
+        PortaProfile(
+          id: 'p1',
+          name: 'Tokyo Edge',
+          serverUrl: 'https://jp.porta.example:443',
+          selected: true,
+        ),
+        PortaProfile(
+          id: 'p2',
+          name: 'Singapore Core',
+          serverUrl: 'https://sg.porta.example:443',
+        ),
+      ],
+    );
+    final controller = PortaController(backend: backend);
+
+    await tester.pumpWidget(PortaApp(controller: controller));
+    await tester.pumpAndSettle();
+
+    expect(find.byType(NavigationRail), findsOneWidget);
+    expect(find.byType(NavigationBar), findsNothing);
+    final rail = tester.widget<NavigationRail>(find.byType(NavigationRail));
+    expect(rail.extended, isFalse);
+
+    // Switch to Profiles tab via NavigationRail and verify 2-column layout.
+    await tester.tap(
+      find.descendant(
+        of: find.byType(NavigationRail),
+        matching: find.text('Profiles'),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    final cards = find.byType(ProfileCard);
+    expect(cards, findsNWidgets(2));
+    final firstPos = tester.getTopLeft(cards.at(0));
+    final secondPos = tester.getTopLeft(cards.at(1));
+    expect(secondPos.dx, greaterThan(firstPos.dx));
+    expect((secondPos.dy - firstPos.dy).abs(), lessThan(2.0));
+
+    // Opening Add Profile on tablet uses a centered Dialog instead of a bottom sheet.
+    await tester.tap(find.byTooltip('Add Profile'));
+    await tester.pumpAndSettle();
+    expect(find.byType(Dialog), findsOneWidget);
+    expect(
+      tester.widget<ProfileEditorSheet>(find.byType(ProfileEditorSheet)).asDialog,
+      isTrue,
+    );
+
+    await tester.tap(find.byIcon(Icons.close_rounded));
+    await tester.pumpAndSettle();
+    expect(find.byType(Dialog), findsNothing);
+
+    controller.dispose();
+  });
+
+  testWidgets('Tablet landscape uses extended NavigationRail and two-pane Overview dashboard',
+      (WidgetTester tester) async {
+    tester.view.physicalSize = const Size(1280, 800);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(() {
+      tester.view.resetPhysicalSize();
+      tester.view.resetDevicePixelRatio();
+    });
+
+    final backend = _FakeBackend();
+    backend.state = const PortaSnapshot(
+      platform: 'android',
+      selectedProfileId: 'p1',
+      status: 'Connected',
+      detail: 'HTTP/3 MASQUE active',
+      tone: PortaTone.connected,
+      connected: true,
+      running: true,
+      profiles: <PortaProfile>[
+        PortaProfile(
+          id: 'p1',
+          name: 'Tokyo Edge',
+          serverUrl: 'https://jp.porta.example:443',
+          selected: true,
+          active: true,
+        ),
+        PortaProfile(
+          id: 'p2',
+          name: 'Hong Kong Relay',
+          serverUrl: 'https://hk.porta.example:443',
+        ),
+      ],
+      activity: <String>[
+        'Connected over HTTP/3 to jp.porta.example',
+        'Routing: full tunnel with China direct bypass',
+      ],
+    );
+    final controller = PortaController(backend: backend);
+
+    await tester.pumpWidget(PortaApp(controller: controller));
+    await tester.pump(const Duration(milliseconds: 200));
+
+    expect(find.byType(NavigationRail), findsOneWidget);
+    expect(find.byType(NavigationBar), findsNothing);
+    final rail = tester.widget<NavigationRail>(find.byType(NavigationRail));
+    expect(rail.extended, isTrue);
+
+    // Overview renders StatusHeroCard on the left pane and ProfileCard on the right pane.
+    final heroPos = tester.getTopLeft(find.byType(StatusHeroCard));
+    final firstProfilePos = tester.getTopLeft(find.byType(ProfileCard).first);
+    expect(firstProfilePos.dx, greaterThan(heroPos.dx + 250));
+
+    // Activity tab renders cleanly on wide screens without overflow.
+    await tester.tap(
+      find.descendant(
+        of: find.byType(NavigationRail),
+        matching: find.text('Activity'),
+      ),
+    );
+    await tester.pump(const Duration(milliseconds: 200));
+    expect(find.textContaining('Connected over HTTP/3'), findsOneWidget);
 
     controller.dispose();
   });
