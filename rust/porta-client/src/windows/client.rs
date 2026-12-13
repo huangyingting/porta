@@ -77,6 +77,12 @@ pub struct Config {
     pub gateway_ech_configs: Vec<Option<Vec<u8>>>,
     /// Full-tunnel prefixes bypassed locally (`--exclude-route`, `--bypass-china`).
     pub exclude_routes: Vec<ipnet::IpNet>,
+    /// Install fail-closed WFP protection before attempting the first handshake
+    /// (used when reconnecting after a temporary captive-portal sign-in pause).
+    pub protect_before_connect: bool,
+    /// Previously protected gateway endpoints to fall back to when
+    /// `protect_before_connect` is set and fresh DNS/manifest bootstrap fails.
+    pub fallback_endpoints: Vec<SocketAddr>,
 }
 
 #[derive(Clone, Debug)]
@@ -206,7 +212,8 @@ pub async fn run(
                 }
             })
     });
-    let mut attested = false;
+    let attested = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut opportunistic_attest_attempted = false;
     let mut upgraded = false;
 
     let mut network = if config.manual_network {
@@ -384,6 +391,16 @@ pub async fn run(
                 let _ = error;
             }
             Err(error) => {
+                if config.protect_before_connect && !network_active {
+                    if let Some(manager) = network.as_mut() {
+                        let _ = manager.lockdown(&config.interface_name).await;
+                    }
+                    return Err(retained_if_needed(
+                        &config,
+                        &network,
+                        std::io::Error::other(format!("resolve manifest: {error}")),
+                    ));
+                }
                 return Err(RunError::Invalid(format!("resolve manifest: {error}")));
             }
         }
@@ -399,7 +416,7 @@ pub async fn run(
             observer.event(Event::RecoveringNetwork);
         }
         vec![relay]
-    } else if let Some(manager) = network.as_ref() {
+    } else if let Some(manager) = network.as_mut() {
         let saved = manager.recovery_endpoints()?;
         if saved.is_empty() {
             if network_active {
@@ -411,7 +428,7 @@ pub async fn run(
                     ),
                 ));
             }
-            ordered_candidates(
+            match ordered_candidates(
                 &servers,
                 &gateway_tls,
                 &gateway_snis,
@@ -424,7 +441,30 @@ pub async fn run(
                 true,
                 &cancellation,
             )
-            .await?
+            .await
+            {
+                Ok(resolved) => resolved,
+                Err(err) if config.protect_before_connect => {
+                    let restored = (!config.fallback_endpoints.is_empty())
+                        .then(|| {
+                            restored_candidates(
+                                &servers,
+                                &relay_mappings,
+                                config.fallback_endpoints.clone(),
+                            )
+                            .ok()
+                        })
+                        .flatten()
+                        .filter(|list| !list.is_empty());
+                    if let Some(restored) = restored {
+                        restored
+                    } else {
+                        let _ = manager.lockdown(&config.interface_name).await;
+                        return Err(retained_if_needed(&config, &network, err));
+                    }
+                }
+                Err(err) => return Err(err),
+            }
         } else {
             observer.event(Event::RecoveringNetwork);
             restored_candidates(&servers, &relay_mappings, saved)?
@@ -445,6 +485,10 @@ pub async fn run(
         )
         .await?
     };
+    if let Some(manager) = network.as_mut() {
+        let all_addrs: Vec<SocketAddr> = endpoints.iter().map(|c| c.address).collect();
+        manager.record_recovery_endpoints(&all_addrs);
+    }
 
     struct TunAbortGuard(Option<Tun>);
     impl TunAbortGuard {
@@ -529,11 +573,19 @@ pub async fn run(
             remote_address,
         });
 
-        if let Some(manager) = network.as_mut().filter(|_| network_active) {
+        if let Some(manager) = network
+            .as_mut()
+            .filter(|_| network_active || config.protect_before_connect)
+        {
+            let all_addrs: Vec<SocketAddr> = endpoints.iter().map(|c| c.address).collect();
+            manager.record_recovery_endpoints(&all_addrs);
             if let Err(source) = manager
                 .prepare(&config.interface_name, &remote_address)
                 .await
             {
+                if manager.needs_cleanup() {
+                    network_active = true;
+                }
                 if config.reconnect && source.is_transient_underlay_loss() {
                     let delay = reconnect_delay(failures, config.reconnect_max_delay);
                     failures = failures.saturating_add(1);
@@ -563,6 +615,7 @@ pub async fn run(
                 )
                 .await);
             }
+            network_active = true;
         }
 
         let effective_transport = match config.transport {
@@ -620,35 +673,58 @@ pub async fn run(
             }
             Err(error)
                 if error.denial() == Some(crate::tunnel::AccountDenial::HardwareRequired)
-                    && !(attested && upgraded) =>
+                    && !(attested.load(std::sync::atomic::Ordering::Acquire) && upgraded) =>
             {
                 let current = current_identity();
+                let already_attested = attested.load(std::sync::atomic::Ordering::Acquire);
                 match current.tpm_key() {
-                    Some(key) if !attested => {
+                    Some(key) if !already_attested => {
                         // Prove the key, then connect again at once.
-                        attested = true;
                         observer.event(Event::Reconnecting {
                             reason: "proving to the gateway that the device key is in the TPM"
                                 .to_owned(),
                             delay: Duration::ZERO,
                             sign_in_required: false,
                         });
-                        if let Err(reason) =
-                            crate::tpm::attest(&attestation_config, Arc::clone(key)).await
-                        {
-                            return Err(fail_after_device(
-                                &config,
-                                &network,
-                                tun.as_ref(),
-                                &mut reader,
-                                ClientError::permanent(format!(
-                                    "the account requires a hardware-protected device key, and the TPM could not prove this one: {reason}"
-                                )),
-                            )
-                            .await);
+                        match crate::tpm::attest(&attestation_config, Arc::clone(key)).await {
+                            Ok(_) => {
+                                attested.store(true, std::sync::atomic::Ordering::Release);
+                                endpoint_index = endpoint_index.saturating_sub(1);
+                                continue;
+                            }
+                            Err(reason) if config.reconnect && reason.is_retryable() => {
+                                let delay = reconnect_delay(failures, config.reconnect_max_delay);
+                                failures = failures.saturating_add(1);
+                                observer.event(Event::Reconnecting {
+                                    reason: reason.to_string(),
+                                    delay,
+                                    sign_in_required: false,
+                                });
+                                if wait_or_cancel(delay, &cancellation).await {
+                                    continue;
+                                }
+                                return stop(
+                                    &config,
+                                    &mut network,
+                                    tun.as_ref(),
+                                    reader.take(),
+                                    &observer,
+                                )
+                                .await;
+                            }
+                            Err(reason) => {
+                                return Err(fail_after_device(
+                                    &config,
+                                    &network,
+                                    tun.as_ref(),
+                                    &mut reader,
+                                    ClientError::permanent(format!(
+                                        "the account requires a hardware-protected device key, and the TPM could not prove this one: {reason}"
+                                    )),
+                                )
+                                .await);
+                            }
                         }
-                        endpoint_index = endpoint_index.saturating_sub(1);
-                        continue;
                     }
                     None if !upgraded => {
                         // A key from before TPM support: move to the TPM and
@@ -817,13 +893,18 @@ pub async fn run(
         }
         while packet_rx.try_recv().is_ok() {}
 
-        if let Some(key) = current_identity().tpm_key().filter(|_| !attested) {
-            // Let the gateway record the key as hardware-protected; the
-            // tunnel does not wait for it.
-            attested = true;
+        if let Some(key) = current_identity().tpm_key().filter(|_| {
+            !opportunistic_attest_attempted && !attested.load(std::sync::atomic::Ordering::Acquire)
+        }) {
+            // Let the gateway record the key as hardware-protected; mark
+            // `attested` only after the gateway accepts the proof.
+            opportunistic_attest_attempted = true;
             let key = Arc::clone(key);
+            let attested_flag = Arc::clone(&attested);
             tokio::spawn(async move {
-                let _ = crate::tpm::attest(&attestation_config, key).await;
+                if crate::tpm::attest(&attestation_config, key).await.is_ok() {
+                    attested_flag.store(true, std::sync::atomic::Ordering::Release);
+                }
             });
         }
         observer.event(Event::Connected(Box::new(ConnectionInfo {

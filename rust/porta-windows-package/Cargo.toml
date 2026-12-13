@@ -9,6 +9,8 @@ name = "porta-package-windows"
 path = "src/main.rs"
 
 [dependencies]
+hex.workspace = true
+sha2.workspace = true
 zip = { version = "9.8.2", default-features = false, features = ["deflate"] }
 
 [dev-dependencies]

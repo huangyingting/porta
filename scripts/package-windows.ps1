@@ -6,7 +6,7 @@ Wintun, and packages porta-client-windows-amd64.zip.
 [CmdletBinding()]
 param(
     [string]$OutputZip = "porta-client-windows-amd64.zip",
-    [string]$PackageDir = "package"
+    [string]$PackageDir = ""
 )
 
 $ErrorActionPreference = "Stop"
@@ -14,6 +14,7 @@ $ErrorActionPreference = "Stop"
 $wintunVersion = "0.14.1"
 $wintunUrl = "https://www.wintun.net/builds/wintun-$wintunVersion.zip"
 $wintunSha256 = "07C256185D6EE3652E09FA55C0B673E2624B565E02C4B9091C79CA7D2F24EF51"
+$wintunDllSha256 = "E5DA8447DC2C320EDC0FC52FA01885C103DE8C118481F683643CACC3220DAFCE"
 
 cargo build --manifest-path rust/Cargo.toml --locked --release `
     --target x86_64-pc-windows-msvc `
@@ -31,39 +32,58 @@ try {
     Pop-Location
 }
 
-if (Test-Path -LiteralPath $PackageDir) {
-    Remove-Item -LiteralPath $PackageDir -Recurse -Force
-}
-New-Item -ItemType Directory -Path $PackageDir -Force | Out-Null
-$cargoTargetDir = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { "rust\target" }
-Copy-Item app\build\windows\x64\runner\Release\* -Destination $PackageDir -Recurse -Force
-Copy-Item (Join-Path $cargoTargetDir "x86_64-pc-windows-msvc\release\porta_windows.dll") (Join-Path $PackageDir "porta_windows.dll")
-Copy-Item (Join-Path $cargoTargetDir "x86_64-pc-windows-msvc\release\porta-client.exe") (Join-Path $PackageDir "porta-cli.exe")
+$stagingRoot = Join-Path ([IO.Path]::GetTempPath()) ("porta-win-pkg-" + [Guid]::NewGuid().ToString("N"))
+New-Item -ItemType Directory -Path $stagingRoot -Force | Out-Null
+$createdStagingRoot = $true
+$stageDir = Join-Path $stagingRoot "bundle"
+New-Item -ItemType Directory -Path $stageDir -Force | Out-Null
 
-$wintunZip = "wintun.zip"
-$wintunDir = "wintun"
 try {
+    if ($PackageDir) {
+        if (Test-Path -LiteralPath $PackageDir) {
+            throw "Refusing to overwrite pre-existing PackageDir '$PackageDir'; specify a non-existent path or omit -PackageDir."
+        }
+        New-Item -ItemType Directory -Path $PackageDir -Force | Out-Null
+        $stageDir = $PackageDir
+    }
+
+    $cargoTargetDir = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { "rust\target" }
+    Copy-Item app\build\windows\x64\runner\Release\* -Destination $stageDir -Recurse -Force
+    Copy-Item (Join-Path $cargoTargetDir "x86_64-pc-windows-msvc\release\porta_windows.dll") (Join-Path $stageDir "porta_windows.dll")
+    Copy-Item (Join-Path $cargoTargetDir "x86_64-pc-windows-msvc\release\porta-client.exe") (Join-Path $stageDir "porta-cli.exe")
+
+    $wintunZip = Join-Path $stagingRoot "wintun.zip"
+    $wintunDir = Join-Path $stagingRoot "wintun"
     Invoke-WebRequest -Uri $wintunUrl -OutFile $wintunZip
     if ((Get-FileHash $wintunZip -Algorithm SHA256).Hash -ne $wintunSha256) {
         throw "Wintun archive checksum mismatch"
     }
-    if (Test-Path -LiteralPath $wintunDir) {
-        Remove-Item -LiteralPath $wintunDir -Recurse -Force
+    New-Item -ItemType Directory -Path $wintunDir -Force | Out-Null
+    Expand-Archive -LiteralPath $wintunZip -DestinationPath $wintunDir
+    $wintunDll = Join-Path $wintunDir "wintun\bin\amd64\wintun.dll"
+    if ((Get-FileHash $wintunDll -Algorithm SHA256).Hash -ne $wintunDllSha256) {
+        throw "Extracted wintun.dll checksum mismatch"
     }
-    Expand-Archive $wintunZip -DestinationPath $wintunDir
-    Copy-Item (Join-Path $wintunDir "wintun\bin\amd64\wintun.dll") (Join-Path $PackageDir "wintun.dll")
+    Copy-Item -LiteralPath $wintunDll -Destination (Join-Path $stageDir "wintun.dll")
+
+    foreach ($requiredData in @("data\icudtl.dat", "data\app.so", "data\flutter_assets")) {
+        $fullDataPath = Join-Path $stageDir $requiredData
+        if (-not (Test-Path -LiteralPath $fullDataPath)) {
+            throw "Flutter Windows release bundle is missing required asset: $requiredData"
+        }
+    }
+
+    $previousWintunEnv = $env:PORTA_WINTUN_DLL_SHA256
+    $env:PORTA_WINTUN_DLL_SHA256 = $wintunDllSha256
+    try {
+        cargo run --manifest-path rust/Cargo.toml --locked --release `
+            --package porta-windows-package -- $OutputZip $stageDir
+        if ($LASTEXITCODE -ne 0) { throw "Windows packaging failed" }
+    } finally {
+        $env:PORTA_WINTUN_DLL_SHA256 = $previousWintunEnv
+    }
 } finally {
-    Remove-Item -LiteralPath $wintunZip -Force -ErrorAction SilentlyContinue
-    Remove-Item -LiteralPath $wintunDir -Recurse -Force -ErrorAction SilentlyContinue
-}
-
-foreach ($requiredData in @("data\icudtl.dat", "data\app.so", "data\flutter_assets")) {
-    $fullDataPath = Join-Path $PackageDir $requiredData
-    if (-not (Test-Path -LiteralPath $fullDataPath)) {
-        throw "Flutter Windows release bundle is missing required asset: $requiredData"
+    if ($createdStagingRoot -and (Test-Path -LiteralPath $stagingRoot)) {
+        Remove-Item -LiteralPath $stagingRoot -Recurse -Force -ErrorAction SilentlyContinue
     }
 }
-
-cargo run --manifest-path rust/Cargo.toml --locked --release `
-    --package porta-windows-package -- $OutputZip $PackageDir
-if ($LASTEXITCODE -ne 0) { throw "Windows packaging failed" }
