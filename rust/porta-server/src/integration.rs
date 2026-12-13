@@ -922,6 +922,25 @@ impl WebRegistry for WebRegistryAdapter {
             .portal_client_token_matches(client_id, token_hash)
     }
 
+    fn client_access_token(
+        &self,
+        id: &str,
+    ) -> Result<(WebIdentity, Option<zeroize::Zeroizing<String>>, bool), WebRegistryError> {
+        self.registry
+            .client_access_token(id)
+            .map(|(identity, token, enabled)| {
+                (
+                    WebIdentity {
+                        id: identity.id,
+                        name: identity.name,
+                    },
+                    token,
+                    enabled,
+                )
+            })
+            .map_err(web_registry_error)
+    }
+
     fn set_client_limits<'a>(
         &'a self,
         id: &'a str,
@@ -1203,6 +1222,7 @@ fn web_client_summary(
         },
         standard_clients: summary.standard_clients,
         require_hardware: summary.require_hardware,
+        has_saved_token: summary.has_saved_token,
         devices: summary
             .devices
             .into_iter()

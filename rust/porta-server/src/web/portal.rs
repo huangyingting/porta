@@ -1780,7 +1780,87 @@ impl Portal {
                 b"invalid request origin\n".to_vec(),
             ));
         }
-        self.admin.handle(request, Some(actor)).await
+        let response = self.admin.handle(request, Some(actor)).await;
+        if request.method == "POST"
+            && (request.path == "/api/client-access"
+                || (request.path.starts_with("/api/clients/") && request.path.ends_with("/share")))
+        {
+            if let Some(mut resp) = response {
+                if resp.status == 200 {
+                    self.enrich_admin_access_response(request, &mut resp, now);
+                }
+                return Some(resp);
+            }
+        }
+        response
+    }
+
+    fn enrich_admin_access_response(
+        &self,
+        request: &RequestContext,
+        response: &mut Response,
+        now: u64,
+    ) {
+        let Ok(mut body_json) = serde_json::from_slice::<serde_json::Value>(&response.body) else {
+            return;
+        };
+        let Some(obj) = body_json.as_object_mut() else {
+            return;
+        };
+        let req_json = serde_json::from_slice::<serde_json::Value>(&request.body).ok();
+        let origin_raw = req_json
+            .as_ref()
+            .and_then(|v| v.get("origin"))
+            .and_then(|v| v.as_str())
+            .unwrap_or_default();
+        let Ok(origin) = client_access_origin(origin_raw) else {
+            return;
+        };
+        let token = obj
+            .get("token")
+            .and_then(|v| v.as_str())
+            .map(str::to_owned)
+            .or_else(|| {
+                req_json
+                    .as_ref()
+                    .and_then(|v| v.get("token"))
+                    .and_then(|v| v.as_str())
+                    .map(str::to_owned)
+            });
+        let Some(token) = token else {
+            return;
+        };
+        let client_name = obj
+            .get("name")
+            .and_then(|v| v.as_str())
+            .map(str::to_owned)
+            .or_else(|| {
+                self.registry
+                    .authenticate_portal(&token)
+                    .ok()
+                    .map(|i| i.name)
+            })
+            .unwrap_or_else(|| "Porta".to_owned());
+        if let Ok(payload) = self.build_portal_profile_uri(&client_name, &origin, &token, now) {
+            let qr = qr_code_data_uri(&payload).or_else(|err| {
+                if self.profile_options.inline_manifest {
+                    let compact = self
+                        .build_portal_profile_uri_inner(&client_name, &origin, &token, now, false)
+                        .map_err(|_| ())?;
+                    qr_code_data_uri(&compact)
+                } else {
+                    Err(err)
+                }
+            });
+            obj.insert("profile_uri".into(), serde_json::Value::String(payload));
+            if let Ok(qr_img) = qr {
+                obj.insert("profile_qr".into(), serde_json::Value::String(qr_img));
+            }
+            if let Ok(mut encoded) = serde_json::to_vec(&body_json) {
+                encoded.push(b'\n');
+                response.body = encoded;
+            }
+        }
     }
 
     fn serve_downloads_page(&self, request: &RequestContext, now: u64) -> Response {
@@ -2232,19 +2312,48 @@ pub fn create_client_access(
         Ok(identity) => identity,
         Err(_) => return error_json(400, "Client access is not available for this token"),
     };
-    if let Err(message) = profile_qr_payload(&ProfileQrInput {
-        name: identity.name,
-        server: origin.clone(),
-        token: input.token.clone(),
-    }) {
-        return error_json(400, message);
+    build_client_access_response(identity, &input.token, None, admin_token, &origin)
+}
+
+pub fn create_existing_client_access(
+    identity: super::admin::ClientIdentity,
+    token: &str,
+    enabled: bool,
+    admin_token: &str,
+    raw_origin: &str,
+) -> Response {
+    let origin = match client_access_origin(raw_origin) {
+        Ok(origin) => origin,
+        Err(_) => return error_json(400, "A valid public HTTPS origin is required"),
+    };
+    if !(16..=512).contains(&token.len()) {
+        return error_json(400, "Invalid client token");
     }
+    build_client_access_response(identity, token, Some(enabled), admin_token, &origin)
+}
+
+fn build_client_access_response(
+    identity: super::admin::ClientIdentity,
+    token: &str,
+    include_existing_meta: Option<bool>,
+    admin_token: &str,
+    origin: &str,
+) -> Response {
+    let profile_uri = match profile_qr_payload(&ProfileQrInput {
+        name: identity.name.clone(),
+        server: origin.to_owned(),
+        token: token.to_owned(),
+    }) {
+        Ok(uri) => uri,
+        Err(message) => return error_json(400, message),
+    };
+    let profile_qr = qr_code_data_uri(&profile_uri).unwrap_or_default();
     let ticket = match seal_client_access(
         admin_token,
-        &origin,
+        origin,
         &ClientAccessClaim {
             client_id: identity.id,
-            token: input.token,
+            token: token.to_owned(),
             expires_at: None,
         },
     ) {
@@ -2259,7 +2368,30 @@ pub fn create_client_access(
         Ok(image) => image,
         Err(_) => return error_json(500, "Unable to create access QR code"),
     };
-    json_response(200, &serde_json::json!({ "url": link, "image": image }))
+    if let Some(enabled) = include_existing_meta {
+        json_response(
+            200,
+            &serde_json::json!({
+                "url": link,
+                "image": image,
+                "profile_uri": profile_uri,
+                "profile_qr": profile_qr,
+                "token": token,
+                "name": identity.name,
+                "enabled": enabled,
+            }),
+        )
+    } else {
+        json_response(
+            200,
+            &serde_json::json!({
+                "url": link,
+                "image": image,
+                "profile_uri": profile_uri,
+                "profile_qr": profile_qr,
+            }),
+        )
+    }
 }
 
 fn error_json(status: u16, message: &str) -> Response {
