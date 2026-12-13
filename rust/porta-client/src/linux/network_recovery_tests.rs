@@ -19,6 +19,7 @@ struct FakeState {
     sysctl: HashMap<String, String>,
     dns: HashMap<String, String>,
     domains: HashMap<String, String>,
+    custom_ipv6_rules: Option<String>,
     commands: Vec<String>,
     scripts: Vec<String>,
     mutations: usize,
@@ -168,6 +169,20 @@ impl FakeCommands {
                     Some("dns") => {
                         state.dns.insert(arguments[1].clone(), arguments[2].clone());
                     }
+                    Some("domain") if arguments.len() == 1 => {
+                        let mut lines = vec![format!(
+                            "Global: {}",
+                            state.domains.get("Global").map_or("", String::as_str)
+                        )];
+                        for (name, domains) in &state.domains {
+                            if name == "Global" {
+                                continue;
+                            }
+                            let idx = state.links.get(name).map_or(99, |link| link.index);
+                            lines.push(format!("Link {idx} ({name}): {domains}"));
+                        }
+                        return Ok(lines.join("\n"));
+                    }
                     Some("domain") if arguments.len() == 2 => {
                         return Ok(format!(
                             "Link 10 ({}): {}",
@@ -178,7 +193,7 @@ impl FakeCommands {
                     Some("domain") => {
                         state
                             .domains
-                            .insert(arguments[1].clone(), arguments[2].clone());
+                            .insert(arguments[1].clone(), arguments[2..].join(" "));
                     }
                     Some("default-route") => {}
                     Some("revert") => {
@@ -196,6 +211,11 @@ impl FakeCommands {
             "ip" => {
                 let command = arguments.join(" ");
                 if command.contains("rule show") {
+                    if command.contains("-6") {
+                        if let Some(custom) = &state.custom_ipv6_rules {
+                            return Ok(custom.clone());
+                        }
+                    }
                     return Ok(
                         r#"[{"priority":0,"src":"all","table":"local"},{"priority":32766,"src":"all","table":"main"},{"priority":32767,"src":"all","table":"default"}]"#
                             .to_owned(),
@@ -1008,4 +1028,124 @@ async fn renamed_physical_interface_retains_escape_route_cleanup_ownership() {
     assert!(!snapshot(&commands)
         .routes
         .contains_key("-4 198.51.100.10/32"));
+}
+
+#[tokio::test]
+async fn ipv4_gateway_with_ipv6_bypass_permits_scoped_ndp() {
+    let (_directory, _path, commands, mut manager) = new_fake();
+    let mut lease = test_lease();
+    lease.address6 = Some("fd66::2/64".parse().unwrap());
+    let routing =
+        crate::tunnel::Routing::default().with_exclusions(&["2400:3200::/32".parse().unwrap()]);
+    manager
+        .up(
+            "porta0",
+            "198.51.100.10:443".parse().unwrap(),
+            lease,
+            &routing,
+        )
+        .await
+        .unwrap();
+    let state = snapshot(&commands);
+    let last_script = state.scripts.last().unwrap();
+    assert!(
+        last_script.contains("ip6 daddr { 2400:3200::/32 } accept"),
+        "missing IPv6 bypass rule:\n{last_script}"
+    );
+    assert!(
+        last_script.contains("nd-neighbor-solicit"),
+        "missing scoped IPv6 NDP rule for IPv4-gateway IPv6 bypass:\n{last_script}"
+    );
+    assert!(
+        state.commands.iter().any(|cmd| cmd == "ip -j -6 rule show"),
+        "IPv6 lease with IPv4 gateway must validate IPv6 routing policy"
+    );
+}
+
+#[tokio::test]
+async fn ipv4_gateway_with_ipv6_lease_rejects_custom_ipv6_policy_rules() {
+    let (_directory, _path, commands, mut manager) = new_fake();
+    commands.state.lock().unwrap().custom_ipv6_rules = Some(
+        r#"[{"priority":0,"src":"all","table":"local"},{"priority":100,"src":"2001:db8::/32","table":"100"},{"priority":32766,"src":"all","table":"main"}]"#
+            .to_owned(),
+    );
+    let mut lease = test_lease();
+    lease.address6 = Some("fd66::2/64".parse().unwrap());
+    let err = manager
+        .up(
+            "porta0",
+            "198.51.100.10:443".parse().unwrap(),
+            lease,
+            &crate::tunnel::Routing::default(),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("policy"),
+        "unexpected error: {err}"
+    );
+}
+
+#[tokio::test]
+async fn split_dns_rejects_conflicting_physical_domains_and_allows_broader_ones() {
+    let (_directory, _path, commands, mut manager) = new_fake();
+    let routing = crate::tunnel::Routing {
+        routes: vec!["10.20.0.0/16".parse().unwrap()],
+        dns_domains: vec!["corp.example".to_owned()],
+        ..crate::tunnel::Routing::default()
+    };
+    for conflict in [
+        "corp.example",
+        "~corp.example",
+        "sub.corp.example",
+        "~sub.corp.example",
+    ] {
+        commands
+            .state
+            .lock()
+            .unwrap()
+            .domains
+            .insert("eth0".to_owned(), conflict.to_owned());
+        let err = manager
+            .up(
+                "porta0",
+                "198.51.100.10:443".parse().unwrap(),
+                test_lease(),
+                &routing,
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("split DNS"),
+            "expected split DNS conflict for {conflict}, got: {err}"
+        );
+    }
+
+    // Broader or unrelated domains on eth0 (~., example, other.example) do not conflict.
+    commands
+        .state
+        .lock()
+        .unwrap()
+        .domains
+        .insert("eth0".to_owned(), "~. example other.example".to_owned());
+    manager
+        .up(
+            "porta0",
+            "198.51.100.10:443".parse().unwrap(),
+            test_lease(),
+            &routing,
+        )
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn lockdown_installs_fail_closed_drop_guard_without_endpoints() {
+    let (_directory, _path, commands, mut manager) = new_fake();
+    manager.lockdown().await.unwrap();
+    let state = snapshot(&commands);
+    let script = state.scripts.last().unwrap();
+    assert!(script.contains("policy drop;"));
+    assert!(script.contains(r#"oifname "lo" accept"#));
+    assert!(!script.contains("dport 443 accept"));
 }

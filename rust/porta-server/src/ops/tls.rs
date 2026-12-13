@@ -681,32 +681,50 @@ fn file_stamp(path: &Path) -> Result<FileStamp> {
 }
 
 fn load_key_pair(certificate_path: &Path, private_key_path: &Path) -> Result<LoadedKeyPair> {
-    let certificate_bytes = std::fs::read(certificate_path)
-        .with_context(|| format!("read TLS certificate {}", certificate_path.display()))?;
-    let private_key_bytes = Zeroizing::new(
-        std::fs::read(private_key_path)
-            .with_context(|| format!("read TLS private key {}", private_key_path.display()))?,
-    );
-    let certificates = CertificateDer::pem_slice_iter(&certificate_bytes)
-        .collect::<std::result::Result<Vec<CertificateDer<'static>>, _>>()
-        .context("parse TLS certificate")?;
-    if certificates.is_empty() {
-        bail!("TLS certificate file is empty");
+    // When sync-cert.sh swaps `current` atomically between two sequential file
+    // opens, retrying once reads both files from the same generation.
+    for attempt in 0..2 {
+        let cert_canonical = std::fs::canonicalize(certificate_path).ok();
+        let certificate_bytes = std::fs::read(certificate_path)
+            .with_context(|| format!("read TLS certificate {}", certificate_path.display()))?;
+        let key_canonical = std::fs::canonicalize(private_key_path).ok();
+        let private_key_bytes = Zeroizing::new(
+            std::fs::read(private_key_path)
+                .with_context(|| format!("read TLS private key {}", private_key_path.display()))?,
+        );
+        if attempt == 0
+            && certificate_path.parent() == private_key_path.parent()
+            && cert_canonical.as_ref().and_then(|path| path.parent())
+                != key_canonical.as_ref().and_then(|path| path.parent())
+        {
+            continue;
+        }
+        let certificates = CertificateDer::pem_slice_iter(&certificate_bytes)
+            .collect::<std::result::Result<Vec<CertificateDer<'static>>, _>>()
+            .context("parse TLS certificate")?;
+        if certificates.is_empty() {
+            bail!("TLS certificate file is empty");
+        }
+        let private_key = private_key_from_pem(&private_key_bytes)
+            .context("parse TLS private key")?
+            .context("TLS private key file is empty")?;
+        let signing_key = rustls::crypto::aws_lc_rs::sign::any_supported_type(&private_key)
+            .context("TLS private key is unsupported")?;
+        let key = Arc::new(CertifiedKey::new(certificates, signing_key));
+        if let Err(error) = key.keys_match() {
+            if attempt == 0 {
+                continue;
+            }
+            return Err(error).context("TLS private key does not match certificate");
+        }
+        let mut hasher = Sha256::new();
+        hasher.update(&certificate_bytes);
+        hasher.update([0]);
+        hasher.update(private_key_bytes.as_slice());
+        let digest = hasher.finalize().into();
+        return Ok(LoadedKeyPair { key, digest });
     }
-    let private_key = private_key_from_pem(&private_key_bytes)
-        .context("parse TLS private key")?
-        .context("TLS private key file is empty")?;
-    let signing_key = rustls::crypto::aws_lc_rs::sign::any_supported_type(&private_key)
-        .context("TLS private key is unsupported")?;
-    let key = Arc::new(CertifiedKey::new(certificates, signing_key));
-    key.keys_match()
-        .context("TLS private key does not match certificate")?;
-    let mut hasher = Sha256::new();
-    hasher.update(&certificate_bytes);
-    hasher.update([0]);
-    hasher.update(private_key_bytes.as_slice());
-    let digest = hasher.finalize().into();
-    Ok(LoadedKeyPair { key, digest })
+    unreachable!("loop always returns on attempt 1")
 }
 
 /// The first private key in `pem`, or `None` when it holds none.

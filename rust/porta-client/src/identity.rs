@@ -64,6 +64,12 @@ pub enum IdentityError {
     Tpm(String),
 }
 
+impl IdentityError {
+    pub fn is_retryable(&self) -> bool {
+        matches!(self, Self::Proof(DeviceProofError::Retryable(_)))
+    }
+}
+
 #[derive(Deserialize, Serialize)]
 struct StoredIdentity {
     version: u8,
@@ -261,8 +267,13 @@ impl Identity {
                 path,
                 SystemTime::now(),
                 |digest| {
-                    key.sign(digest)
-                        .map_err(|_| device::DeviceProofError::Signature)
+                    key.sign(digest).map_err(|error| {
+                        if error.is_retryable() {
+                            device::DeviceProofError::Retryable(error.to_string())
+                        } else {
+                            device::DeviceProofError::Signature
+                        }
+                    })
                 },
             )?,
         })

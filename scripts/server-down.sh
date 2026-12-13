@@ -26,14 +26,27 @@ state_directory=${PORTA_RUNTIME_DIRECTORY:-/run/porta}
   echo "invalid Porta runtime directory" >&2
   exit 2
 }
-if [[ -d $state_directory && ! -L $state_directory ]]; then
-  export XTABLES_LOCKFILE="$state_directory/xtables.lock"
-fi
 ip_forward_state="$state_directory/ip-forward-$tun_interface"
 ip6_forward_state="$state_directory/ip6-forward-$tun_interface"
 accept_ra_state="$state_directory/accept-ra-$tun_interface"
 docker_rules_state="$state_directory/docker-rules-$tun_interface"
 docker6_rules_state="$state_directory/docker6-rules-$tun_interface"
+routing_tables_state="$state_directory/routing-tables-$tun_interface"
+
+# Stop client traffic on the TUN before removing nftables or policy-routing guards.
+if links=$(ip -o link show); then
+  while read -r _ name rest; do
+    name=${name%:}
+    name=${name%%@*}
+    if [[ $name == "$tun_interface" ]]; then
+      ip link set dev "$tun_interface" down || status=1
+      break
+    fi
+  done <<<"$links"
+else
+  echo "could not inspect Porta interface state" >&2
+  status=1
+fi
 
 docker_tool=iptables
 remove_docker_rule() {
@@ -140,9 +153,35 @@ fi
 # Remove cascade relay policy routing installed by server-up.sh, if any.
 relay_table=10066
 relay_priority=10066
+first_exit_table=10067
+max_exits=8
+tables_to_flush=()
+add_table_to_flush() {
+  local table=$1 existing
+  [[ $table =~ ^[0-9]+$ ]] && (( table >= relay_table && table < first_exit_table + max_exits )) || return 0
+  for existing in "${tables_to_flush[@]}"; do
+    [[ $existing == "$table" ]] && return 0
+  done
+  tables_to_flush+=("$table")
+}
+
+routing_tables_valid=true
+if [[ -e $routing_tables_state ]]; then
+  mapfile -t saved_routing_tables <"$routing_tables_state"
+  for saved_table in "${saved_routing_tables[@]}"; do
+    if [[ $saved_table =~ ^[0-9]+$ ]] && (( saved_table >= relay_table && saved_table < first_exit_table + max_exits )); then
+      add_table_to_flush "$saved_table"
+    else
+      echo "saved Porta routing table state is invalid" >&2
+      status=1
+      routing_tables_valid=false
+    fi
+  done
+fi
+
 relay_rule_present() {
   local rules line
-  rules=$(ip -4 rule show) || return 2
+  rules=$(ip -N -4 rule show) || return 2
   while IFS= read -r line; do
     [[ $line == "$relay_priority:"*" iif $tun_interface lookup $relay_table"* ]] && return 0
   done <<<"$rules"
@@ -151,6 +190,7 @@ relay_rule_present() {
 relay_rules_removed=false
 for _ in 1 2 3 4 5 6 7 8; do
   if relay_rule_present; then
+    add_table_to_flush "$relay_table"
     ip -4 rule del priority "$relay_priority" iif "$tun_interface" lookup "$relay_table" || break
   else
     [[ $? -eq 1 ]] && relay_rules_removed=true
@@ -161,38 +201,42 @@ if ! $relay_rules_removed; then
   echo "could not remove Porta relay routing rules" >&2
   status=1
 fi
-ip -4 route flush table "$relay_table" 2>/dev/null || true
-# Named exit tables, and any per-lease exit rules a stopped daemon left.
-for ((exit_table = 10067; exit_table < 10075; exit_table++)); do
-  ip -4 route flush table "$exit_table" 2>/dev/null || true
-done
+# Remove all per-lease exit rules a stopped daemon left, without an arbitrary cap.
 exit_rules_removed=false
-for _ in $(seq 1 1024); do
-  if ! exit_rule=$(ip -4 rule show priority 10065 iif "$tun_interface"); then
+previous_exit_count=-1
+while true; do
+  if ! exit_rules=$(ip -N -4 rule show priority 10065 iif "$tun_interface"); then
     break
   fi
-  if [[ -z $exit_rule ]]; then
+  current_exit_count=0
+  batch_deletes=
+  while IFS= read -r rule_line; do
+    [[ -n $rule_line ]] || continue
+    current_exit_count=$((current_exit_count + 1))
+    if [[ $rule_line =~ lookup[[:space:]]+([0-9]+) ]]; then
+      add_table_to_flush "${BASH_REMATCH[1]}"
+    fi
+    batch_deletes+="rule del priority 10065 iif $tun_interface"$'\n'
+  done <<<"$exit_rules"
+  if (( current_exit_count == 0 )); then
     exit_rules_removed=true
     break
   fi
-  ip -4 rule del priority 10065 iif "$tun_interface" || break
+  if (( previous_exit_count >= 0 && current_exit_count >= previous_exit_count )); then
+    break
+  fi
+  previous_exit_count=$current_exit_count
+  printf '%s' "$batch_deletes" | ip -4 -batch - || break
 done
 if ! $exit_rules_removed; then
   echo "could not remove Porta exit selection rules" >&2
   status=1
 fi
-if links=$(ip -o link show); then
-  while read -r _ name rest; do
-    name=${name%:}
-    name=${name%%@*}
-    if [[ $name == "$tun_interface" ]]; then
-      ip link set dev "$tun_interface" down || status=1
-      break
-    fi
-  done <<<"$links"
-else
-  echo "could not inspect Porta interface state" >&2
-  status=1
+for owned_table in "${tables_to_flush[@]}"; do
+  ip -4 route flush table "$owned_table" 2>/dev/null || true
+done
+if $routing_tables_valid && [[ -e $routing_tables_state ]]; then
+  rm -f "$routing_tables_state"
 fi
 if [[ -e $ip_forward_state ]]; then
   if ! command -v sysctl >/dev/null; then

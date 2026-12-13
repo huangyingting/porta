@@ -198,7 +198,13 @@ pub async fn run(
     let proof = Arc::new(move |method: &str, path: &str| {
         proof_identity()
             .proof(&proof_token, method, path)
-            .map_err(ClientError::permanent)
+            .map_err(|error| {
+                if error.is_retryable() {
+                    ClientError::retryable(error)
+                } else {
+                    ClientError::permanent(error)
+                }
+            })
     });
     let mut attested = false;
     let mut upgraded = false;

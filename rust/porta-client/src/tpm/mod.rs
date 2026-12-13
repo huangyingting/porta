@@ -6,7 +6,8 @@
 
 pub mod transport;
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
@@ -48,6 +49,49 @@ const SESSION_POLICY: u8 = 0x01;
 const CONTINUE_SESSION: u8 = 0x01;
 const NV_CHUNK: u16 = 512;
 
+/// TPM 2.0 response codes indicating a missing/uninitialized NV index.
+const RC_NV_UNINITIALIZED: u32 = 0x0000_014A;
+
+/// TPM 2.0 transient/warning response codes that callers should retry.
+const RC_OBJECT_MEMORY: u32 = 0x0000_0902;
+const RC_SESSION_MEMORY: u32 = 0x0000_0903;
+const RC_MEMORY: u32 = 0x0000_0904;
+const RC_SESSION_HANDLES: u32 = 0x0000_0905;
+const RC_OBJECT_HANDLES: u32 = 0x0000_0906;
+const RC_YIELDED: u32 = 0x0000_0908;
+const RC_TESTING: u32 = 0x0000_090A;
+const RC_NV_RATE: u32 = 0x0000_0920;
+const RC_RETRY: u32 = 0x0000_0922;
+const RC_NV_UNAVAILABLE: u32 = 0x0000_0923;
+
+const IMMEDIATE_RETRY_ATTEMPTS: usize = 4;
+const IMMEDIATE_RETRY_DELAY: Duration = Duration::from_millis(25);
+
+fn is_missing_nv_code(code: u32) -> bool {
+    // Format-1 TPM_RC_HANDLE (base 0x08B with parameter/handle selector bits).
+    ((code & 0x80) != 0 && (code & 0xBF) == 0x8B) || code == RC_NV_UNINITIALIZED
+}
+
+fn is_transient_tpm_code(code: u32) -> bool {
+    matches!(
+        code,
+        RC_OBJECT_MEMORY
+            | RC_SESSION_MEMORY
+            | RC_MEMORY
+            | RC_SESSION_HANDLES
+            | RC_OBJECT_HANDLES
+            | RC_YIELDED
+            | RC_TESTING
+            | RC_NV_RATE
+            | RC_RETRY
+            | RC_NV_UNAVAILABLE
+    )
+}
+
+fn is_immediate_retry_code(code: u32) -> bool {
+    matches!(code, RC_RETRY | RC_YIELDED | RC_TESTING)
+}
+
 #[derive(Debug, Error)]
 pub enum TpmError {
     #[error("no TPM is available: {0}")]
@@ -62,6 +106,24 @@ pub enum TpmError {
     NoCertificate,
     #[error("the saved TPM key is invalid")]
     InvalidKey,
+}
+
+impl TpmError {
+    /// True when the TPM failed due to a temporary condition (busy, testing,
+    /// transient slot/memory pressure, or transient I/O) and retrying later
+    /// can succeed.
+    pub fn is_retryable(&self) -> bool {
+        match self {
+            Self::Code(code) => is_transient_tpm_code(*code),
+            Self::Io(error) => matches!(
+                error.kind(),
+                std::io::ErrorKind::Interrupted
+                    | std::io::ErrorKind::WouldBlock
+                    | std::io::ErrorKind::TimedOut
+            ),
+            _ => false,
+        }
+    }
 }
 
 impl From<porta_wire::tpm::MalformedTpm> for TpmError {
@@ -79,6 +141,10 @@ enum Auth {
 
 pub struct Tpm {
     transport: Box<dyn Transport>,
+    /// Serializes multi-command TPM sequences (load/sign/flush, create,
+    /// activate_credential) so concurrent HTTP/2 lanes cannot exhaust the
+    /// TPM's transient object/session slots.
+    operation_lock: Mutex<()>,
 }
 
 /// The endorsement key's public area and certificate.
@@ -144,7 +210,16 @@ impl Tpm {
     }
 
     pub fn with_transport(transport: Box<dyn Transport>) -> Arc<Self> {
-        Arc::new(Self { transport })
+        Arc::new(Self {
+            transport,
+            operation_lock: Mutex::new(()),
+        })
+    }
+
+    fn lock_operation(&self) -> MutexGuard<'_, ()> {
+        self.operation_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     /// Runs a command; returns the response's handles and parameters.
@@ -196,28 +271,36 @@ impl Tpm {
         command.extend(code.to_be_bytes());
         command.extend(body);
 
-        let response = self.transport.transmit(&command)?;
-        let mut reader = Reader(&response);
-        let response_tag = reader.u16()?;
-        let size = reader.u32()? as usize;
-        let result = reader.u32()?;
-        if size != response.len() {
-            return Err(TpmError::Malformed);
+        let mut attempt = 0;
+        loop {
+            let response = self.transport.transmit(&command)?;
+            let mut reader = Reader(&response);
+            let response_tag = reader.u16()?;
+            let size = reader.u32()? as usize;
+            let result = reader.u32()?;
+            if size != response.len() {
+                return Err(TpmError::Malformed);
+            }
+            if result != 0 {
+                if is_immediate_retry_code(result) && attempt < IMMEDIATE_RETRY_ATTEMPTS {
+                    attempt += 1;
+                    std::thread::sleep(IMMEDIATE_RETRY_DELAY);
+                    continue;
+                }
+                return Err(TpmError::Code(result));
+            }
+            let mut handles = Vec::with_capacity(response_handles);
+            for _ in 0..response_handles {
+                handles.push(reader.u32()?);
+            }
+            let parameters = if response_tag == TAG_SESSIONS {
+                let length = reader.u32()? as usize;
+                reader.bytes(length)?.to_vec()
+            } else {
+                reader.rest().to_vec()
+            };
+            return Ok((handles, parameters));
         }
-        if result != 0 {
-            return Err(TpmError::Code(result));
-        }
-        let mut handles = Vec::with_capacity(response_handles);
-        for _ in 0..response_handles {
-            handles.push(reader.u32()?);
-        }
-        let parameters = if response_tag == TAG_SESSIONS {
-            let length = reader.u32()? as usize;
-            reader.bytes(length)?.to_vec()
-        } else {
-            reader.rest().to_vec()
-        };
-        Ok((handles, parameters))
     }
 
     fn flush(&self, handle: u32) {
@@ -273,6 +356,7 @@ impl Tpm {
 
     /// Generates a new device key in the TPM.
     pub fn create_device_key(self: &Arc<Self>) -> Result<DeviceKey, TpmError> {
+        let _guard = self.lock_operation();
         let (mut parent, handle, transient) = self.storage_root()?;
         let mut parameters = sensitive_create();
         put_sized(&mut parameters, &Public::device_key().encode());
@@ -317,16 +401,17 @@ impl Tpm {
 
     /// The RSA endorsement key and its certificate.
     pub fn endorsement(&self) -> Result<Endorsement, TpmError> {
+        let _guard = self.lock_operation();
         let (handle, public, transient) = self.endorsement_key()?;
         if transient {
             self.flush(handle);
         }
         let certificate = match self.read_nv(NV_EK_CERTIFICATE) {
             Ok(certificate) => certificate,
-            Err(error) => platform_ek_certificate().ok_or(match error {
-                TpmError::Code(_) => TpmError::NoCertificate,
-                error => error,
-            })?,
+            Err(TpmError::Code(code)) if is_missing_nv_code(code) => {
+                platform_ek_certificate().ok_or(TpmError::NoCertificate)?
+            }
+            Err(error) => return Err(error),
         };
         Ok(Endorsement {
             public,
@@ -388,9 +473,26 @@ fn is_usable_storage_parent(public: &[u8]) -> bool {
 fn is_rsa_endorsement(public: &[u8]) -> bool {
     Public::decode(public).is_ok_and(|public| {
         let template = Public::endorsement_rsa();
+        let valid_parameters = matches!(
+            (&public.parameters, &public.unique),
+            (
+                porta_wire::tpm::Parameters::Rsa {
+                    symmetric,
+                    scheme,
+                    key_bits: 2048,
+                    exponent,
+                },
+                porta_wire::tpm::Unique::Rsa(modulus),
+            ) if *symmetric == porta_wire::tpm::Symmetric::AES_128_CFB
+                && *scheme == porta_wire::tpm::Scheme::NULL
+                && (*exponent == 0 || *exponent == 65537)
+                && modulus.len() == 256
+        );
         public.kind == template.kind
+            && public.name_alg == template.name_alg
             && public.attributes == template.attributes
             && public.auth_policy == template.auth_policy
+            && valid_parameters
     })
 }
 
@@ -493,6 +595,7 @@ impl DeviceKey {
 
     /// Signs a SHA-256 `digest`; returns a DER ECDSA signature.
     pub fn sign(&self, digest: &[u8; 32]) -> Result<Vec<u8>, TpmError> {
+        let _guard = self.tpm.lock_operation();
         let handle = self.load()?;
         let mut parameters = Vec::with_capacity(48);
         put_sized(&mut parameters, digest);
@@ -532,6 +635,7 @@ impl DeviceKey {
         credential_blob: &[u8],
         encrypted_secret: &[u8],
     ) -> Result<Vec<u8>, TpmError> {
+        let _guard = self.tpm.lock_operation();
         let (endorsement, _, endorsement_transient) = self.tpm.endorsement_key()?;
         let flush_endorsement = || {
             if endorsement_transient {
@@ -609,7 +713,13 @@ pub async fn attest(
     let endorsement = tokio::task::spawn_blocking(move || tpm.endorsement())
         .await
         .map_err(ClientError::permanent)?
-        .map_err(ClientError::permanent)?;
+        .map_err(|error| {
+            if error.is_retryable() {
+                ClientError::retryable(error)
+            } else {
+                ClientError::permanent(error)
+            }
+        })?;
     let request = porta_wire::attestation::TpmChallengeRequest {
         endorsement_key: URL_SAFE_NO_PAD.encode(&endorsement.public),
         endorsement_certificates: vec![URL_SAFE_NO_PAD.encode(&endorsement.certificate)],
@@ -629,7 +739,12 @@ pub async fn attest(
     .await
     .map_err(ClientError::permanent)?
     .map_err(|error| {
-        ClientError::permanent(format!("the TPM could not answer the challenge: {error}"))
+        let message = format!("the TPM could not answer the challenge: {error}");
+        if error.is_retryable() {
+            ClientError::retryable(message)
+        } else {
+            ClientError::permanent(message)
+        }
     })?;
     crate::tunnel::attest(
         config,
@@ -734,6 +849,223 @@ mod windows_ek {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn concurrent_tpm_signing_serializes_transient_handles() {
+        use std::collections::HashSet;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct SlotTrackingTransport {
+            loaded: Mutex<HashSet<u32>>,
+            max_loaded: AtomicUsize,
+            next_handle: AtomicUsize,
+            signature: Vec<u8>,
+        }
+
+        impl Transport for SlotTrackingTransport {
+            fn transmit(&self, command: &[u8]) -> std::io::Result<Vec<u8>> {
+                let code = u32::from_be_bytes(command[6..10].try_into().unwrap());
+                let mut response = Vec::new();
+                match code {
+                    CC_LOAD => {
+                        let handle =
+                            0x8000_0000 + self.next_handle.fetch_add(1, Ordering::SeqCst) as u32;
+                        {
+                            let mut loaded = self.loaded.lock().unwrap();
+                            loaded.insert(handle);
+                            let count = loaded.len();
+                            self.max_loaded.fetch_max(count, Ordering::SeqCst);
+                            if count > 1 {
+                                // Simulate a 1-slot TPM rejecting concurrent loads.
+                                loaded.remove(&handle);
+                                response.extend(TAG_NO_SESSIONS.to_be_bytes());
+                                response.extend(10_u32.to_be_bytes());
+                                response.extend(RC_OBJECT_MEMORY.to_be_bytes());
+                                return Ok(response);
+                            }
+                        }
+                        std::thread::sleep(Duration::from_millis(5));
+                        response.extend(TAG_SESSIONS.to_be_bytes());
+                        let mut body = Vec::new();
+                        body.extend(handle.to_be_bytes());
+                        body.extend(0_u32.to_be_bytes());
+                        response.extend(((10 + body.len()) as u32).to_be_bytes());
+                        response.extend(0_u32.to_be_bytes());
+                        response.extend(body);
+                    }
+                    CC_SIGN => {
+                        let handle = u32::from_be_bytes(command[10..14].try_into().unwrap());
+                        assert!(self.loaded.lock().unwrap().contains(&handle));
+                        let mut params = Vec::new();
+                        params.extend(porta_wire::tpm::ALG_ECDSA.to_be_bytes());
+                        params.extend(ALG_SHA256.to_be_bytes());
+                        put_sized(&mut params, &self.signature[..32]);
+                        put_sized(&mut params, &self.signature[32..64]);
+                        let mut body = Vec::new();
+                        body.extend((params.len() as u32).to_be_bytes());
+                        body.extend(params);
+                        response.extend(TAG_SESSIONS.to_be_bytes());
+                        response.extend(((10 + body.len()) as u32).to_be_bytes());
+                        response.extend(0_u32.to_be_bytes());
+                        response.extend(body);
+                    }
+                    CC_FLUSH_CONTEXT => {
+                        let handle = u32::from_be_bytes(command[10..14].try_into().unwrap());
+                        self.loaded.lock().unwrap().remove(&handle);
+                        response.extend(TAG_NO_SESSIONS.to_be_bytes());
+                        response.extend(10_u32.to_be_bytes());
+                        response.extend(0_u32.to_be_bytes());
+                    }
+                    other => panic!("unexpected command {other:#x}"),
+                }
+                Ok(response)
+            }
+        }
+
+        let signing_key =
+            p256::ecdsa::SigningKey::from_slice(&[0x42; 32]).expect("valid test P-256 scalar");
+        let point = signing_key.verifying_key().to_sec1_point(false);
+        let mut device_public = Public::device_key();
+        device_public.unique = porta_wire::tpm::Unique::Ecc {
+            x: point.x().unwrap().to_vec(),
+            y: point.y().unwrap().to_vec(),
+        };
+        let digest = [0x11_u8; 32];
+        let sig: p256::ecdsa::Signature =
+            p256::ecdsa::signature::hazmat::PrehashSigner::sign_prehash(&signing_key, &digest)
+                .unwrap();
+        let transport = Arc::new(SlotTrackingTransport {
+            loaded: Mutex::new(HashSet::new()),
+            max_loaded: AtomicUsize::new(0),
+            next_handle: AtomicUsize::new(1),
+            signature: sig.to_bytes().to_vec(),
+        });
+
+        struct SharedTransport(Arc<SlotTrackingTransport>);
+        impl Transport for SharedTransport {
+            fn transmit(&self, command: &[u8]) -> std::io::Result<Vec<u8>> {
+                self.0.transmit(command)
+            }
+        }
+
+        let tpm = Tpm::with_transport(Box::new(SharedTransport(Arc::clone(&transport))));
+        let key = Arc::new(
+            DeviceKey::from_parts(
+                tpm,
+                Parent::Persistent,
+                vec![1, 2, 3],
+                device_public.encode(),
+            )
+            .unwrap(),
+        );
+        let handles: Vec<_> = (0..4)
+            .map(|_| {
+                let key = Arc::clone(&key);
+                std::thread::spawn(move || key.sign(&digest).unwrap())
+            })
+            .collect();
+        for handle in handles {
+            assert!(!handle.join().unwrap().is_empty());
+        }
+        assert_eq!(transport.max_loaded.load(Ordering::SeqCst), 1);
+        assert!(transport.loaded.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn rsa_endorsement_validation_rejects_mismatched_parameters() {
+        let valid = Public::endorsement_rsa();
+        assert!(is_rsa_endorsement(&valid.encode()));
+
+        let mut wrong_hash = valid.clone();
+        wrong_hash.name_alg = 0x0004; // SHA1
+        assert!(!is_rsa_endorsement(&wrong_hash.encode()));
+
+        let mut wrong_bits = valid.clone();
+        wrong_bits.parameters = porta_wire::tpm::Parameters::Rsa {
+            symmetric: porta_wire::tpm::Symmetric::AES_128_CFB,
+            scheme: porta_wire::tpm::Scheme::NULL,
+            key_bits: 3072,
+            exponent: 0,
+        };
+        assert!(!is_rsa_endorsement(&wrong_bits.encode()));
+
+        let mut wrong_sym = valid.clone();
+        wrong_sym.parameters = porta_wire::tpm::Parameters::Rsa {
+            symmetric: porta_wire::tpm::Symmetric::NULL,
+            scheme: porta_wire::tpm::Scheme::NULL,
+            key_bits: 2048,
+            exponent: 0,
+        };
+        assert!(!is_rsa_endorsement(&wrong_sym.encode()));
+    }
+
+    #[test]
+    fn endorsement_preserves_transient_nv_errors_and_retries_rc_retry() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct RetryTransport {
+            nv_attempts: AtomicUsize,
+            always_busy: bool,
+        }
+
+        impl Transport for RetryTransport {
+            fn transmit(&self, command: &[u8]) -> std::io::Result<Vec<u8>> {
+                let code = u32::from_be_bytes(command[6..10].try_into().unwrap());
+                let mut response = Vec::new();
+                match code {
+                    CC_READ_PUBLIC => {
+                        let mut params = Vec::new();
+                        put_sized(&mut params, &Public::endorsement_rsa().encode());
+                        response.extend(TAG_NO_SESSIONS.to_be_bytes());
+                        response.extend(((10 + params.len()) as u32).to_be_bytes());
+                        response.extend(0_u32.to_be_bytes());
+                        response.extend(params);
+                    }
+                    CC_NV_READ_PUBLIC => {
+                        let attempt = self.nv_attempts.fetch_add(1, Ordering::SeqCst);
+                        if self.always_busy {
+                            response.extend(TAG_NO_SESSIONS.to_be_bytes());
+                            response.extend(10_u32.to_be_bytes());
+                            response.extend(RC_NV_UNAVAILABLE.to_be_bytes());
+                        } else if attempt < 2 {
+                            response.extend(TAG_NO_SESSIONS.to_be_bytes());
+                            response.extend(10_u32.to_be_bytes());
+                            response.extend(RC_RETRY.to_be_bytes());
+                        } else {
+                            // Missing NV index -> TPM_RC_HANDLE for handle 1 (0x18B).
+                            response.extend(TAG_NO_SESSIONS.to_be_bytes());
+                            response.extend(10_u32.to_be_bytes());
+                            response.extend(0x0000_018B_u32.to_be_bytes());
+                        }
+                    }
+                    other => panic!("unexpected command {other:#x}"),
+                }
+                Ok(response)
+            }
+        }
+
+        let busy_tpm = Tpm::with_transport(Box::new(RetryTransport {
+            nv_attempts: AtomicUsize::new(0),
+            always_busy: true,
+        }));
+        let err = busy_tpm.endorsement().err().expect("busy NV must fail");
+        assert!(
+            matches!(err, TpmError::Code(RC_NV_UNAVAILABLE)),
+            "expected retryable Code, got {err:?}"
+        );
+        assert!(err.is_retryable());
+
+        let missing_tpm = Tpm::with_transport(Box::new(RetryTransport {
+            nv_attempts: AtomicUsize::new(0),
+            always_busy: false,
+        }));
+        let err = missing_tpm
+            .endorsement()
+            .err()
+            .expect("missing NV must fail");
+        assert!(matches!(err, TpmError::NoCertificate));
+        assert!(!err.is_retryable());
+    }
 
     /// Runs against the platform's TPM when `PORTA_TPM_NATIVE_TEST` is set,
     /// as on CI's Windows runners; it reports instead when there is none.

@@ -29,6 +29,14 @@ def safe(path):
     return result
 
 
+def safe_link(path):
+    candidate = Path(os.path.abspath(path))
+    parent = candidate.parent.resolve()
+    if not parent.is_relative_to(root):
+        raise RuntimeError(f"mock refused path outside fixture: {candidate}")
+    return parent / candidate.name
+
+
 def load():
     fcntl.flock(state_lock, fcntl.LOCK_EX)
     return json.loads(state_path.read_text())
@@ -152,25 +160,61 @@ elif name == "sysctl":
                 key, value = line.split("=", 1)
                 values[key.strip().replace("/", ".")] = value.strip()
 elif name == "ip":
-    if "show" in args and state.get("fail_ip_list"):
+    ip_args = [arg for arg in args if arg != "-N"]
+    if "show" in ip_args and state.get("fail_ip_list"):
         code = 2
-    elif args == ["-o", "link", "show"]:
+    elif ip_args == ["-o", "link", "show"]:
         print("1: lo: <LOOPBACK,UP> mtu 65536")
         print("2: porta0: <POINTOPOINT,UP> mtu 1400")
-    elif args[:4] == ["-4", "route", "show", "default"]:
+    elif ip_args[:4] == ["-4", "route", "show", "default"]:
         print("default via 192.0.2.1 dev eth0")
-    elif args[:3] == ["-4", "rule", "show"]:
-        selectors = dict(zip(args[3::2], args[4::2]))
+    elif ip_args[:4] == ["-4", "route", "show", "table"]:
+        table = ip_args[4]
+        for route in state.get("ip_routes", {}).get(table, []):
+            print(route)
+    elif ip_args[:3] == ["-4", "rule", "show"]:
+        numeric = "-N" in args
+        table_names = state.get("rt_table_names", {})
+        selectors = dict(zip(ip_args[3::2], ip_args[4::2]))
         for rule in state.get("ip_rules", []):
             if "priority" in selectors and not rule.startswith(selectors["priority"] + ":"):
                 continue
             if "iif" in selectors and f" iif {selectors['iif']} " not in rule:
                 continue
+            if not numeric:
+                for num, label in table_names.items():
+                    if rule.endswith(f" lookup {num}"):
+                        rule = rule[: -len(num)] + label
             print(rule)
-    elif args[:3] in (["-4", "rule", "add"], ["-4", "rule", "del"]):
-        options = dict(zip(args[3::2], args[4::2]))
+    elif ip_args[:3] == ["-4", "-batch", "-"]:
+        with unlocked_state():
+            batch_lines = sys.stdin.read().splitlines()
         rules = state.setdefault("ip_rules", [])
-        if args[2] == "del" and "lookup" not in options:
+        for raw_line in batch_lines:
+            tokens = raw_line.split()
+            if not tokens:
+                continue
+            if tokens[:2] == ["rule", "del"]:
+                options = dict(zip(tokens[2::2], tokens[3::2]))
+                prefix = f"{options['priority']}:"
+                match = next(
+                    (
+                        rule for rule in rules
+                        if rule.startswith(prefix) and f" iif {options['iif']} " in rule
+                    ),
+                    None,
+                )
+                if match:
+                    rules.remove(match)
+                else:
+                    code = 2
+                    break
+            else:
+                raise RuntimeError(f"unexpected ip batch line: {raw_line}")
+    elif ip_args[:3] in (["-4", "rule", "add"], ["-4", "rule", "del"]):
+        options = dict(zip(ip_args[3::2], ip_args[4::2]))
+        rules = state.setdefault("ip_rules", [])
+        if ip_args[2] == "del" and "lookup" not in options:
             # Deletes the first rule matching the given selectors.
             prefix = f"{options['priority']}:"
             match = next((rule for rule in rules if rule.startswith(prefix)
@@ -183,20 +227,20 @@ elif name == "ip":
             source = options.get("from", "all")
             rule = (f"{options['priority']}:\tfrom {source} iif {options['iif']} "
                     f"lookup {options['lookup']}")
-            if args[2] == "add":
+            if ip_args[2] == "add":
                 rules.append(rule)
             elif rule in rules:
                 rules.remove(rule)
             else:
                 code = 2
-    elif args[:3] == ["-4", "route", "replace"]:
-        table = args[args.index("table") + 1]
-        route = " ".join(args[3:args.index("table")])
+    elif ip_args[:3] == ["-4", "route", "replace"]:
+        table = ip_args[ip_args.index("table") + 1]
+        route = " ".join(ip_args[3:ip_args.index("table")])
         routes = state.setdefault("ip_routes", {}).setdefault(table, [])
         if route not in routes:
             routes.append(route)
-    elif args[:3] == ["-4", "route", "flush"]:
-        state.setdefault("ip_routes", {}).pop(args[args.index("table") + 1], None)
+    elif ip_args[:3] == ["-4", "route", "flush"]:
+        state.setdefault("ip_routes", {}).pop(ip_args[ip_args.index("table") + 1], None)
 elif name == "nft":
     if args == ["-v"]:
         print(state.get("nft_version", "nftables v1.0.9 (Old Doc Yak #3)"))
@@ -347,10 +391,10 @@ elif name == "make":
     binary.write_text("#!/bin/sh\nprintf 'client-downloads\\nlanding-template-dir\\ntrust-proxy-headers\\n  --trusted-proxy <CIDR_OR_CLOUDFLARE>\\n  --tls-sni <DOMAIN_OR_WILDCARD>\\n  --allow-any-sni\\n  --upstream [<UPSTREAM>]\\n  --upstream-tls-sni <HOSTNAME>\\n  --upstream-ws-path <PATH>\\n  --upstream-backup <URL>\\n  --upstream-doh <URL_OR_AUTO>\\n  --upstream-manifest <URL_OR_DNS>\\n  --max-monthly-bytes <BYTES>\\n  --max-egress-mbps <MBPS>\\n  --public-origin <HTTPS_ORIGIN>\\n  --camouflage-upstream <URL>\\n  --disable-public-portal\\n  --ws-path <PATH>\\n  --manifest-path <PATH>\\n  --manifest-export-path <PATH>\\n  --dns-china-upstream <AUTO_OR_ADDRESS>\\n  --exclude-route <CIDR>\\n  --bypass-china\\n  --profile-inline-manifest\\n  --profile-bypass-china\\n  --profile-exclude-route <CIDR>\\n  --profile-ws-path <PATH>\\n  --profile-tls-sni <HOSTNAME>\\n  --profile-thumbprint <HEX>\\n  --profile-evasion <MODE>\\n  --profile-tls-ech <MODE>\\n  --profile-ech-config <BASE64>\\n  --federation-backup <URL>\\n  --federation-dial <SPEC>\\n'\n")
     binary.chmod(0o755)
 elif name == "mv":
-    source, destination = map(safe, args[-2:])
+    source, destination = map(safe_link, args[-2:])
     if (
         state.get("fail_key_move")
-        and (source.name == "server.key.new"
+        and (source.name in ("server.key.new", ".server.key.new", ".current.new")
              or (source.name == "server.key" and source.parent.name.startswith(".sync.")))
     ):
         state["fail_key_move"] = False

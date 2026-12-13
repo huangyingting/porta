@@ -18,6 +18,8 @@ pub enum DeviceProofError {
     InvalidSystemTime,
     #[error("device proof signature failed")]
     Signature,
+    #[error("device proof signature temporarily unavailable: {0}")]
+    Retryable(String),
 }
 
 pub fn create_proof(

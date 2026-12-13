@@ -1849,6 +1849,116 @@ class AutomationTests(unittest.TestCase):
         self.assertEqual(self.snapshot(), before)
         self.assertNotIn("stopped_helpers", self.state())
 
+    def test_server_up_orders_relay_routing_before_forwarding_and_protects_unowned_tables(self):
+        # Pre-existing unrelated route in table 10070 must be untouched by direct exit
+        # setup and teardown, and relay setup must refuse overwriting an unowned table.
+        self.update_state(ip_routes={"10070": ["default via 192.0.2.99 dev eth9"]})
+        self.run_script("server-up.sh", "porta0", "10.66.0.1/24", "10.66.0.0/24", "eth0", "8443")
+        self.assertEqual(self.state()["ip_routes"]["10070"], ["default via 192.0.2.99 dev eth9"])
+        self.run_script("server-down.sh", "porta0", "eth0")
+        self.assertEqual(self.state()["ip_routes"]["10070"], ["default via 192.0.2.99 dev eth9"])
+
+        # Relay setup installs table 10066 rule BEFORE enabling ip_forward or bringing TUN up,
+        # and live reconfiguration keeps the active rule in place without deleting it first.
+        self.update_state(rt_table_names={"10066": "porta_relay"})
+        before_relay = len(self.commands())
+        self.run_script(
+            "server-up.sh", "porta0", "10.66.0.1/24", "10.66.0.0/24", "eth0", "8443",
+            "--upstream-interface", "porta-up0", "--local-exit",
+        )
+        calls = self.commands()
+        relay_calls = calls[before_relay:]
+        rule_add_idx = relay_calls.index(
+            ["ip", "-4", "rule", "add", "priority", "10066", "iif", "porta0", "lookup", "10066"]
+        )
+        tun_up_idx = relay_calls.index(["ip", "link", "set", "dev", "porta0", "up"])
+        fwd_idx = relay_calls.index(["sysctl", "-w", "net.ipv4.ip_forward=1"])
+        self.assertLess(rule_add_idx, tun_up_idx)
+        self.assertLess(rule_add_idx, fwd_idx)
+
+        # Re-running with named rt_table still recognizes the existing rule via `ip -N`
+        # and does not delete or duplicate it.
+        before_count = len(calls)
+        self.run_script(
+            "server-up.sh", "porta0", "10.66.0.1/24", "10.66.0.0/24", "eth0", "8443",
+            "--upstream-interface", "porta-up0", "--local-exit",
+        )
+        second_calls = self.commands()[before_count:]
+        self.assertFalse(any(call[:4] == ["ip", "-4", "rule", "del"] for call in second_calls))
+        self.assertFalse(any(call[:4] == ["ip", "-4", "rule", "add"] for call in second_calls))
+        self.assertEqual(len(self.state()["ip_rules"]), 1)
+
+        # Unowned pre-existing table 10067 causes refusal before mutating routes or forwarding.
+        self.update_state(ip_routes=self.state()["ip_routes"] | {"10067": ["10.99.0.0/16 dev eth9"]})
+        self.run_script(
+            "server-up.sh", "porta0", "10.66.0.1/24", "10.66.0.0/24", "eth0", "8443",
+            "--upstream-interface", "porta-up0", "--exit-interface", "porta-up1",
+            success=False,
+        )
+        self.assertEqual(self.state()["ip_routes"]["10067"], ["10.99.0.0/16 dev eth9"])
+
+        # Teardown brings TUN down BEFORE deleting nftables tables and clears >1024 exit rules.
+        many_rules = [
+            f"10065:\tfrom 10.66.{i // 256}.{i % 256} iif porta0 lookup 10067"
+            for i in range(1030)
+        ]
+        self.update_state(ip_rules=self.state()["ip_rules"] + many_rules)
+        before_down = len(self.commands())
+        self.run_script("server-down.sh", "porta0", "eth0")
+        down_calls = self.commands()[before_down:]
+        tun_down_idx = down_calls.index(["ip", "link", "set", "dev", "porta0", "down"])
+        nft_del_idx = next(i for i, c in enumerate(down_calls) if c[:2] == ["nft", "-f"])
+        self.assertLess(tun_down_idx, nft_del_idx)
+        self.assertEqual(self.state()["ip_rules"], [])
+        self.assertEqual(self.state()["ip_routes"]["10070"], ["default via 192.0.2.99 dev eth9"])
+
+    def test_server_up_blocks_local_metadata_with_client_host_access_and_reconciles_ipv6_ra(self):
+        sysctl = self.state()["sysctl"] | {
+            "net.ipv6.conf.all.forwarding": "0",
+            "net.ipv6.conf.eth0.accept_ra": "1",
+            "net.ipv6.conf.eth1.accept_ra": "1",
+        }
+        self.update_state(sysctl=sysctl)
+        self.run_script(
+            "server-up.sh", "porta0", "10.66.0.1/24", "10.66.0.0/24", "eth0", "8443",
+            "--client-host-access", "--ipv6", "fd66::1/64", "fd66::/64",
+        )
+        tx = self.state()["nft_transaction"]
+        self.assertIn("chain metadata_input_guard {", tx)
+        self.assertIn('iifname "porta0" ip daddr { 169.254.0.0/16, 100.100.100.200 } drop',
+                      tx.split("chain metadata_input_guard {", 1)[1])
+        self.assertIn('iifname "porta0" ip6 daddr fd00:ec2::254 drop', tx)
+        self.assertEqual(self.state()["sysctl"]["net.ipv6.conf.eth0.accept_ra"], "2")
+        self.assertEqual(self.state()["sysctl"]["net.ipv6.conf.eth1.accept_ra"], "1")
+
+        # Switching IPv6 egress interface restores eth0 and enables accept_ra=2 on eth1.
+        self.run_script(
+            "server-up.sh", "porta0", "10.66.0.1/24", "10.66.0.0/24", "eth1", "8443",
+            "--client-host-access", "--ipv6", "fd66::1/64", "fd66::/64",
+        )
+        self.assertEqual(self.state()["sysctl"]["net.ipv6.conf.eth0.accept_ra"], "1")
+        self.assertEqual(self.state()["sysctl"]["net.ipv6.conf.eth1.accept_ra"], "2")
+
+    def test_sync_cert_rotates_atomically_via_single_generation_symlink_swap(self):
+        cert, key = self.certificate_pair("source", "gen1")
+        destination = self.root / "tls"
+        self.run_script("sync-cert.sh", cert, key, destination)
+        self.assertTrue((destination / "current").is_symlink())
+        self.assertEqual(os.readlink(destination / "server.crt"), "current/server.crt")
+        self.assertEqual(os.readlink(destination / "server.key"), "current/server.key")
+        first_gen = os.readlink(destination / "current")
+
+        cert.write_text("certificate:gen2")
+        key.write_text("key:gen2")
+        before = len(self.commands())
+        self.run_script("sync-cert.sh", cert, key, destination)
+        mv_calls = [c for c in self.commands()[before:] if c[0] == "mv"]
+        self.assertEqual(len(mv_calls), 1, f"expected single atomic swap, got {mv_calls}")
+        self.assertNotEqual(os.readlink(destination / "current"), first_gen)
+        self.assertEqual((destination / "server.crt").read_text(), "certificate:gen2")
+        self.assertEqual((destination / "server.key").read_text(), "key:gen2")
+        self.assertEqual(len(list(destination.glob(".gen.*"))), 1)
+
     def test_download_checksum_failure_leaves_installation_untouched(self):
         deploy = self.prepare_deploy()
         before = self.snapshot()
