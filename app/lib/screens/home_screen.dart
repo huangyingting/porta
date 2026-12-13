@@ -33,6 +33,7 @@ class _HomeScreenState extends State<HomeScreen> {
         strings: _ctrl.strings,
         supportsConnectAtLogin: _ctrl.backend.supportsConnectAtLogin,
         supportsQrScan: _ctrl.backend.supportsQrScan,
+        supportsBrowserFingerprint: _ctrl.backend.supportsBrowserFingerprint,
         onScanQr: _ctrl.scanQrCode,
         onSave: _ctrl.saveProfile,
         getError: () => _ctrl.errorMessage,
@@ -258,6 +259,8 @@ class _HomeScreenState extends State<HomeScreen> {
               ProfileCard(
                 profile: profile,
                 strings: s,
+                isConnected: snap.connected,
+                activeStatusLabel: snap.status,
                 onSelect: () => _ctrl.selectProfile(profile.id),
                 onConnect: () => _ctrl.connectProfile(profile.id),
                 onEdit: () => _openEditor(existing: profile),
@@ -322,6 +325,8 @@ class _HomeScreenState extends State<HomeScreen> {
           return ProfileCard(
             profile: profile,
             strings: s,
+            isConnected: snap.connected,
+            activeStatusLabel: snap.status,
             onSelect: () => _ctrl.selectProfile(profile.id),
             onConnect: () => _ctrl.connectProfile(profile.id),
             onEdit: () => _openEditor(existing: profile),

@@ -218,10 +218,11 @@ public struct ResolvedCandidate: Codable, Equatable {
     public var wsPath: String
     public var echConfig: String
     public var evasionJson: String
+    public var dohUrls: [String]
     public var weight: UInt16
 
     private enum CodingKeys: String, CodingKey {
-        case server, remoteAddress, transport, thumbprint, sni, wsPath, echConfig, evasion, weight
+        case server, remoteAddress, transport, thumbprint, sni, wsPath, echConfig, evasion, dohUrls, weight
     }
 
     public init(
@@ -233,6 +234,7 @@ public struct ResolvedCandidate: Codable, Equatable {
         wsPath: String = "",
         echConfig: String = "",
         evasionJson: String = "",
+        dohUrls: [String] = [],
         weight: UInt16 = 100
     ) {
         self.server = server
@@ -243,6 +245,7 @@ public struct ResolvedCandidate: Codable, Equatable {
         self.wsPath = wsPath
         self.echConfig = echConfig
         self.evasionJson = evasionJson
+        self.dohUrls = dohUrls
         self.weight = weight
     }
 
@@ -264,6 +267,7 @@ public struct ResolvedCandidate: Codable, Equatable {
         } else {
             evasionJson = ""
         }
+        dohUrls = try container.decodeIfPresent([String].self, forKey: .dohUrls) ?? []
         weight = try container.decodeIfPresent(UInt16.self, forKey: .weight) ?? 100
     }
 
@@ -281,6 +285,7 @@ public struct ResolvedCandidate: Codable, Equatable {
            let evasionObj = try? JSONDecoder().decode([String: RawJsonValue].self, from: data) {
             try container.encode(evasionObj, forKey: .evasion)
         }
+        if !dohUrls.isEmpty { try container.encode(dohUrls, forKey: .dohUrls) }
         try container.encode(weight, forKey: .weight)
     }
 

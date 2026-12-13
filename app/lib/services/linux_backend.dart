@@ -86,7 +86,10 @@ class LinuxSocketBackend extends PortaBackend {
     }
   }
 
-  Future<PortaSnapshot> _request(Map<String, dynamic> payload) async {
+  Future<PortaSnapshot> _request(
+    Map<String, dynamic> payload, {
+    bool publish = true,
+  }) async {
     Socket? socket;
     try {
       final address = InternetAddress(_socketPath, type: InternetAddressType.unix);
@@ -117,7 +120,7 @@ class LinuxSocketBackend extends PortaBackend {
         throw const PortaBackendException('Daemon response missing snapshot.');
       }
       final snap = PortaSnapshot.fromJson(Map<String, dynamic>.from(snapRaw));
-      if (!_disposed) {
+      if (publish && !_disposed) {
         _snapshotController.add(snap);
       }
       return snap;
@@ -145,7 +148,7 @@ class LinuxSocketBackend extends PortaBackend {
 
   @override
   Future<PortaSnapshot> fetchSnapshot() =>
-      _request(<String, dynamic>{'command': 'snapshot'});
+      _request(<String, dynamic>{'command': 'snapshot'}, publish: false);
 
   @override
   Future<PortaSnapshot> selectProfile(String id) =>

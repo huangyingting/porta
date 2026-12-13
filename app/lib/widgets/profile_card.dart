@@ -10,6 +10,8 @@ class ProfileCard extends StatelessWidget {
     super.key,
     required this.profile,
     required this.strings,
+    this.isConnected = true,
+    this.activeStatusLabel,
     required this.onSelect,
     required this.onConnect,
     required this.onEdit,
@@ -18,6 +20,8 @@ class ProfileCard extends StatelessWidget {
 
   final PortaProfile profile;
   final PortaStrings strings;
+  final bool isConnected;
+  final String? activeStatusLabel;
   final VoidCallback onSelect;
   final VoidCallback onConnect;
   final VoidCallback onEdit;
@@ -167,15 +171,21 @@ class ProfileCard extends StatelessWidget {
                     Container(
                       padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
                       decoration: BoxDecoration(
-                        color: palette.accentSoft,
+                        color: isConnected
+                            ? palette.accentSoft
+                            : palette.warning.withValues(alpha: 0.16),
                         borderRadius: BorderRadius.circular(999),
                       ),
                       child: Text(
-                        strings.connected,
+                        isConnected
+                            ? strings.connected
+                            : (activeStatusLabel?.isNotEmpty == true
+                                ? activeStatusLabel!
+                                : strings.connecting),
                         style: TextStyle(
                           fontSize: 11.5,
                           fontWeight: FontWeight.w600,
-                          color: palette.accent,
+                          color: isConnected ? palette.accent : palette.warning,
                         ),
                       ),
                     ),

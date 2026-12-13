@@ -11,6 +11,7 @@ class ProfileEditorSheet extends StatefulWidget {
     required this.strings,
     required this.supportsConnectAtLogin,
     required this.supportsQrScan,
+    this.supportsBrowserFingerprint = true,
     required this.onScanQr,
     required this.onSave,
     this.getError,
@@ -20,6 +21,7 @@ class ProfileEditorSheet extends StatefulWidget {
   final PortaStrings strings;
   final bool supportsConnectAtLogin;
   final bool supportsQrScan;
+  final bool supportsBrowserFingerprint;
   final Future<String?> Function() onScanQr;
   final Future<bool> Function(ProfileDraft draft) onSave;
   final String? Function()? getError;
@@ -50,8 +52,29 @@ class _ProfileEditorSheetState extends State<ProfileEditorSheet> {
   bool _showAdvanced = false;
   bool _saving = false;
   bool _quickUriSynced = false;
+  String? _importedProfileUri;
   String? _quickFeedback;
   String? _saveError;
+
+  static String _redactProfileUri(String raw) {
+    final uri = Uri.tryParse(raw.trim());
+    if (uri == null || !raw.trim().toLowerCase().startsWith('porta://')) {
+      return raw;
+    }
+    final filtered = <String, List<String>>{};
+    for (final entry in uri.queryParametersAll.entries) {
+      final key = entry.key.toLowerCase();
+      if (key == 'token' ||
+          key == 't' ||
+          key == 'manifest_secret' ||
+          key == 'manifestsecret') {
+        filtered[entry.key] = const <String>['••••••'];
+      } else {
+        filtered[entry.key] = entry.value;
+      }
+    }
+    return uri.replace(queryParameters: filtered).toString();
+  }
 
   bool get _isEdit => widget.existing != null;
 
@@ -109,9 +132,13 @@ class _ProfileEditorSheetState extends State<ProfileEditorSheet> {
     }
     setState(() {
       if (parsed.name.isNotEmpty) _nameCtrl.text = parsed.name;
-      // Preserve the raw porta://profile URI in serverUrl so the native backend
-      // extracts manifest keys, secrets, DoH resolvers, SNI, and thumbprints!
-      _serverCtrl.text = raw.trim();
+      // Keep the full secret-bearing URI in state for native import, while
+      // showing only a redacted link / clean endpoint in visible text fields.
+      _importedProfileUri = raw.trim();
+      _quickUriCtrl.text = _redactProfileUri(raw.trim());
+      _serverCtrl.text = parsed.serverUrl.isNotEmpty
+          ? parsed.serverUrl
+          : (parsed.manifestSources.isNotEmpty ? parsed.manifestSources.first : '');
       _tokenCtrl.text = parsed.token;
       _backupsCtrl.text = parsed.backupServers.join('\n');
       _relayCtrl.text = parsed.relay;
@@ -134,14 +161,12 @@ class _ProfileEditorSheetState extends State<ProfileEditorSheet> {
     if (!mounted) return;
     final text = data?.text?.trim() ?? '';
     if (text.isEmpty) return;
-    _quickUriCtrl.text = text;
     _applyProfileUri(text);
   }
 
   Future<void> _handleScanQr() async {
     final scanned = await widget.onScanQr();
     if (scanned == null || scanned.trim().isEmpty || !mounted) return;
-    _quickUriCtrl.text = scanned.trim();
     _applyProfileUri(scanned.trim());
   }
 
@@ -162,9 +187,10 @@ class _ProfileEditorSheetState extends State<ProfileEditorSheet> {
     final relay = _relayCtrl.text.trim();
     final echConfig = _echConfigCtrl.text.trim();
     final rawServer = _serverCtrl.text.trim();
-    final serverUrl = (_quickUriSynced || _isEdit)
+    final baseUri = _importedProfileUri ?? rawServer;
+    final serverUrl = (_quickUriSynced || _isEdit) && baseUri.toLowerCase().startsWith('porta://')
         ? ParsedProfileUri.syncFormOverrides(
-            rawServer,
+            baseUri,
             name: name,
             backupServers: backups,
             transport: _transport,
@@ -336,9 +362,19 @@ class _ProfileEditorSheetState extends State<ProfileEditorSheet> {
               TextFormField(
                 controller: _serverCtrl,
                 decoration: InputDecoration(labelText: s.serverUrl),
+                onChanged: (_) {
+                  if (_importedProfileUri != null) {
+                    setState(() {
+                      _importedProfileUri = null;
+                      _quickUriSynced = false;
+                    });
+                  }
+                },
                 validator: (v) {
                   final text = v?.trim() ?? '';
-                  if (text.isEmpty && (widget.existing?.manifestSources.isEmpty ?? true)) {
+                  if (text.isEmpty &&
+                      _importedProfileUri == null &&
+                      (widget.existing?.manifestSources.isEmpty ?? true)) {
                     return s.t('Enter a gateway URL or porta://profile link', '请输入网关地址或 porta://profile 链接');
                   }
                   return null;
@@ -420,21 +456,23 @@ class _ProfileEditorSheetState extends State<ProfileEditorSheet> {
                   controller: _relayCtrl,
                   decoration: InputDecoration(labelText: s.relay),
                 ),
-                const SizedBox(height: 12),
-                DropdownButtonFormField<String>(
-                  key: ValueKey<String>('browser-$_browser'),
-                  initialValue: _browser,
-                  decoration: InputDecoration(labelText: s.browserProfile),
-                  items: const <DropdownMenuItem<String>>[
-                    DropdownMenuItem(value: 'auto', child: Text('Auto')),
-                    DropdownMenuItem(value: 'chrome', child: Text('Chrome')),
-                    DropdownMenuItem(value: 'edge', child: Text('Edge')),
-                    DropdownMenuItem(value: 'firefox', child: Text('Firefox')),
-                  ],
-                  onChanged: (v) {
-                    if (v != null) setState(() => _browser = v);
-                  },
-                ),
+                if (widget.supportsBrowserFingerprint) ...<Widget>[
+                  const SizedBox(height: 12),
+                  DropdownButtonFormField<String>(
+                    key: ValueKey<String>('browser-$_browser'),
+                    initialValue: _browser,
+                    decoration: InputDecoration(labelText: s.browserProfile),
+                    items: const <DropdownMenuItem<String>>[
+                      DropdownMenuItem(value: 'auto', child: Text('Auto')),
+                      DropdownMenuItem(value: 'chrome', child: Text('Chrome')),
+                      DropdownMenuItem(value: 'edge', child: Text('Edge')),
+                      DropdownMenuItem(value: 'firefox', child: Text('Firefox')),
+                    ],
+                    onChanged: (v) {
+                      if (v != null) setState(() => _browser = v);
+                    },
+                  ),
+                ],
                 const SizedBox(height: 12),
                 DropdownButtonFormField<String>(
                   key: ValueKey<String>('evasion-$_evasion'),

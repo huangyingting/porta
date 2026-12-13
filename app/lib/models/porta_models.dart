@@ -251,7 +251,7 @@ class PortaTrafficSample {
 class PortaSnapshot {
   const PortaSnapshot({
     this.platform = 'unknown',
-    this.version = '0.1.70',
+    this.version = '0.1.71',
     this.profiles = const <PortaProfile>[],
     this.selectedProfileId = '',
     this.activeProfileId = '',
@@ -337,7 +337,7 @@ class PortaSnapshot {
         : null;
     return PortaSnapshot(
       platform: _asString(json['platform'], fallback: 'unknown'),
-      version: _asString(json['version'], fallback: '0.1.70'),
+      version: _asString(json['version'], fallback: '0.1.71'),
       profiles: profiles,
       selectedProfileId: _asString(json['selectedProfileId']),
       activeProfileId: _asString(json['activeProfileId']),
@@ -587,8 +587,55 @@ class ParsedProfileUri {
       return out;
     }
 
+    final version = firstOf(<String>['v']);
+    if (version.isNotEmpty && version != '1') {
+      return null;
+    }
     final server = firstOf(<String>['server', 'url']);
+    if (server.isNotEmpty) {
+      final serverUri = Uri.tryParse(server);
+      if (serverUri == null ||
+          serverUri.scheme.toLowerCase() != 'https' ||
+          serverUri.host.isEmpty ||
+          serverUri.userInfo.isNotEmpty ||
+          (serverUri.path.isNotEmpty && serverUri.path != '/') ||
+          serverUri.hasQuery ||
+          serverUri.hasFragment) {
+        return null;
+      }
+    }
     final backups = allOf(<String>['backup', 'backups']);
+    for (final bk in backups) {
+      final bkUri = Uri.tryParse(bk);
+      if (bkUri == null ||
+          bkUri.scheme.toLowerCase() != 'https' ||
+          bkUri.host.isEmpty ||
+          bkUri.userInfo.isNotEmpty ||
+          (bkUri.path.isNotEmpty && bkUri.path != '/') ||
+          bkUri.hasQuery ||
+          bkUri.hasFragment) {
+        return null;
+      }
+    }
+    final thumbprintRaw = firstOf(<String>['thumbprint', 'sha256']);
+    if (thumbprintRaw.isNotEmpty) {
+      final stripped = thumbprintRaw.toLowerCase().startsWith('sha256:')
+          ? thumbprintRaw.substring(7)
+          : thumbprintRaw;
+      final cleanHex = stripped.replaceAll(':', '').toLowerCase();
+      if (!RegExp(r'^[0-9a-f]{64}$').hasMatch(cleanHex)) {
+        return null;
+      }
+    }
+    final wsPathRaw = firstOf(<String>['ws_path', 'wsPath']);
+    if (wsPathRaw.isNotEmpty &&
+        (!wsPathRaw.startsWith('/') ||
+            wsPathRaw == '/' ||
+            wsPathRaw.contains('..') ||
+            wsPathRaw.contains('?') ||
+            wsPathRaw.contains('#'))) {
+      return null;
+    }
     final manifests = allOf(<String>['manifest', 'manifests']);
     final token = firstOf(<String>['token', 't']);
     final transport = firstOf(<String>['transport']);
@@ -600,9 +647,15 @@ class ParsedProfileUri {
     final bypassRaw = firstOf(<String>['bypass_china', 'bypassChina']).toLowerCase();
     final bypassChina = bypassRaw == '1' || bypassRaw == 'true' || bypassRaw == 'yes';
     final evasionRaw = firstOf(<String>['evasion']);
+    final hasFineGrainedEvasion = firstOf(<String>['tls_fragment']).isNotEmpty ||
+        firstOf(<String>['tls_sni_mode']).isNotEmpty ||
+        firstOf(<String>['tls_padding']).isNotEmpty ||
+        firstOf(<String>['quic_evasion']).isNotEmpty;
     final tlsEchRaw = firstOf(<String>['tls_ech', 'ech', 'tlsEch']);
     final echConfig = firstOf(<String>['ech_config', 'echConfig']);
-    final normalizedEvasion = evasionRaw.isEmpty ? '' : normalizeEvasion(evasionRaw);
+    final normalizedEvasion = hasFineGrainedEvasion
+        ? 'custom'
+        : (evasionRaw.isEmpty ? '' : normalizeEvasion(evasionRaw));
     final normalizedTlsEch = tlsEchRaw.isNotEmpty
         ? normalizeTlsEch(tlsEchRaw)
         : (normalizedEvasion == 'off'
@@ -738,6 +791,10 @@ class ParsedProfileUri {
     }
     final normEch = normalizeTlsEch(tlsEch);
     final normEvasion = normalizeEvasion(evasion);
+    final hasFineGrainedExisting = existing.containsKey('tls_fragment') ||
+        existing.containsKey('tls_sni_mode') ||
+        existing.containsKey('tls_padding') ||
+        existing.containsKey('quic_evasion');
     if (normEvasion == 'custom' && originalEvasionJson.isNotEmpty) {
       var updatedJson = originalEvasionJson;
       try {
@@ -750,7 +807,16 @@ class ParsedProfileUri {
         // Keep original custom JSON string if malformed.
       }
       out['evasion'] = <String>[updatedJson];
+    } else if (normEvasion == 'custom' && hasFineGrainedExisting) {
+      // Preserve fine-grained query parameters from the imported link untouched.
+      if (existing.containsKey('evasion')) {
+        out['evasion'] = List<String>.from(existing['evasion']!);
+      }
     } else if (normEvasion != 'auto' || existing.containsKey('evasion')) {
+      out.remove('tls_fragment');
+      out.remove('tls_sni_mode');
+      out.remove('tls_padding');
+      out.remove('quic_evasion');
       out['evasion'] = <String>[normEvasion];
     }
     if (normEch != 'auto' ||

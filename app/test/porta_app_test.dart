@@ -17,7 +17,7 @@ class _FakeBackend extends PortaBackend {
 
   PortaSnapshot state = const PortaSnapshot(
     platform: 'linux',
-    version: '0.1.70',
+    version: '0.1.71',
     selectedProfileId: 'p1',
     status: 'Disconnected',
     detail: 'Choose a profile to connect securely.',
@@ -494,11 +494,101 @@ void main() {
     await tester.pumpAndSettle();
 
     expect(find.text('WebSocket (CDN Rescue)'), findsOneWidget);
+    // Secret token must not appear unobscured in the visible quick-setup or server URL text fields.
+    expect(find.textContaining('token=abc'), findsNothing);
 
     await tester.tap(find.widgetWithText(FilledButton, 'Save Profile'));
     await tester.pumpAndSettle();
 
     expect(find.text('Invalid access token format'), findsOneWidget);
+  });
+
+  test('ParsedProfileUri validates version/thumbprint and preserves fine-grained evasion', () {
+    expect(
+      ParsedProfileUri.tryParse(
+        'porta://profile?v=2&server=https://gw.example.com&token=tok',
+      ),
+      isNull,
+    );
+    expect(
+      ParsedProfileUri.tryParse(
+        'porta://profile?v=1&server=https://gw.example.com&token=tok&thumbprint=not-hex',
+      ),
+      isNull,
+    );
+    final fineGrained = ParsedProfileUri.tryParse(
+      'porta://profile?v=1&server=https://gw.example.com&token=tok'
+      '&tls_fragment=sni&tls_sni_mode=hex_punycode&tls_padding=256&quic_evasion=ack_prefix',
+    );
+    expect(fineGrained, isNotNull);
+    expect(fineGrained!.evasion, 'custom');
+
+    final synced = ParsedProfileUri.syncFormOverrides(
+      'porta://profile?v=1&server=https://gw.example.com&token=tok'
+      '&tls_fragment=sni&tls_sni_mode=hex_punycode&tls_padding=256&quic_evasion=ack_prefix',
+      name: 'Custom',
+      backupServers: const <String>[],
+      transport: 'auto',
+      token: 'tok',
+      allowLan: false,
+      bypassChina: false,
+      relay: '',
+      browser: 'auto',
+      evasion: 'custom',
+      tlsEch: 'auto',
+      echConfig: '',
+    );
+    final syncedParams = Uri.parse(synced).queryParameters;
+    expect(syncedParams['tls_fragment'], 'sni');
+    expect(syncedParams['tls_sni_mode'], 'hex_punycode');
+    expect(syncedParams['tls_padding'], '256');
+    expect(syncedParams['quic_evasion'], 'ack_prefix');
+  });
+
+  testWidgets('ProfileCard renders Connecting instead of Connected while establishing',
+      (WidgetTester tester) async {
+    tester.view.physicalSize = const Size(520, 960);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(() {
+      tester.view.resetPhysicalSize();
+      tester.view.resetDevicePixelRatio();
+    });
+
+    final backend = _FakeBackend();
+    backend.state = const PortaSnapshot(
+      platform: 'linux',
+      selectedProfileId: 'p1',
+      activeProfileId: 'p1',
+      status: 'Connecting',
+      detail: 'Establishing a secure tunnel...',
+      tone: PortaTone.warning,
+      running: true,
+      connected: false,
+      profiles: <PortaProfile>[
+        PortaProfile(
+          id: 'p1',
+          name: 'Tokyo Edge',
+          serverUrl: 'https://jp.porta.example:443',
+          selected: true,
+          active: true,
+        ),
+      ],
+    );
+    final controller = PortaController(backend: backend);
+
+    await tester.pumpWidget(PortaApp(controller: controller));
+    await tester.pump(const Duration(milliseconds: 200));
+
+    await tester.tap(
+      find.descendant(
+        of: find.byType(NavigationBar),
+        matching: find.text('Profiles'),
+      ),
+    );
+    await tester.pump(const Duration(milliseconds: 200));
+    expect(find.text('Connecting'), findsOneWidget);
+    expect(find.text('Connected'), findsNothing);
+    controller.dispose();
   });
 
   test('PortaController re-initializes and subscribes on refresh after startup failure',
