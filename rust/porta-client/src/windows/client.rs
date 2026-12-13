@@ -420,50 +420,67 @@ pub async fn run(
         let saved = manager.recovery_endpoints()?;
         if saved.is_empty() {
             if network_active {
-                return Err(retained(
-                    &config.network_state_path,
-                    std::io::Error::new(
-                        std::io::ErrorKind::InvalidData,
-                        "network protection is active but its recovery journal has no gateway endpoint",
-                    ),
-                ));
-            }
-            match ordered_candidates(
-                &servers,
-                &gateway_tls,
-                &gateway_snis,
-                &gateway_evasions,
-                &gateway_ech_configs,
-                &gateway_weights,
-                &relay_mappings,
-                &doh_urls,
-                &config,
-                true,
-                &cancellation,
-            )
-            .await
-            {
-                Ok(resolved) => resolved,
-                Err(err) if config.protect_before_connect => {
-                    let restored = (!config.fallback_endpoints.is_empty())
-                        .then(|| {
-                            restored_candidates(
-                                &servers,
-                                &relay_mappings,
-                                config.fallback_endpoints.clone(),
-                            )
-                            .ok()
-                        })
-                        .flatten()
-                        .filter(|list| !list.is_empty());
-                    if let Some(restored) = restored {
-                        restored
-                    } else {
-                        let _ = manager.lockdown(&config.interface_name).await;
-                        return Err(retained_if_needed(&config, &network, err));
-                    }
+                let restored = (!config.fallback_endpoints.is_empty())
+                    .then(|| {
+                        restored_candidates(
+                            &servers,
+                            &relay_mappings,
+                            config.fallback_endpoints.clone(),
+                        )
+                        .ok()
+                    })
+                    .flatten()
+                    .filter(|list| !list.is_empty());
+                if let Some(restored) = restored {
+                    observer.event(Event::RecoveringNetwork);
+                    restored
+                } else {
+                    return Err(retained(
+                        &config.network_state_path,
+                        std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            "network protection is active but its recovery journal has no gateway endpoint",
+                        ),
+                    ));
                 }
-                Err(err) => return Err(err),
+            } else {
+                match ordered_candidates(
+                    &servers,
+                    &gateway_tls,
+                    &gateway_snis,
+                    &gateway_evasions,
+                    &gateway_ech_configs,
+                    &gateway_weights,
+                    &relay_mappings,
+                    &doh_urls,
+                    &config,
+                    true,
+                    &cancellation,
+                )
+                .await
+                {
+                    Ok(resolved) => resolved,
+                    Err(err) if config.protect_before_connect => {
+                        let restored = (!config.fallback_endpoints.is_empty())
+                            .then(|| {
+                                restored_candidates(
+                                    &servers,
+                                    &relay_mappings,
+                                    config.fallback_endpoints.clone(),
+                                )
+                                .ok()
+                            })
+                            .flatten()
+                            .filter(|list| !list.is_empty());
+                        if let Some(restored) = restored {
+                            restored
+                        } else {
+                            let _ = manager.lockdown(&config.interface_name).await;
+                            return Err(retained_if_needed(&config, &network, err));
+                        }
+                    }
+                    Err(err) => return Err(err),
+                }
             }
         } else {
             observer.event(Event::RecoveringNetwork);

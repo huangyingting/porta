@@ -585,7 +585,25 @@ pub async fn run(
                     direct_peers: Vec::new(),
                 });
             }
-            Err(err) => return Err(RunError::Invalid(err.to_string())),
+            Err(err) => {
+                if config.protect_before_connect && !config.manual_network {
+                    if let Ok(mut net) = NetworkManager::open(config.network_state.clone()) {
+                        net.set_subnet_router(config.subnet_router);
+                        net.set_allow_lan(config.allow_lan);
+                        if net.recovery_endpoints().is_ok_and(|eps| eps.is_empty()) {
+                            if let Some(&fallback) = config.fallback_endpoints.first() {
+                                let _ = net.prepare(fallback).await;
+                            } else {
+                                let _ = net.lockdown().await;
+                            }
+                        }
+                    }
+                    return Err(RunError::GuardRetained(format!(
+                        "manifest bootstrap failed: {err}"
+                    )));
+                }
+                return Err(RunError::Invalid(err.to_string()));
+            }
         }
     }
 
@@ -1247,7 +1265,7 @@ async fn run_loop(
                         };
                     }
                     Err(error) => {
-                        if config.protect_before_connect && !runtime.network_started {
+                        if config.protect_before_connect {
                             let restored = (!config.fallback_endpoints.is_empty())
                                 .then(|| {
                                     restored_candidates(
@@ -1261,9 +1279,11 @@ async fn run_loop(
                                 .filter(|list| !list.is_empty());
                             if let Some(restored) = restored {
                                 *candidates = restored;
-                            } else if let Some(network) = runtime.network.as_mut() {
-                                runtime.network_started = true;
-                                network.lockdown().await?;
+                            } else if !runtime.network_started {
+                                if let Some(network) = runtime.network.as_mut() {
+                                    runtime.network_started = true;
+                                    network.lockdown().await?;
+                                }
                                 retry_error = Some(error);
                                 continue;
                             } else {

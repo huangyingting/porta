@@ -682,6 +682,13 @@ impl ManifestCache {
     /// Propagates the monotonic sequence floor to every individual verifying
     /// key so retiring an old key (`K1,K2 -> K2`) retains the floor.
     pub fn record_key_floors(&self, trusted_public_key_b64: &str, sequence: u64) {
+        let _guard = MANIFEST_SAVE_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        self.record_key_floors_locked(trusted_public_key_b64, sequence);
+    }
+
+    fn record_key_floors_locked(&self, trusted_public_key_b64: &str, sequence: u64) {
         let keys: Vec<&str> = trusted_public_key_b64
             .split([',', ' ', '\t', '\r', '\n'])
             .map(str::trim)
@@ -690,9 +697,6 @@ impl ManifestCache {
         if keys.len() <= 1 {
             return;
         }
-        let _guard = MANIFEST_SAVE_LOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
         for key in keys {
             let floor_path = self.key_floor_path(key);
             let next = self
@@ -707,7 +711,26 @@ impl ManifestCache {
             if let Some(parent) = floor_path.parent().filter(|p| !p.as_os_str().is_empty()) {
                 let _ = fs::create_dir_all(parent);
             }
-            let _ = fs::write(&floor_path, format!("{next}\n"));
+            let mut random = [0_u8; 6];
+            rand::rng().fill_bytes(&mut random);
+            let temp = floor_path.with_extension(format!("tmp-{}", hex::encode(random)));
+            let write_res = (|| -> std::io::Result<()> {
+                let mut options = OpenOptions::new();
+                options.write(true).create_new(true);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::OpenOptionsExt as _;
+                    options.mode(0o600);
+                }
+                let mut file = options.open(&temp)?;
+                file.write_all(format!("{next}\n").as_bytes())?;
+                file.sync_all()?;
+                drop(file);
+                fs::rename(&temp, &floor_path)
+            })();
+            if write_res.is_err() {
+                let _ = fs::remove_file(&temp);
+            }
         }
     }
 
@@ -835,7 +858,7 @@ impl ManifestCache {
         raw_document: &str,
         etag_and_source: Option<(&str, &str)>,
     ) -> Result<(), ManifestClientError> {
-        self.save_inner(sequence, raw_document, etag_and_source, false)
+        self.save_inner(sequence, raw_document, etag_and_source, false, None)
     }
 
     /// Atomically verifies `sequence >= highest_sequence` under the save lock
@@ -847,7 +870,25 @@ impl ManifestCache {
         raw_document: &str,
         etag_and_source: Option<(&str, &str)>,
     ) -> Result<(), ManifestClientError> {
-        self.save_inner(sequence, raw_document, etag_and_source, true)
+        self.save_inner(sequence, raw_document, etag_and_source, true, None)
+    }
+
+    /// Atomically verifies `sequence >= highest_sequence_for_keys` under the
+    /// save lock, writes the cached manifest, and persists per-key floors.
+    pub fn save_fresh_with_etag_and_keys(
+        &self,
+        trusted_public_key_b64: &str,
+        sequence: u64,
+        raw_document: &str,
+        etag_and_source: Option<(&str, &str)>,
+    ) -> Result<(), ManifestClientError> {
+        self.save_inner(
+            sequence,
+            raw_document,
+            etag_and_source,
+            true,
+            Some(trusted_public_key_b64),
+        )
     }
 
     fn save_inner(
@@ -856,12 +897,17 @@ impl ManifestCache {
         raw_document: &str,
         etag_and_source: Option<(&str, &str)>,
         reject_rollback: bool,
+        trusted_public_key_b64: Option<&str>,
     ) -> Result<(), ManifestClientError> {
         let _guard = MANIFEST_SAVE_LOCK
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let existing_floor = match trusted_public_key_b64 {
+            Some(keys) => self.highest_sequence_for_keys(keys),
+            None => self.highest_sequence(),
+        };
         if reject_rollback {
-            if let Some(prev) = self.highest_sequence() {
+            if let Some(prev) = existing_floor {
                 if sequence < prev {
                     return Err(ManifestClientError::Wire(ManifestError::Rollback {
                         got: sequence,
@@ -870,9 +916,7 @@ impl ManifestCache {
                 }
             }
         }
-        let highest_sequence = self
-            .highest_sequence()
-            .map_or(sequence, |prev| prev.max(sequence));
+        let highest_sequence = existing_floor.map_or(sequence, |prev| prev.max(sequence));
         self.record_memory_floor(highest_sequence);
         let (etag, etag_source) = match etag_and_source {
             Some((tag, src)) if !tag.trim().is_empty() && !src.trim().is_empty() => {
@@ -915,6 +959,9 @@ impl ManifestCache {
             let _ = fs::remove_file(&temp);
         }
         write_res?;
+        if let Some(keys) = trusted_public_key_b64 {
+            self.record_key_floors_locked(keys, highest_sequence);
+        }
         Ok(())
     }
 }
@@ -1267,13 +1314,6 @@ pub async fn resolve_manifest_with_protector_and_evasion(
             Some(joined) = tasks.join_next(), if !tasks.is_empty() => {
                 match joined {
                     Ok(Ok(SourceRaceOutcome::NotModified { manifest })) => {
-                        race_cancel.cancel();
-                        tasks.abort_all();
-                        return Ok(manifest);
-                    }
-                    Ok(Ok(SourceRaceOutcome::Fresh { manifest, raw, etag_meta })) => {
-                        race_cancel.cancel();
-                        tasks.abort_all();
                         if let Some(cache) = cache {
                             if let Some(current_floor) =
                                 cache.highest_sequence_for_keys(trusted_public_key_b64)
@@ -1288,17 +1328,30 @@ pub async fn resolve_manifest_with_protector_and_evasion(
                                     continue;
                                 }
                             }
+                        }
+                        race_cancel.cancel();
+                        tasks.abort_all();
+                        return Ok(manifest);
+                    }
+                    Ok(Ok(SourceRaceOutcome::Fresh { manifest, raw, etag_meta })) => {
+                        if let Some(cache) = cache {
                             let meta_ref = etag_meta
                                 .as_ref()
                                 .map(|(tag, src)| (tag.as_str(), src.as_str()));
                             if let Err(err @ ManifestClientError::Wire(ManifestError::Rollback { .. })) =
-                                cache.save_fresh_with_etag(manifest.sequence, &raw, meta_ref)
+                                cache.save_fresh_with_etag_and_keys(
+                                    trusted_public_key_b64,
+                                    manifest.sequence,
+                                    &raw,
+                                    meta_ref,
+                                )
                             {
                                 last_error = Some(err);
                                 continue;
                             }
-                            cache.record_key_floors(trusted_public_key_b64, manifest.sequence);
                         }
+                        race_cancel.cancel();
+                        tasks.abort_all();
                         return Ok(manifest);
                     }
                     Ok(Err(err)) => {
@@ -1336,8 +1389,15 @@ pub async fn resolve_manifest_with_protector_and_evasion(
         )
     );
     if let Some(cache) = cache {
+        let effective_min = match (
+            min_sequence,
+            cache.highest_sequence_for_keys(trusted_public_key_b64),
+        ) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (a, b) => a.or(b),
+        };
         if let Ok(cached) = cache.load_verified(trusted_public_key_b64, secret, now_unix) {
-            if min_sequence.is_none_or(|min_seq| cached.sequence >= min_seq) {
+            if effective_min.is_none_or(|min_seq| cached.sequence >= min_seq) {
                 return Ok(cached);
             }
         }
@@ -1348,7 +1408,7 @@ pub async fn resolve_manifest_with_protector_and_evasion(
                 now_unix,
                 MAX_STALE_MANIFEST_AGE_SECS,
             ) {
-                if min_sequence.is_none_or(|min_seq| stale.sequence >= min_seq) {
+                if effective_min.is_none_or(|min_seq| stale.sequence >= min_seq) {
                     return Ok(stale);
                 }
             }
@@ -2718,5 +2778,38 @@ mod tests {
         .unwrap();
         assert_eq!(rescued.sequence, 2);
         assert_eq!(cache.highest_sequence(), Some(2));
+    }
+
+    #[test]
+    fn save_fresh_with_etag_and_keys_enforces_cross_key_floor_atomically() {
+        let dir = tempfile::tempdir().unwrap();
+        let signing_a = SigningKey::from_bytes((&[0x81_u8; 32]).into()).unwrap();
+        let signing_b = SigningKey::from_bytes((&[0x82_u8; 32]).into()).unwrap();
+        let key_a = encode_verifying_key(signing_a.verifying_key()).unwrap();
+        let key_b = encode_verifying_key(signing_b.verifying_key()).unwrap();
+        let dual_keys = format!("{key_a},{key_b}");
+
+        let anchor = dir.path().join("network-state.json");
+        let dual_cache = ManifestCache::beside(&anchor, &dual_keys);
+        let doc5 = encode_manifest_document(&sample_manifest(5), &signing_a, None).unwrap();
+        dual_cache
+            .save_fresh_with_etag_and_keys(&dual_keys, 5, &doc5, None)
+            .unwrap();
+
+        // Retiring key_a leaves key_b with floor=5; saving sequence 4 must be rejected.
+        let key_b_cache = ManifestCache::beside(&anchor, &key_b);
+        let doc4 = encode_manifest_document(&sample_manifest(4), &signing_b, None).unwrap();
+        assert!(matches!(
+            key_b_cache.save_fresh_with_etag_and_keys(&key_b, 4, &doc4, None),
+            Err(ManifestClientError::Wire(ManifestError::Rollback {
+                got: 4,
+                min: 5
+            }))
+        ));
+        let doc6 = encode_manifest_document(&sample_manifest(6), &signing_b, None).unwrap();
+        key_b_cache
+            .save_fresh_with_etag_and_keys(&key_b, 6, &doc6, None)
+            .unwrap();
+        assert_eq!(key_b_cache.highest_sequence_for_keys(&key_b), Some(6));
     }
 }

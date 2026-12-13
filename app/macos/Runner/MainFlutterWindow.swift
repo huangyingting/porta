@@ -201,10 +201,10 @@ private struct ParsedMacPortaProfileLink {
         obj["quic_evasion"] = "off"
         obj["tls_ech"] = "off"
       case "aggressive":
-        obj["tls_fragment"] = "sni"
+        obj["tls_fragment"] = "header"
         obj["tls_sni_mode"] = "trailing_dot"
-        obj["tls_padding"] = 512
-        obj["quic_evasion"] = "decoy_and_ack"
+        obj["tls_padding"] = 0
+        obj["quic_evasion"] = "decoy_crypto"
         obj["tls_ech"] = "auto"
       default:
         obj["tls_fragment"] = "auto"
@@ -214,13 +214,26 @@ private struct ParsedMacPortaProfileLink {
         obj["tls_ech"] = "auto"
       }
       if !tlsFragment.isEmpty {
-        let v = tlsFragment.lowercased()
-        guard ["off", "auto", "sni", "multi"].contains(v) else { return nil }
+        let v: String
+        switch tlsFragment.lowercased() {
+        case "off", "none": v = "off"
+        case "auto", "adaptive": v = "auto"
+        case "sni": v = "sni"
+        case "header", "hdr": v = "header"
+        case "version_split", "version-split", "version": v = "version_split"
+        default: return nil
+        }
         obj["tls_fragment"] = v
       }
       if !tlsSniMode.isEmpty {
-        let v = tlsSniMode.lowercased()
-        guard ["normal", "omit", "trailing_dot", "hex_punycode"].contains(v) else { return nil }
+        let v: String
+        switch tlsSniMode.lowercased() {
+        case "normal", "default": v = "normal"
+        case "omit", "none", "strip": v = "omit"
+        case "trailing_dot", "trailing-dot", "dot": v = "trailing_dot"
+        case "hex_punycode", "hex-punycode", "punycode": v = "hex_punycode"
+        default: return nil
+        }
         obj["tls_sni_mode"] = v
       }
       if !tlsPaddingRaw.isEmpty {
@@ -228,8 +241,15 @@ private struct ParsedMacPortaProfileLink {
         obj["tls_padding"] = pad
       }
       if !quicEvasion.isEmpty {
-        let v = quicEvasion.lowercased()
-        guard ["off", "auto", "decoy_crypto", "ack_prefix", "decoy_and_ack"].contains(v) else { return nil }
+        let v: String
+        switch quicEvasion.lowercased() {
+        case "off", "none": v = "off"
+        case "auto", "adaptive": v = "auto"
+        case "decoy_crypto", "decoy-crypto", "decoy": v = "decoy_crypto"
+        case "ack_prefix", "ack-prefix", "ack": v = "ack_prefix"
+        case "decoy_and_ack", "decoy-and-ack", "both": v = "decoy_and_ack"
+        default: return nil
+        }
         obj["quic_evasion"] = v
       }
       if !rawTlsEch.isEmpty {
@@ -960,12 +980,17 @@ private final class PortaMacBridge: NSObject, FlutterStreamHandler {
         proto.enforceRoutes = !expectedIncludeAll
       }
       manager.protocolConfiguration = proto
+      let expectedGen = connectGeneration
       manager.saveToPreferences { [weak self] error in
         guard error == nil, wasIncludeAll && !expectedIncludeAll else { return }
         DispatchQueue.main.async {
-          self?.appendLog("Reconciled split-tunnel/bypass routing policy; reconnecting to apply")
+          guard let self, self.connectGeneration == expectedGen,
+                self.managers.values.contains(where: { $0 === manager }) else { return }
+          self.appendLog("Reconciled split-tunnel/bypass routing policy; reconnecting to apply")
           manager.connection.stopVPNTunnel()
-          DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
+          DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+            guard let self, self.connectGeneration == expectedGen,
+                  self.managers.values.contains(where: { $0 === manager }) else { return }
             try? manager.connection.startVPNTunnel()
           }
         }
@@ -1119,7 +1144,7 @@ private final class PortaMacBridge: NSObject, FlutterStreamHandler {
     let disconnecting = activeStatus == .disconnecting
     let hasError = !connected && !running && !disconnecting && (!lastDisconnectDetail.isEmpty || !lastAccountDenial.isEmpty)
     let tone = connected ? "connected" : (hasError ? "danger" : (running || disconnecting ? "working" : "offline"))
-    let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.1.72"
+    let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.1.73"
     let connectedAt = (connected ? activeConnectedDate : nil).map { isoFormatter.string(from: $0) } ?? ""
     let reportInfo = connected ? latestReportInfo : nil
     let accountInfo = reportInfo?["account"] as? [String: Any]

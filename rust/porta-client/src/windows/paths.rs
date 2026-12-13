@@ -20,9 +20,9 @@ use windows_sys::Win32::Security::{
     AclSizeInformation, EqualSid, GetAce, GetAclInformation, GetSecurityDescriptorControl,
     GetSecurityDescriptorDacl, GetSecurityDescriptorOwner, GetSecurityDescriptorSacl,
     GetTokenInformation, IsValidAcl, IsWellKnownSid, TokenUser, WinBuiltinAdministratorsSid,
-    WinHighLabelSid, WinLocalSystemSid, ACCESS_ALLOWED_ACE, ACL, ACL_SIZE_INFORMATION,
-    CONTAINER_INHERIT_ACE, DACL_SECURITY_INFORMATION, INHERITED_ACE, INHERIT_ONLY_ACE,
-    LABEL_SECURITY_INFORMATION, OBJECT_INHERIT_ACE, OWNER_SECURITY_INFORMATION,
+    WinCreatorOwnerSid, WinHighLabelSid, WinLocalSystemSid, ACCESS_ALLOWED_ACE, ACL,
+    ACL_SIZE_INFORMATION, CONTAINER_INHERIT_ACE, DACL_SECURITY_INFORMATION, INHERITED_ACE,
+    INHERIT_ONLY_ACE, LABEL_SECURITY_INFORMATION, OBJECT_INHERIT_ACE, OWNER_SECURITY_INFORMATION,
     PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES,
     SE_DACL_PROTECTED, SYSTEM_MANDATORY_LABEL_ACE, TOKEN_QUERY, TOKEN_USER,
 };
@@ -193,19 +193,17 @@ pub fn current_user_sid_string() -> std::io::Result<String> {
         .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))
 }
 
-/// Verifies that an installation directory (e.g. `C:\Program Files\Porta`) is
-/// a non-reparse directory owned by Administrators/SYSTEM/TrustedInstaller and
-/// grants write/modify permissions only to those privileged principals, so an
-/// elevated login task cannot be hijacked by replacing executables or DLLs.
-pub fn validate_elevated_install_directory(path: &Path) -> std::io::Result<()> {
-    let dir = open_admin_probe(path, true)?;
-    validate_directory_type(&dir)?;
+fn validate_elevated_object_security(
+    file: &File,
+    trusted_installer: PSID,
+    is_directory: bool,
+) -> std::io::Result<()> {
     let mut owner = null_mut();
     let mut dacl = null_mut();
     let mut descriptor = null_mut();
     let status = unsafe {
         GetSecurityInfo(
-            dir.as_raw_handle().cast(),
+            file.as_raw_handle().cast(),
             SE_FILE_OBJECT,
             OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
             &mut owner,
@@ -219,13 +217,11 @@ pub fn validate_elevated_install_directory(path: &Path) -> std::io::Result<()> {
         return Err(std::io::Error::from_raw_os_error(status as i32));
     }
     let _descriptor = SecurityDescriptor(descriptor);
-    let trusted_installer =
-        string_sid("S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464")?;
     let is_privileged_sid = |sid: PSID| -> bool {
         !sid.is_null()
             && (unsafe { IsWellKnownSid(sid, WinBuiltinAdministratorsSid) } != 0
                 || unsafe { IsWellKnownSid(sid, WinLocalSystemSid) } != 0
-                || unsafe { EqualSid(sid, trusted_installer.0) } != 0)
+                || unsafe { EqualSid(sid, trusted_installer) } != 0)
     };
     if !is_privileged_sid(owner) || dacl.is_null() || unsafe { IsValidAcl(dacl) } == 0 {
         return Err(std::io::Error::new(
@@ -264,18 +260,51 @@ pub fn validate_elevated_install_directory(path: &Path) -> std::io::Result<()> {
         if ace.Header.AceType != ACCESS_ALLOWED_ACE_TYPE as u8 {
             continue;
         }
-        if ace.Header.AceFlags & INHERIT_ONLY_ACE as u8 != 0 {
+        let sid = (&ace.SidStart as *const u32).cast_mut().cast();
+        // Default Windows Program Files ACLs include an inherit-only
+        // CREATOR OWNER placeholder ACE; allow only that well-known SID when
+        // inherit-only, and still reject inherit-only write ACEs for Users or
+        // other non-privileged accounts.
+        if is_directory
+            && ace.Header.AceFlags & INHERIT_ONLY_ACE as u8 != 0
+            && unsafe { IsWellKnownSid(sid, WinCreatorOwnerSid) } != 0
+        {
             continue;
         }
-        if ace.Mask & WRITE_MASK != 0 {
-            let sid = (&ace.SidStart as *const u32).cast_mut().cast();
-            if !is_privileged_sid(sid) {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::PermissionDenied,
-                    "install Porta in an administrator-protected directory such as Program Files before enabling elevated connect-at-login",
-                ));
-            }
+        if ace.Mask & WRITE_MASK != 0 && !is_privileged_sid(sid) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "install Porta in an administrator-protected directory such as Program Files before enabling elevated connect-at-login",
+            ));
         }
+    }
+    Ok(())
+}
+
+/// Verifies that an installation directory (e.g. `C:\Program Files\Porta`) and
+/// its executables/DLLs are non-reparse objects owned by
+/// Administrators/SYSTEM/TrustedInstaller that grant write/modify permissions
+/// only to those privileged principals, so an elevated login task cannot be
+/// hijacked by replacing executables or DLLs.
+pub fn validate_elevated_install_directory(path: &Path) -> std::io::Result<()> {
+    let dir = open_admin_probe(path, true)?;
+    validate_directory_type(&dir)?;
+    let trusted_installer =
+        string_sid("S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464")?;
+    validate_elevated_object_security(&dir, trusted_installer.0, true)?;
+    for entry in fs::read_dir(path)? {
+        let entry = entry?;
+        let child = entry.path();
+        let is_binary = child
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("exe") || ext.eq_ignore_ascii_case("dll"));
+        if !is_binary {
+            continue;
+        }
+        let file = open_admin_probe(&child, false)?;
+        validate_single_link_file(&file)?;
+        validate_elevated_object_security(&file, trusted_installer.0, false)?;
     }
     Ok(())
 }

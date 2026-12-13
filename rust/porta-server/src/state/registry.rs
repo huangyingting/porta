@@ -351,14 +351,31 @@ pub struct SealedClientToken {
 
 struct TokenVault {
     cipher: Mutex<Option<crate::web::session::CredentialCipher>>,
+    legacy_cipher: Mutex<Option<crate::web::session::CredentialCipher>>,
+    had_legacy_key: AtomicBool,
     entries: Mutex<std::collections::BTreeMap<String, SealedClientToken>>,
     dirty: AtomicBool,
 }
 
 impl TokenVault {
-    fn from_loaded(entries: std::collections::BTreeMap<String, SealedClientToken>) -> Self {
+    fn from_loaded(
+        legacy_key_b64: &str,
+        entries: std::collections::BTreeMap<String, SealedClientToken>,
+    ) -> Self {
+        let trimmed = legacy_key_b64.trim();
+        let had_legacy_key = !trimmed.is_empty();
+        let legacy_cipher = URL_SAFE_NO_PAD
+            .decode(trimmed)
+            .ok()
+            .filter(|raw| raw.len() == 32)
+            .map(|raw| {
+                let raw = zeroize::Zeroizing::new(raw);
+                crate::web::session::CredentialCipher::derive(&raw, "client-token-vault-v1")
+            });
         Self {
             cipher: Mutex::new(None),
+            legacy_cipher: Mutex::new(legacy_cipher),
+            had_legacy_key: AtomicBool::new(had_legacy_key),
             entries: Mutex::new(entries),
             dirty: AtomicBool::new(false),
         }
@@ -370,23 +387,44 @@ impl TokenVault {
         }
         let cipher =
             crate::web::session::CredentialCipher::derive(key_material, "client-token-vault-v1");
+        let legacy = self.legacy_cipher.lock().take();
+        let mut changed = self.had_legacy_key.swap(false, Ordering::AcqRel);
         let mut entries = self.entries.lock();
-        let before = entries.len();
         entries.retain(|client_id, entry| {
             let binding = format!("{client_id}\n{}", entry.token_hash);
-            let Ok(raw) = cipher.open(&entry.ciphertext, &binding, 1024) else {
-                return false;
+            let matches_hash = |raw: &[u8]| -> Option<String> {
+                let text = std::str::from_utf8(raw).ok()?;
+                let actual_hash = hash_token(text);
+                (actual_hash.len() == entry.token_hash.len()
+                    && bool::from(actual_hash.as_bytes().ct_eq(entry.token_hash.as_bytes())))
+                .then(|| text.to_owned())
             };
-            let Ok(text) = std::str::from_utf8(&raw) else {
-                return false;
-            };
-            let actual_hash = hash_token(text);
-            actual_hash.len() == entry.token_hash.len()
-                && bool::from(actual_hash.as_bytes().ct_eq(entry.token_hash.as_bytes()))
+            if cipher
+                .open(&entry.ciphertext, &binding, 1024)
+                .ok()
+                .and_then(|raw| matches_hash(&raw))
+                .is_some()
+            {
+                return true;
+            }
+            if let Some(ref old_cipher) = legacy {
+                if let Some(text) = old_cipher
+                    .open(&entry.ciphertext, &binding, 1024)
+                    .ok()
+                    .and_then(|raw| matches_hash(&raw))
+                {
+                    if let Ok(resealed) = cipher.seal(text.as_bytes(), &binding) {
+                        entry.ciphertext = resealed;
+                        changed = true;
+                        return true;
+                    }
+                }
+            }
+            changed = true;
+            false
         });
-        let pruned = entries.len() != before;
         *self.cipher.lock() = Some(cipher);
-        pruned
+        changed
     }
 
     fn is_enabled(&self) -> bool {
@@ -491,6 +529,11 @@ pub struct RegistryFile {
     pub quota_blocked: Vec<String>,
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub quota_used_bytes: std::collections::BTreeMap<String, u64>,
+    /// Legacy vault key persisted by versions prior to 0.1.64; accepted only on
+    /// load so existing sealed tokens migrate cleanly to the external key and
+    /// `vault_key` is scrubbed from `clients.json`.
+    #[serde(default, skip_serializing)]
+    pub vault_key: String,
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub sealed_tokens: std::collections::BTreeMap<String, SealedClientToken>,
 }
@@ -754,6 +797,7 @@ impl ClientRegistry {
             clients,
             persisted_quota_blocked,
             persisted_quota_used,
+            persisted_legacy_vault_key,
             persisted_sealed_tokens,
             file_existed,
         ) = match tokio::fs::read(&path).await {
@@ -774,6 +818,7 @@ impl ClientRegistry {
                     file.clients,
                     file.quota_blocked,
                     file.quota_used_bytes,
+                    file.vault_key,
                     file.sealed_tokens,
                     true,
                 )
@@ -803,6 +848,7 @@ impl ClientRegistry {
                     }],
                     Vec::new(),
                     std::collections::BTreeMap::new(),
+                    String::new(),
                     std::collections::BTreeMap::new(),
                     false,
                 )
@@ -832,7 +878,10 @@ impl ClientRegistry {
         let vault = if is_replica {
             None
         } else {
-            Some(Arc::new(TokenVault::from_loaded(persisted_sealed_tokens)))
+            Some(Arc::new(TokenVault::from_loaded(
+                &persisted_legacy_vault_key,
+                persisted_sealed_tokens,
+            )))
         };
         let registry = Self {
             inner: Arc::new(RegistryInner {
@@ -1076,6 +1125,7 @@ impl ClientRegistry {
             clients: state.clients.clone(),
             quota_blocked,
             quota_used_bytes: state.federated_quota_used.clone(),
+            vault_key: String::new(),
             sealed_tokens: std::collections::BTreeMap::new(),
         }
     }
@@ -2956,9 +3006,11 @@ impl ClientRegistry {
             for client in &mut clients {
                 for device in &mut client.devices {
                     let matched = device.hardware.as_ref().is_some_and(|hw| {
-                        hw.cert_serials
-                            .iter()
-                            .any(|serial| revoked_serials.contains(serial))
+                        (hw.platform == "android" && hw.cert_serials.is_empty())
+                            || hw
+                                .cert_serials
+                                .iter()
+                                .any(|serial| revoked_serials.contains(serial))
                     });
                     if matched {
                         device.hardware = None;
@@ -3182,6 +3234,7 @@ impl ClientRegistry {
             clients: clients.to_vec(),
             quota_blocked,
             quota_used_bytes,
+            vault_key: String::new(),
             sealed_tokens,
         })?;
         data.push(b'\n');
@@ -5848,6 +5901,164 @@ mod tests {
                 .await,
             Err(RegistryError::HardwareRequired)
         ));
+        registry.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn legacy_vault_key_migrates_sealed_tokens_and_scrubs_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("clients.json");
+        let legacy_key = [0x42_u8; 32];
+        let legacy_key_b64 = URL_SAFE_NO_PAD.encode(legacy_key);
+        let legacy_cipher =
+            crate::web::session::CredentialCipher::derive(&legacy_key, "client-token-vault-v1");
+        let client_id = "0123456789abcdef";
+        let client_token = "legacy-upgraded-client-token-0123456789";
+        let token_hash = hash_token(client_token);
+        let binding = format!("{client_id}\n{token_hash}");
+        let ciphertext = legacy_cipher
+            .seal(client_token.as_bytes(), &binding)
+            .unwrap();
+        let legacy_json = serde_json::json!({
+            "version": REGISTRY_VERSION,
+            "clients": [{
+                "id": client_id,
+                "name": "Upgraded user",
+                "token_hash": token_hash,
+                "max_devices": 5,
+                "enabled": true,
+                "created_at": OffsetDateTime::now_utc().format(&time::format_description::well_known::Rfc3339).unwrap(),
+                "devices": []
+            }],
+            "vault_key": legacy_key_b64,
+            "sealed_tokens": {
+                client_id: {
+                    "token_hash": token_hash,
+                    "ciphertext": ciphertext
+                }
+            }
+        });
+        std::fs::write(&path, serde_json::to_vec_pretty(&legacy_json).unwrap()).unwrap();
+
+        let registry = ClientRegistry::open(&path, "").await.unwrap();
+        registry
+            .enable_token_vault(b"new-external-admin-token", None)
+            .await
+            .unwrap();
+        assert_eq!(
+            registry
+                .client_access_token(client_id)
+                .unwrap()
+                .1
+                .as_deref()
+                .map(String::as_str),
+            Some(client_token)
+        );
+        let saved_text = std::fs::read_to_string(&path).unwrap();
+        assert!(!saved_text.contains("vault_key"));
+        assert!(!saved_text.contains(client_token));
+        registry.close().await.unwrap();
+
+        let reopened = ClientRegistry::open(&path, "").await.unwrap();
+        reopened
+            .enable_token_vault(b"new-external-admin-token", None)
+            .await
+            .unwrap();
+        assert_eq!(
+            reopened
+                .client_access_token(client_id)
+                .unwrap()
+                .1
+                .as_deref()
+                .map(String::as_str),
+            Some(client_token)
+        );
+        reopened.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn revoke_hardware_serials_invalidates_legacy_serial_less_android_but_keeps_tpm() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("clients.json");
+        let registry = ClientRegistry::open(&path, BOOTSTRAP_TOKEN).await.unwrap();
+        let account = registry.list()[0].id.clone();
+
+        let android_key = SigningKey::generate();
+        let android_session = registry
+            .authenticate_device_session(
+                BOOTSTRAP_TOKEN,
+                &signed_proof(&android_key, "LegacyPhone", BOOTSTRAP_TOKEN, 1),
+                "POST",
+                "/v1/tunnel",
+            )
+            .await
+            .unwrap();
+        let android_device = android_session.device_id.clone();
+        drop(android_session);
+
+        let tpm_key = SigningKey::generate();
+        let tpm_session = registry
+            .authenticate_device_session(
+                BOOTSTRAP_TOKEN,
+                &signed_proof(&tpm_key, "TpmLaptop", BOOTSTRAP_TOKEN, 2),
+                "POST",
+                "/v1/tunnel",
+            )
+            .await
+            .unwrap();
+        let tpm_device = tpm_session.device_id.clone();
+        drop(tpm_session);
+
+        registry
+            .record_hardware(
+                &account,
+                &android_device,
+                HardwareAttestation {
+                    platform: "android".into(),
+                    level: "strongbox".into(),
+                    vendor: "google".into(),
+                    verified_at: OffsetDateTime::now_utc(),
+                    cert_serials: Vec::new(),
+                },
+            )
+            .await
+            .unwrap();
+        registry
+            .record_hardware(
+                &account,
+                &tpm_device,
+                HardwareAttestation {
+                    platform: "tpm".into(),
+                    level: "tpm2".into(),
+                    vendor: "Infineon".into(),
+                    verified_at: OffsetDateTime::now_utc(),
+                    cert_serials: Vec::new(),
+                },
+            )
+            .await
+            .unwrap();
+
+        let revoked = HashSet::from(["deadbeef".to_owned()]);
+        assert_eq!(registry.revoke_hardware_serials(&revoked).await.unwrap(), 1);
+        let client = registry
+            .list()
+            .into_iter()
+            .find(|c| c.id == account)
+            .unwrap();
+        assert!(client
+            .devices
+            .iter()
+            .find(|d| d.id == android_device)
+            .unwrap()
+            .hardware
+            .is_none());
+        assert!(client
+            .devices
+            .iter()
+            .find(|d| d.id == tpm_device)
+            .unwrap()
+            .hardware
+            .is_some());
         registry.close().await.unwrap();
     }
 }

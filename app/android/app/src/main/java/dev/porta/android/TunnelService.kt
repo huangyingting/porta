@@ -626,6 +626,7 @@ class TunnelService : VpnService() {
                 val candidateWsPath = candidate.wsPath.ifEmpty { currentWsPath }
                 val candidateEchConfig = candidate.echConfig.ifEmpty { currentEchConfig }
                 val candidateEvasion = candidate.evasion.ifEmpty { currentEvasion }
+                val candidateDohUrls = candidate.dohUrls.ifEmpty { currentDohUrls }
                 try {
                     if (!isRunActive(runGeneration)) throw InterruptedException("Tunnel stopped")
                     if (!attemptActive.get()) {
@@ -644,7 +645,7 @@ class TunnelService : VpnService() {
                             candidateWsPath,
                             currentBypassChina,
                             currentExcludeRoutes,
-                            currentDohUrls,
+                            candidateDohUrls,
                             candidateEvasion,
                             currentTlsEch,
                             candidateEchConfig,
@@ -664,7 +665,7 @@ class TunnelService : VpnService() {
                                 protector,
                                 candidateSni,
                                 candidateThumbprint,
-                                currentDohUrls,
+                                candidateDohUrls,
                                 candidateEvasion,
                                 currentTlsEch,
                                 candidateEchConfig,
@@ -686,7 +687,7 @@ class TunnelService : VpnService() {
                             candidateWsPath,
                             currentBypassChina,
                             currentExcludeRoutes,
-                            currentDohUrls,
+                            candidateDohUrls,
                             candidateEvasion,
                             currentTlsEch,
                             candidateEchConfig,
@@ -706,7 +707,7 @@ class TunnelService : VpnService() {
                                 protector,
                                 candidateSni,
                                 candidateThumbprint,
-                                currentDohUrls,
+                                candidateDohUrls,
                                 candidateEvasion,
                                 currentTlsEch,
                                 candidateEchConfig,

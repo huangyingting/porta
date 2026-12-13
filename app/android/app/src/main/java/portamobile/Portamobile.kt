@@ -41,6 +41,7 @@ data class ResolvedEndpoint(
     val wsPath: String = "",
     val echConfig: String = "",
     val evasion: String = "",
+    val dohUrls: List<String> = emptyList(),
     val weight: Int = 100,
 )
 
@@ -59,6 +60,14 @@ class Dialer internal constructor(handle: Long) : AutoCloseable {
         val array = org.json.JSONArray(raw)
         return (0 until array.length()).map { index ->
             val obj = array.getJSONObject(index)
+            val dohArray = obj.optJSONArray("dohUrls")
+            val dohUrls = if (dohArray != null) {
+                (0 until dohArray.length()).mapNotNull { i ->
+                    dohArray.optString(i).takeIf { it.isNotEmpty() }
+                }
+            } else {
+                emptyList()
+            }
             ResolvedEndpoint(
                 server = obj.getString("server"),
                 remoteAddress = obj.getString("remoteAddress"),
@@ -68,6 +77,7 @@ class Dialer internal constructor(handle: Long) : AutoCloseable {
                 wsPath = obj.optString("wsPath"),
                 echConfig = obj.optString("echConfig"),
                 evasion = obj.optJSONObject("evasion")?.toString() ?: "",
+                dohUrls = dohUrls,
                 weight = obj.optInt("weight", 100),
             )
         }

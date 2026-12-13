@@ -249,6 +249,11 @@ impl AttestationService {
         result: AttestationResult,
         cert_serials: Vec<String>,
     ) -> Response {
+        let recheck_serials = if result.platform == "android" {
+            cert_serials.clone()
+        } else {
+            Vec::new()
+        };
         let hardware = HardwareAttestation {
             platform: result.platform.clone(),
             level: result.level.clone(),
@@ -262,6 +267,26 @@ impl AttestationService {
             .await
         {
             Ok(()) => {
+                // Close the CRL-refresh vs enrollment race: if a concurrent CRL
+                // update added any of these serials after verify_with_serials,
+                // invalidate the newly recorded attestation before approving.
+                if !recheck_serials.is_empty() && self.android.is_any_revoked(&recheck_serials) {
+                    let revoked = self.android.revoked_serials_snapshot();
+                    if let Err(err) = self.registry.revoke_hardware_serials(&revoked).await {
+                        tracing::warn!(
+                            error = %err,
+                            account_id = %account,
+                            device_id = %device,
+                            "failed to revoke concurrently invalidated attestation"
+                        );
+                    }
+                    tracing::info!(
+                        account_id = %account,
+                        device_id = %device,
+                        "device attestation certificate was revoked during verification"
+                    );
+                    return error(422, "an attestation certificate has been revoked");
+                }
                 tracing::info!(
                     account_id = %account,
                     device_id = %device,

@@ -736,6 +736,7 @@ impl Controller {
             }
             if let Some(expected_gen) = expected_sign_in_gen {
                 if state.op_generation != expected_gen || state.running || state.restoring {
+                    drop(state);
                     return self.snapshot();
                 }
             }

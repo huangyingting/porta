@@ -195,6 +195,9 @@ struct Group {
     /// Backend IP pinned by the first lane so round-robin DNS never splits
     /// lanes across different gateway instances with mismatched leases.
     pinned_address: Mutex<Option<SocketAddr>>,
+    /// Serializes initial unpinned DNS+TLS resolution so sibling lanes wait
+    /// for the first lane to pin one backend IP rather than racing round-robin DNS.
+    pin_lock: tokio::sync::Mutex<()>,
     lanes: [Arc<Lane>; LANE_COUNT],
     lease: Mutex<Option<Lease>>,
     /// Account status from the most recently established lane.
@@ -253,6 +256,7 @@ pub(super) async fn connect(config: ClientConfig) -> Result<Connection, ClientEr
         endpoint,
         session,
         pinned_address: Mutex::new(initial_pinned),
+        pin_lock: tokio::sync::Mutex::new(()),
         lanes,
         lease: Mutex::new(None),
         account: Arc::default(),
@@ -467,12 +471,32 @@ async fn establish_lane(group: &Group, index: usize) -> Result<LaneConnection, C
         .endpoint
         .port_or_known_default()
         .ok_or_else(|| ClientError::permanent("gateway URL has no port"))?;
-    let dial_target = group.config.dial_address.or_else(|| {
-        *group
+    let mut pin_guard = None;
+    let already_pinned = *group
+        .pinned_address
+        .lock()
+        .expect("HTTP/2 pin lock poisoned");
+    let dial_target = if let Some(addr) = group.config.dial_address {
+        Some(addr)
+    } else if let Some(addr) = already_pinned {
+        Some(addr)
+    } else {
+        let guard = tokio::select! {
+            biased;
+            _ = group.cancellation.cancelled() => return Err(ClientError::Closed),
+            guard = group.pin_lock.lock() => guard,
+        };
+        let pinned = *group
             .pinned_address
             .lock()
-            .expect("HTTP/2 pin lock poisoned")
-    });
+            .expect("HTTP/2 pin lock poisoned");
+        if pinned.is_some() {
+            drop(guard);
+        } else {
+            pin_guard = Some(guard);
+        }
+        pinned
+    };
     let (stream, remote_address) = dial_and_handshake_tls(
         host,
         port,
@@ -497,6 +521,7 @@ async fn establish_lane(group: &Group, index: usize) -> Result<LaneConnection, C
             *pinned = Some(remote_address);
         }
     }
+    drop(pin_guard);
     if stream.get_ref().1.alpn_protocol() != Some(b"h2") {
         return Err(ClientError::unavailable("gateway did not negotiate HTTP/2"));
     }
@@ -2294,6 +2319,7 @@ mod tests {
                 endpoint: Url::parse("https://porta.test/v1/tunnel").unwrap(),
                 session: "test".to_owned(),
                 pinned_address: Mutex::new(None),
+                pin_lock: tokio::sync::Mutex::new(()),
                 lanes,
                 lease: Mutex::new(None),
                 account: Arc::default(),
