@@ -927,8 +927,25 @@ where
 
     let result: Result<()> = async {
         loop {
+            if session.cancellation.is_cancelled() {
+                out_buffer.clear();
+                let reason: &[u8] = if crate::ops::shutdown::restarting() {
+                    b"gateway restarting"
+                } else {
+                    b"server shutting down"
+                };
+                let mut close_payload = Vec::with_capacity(2 + reason.len());
+                close_payload.extend_from_slice(&1001_u16.to_be_bytes());
+                close_payload.extend_from_slice(reason);
+                let _ = encode_frame(Opcode::Close, &close_payload, None, &mut out_buffer);
+                let _ = tokio::time::timeout(Duration::from_secs(2), async {
+                    let _ = writer.write_all(&out_buffer).await;
+                    let _ = writer.flush().await;
+                })
+                .await;
+                return Ok(());
+            }
             tokio::select! {
-                biased;
                 _ = session.cancellation.cancelled() => {
                     out_buffer.clear();
                     let reason: &[u8] = if crate::ops::shutdown::restarting() {

@@ -268,8 +268,8 @@ pub(super) fn customize_tcp(hello: &mut ClientHelloParts, rng: &mut StdRng) {
         &[],
         |typ, rustls, rng| match typ {
             SIGNATURE_ALGORITHMS => Some(u16_list(2, TCP_SIGNATURE_ALGORITHMS)),
-            // zlib, Brotli and zstd.
-            COMPRESS_CERTIFICATE => Some(vec![6, 0, 1, 0, 2, 0, 3]),
+            // zlib and Brotli (matching the cert decompressors installed in rustls).
+            COMPRESS_CERTIFICATE => Some(vec![4, 0, 1, 0, 2]),
             SIGNED_CERTIFICATE_TIMESTAMP | SESSION_TICKET => {
                 Some(rustls.map(<[u8]>::to_vec).unwrap_or_default())
             }
@@ -291,8 +291,8 @@ pub(super) fn customize_quic(hello: &mut ClientHelloParts, rng: &mut StdRng) {
         &QUIC_OMITTED,
         |typ, rustls, rng| match typ {
             SIGNATURE_ALGORITHMS => Some(u16_list(2, QUIC_SIGNATURE_ALGORITHMS)),
-            // zlib, zstd and Brotli.
-            COMPRESS_CERTIFICATE => Some(vec![6, 0, 1, 0, 3, 0, 2]),
+            // zlib and Brotli (matching the cert decompressors installed in rustls).
+            COMPRESS_CERTIFICATE => Some(vec![4, 0, 1, 0, 2]),
             _ => shared(typ, rustls, rng, p256.as_deref()),
         },
     );

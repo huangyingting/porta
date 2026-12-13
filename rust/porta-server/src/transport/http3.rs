@@ -411,6 +411,8 @@ where
     send_web_response(&mut stream, response).await
 }
 
+const WEB_BODY_TIMEOUT: Duration = Duration::from_secs(15);
+
 async fn collect_web_request<S, B>(
     request: http::Request<()>,
     stream: &mut h3::server::RequestStream<S, B>,
@@ -422,12 +424,26 @@ where
     B: Buf + From<Bytes>,
 {
     let mut body = BytesMut::new();
-    while let Some(mut chunk) = stream
-        .recv_data()
-        .await
-        .map_err(|_| (http::StatusCode::BAD_REQUEST, "invalid request body\n"))?
-    {
+    let deadline = tokio::time::Instant::now() + WEB_BODY_TIMEOUT;
+    loop {
+        let next = tokio::time::timeout_at(deadline, stream.recv_data()).await;
+        let chunk = match next {
+            Ok(Ok(Some(chunk))) => chunk,
+            Ok(Ok(None)) => break,
+            Ok(Err(_)) => {
+                return Err((http::StatusCode::BAD_REQUEST, "invalid request body\n"));
+            }
+            Err(_) => {
+                stream.stop_sending(h3::error::Code::H3_REQUEST_CANCELLED);
+                return Err((
+                    http::StatusCode::REQUEST_TIMEOUT,
+                    "request body timed out\n",
+                ));
+            }
+        };
+        let mut chunk = chunk;
         if body.len().saturating_add(chunk.remaining()) > MAX_WEB_BODY {
+            stream.stop_sending(h3::error::Code::H3_REQUEST_CANCELLED);
             return Err((
                 http::StatusCode::PAYLOAD_TOO_LARGE,
                 "request body too large\n",
@@ -862,6 +878,7 @@ where
         tokio::pin!(writing);
         let mut writer_finished = false;
         let mut upload_streak = 0_u8;
+        let mut capsule_streak = 0_u8;
         let mut result = async {
         'tunnel: loop {
             if upload_streak >= 16 && downlink_ready {
@@ -883,6 +900,8 @@ where
                     .await?;
                 }
             }
+            let allow_capsules =
+                capsule_streak < 8 || !diagnostics.datagrams_enabled || datagram_rx.is_empty();
             tokio::select! {
             biased;
             _ = session.cancellation.cancelled() => break Ok("cancelled"),
@@ -896,8 +915,9 @@ where
                 assignment_ack = None;
                 downlink_ready = true;
             }
-            incoming = receive_stream.recv_data() => {
+            incoming = receive_stream.recv_data(), if allow_capsules => {
                 upload_streak = upload_streak.saturating_add(1);
+                capsule_streak = capsule_streak.saturating_add(1);
                 let Some(mut incoming) = incoming? else {
                     break Ok("client_eof");
                 };
@@ -988,6 +1008,7 @@ where
             }
             datagram = datagram_rx.recv(), if diagnostics.datagrams_enabled => {
                 upload_streak = upload_streak.saturating_add(1);
+                capsule_streak = 0;
                 let Some(datagram) = datagram else {
                     diagnostics.disable_datagrams("reader_ended");
                     continue;

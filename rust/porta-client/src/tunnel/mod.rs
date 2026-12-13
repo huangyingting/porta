@@ -603,7 +603,9 @@ impl FailureSignal {
                             &tracker.origin_url,
                             Some(tracker.remote_address),
                         );
-                    } else if age >= crate::failover::QUIC_BLACKHOLE_SESSION_WINDOW {
+                    } else if graceful_close
+                        && age >= crate::failover::QUIC_BLACKHOLE_SESSION_WINDOW
+                    {
                         crate::failover::clear_quic_blackhole(
                             &tracker.origin_url,
                             Some(tracker.remote_address),

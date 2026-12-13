@@ -258,7 +258,7 @@ fn firefox_tcp_hellos_match_firefox() {
         "00080403050306030203"
     );
     assert_eq!(hello.extension(RECORD_SIZE_LIMIT), [0x40, 0x01]);
-    assert_eq!(hello.extension(COMPRESS_CERTIFICATE), [6, 0, 1, 0, 2, 0, 3]);
+    assert_eq!(hello.extension(COMPRESS_CERTIFICATE), [4, 0, 1, 0, 2]);
     assert_eq!(hello.extension(ALPN), b"\x00\x0c\x02h2\x08http/1.1");
     assert_eq!(hello.extension(STATUS_REQUEST), [1, 0, 0, 0, 0]);
     assert_eq!(hello.extension(RENEGOTIATION_INFO), [0]);
@@ -366,7 +366,7 @@ fn firefox_quic_hellos_match_firefox() {
         u16s(&hello.extension(SIGNATURE_ALGORITHMS)[2..]),
         firefox::QUIC_SIGNATURE_ALGORITHMS
     );
-    assert_eq!(hello.extension(COMPRESS_CERTIFICATE), [6, 0, 1, 0, 3, 0, 2]);
+    assert_eq!(hello.extension(COMPRESS_CERTIFICATE), [4, 0, 1, 0, 2]);
     assert_eq!(hello.extension(SUPPORTED_VERSIONS), [2, 0x03, 0x04]);
     assert_eq!(
         key_shares(hello.extension(KEY_SHARE)),
