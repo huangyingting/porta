@@ -364,6 +364,8 @@ elif name == "curl":
             code = 22
         else:
             print("<title>Porta</title>")
+    elif url.startswith("http://") and state.get("fail_ready"):
+        code = 22
 elif name == "gh":
     if args[:2] == ["release", "view"]:
         if "release_draft" not in state:

@@ -63,6 +63,7 @@ pub struct Metrics {
     mtu_icmp_sent: AtomicU64,
     mtu_icmp_suppressed: AtomicU64,
     mtu_icmp_rate_limited: AtomicU64,
+    upstream_configured: AtomicI64,
     upstream_connected: AtomicI64,
     upstream_connections_total: AtomicU64,
     upstream_packets_sent: AtomicU64,
@@ -92,6 +93,11 @@ impl Metrics {
         if let Some(index) = DNS_OUTCOMES.iter().position(|known| *known == outcome) {
             self.dns_answers[index].fetch_add(1, Ordering::Relaxed);
         }
+    }
+
+    pub fn set_upstream_configured(&self, configured: bool) {
+        self.upstream_configured
+            .store(i64::from(configured), Ordering::Relaxed);
     }
 
     pub fn upstream_state(&self, connected: bool) {
@@ -512,6 +518,13 @@ impl Metrics {
         );
         metric(
             &mut output,
+            "porta_upstream_configured",
+            "gauge",
+            "Whether this gateway is configured as a cascade relay to a next-hop gateway.",
+            self.upstream_configured.load(Ordering::Relaxed),
+        );
+        metric(
+            &mut output,
             "porta_upstream_connected",
             "gauge",
             "Whether the cascade relay tunnel to the next-hop gateway is established.",
@@ -666,7 +679,14 @@ mod tests {
         let metrics = Metrics::default();
         assert!(metrics
             .render_prometheus()
+            .contains("porta_upstream_configured 0"));
+        assert!(metrics
+            .render_prometheus()
             .contains("porta_upstream_connected 0"));
+        metrics.set_upstream_configured(true);
+        assert!(metrics
+            .render_prometheus()
+            .contains("porta_upstream_configured 1"));
         metrics.upstream_state(true);
         metrics.upstream_sent();
         metrics.upstream_dropped();
