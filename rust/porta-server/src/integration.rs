@@ -336,6 +336,12 @@ impl Authenticator for NativeAuthenticator {
                         "new devices enroll on the primary gateway first",
                     ));
                 }
+                Err(StateRegistryError::Draining) => {
+                    reservation.refund();
+                    return Err(AuthenticationError::Unavailable(
+                        "device sessions are being disconnected; retry shortly",
+                    ));
+                }
                 Err(error) => {
                     return Err(match error {
                         StateRegistryError::Expired => {
@@ -362,7 +368,6 @@ impl Authenticator for NativeAuthenticator {
                         StateRegistryError::Unauthorized
                         | StateRegistryError::Disabled
                         | StateRegistryError::DeviceLimit
-                        | StateRegistryError::Draining
                         | StateRegistryError::InvalidDeviceProof => {
                             AuthenticationError::Unauthorized
                         }
@@ -3966,6 +3971,104 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[tokio::test]
+    async fn draining_account_returns_retryable_unavailable_instead_of_unauthorized() {
+        use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        use base64::Engine as _;
+        use p256::ecdsa::signature::hazmat::PrehashSigner as _;
+        use p256::ecdsa::{Signature, SigningKey};
+        use p256::elliptic_curve::Generate as _;
+        use p256::pkcs8::EncodePublicKey as _;
+        use sha2::{Digest as _, Sha256};
+
+        let dir = tempfile::tempdir().unwrap();
+        let token = "drain-test-token-0123456789";
+        let registry = Arc::new(
+            StateRegistry::open(dir.path().join("clients.json"), token)
+                .await
+                .unwrap(),
+        );
+        let account_id = registry.list()[0].id.clone();
+        let abuse = Arc::new(AbuseGuard::default_with_metrics(Arc::new(
+            OperationalMetrics::default(),
+        )));
+        let authenticator = NativeAuthenticator::new(registry.clone(), abuse);
+
+        let key = SigningKey::generate();
+        let public_key = key
+            .verifying_key()
+            .to_public_key_der()
+            .unwrap()
+            .as_bytes()
+            .to_vec();
+        let device_id = device_auth::device_id_from_encoded(&public_key).unwrap();
+        let make_request = |nonce_byte: u8| {
+            let mut proof = device_auth::Proof {
+                device_id: device_id.clone(),
+                name: "laptop".into(),
+                public_key: URL_SAFE_NO_PAD.encode(&public_key),
+                timestamp: time::OffsetDateTime::now_utc().unix_timestamp().to_string(),
+                nonce: URL_SAFE_NO_PAD.encode([nonce_byte; 16]),
+                signature: String::new(),
+            };
+            let digest = Sha256::digest(device_auth::signature_payload(
+                &proof,
+                token,
+                "POST",
+                "/v1/tunnel",
+            ));
+            let signature: Signature = key.sign_prehash(&digest).unwrap();
+            proof.signature = URL_SAFE_NO_PAD.encode(signature.to_der().as_bytes());
+            AuthenticationRequest {
+                bearer_token: token.into(),
+                proof: crate::transport::session::DeviceProof {
+                    device_id: proof.device_id,
+                    name: proof.name,
+                    public_key: proof.public_key,
+                    timestamp: proof.timestamp,
+                    nonce: proof.nonce,
+                    signature: proof.signature,
+                },
+                method: http::Method::POST,
+                path: "/v1/tunnel".into(),
+                peer: SocketAddr::from(([198, 51, 100, 7], 44321)),
+                client_version: Some("0.1.73".into()),
+                standard: false,
+            }
+        };
+
+        let active = authenticator
+            .authenticate(make_request(1))
+            .await
+            .expect("initial auth succeeds");
+        let drain_registry = registry.clone();
+        let drain_account = account_id.clone();
+        let disconnecting =
+            tokio::spawn(async move { drain_registry.disconnect(&drain_account, None).await });
+        let cancel_token = active.cancellation.token();
+        tokio::time::timeout(std::time::Duration::from_secs(2), cancel_token.cancelled())
+            .await
+            .expect("active session is cancelled by drain");
+
+        // While the previous session is still draining, a fast HTTP/2 lane
+        // reconnect must get retryable Unavailable (HTTP 503), never Unauthorized (HTTP 401).
+        let during_drain = authenticator.authenticate(make_request(2)).await;
+        assert!(
+            matches!(during_drain, Err(AuthenticationError::Unavailable(_))),
+            "expected retryable Unavailable while draining"
+        );
+
+        active.cleanup.close();
+        disconnecting.await.unwrap().unwrap();
+
+        let after_drain = authenticator
+            .authenticate(make_request(3))
+            .await
+            .expect("reconnect succeeds once drain completes");
+        after_drain.cleanup.close();
+        registry.close().await.unwrap();
     }
 
     fn ipv4_packet(source: Ipv4Addr) -> Bytes {
