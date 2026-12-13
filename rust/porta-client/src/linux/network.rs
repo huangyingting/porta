@@ -247,6 +247,20 @@ impl NetworkManager {
             .collect()
     }
 
+    /// Installs the fail-closed output guard without allowing any gateway
+    /// endpoints yet, used when protection must resume before a gateway
+    /// address can be resolved (for example after a sign-in pause expires on
+    /// an offline network).
+    pub async fn lockdown(&mut self) -> Result<(), NetworkError> {
+        self.commands.check_resolver()?;
+        self.invoke("resolvectl", &["status"], "").await?;
+        self.check_rules(4).await?;
+        if self.state.table.is_empty() {
+            self.initialize_state()?;
+        }
+        self.protect().await
+    }
+
     pub async fn prepare(&mut self, endpoint: SocketAddr) -> Result<(), NetworkError> {
         let endpoint = parse_endpoint(endpoint)?;
         self.preflight(&endpoint).await?;
@@ -463,6 +477,9 @@ impl NetworkManager {
             Some(address6) if self.enable_ipv6(interface).await? => Some(address6.to_string()),
             _ => None,
         };
+        if address6.is_some() && !endpoint.is_ipv6() {
+            self.check_rules(6).await?;
+        }
         if let Some(address6) = &address6 {
             if !self.has_action("address", interface, address6) {
                 let mut action = link_action("address", &link, &alias);
@@ -702,6 +719,10 @@ impl NetworkManager {
             self.record(link_action("dns", link, alias)).await?;
         }
         let dns = dns.to_string();
+        if !routing.is_full_tunnel() && !routing.dns_domains.is_empty() {
+            self.check_split_dns_conflicts(interface, &routing.dns_domains)
+                .await?;
+        }
         let mut domains = vec!["domain".to_owned(), interface.to_owned()];
         if routing.is_full_tunnel() {
             domains.push("~.".to_owned());
@@ -727,6 +748,51 @@ impl NetworkManager {
             "",
         )
         .await?;
+        Ok(())
+    }
+
+    /// Rejects split-DNS configuration when `Global` or another link claims
+    /// the same or a more-specific domain suffix, which would cause
+    /// systemd-resolved to duplicate or steer protected queries to that link.
+    async fn check_split_dns_conflicts(
+        &self,
+        interface: &str,
+        protected_domains: &[String],
+    ) -> Result<(), NetworkError> {
+        let output = self.invoke("resolvectl", &["domain"], "").await?;
+        let normalized_protected: Vec<String> = protected_domains
+            .iter()
+            .filter_map(|domain| normalize_dns_domain(domain))
+            .collect();
+        if normalized_protected.is_empty() {
+            return Ok(());
+        }
+        let tun_tag = format!("({interface})");
+        for line in output.lines() {
+            let Some((scope, raw_domains)) = line.split_once(':') else {
+                continue;
+            };
+            let scope = scope.trim();
+            if scope.ends_with(&tun_tag) {
+                continue;
+            }
+            for token in raw_domains.split_whitespace() {
+                let Some(other) = normalize_dns_domain(token) else {
+                    continue;
+                };
+                for protected in &normalized_protected {
+                    if other == *protected
+                        || other
+                            .strip_suffix(protected.as_str())
+                            .is_some_and(|prefix| prefix.ends_with('.'))
+                    {
+                        return Err(NetworkError::Invalid(format!(
+                            "cannot safely configure split DNS for {protected}: resolver scope {scope} also claims {other}"
+                        )));
+                    }
+                }
+            }
+        }
         Ok(())
     }
 
@@ -855,7 +921,14 @@ impl NetworkManager {
                 ));
             }
         }
-        if ipv6 {
+        let need_ipv6_ndp = ipv6
+            || (!split
+                && self
+                    .state
+                    .excluded_routes
+                    .iter()
+                    .any(|route| route.contains(':')));
+        if need_ipv6_ndp {
             add("ip6 daddr { fe80::/10, ff02::/16 } ip6 hoplimit 255 icmpv6 type { nd-router-solicit, nd-neighbor-solicit, nd-neighbor-advert } accept");
         }
         if split {
@@ -1736,6 +1809,35 @@ fn open_lock(path: &Path) -> Result<File, NetworkError> {
         });
     }
     Ok(file)
+}
+
+/// Reads persisted protected endpoints from `path` without taking the
+/// exclusive lock, for capturing active endpoints before cancelling a session.
+pub fn peek_recovery_endpoints(path: &Path) -> Vec<SocketAddr> {
+    let Ok(Some(state)) = read_state(path) else {
+        return Vec::new();
+    };
+    if validate_state(&state).is_err() {
+        return Vec::new();
+    }
+    state
+        .endpoints
+        .iter()
+        .filter_map(|endpoint| Some(SocketAddr::new(endpoint.address().ok()?, endpoint.port)))
+        .collect()
+}
+
+fn normalize_dns_domain(raw: &str) -> Option<String> {
+    let trimmed = raw
+        .trim()
+        .trim_start_matches('~')
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed)
+    }
 }
 
 fn read_state(path: &Path) -> Result<Option<NetworkState>, NetworkError> {

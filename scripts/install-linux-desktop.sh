@@ -39,9 +39,18 @@ if [[ -n $user ]] && ! getent passwd "$user" >/dev/null; then
 fi
 
 install -m 0755 "$client" /usr/local/bin/porta-client
+desktop_stage=$(mktemp -d /usr/local/lib/.porta-desktop.XXXXXX)
+cleanup_desktop_stage() {
+  rm -rf "$desktop_stage"
+}
+trap cleanup_desktop_stage EXIT
+cp -R --no-preserve=ownership "$desktop/." "$desktop_stage/"
+chown -R root:root "$desktop_stage"
+chmod -R go-w "$desktop_stage"
+chmod 0755 "$desktop_stage" "$desktop_stage/porta-desktop"
 rm -rf /usr/local/lib/porta-desktop
-install -d -m 0755 /usr/local/lib/porta-desktop
-cp -a "$desktop/." /usr/local/lib/porta-desktop/
+mv "$desktop_stage" /usr/local/lib/porta-desktop
+trap - EXIT
 ln -sfn /usr/local/lib/porta-desktop/porta-desktop /usr/local/bin/porta-desktop
 if ! getent group porta-client >/dev/null; then
   groupadd --system porta-client

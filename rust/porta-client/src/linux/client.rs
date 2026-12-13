@@ -93,6 +93,12 @@ pub struct Config {
     pub tcp_evasion: bool,
     /// Linux NFQUEUE queue number used when `tcp_evasion` is enabled.
     pub tcp_evasion_queue: u16,
+    /// Install fail-closed network protection before attempting the first
+    /// handshake (used when reconnecting after a temporary sign-in pause).
+    pub protect_before_connect: bool,
+    /// Previously protected gateway endpoints to fall back to when
+    /// `protect_before_connect` is set and fresh DNS resolution fails.
+    pub fallback_endpoints: Vec<SocketAddr>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -708,7 +714,13 @@ pub async fn run(
         proof: Arc::new(move |method: &str, path: &str| {
             proof_identity
                 .proof(&proof_token, method, path)
-                .map_err(ClientError::permanent)
+                .map_err(|error| {
+                    if error.is_retryable() {
+                        ClientError::retryable(error)
+                    } else {
+                        ClientError::permanent(error)
+                    }
+                })
         }),
         socket_protector: None,
         cancellation: cancellation.clone(),
@@ -1235,8 +1247,33 @@ async fn run_loop(
                         };
                     }
                     Err(error) => {
-                        retry_error = Some(error);
-                        continue;
+                        if config.protect_before_connect && !runtime.network_started {
+                            let restored = (!config.fallback_endpoints.is_empty())
+                                .then(|| {
+                                    restored_candidates(
+                                        gateways,
+                                        mapped_relays,
+                                        config.fallback_endpoints.clone(),
+                                    )
+                                    .ok()
+                                })
+                                .flatten()
+                                .filter(|list| !list.is_empty());
+                            if let Some(restored) = restored {
+                                *candidates = restored;
+                            } else if let Some(network) = runtime.network.as_mut() {
+                                runtime.network_started = true;
+                                network.lockdown().await?;
+                                retry_error = Some(error);
+                                continue;
+                            } else {
+                                retry_error = Some(error);
+                                continue;
+                            }
+                        } else {
+                            retry_error = Some(error);
+                            continue;
+                        }
                     }
                 }
             }
@@ -1251,7 +1288,8 @@ async fn run_loop(
             (gw_idx, relay.map(|relay| relay.address).or(mapped))
         };
 
-        if runtime.network_started {
+        if runtime.network_started || (config.protect_before_connect && runtime.network.is_some()) {
+            runtime.network_started = true;
             if let Err(err) = runtime
                 .network
                 .as_mut()

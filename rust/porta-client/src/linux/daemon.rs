@@ -11,6 +11,7 @@
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read as _, Write as _};
+use std::net::SocketAddr;
 use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -301,8 +302,8 @@ struct Status {
     routing: Routing,
     direct_peers: Vec<crate::tunnel::DirectPeer>,
     sign_in: Option<SignIn>,
-    /// The profile to pause for sign-in once the running session stops.
-    sign_in_after_stop: Option<String>,
+    /// The profile and pre-pause endpoints to pause for sign-in once the running session stops.
+    sign_in_after_stop: Option<(String, Vec<SocketAddr>)>,
     sign_in_suggested: bool,
     activity: Vec<String>,
 }
@@ -798,6 +799,12 @@ impl Daemon {
             return Err("token contains unsupported characters".to_owned());
         }
         let mut store = self.lock_store();
+        {
+            let status = self.lock_status();
+            if status.running || status.restoring {
+                return Err("profiles cannot be changed while Porta is busy".to_owned());
+            }
+        }
         let id = input.id.trim();
         let index = store.profiles.iter().position(|profile| profile.id == id);
         if !id.is_empty() && index.is_none() {
@@ -924,6 +931,15 @@ impl Daemon {
     }
 
     fn connect(self: &Arc<Self>, id: &str) -> Result<(), String> {
+        self.connect_internal(id, false, Vec::new())
+    }
+
+    fn connect_internal(
+        self: &Arc<Self>,
+        id: &str,
+        protect_before_connect: bool,
+        fallback_endpoints: Vec<SocketAddr>,
+    ) -> Result<(), String> {
         let cancellation = self.daemon_cancel.child_token();
         let profile = {
             let mut store = self.lock_store();
@@ -983,8 +999,16 @@ impl Daemon {
             profile
         };
         let daemon = Arc::clone(self);
-        self.tasks
-            .spawn(async move { daemon.run_connection(profile, cancellation).await });
+        self.tasks.spawn(async move {
+            daemon
+                .run_connection(
+                    profile,
+                    cancellation,
+                    protect_before_connect,
+                    fallback_endpoints,
+                )
+                .await
+        });
         Ok(())
     }
 
@@ -992,6 +1016,8 @@ impl Daemon {
         self: Arc<Self>,
         profile: StoredProfile,
         cancellation: CancellationToken,
+        protect_before_connect: bool,
+        fallback_endpoints: Vec<SocketAddr>,
     ) {
         let observer = {
             let daemon = Arc::clone(&self);
@@ -1067,6 +1093,8 @@ impl Daemon {
                 tcp_evasion_queue: profile
                     .tcp_evasion_queue
                     .unwrap_or(self.config.tcp_evasion_queue),
+                protect_before_connect,
+                fallback_endpoints,
             },
             &cancellation,
             observer,
@@ -1089,9 +1117,12 @@ impl Daemon {
                 status.detail = "Choose a profile to reconnect securely.".to_owned();
                 status.tone = "offline".to_owned();
                 add_activity(&mut status.activity, "Disconnected");
-                if let Some(id) = sign_in.filter(|_| !recovery && !status.shutting_down) {
+                if let Some((id, endpoints)) =
+                    sign_in.filter(|_| !recovery && !status.shutting_down)
+                {
+                    let expected_gen = status.op_generation;
                     drop(status);
-                    self.start_sign_in(&id);
+                    self.start_sign_in(&id, endpoints, expected_gen);
                 }
             }
             Err(error) => {
@@ -1192,15 +1223,19 @@ impl Daemon {
         let mut status = self.lock_status();
         status.op_generation = status.op_generation.wrapping_add(1);
         status.sign_in_after_stop = None;
-        if let Some(sign_in) = status.sign_in.take() {
+        let ended_sign_in = if let Some(sign_in) = status.sign_in.take() {
             sign_in.cancellation.cancel();
-            status.status = "Disconnected".to_owned();
-            status.detail = "Choose a profile to reconnect securely.".to_owned();
-            status.tone = "offline".to_owned();
             add_activity(&mut status.activity, "Network sign-in pause ended");
-            return;
-        }
+            true
+        } else {
+            false
+        };
         let Some(cancellation) = status.cancellation.clone() else {
+            if ended_sign_in {
+                status.status = "Disconnected".to_owned();
+                status.detail = "Choose a profile to reconnect securely.".to_owned();
+                status.tone = "offline".to_owned();
+            }
             return;
         };
         status.disconnecting = true;
@@ -1215,6 +1250,8 @@ impl Daemon {
     /// sign in to a captive network, then reconnects the profile.
     fn sign_in_network(self: &Arc<Self>) -> Result<(), String> {
         let selected = self.lock_store().selected.clone();
+        let pre_pause_endpoints =
+            super::network::peek_recovery_endpoints(&self.config.network_state);
         let mut status = self.lock_status();
         if status.sign_in.is_some() {
             return Err("protection is already paused for network sign-in".to_owned());
@@ -1229,7 +1266,7 @@ impl Daemon {
             let Some(cancellation) = status.cancellation.clone() else {
                 return Err("Porta is busy; try again in a moment".to_owned());
             };
-            status.sign_in_after_stop = Some(status.active_id.clone());
+            status.sign_in_after_stop = Some((status.active_id.clone(), pre_pause_endpoints));
             status.disconnecting = true;
             status.status = "Pausing protection".to_owned();
             status.detail = "Lifting leak protection for network sign-in...".to_owned();
@@ -1267,7 +1304,7 @@ impl Daemon {
                         && status.op_generation == expected_gen =>
                 {
                     drop(status);
-                    daemon.start_sign_in(&selected);
+                    daemon.start_sign_in(&selected, pre_pause_endpoints, expected_gen);
                 }
                 Ok(()) => {}
                 Err(error) => {
@@ -1288,7 +1325,12 @@ impl Daemon {
         profile.browser.parse().unwrap_or(self.config.browser)
     }
 
-    fn start_sign_in(self: &Arc<Self>, id: &str) {
+    fn start_sign_in(
+        self: &Arc<Self>,
+        id: &str,
+        pre_pause_endpoints: Vec<SocketAddr>,
+        expected_gen: u64,
+    ) {
         let profile = self
             .lock_store()
             .profiles
@@ -1308,9 +1350,14 @@ impl Daemon {
             }
         };
         let cancellation = self.daemon_cancel.child_token();
-        let expected_gen = {
+        let pause_gen = {
             let mut status = self.lock_status();
-            if status.shutting_down {
+            if status.shutting_down
+                || status.running
+                || status.restoring
+                || status.sign_in.is_some()
+                || status.op_generation != expected_gen
+            {
                 return;
             }
             status.op_generation = status.op_generation.wrapping_add(1);
@@ -1370,14 +1417,16 @@ impl Daemon {
                 // A connect, disconnect, or shutdown ended the pause first.
                 if cancellation.is_cancelled()
                     || status.shutting_down
-                    || status.op_generation != expected_gen
+                    || status.running
+                    || status.restoring
+                    || status.op_generation != pause_gen
                 {
                     return;
                 }
                 status.sign_in = None;
                 add_activity(&mut status.activity, "Network sign-in pause ended");
             }
-            if let Err(error) = daemon.connect(&profile.id) {
+            if let Err(error) = daemon.connect_internal(&profile.id, true, pre_pause_endpoints) {
                 daemon.log(&format!(
                     "Could not reconnect after network sign-in: {error}"
                 ));
@@ -2103,5 +2152,105 @@ mod tests {
 
         cancellation.cancel();
         daemon.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn stale_sign_in_generation_cannot_clobber_active_connection_and_busy_save_is_rejected() {
+        let directory = tempfile::tempdir().unwrap();
+        let profiles = directory.path().join("state/profiles.json");
+        let daemon = Arc::new(Daemon {
+            config: DaemonConfig {
+                hardware_key: false,
+                control_socket: directory.path().join("control.sock"),
+                profiles: profiles.clone(),
+                network_state: directory.path().join("network.json"),
+                identity_path: None,
+                interface_name: "porta0".to_owned(),
+                group: None,
+                ca_path: None,
+                thumbprint: None,
+                browser: Browser::default(),
+                tcp_evasion: false,
+                tcp_evasion_queue: crate::tcp_evasion::DEFAULT_QUEUE_NUM,
+            },
+            store: Mutex::new(StoreFile {
+                version: STORE_VERSION,
+                selected: "p1".to_owned(),
+                profiles: vec![StoredProfile {
+                    id: "p1".to_owned(),
+                    name: "Work".to_owned(),
+                    server_url: "https://vpn.example.com".to_owned(),
+                    backup_servers: Vec::new(),
+                    transport: "auto".to_owned(),
+                    token: "tok-0123456789abcdef".to_owned(),
+                    allow_lan: false,
+                    connect_at_login: false,
+                    relay: String::new(),
+                    relays: Vec::new(),
+                    doh_urls: Vec::new(),
+                    manifest_sources: Vec::new(),
+                    manifest_key: String::new(),
+                    manifest_secret: String::new(),
+                    bypass_china: false,
+                    exclude_routes: Vec::new(),
+                    ws_path: String::new(),
+                    tls_sni: String::new(),
+                    thumbprint: String::new(),
+                    evasion: porta_wire::evasion::EvasionConfig::default(),
+                    ech_config: String::new(),
+                    browser: String::new(),
+                    tcp_evasion: false,
+                    tcp_evasion_queue: None,
+                }],
+            }),
+            status: Mutex::new(Status {
+                running: true,
+                active_id: "p1".to_owned(),
+                op_generation: 5,
+                cancellation: Some(CancellationToken::new()),
+                status: "Connecting".to_owned(),
+                ..Status::default()
+            }),
+            daemon_cancel: CancellationToken::new(),
+            tasks: tokio_util::task::TaskTracker::new(),
+        });
+
+        // Stale generation from an older stopping session must not install sign_in
+        // over the active connection.
+        daemon.start_sign_in("p1", Vec::new(), 4);
+        {
+            let status = daemon.lock_status();
+            assert!(status.sign_in.is_none());
+            assert!(status.running);
+            assert_eq!(status.status, "Connecting");
+        }
+
+        // Saving while busy must be rejected.
+        let save_err = daemon
+            .save_profile(ProfileInput {
+                id: "p1".to_owned(),
+                name: "Work".to_owned(),
+                server_url: "https://vpn.example.com".to_owned(),
+                backup_servers: Vec::new(),
+                transport: "auto".to_owned(),
+                token: String::new(),
+                allow_lan: true,
+                connect_at_login: false,
+                bypass_china: None,
+                relay: String::new(),
+                browser: None,
+                evasion: None,
+                tls_ech: None,
+                ech_config: None,
+                tcp_evasion: None,
+                tcp_evasion_queue: None,
+            })
+            .unwrap_err();
+        assert!(save_err.contains("busy"));
+
+        // Disconnect cancels an active session even if sign_in were somehow set.
+        let session_cancel = daemon.lock_status().cancellation.clone().unwrap();
+        daemon.disconnect();
+        assert!(session_cancel.is_cancelled());
     }
 }

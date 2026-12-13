@@ -468,6 +468,8 @@ mod linux {
             hardware_key: arguments.hardware_key,
             tcp_evasion: arguments.tcp_evasion,
             tcp_evasion_queue: arguments.tcp_evasion_queue,
+            protect_before_connect: false,
+            fallback_endpoints: Vec::new(),
         })
     }
 

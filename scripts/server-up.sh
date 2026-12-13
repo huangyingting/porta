@@ -131,12 +131,27 @@ mkdir -p "$state_directory"
   exit 1
 }
 chmod 0700 "$state_directory"
-export XTABLES_LOCKFILE="$state_directory/xtables.lock"
 ip_forward_state="$state_directory/ip-forward-$tun_interface"
 ip6_forward_state="$state_directory/ip6-forward-$tun_interface"
 accept_ra_state="$state_directory/accept-ra-$tun_interface"
 docker_rules_state="$state_directory/docker-rules-$tun_interface"
 docker6_rules_state="$state_directory/docker6-rules-$tun_interface"
+routing_tables_state="$state_directory/routing-tables-$tun_interface"
+
+restore_saved_accept_ra() {
+  [[ -e $accept_ra_state ]] || return 0
+  local ra_if orig_ra curr_ra
+  ra_if=
+  orig_ra=
+  read -r ra_if orig_ra <"$accept_ra_state" || true
+  if [[ $ra_if =~ ^[A-Za-z0-9_.:-]{1,15}$ && $orig_ra == 1 ]]; then
+    curr_ra=$(sysctl -e -n "net/ipv6/conf/$ra_if/accept_ra" 2>/dev/null || true)
+    if [[ $curr_ra == 2 ]]; then
+      sysctl -w "net/ipv6/conf/$ra_if/accept_ra=1" || true
+    fi
+  fi
+  rm -f "$accept_ra_state"
+}
 
 # Docker's DOCKER-USER chain runs before its FORWARD drop policy; IPv6
 # rules use ip6tables.
@@ -207,10 +222,20 @@ if [[ -n $ipv6_pool ]]; then
     echo "invalid saved IPv6 forwarding state" >&2
     exit 1
   }
+  if [[ -e $accept_ra_state ]]; then
+    saved_ra_interface=
+    saved_accept_ra=
+    read -r saved_ra_interface saved_accept_ra <"$accept_ra_state" || true
+    if [[ $saved_ra_interface != "$external_interface" ]]; then
+      restore_saved_accept_ra
+    fi
+  fi
   if [[ ! -e $accept_ra_state ]]; then
     original_accept_ra=$(sysctl -n "net/ipv6/conf/$external_interface/accept_ra") || original_accept_ra=
     printf '%s %s\n' "$external_interface" "$original_accept_ra" >"$accept_ra_state"
   fi
+else
+  restore_saved_accept_ra
 fi
 
 nft_guard_uses_explicit_sets() {
@@ -299,6 +324,10 @@ EOF
   fi
   cat <<EOF
   }
+  chain metadata_input_guard {
+    type filter hook input priority -10; policy accept;
+    iifname "$tun_interface" ip daddr { 169.254.0.0/16, 100.100.100.200 } drop
+  }
   # Services on the gateway's tunnel address, such as the built-in DNS
   # resolver, serve clients only, never other networks.
   chain gateway_guard {
@@ -356,6 +385,11 @@ EOF
     fi
     cat <<EOF
   }
+  chain metadata_input_guard {
+    type filter hook input priority -10; policy accept;
+    iifname "$tun_interface" ip6 daddr fd00:ec2::254 drop
+    iifname "$tun_interface" meta l4proto != icmpv6 ip6 daddr { fe80::/10, ff00::/8 } drop
+  }
   chain gateway_guard {
     type filter hook input priority -5; policy accept;
     iifname != { "lo", "$tun_interface" } ip6 daddr ${ipv6_gateway%/*} drop
@@ -409,8 +443,119 @@ EOF
   fi
 } | nft -f -
 
+# Install cascade/named-exit policy routing before enabling TUN traffic or
+# kernel forwarding, updating existing tables in-place without dropping active
+# relay rules or clobbering unrelated host routing tables.
+tracked_routing_tables=()
+if [[ -e $routing_tables_state ]]; then
+  mapfile -t tracked_routing_tables <"$routing_tables_state"
+fi
+for tracked_table in "${tracked_routing_tables[@]}"; do
+  [[ $tracked_table =~ ^[0-9]+$ ]] && (( tracked_table >= relay_table && tracked_table < first_exit_table + max_exits )) || {
+    echo "saved Porta routing table state is invalid" >&2
+    exit 1
+  }
+done
+
+table_is_tracked() {
+  local needle=$1 item
+  for item in "${tracked_routing_tables[@]}"; do
+    [[ $item == "$needle" ]] && return 0
+  done
+  return 1
+}
+
+ensure_table_available() {
+  local table=$1 existing
+  if table_is_tracked "$table"; then
+    return 0
+  fi
+  existing=$(ip -4 route show table "$table" 2>/dev/null || true)
+  if [[ -n $existing ]]; then
+    echo "refusing to overwrite pre-existing routes in routing table $table" >&2
+    exit 1
+  fi
+}
+
+relay_rule_count() {
+  local rules line count=0
+  rules=$(ip -N -4 rule show) || return 2
+  while IFS= read -r line; do
+    if [[ $line == "$relay_priority:"*" iif $tun_interface lookup $relay_table"* ]]; then
+      count=$((count + 1))
+    fi
+  done <<<"$rules"
+  printf '%s\n' "$count"
+}
+
+desired_routing_tables=()
+for index in "${!exit_interfaces[@]}"; do
+  desired_routing_tables+=("$((first_exit_table + index))")
+done
+if [[ -n $upstream_interface ]]; then
+  desired_routing_tables+=("$relay_table")
+fi
+
+# Verify no new target table belongs to another service before writing.
+for target_table in "${desired_routing_tables[@]}"; do
+  ensure_table_available "$target_table"
+done
+
+# Record all tables Porta owns (old + new) before mutating so teardown cleans up
+# even if a subsequent command fails.
+if [[ ${#tracked_routing_tables[@]} -gt 0 || ${#desired_routing_tables[@]} -gt 0 ]]; then
+  {
+    printf '%s\n' "${tracked_routing_tables[@]}"
+    printf '%s\n' "${desired_routing_tables[@]}"
+  } | awk 'NF && !seen[$0]++' >"$routing_tables_state"
+fi
+
+for index in "${!exit_interfaces[@]}"; do
+  # Leases the daemon routes to this exit never fall back to another path.
+  exit_table=$((first_exit_table + index))
+  ip link set dev "${exit_interfaces[$index]}" up
+  ip -4 route replace default dev "${exit_interfaces[$index]}" table "$exit_table"
+  ip -4 route replace unreachable default metric 4294967295 table "$exit_table"
+done
+if [[ -n $upstream_interface ]]; then
+  # Send client traffic to the next hop. The unreachable fallback keeps it
+  # from reaching the main table's physical default route while the upstream
+  # interface is missing; client-to-client traffic stays on the main table,
+  # where the forward chain drops it.
+  ip link set dev "$upstream_interface" up
+  ip -4 route replace default dev "$upstream_interface" table "$relay_table"
+  ip -4 route replace unreachable default metric 4294967295 table "$relay_table"
+  ip -4 route replace throw "$pool_cidr" table "$relay_table"
+  existing_relay_rules=$(relay_rule_count) || { echo "could not inspect policy routing rules" >&2; exit 1; }
+  if (( existing_relay_rules == 0 )); then
+    ip -4 rule add priority "$relay_priority" iif "$tun_interface" lookup "$relay_table"
+  else
+    while (( existing_relay_rules > 1 )); do
+      ip -4 rule del priority "$relay_priority" iif "$tun_interface" lookup "$relay_table"
+      existing_relay_rules=$((existing_relay_rules - 1))
+    done
+  fi
+else
+  existing_relay_rules=$(relay_rule_count) || { echo "could not inspect policy routing rules" >&2; exit 1; }
+  while (( existing_relay_rules > 0 )); do
+    ip -4 rule del priority "$relay_priority" iif "$tun_interface" lookup "$relay_table"
+    existing_relay_rules=$((existing_relay_rules - 1))
+  done
+fi
+for tracked_table in "${tracked_routing_tables[@]}"; do
+  if [[ " ${desired_routing_tables[*]} " != *" $tracked_table "* ]]; then
+    ip -4 route flush table "$tracked_table" 2>/dev/null || true
+  fi
+done
+if [[ ${#desired_routing_tables[@]} -gt 0 ]]; then
+  printf '%s\n' "${desired_routing_tables[@]}" >"$routing_tables_state"
+else
+  rm -f "$routing_tables_state"
+fi
+
 # Activate TUN addressing and kernel IPv4/IPv6 forwarding only after the
-# atomic nftables isolation, metadata-drop, and SMTP-drop rules are committed.
+# atomic nftables isolation, metadata-drop, SMTP-drop, and policy-routing
+# rules are committed.
 ip address replace "$gateway_cidr" dev "$tun_interface"
 ip link set dev "$tun_interface" up
 sysctl -w net.ipv4.ip_forward=1
@@ -530,44 +675,7 @@ elif [[ -n $tracked_ipv6_interface ]]; then
   exit 1
 fi
 
-relay_rule_present() {
-  local rules line
-  rules=$(ip -4 rule show) || return 2
-  while IFS= read -r line; do
-    [[ $line == "$relay_priority:"*" iif $tun_interface lookup $relay_table"* ]] && return 0
-  done <<<"$rules"
-  return 1
-}
-for _ in 1 2 3 4 5 6 7 8; do
-  if relay_rule_present; then
-    ip -4 rule del priority "$relay_priority" iif "$tun_interface" lookup "$relay_table"
-  else
-    rule_status=$?
-    [[ $rule_status -eq 1 ]] || { echo "could not inspect policy routing rules" >&2; exit 1; }
-    break
-  fi
-done
-ip -4 route flush table "$relay_table" 2>/dev/null || true
-for ((index = 0; index < max_exits; index++)); do
-  ip -4 route flush table "$((first_exit_table + index))" 2>/dev/null || true
-done
-for index in "${!exit_interfaces[@]}"; do
-  # Leases the daemon routes to this exit never fall back to another path.
-  exit_table=$((first_exit_table + index))
-  ip link set dev "${exit_interfaces[$index]}" up
-  ip -4 route replace default dev "${exit_interfaces[$index]}" table "$exit_table"
-  ip -4 route replace unreachable default metric 4294967295 table "$exit_table"
-done
 if [[ -n $upstream_interface ]]; then
-  # Send client traffic to the next hop. The unreachable fallback keeps it
-  # from reaching the main table's physical default route while the upstream
-  # interface is missing; client-to-client traffic stays on the main table,
-  # where the forward chain drops it.
-  ip link set dev "$upstream_interface" up
-  ip -4 route replace default dev "$upstream_interface" table "$relay_table"
-  ip -4 route replace unreachable default metric 4294967295 table "$relay_table"
-  ip -4 route replace throw "$pool_cidr" table "$relay_table"
-  ip -4 rule add priority "$relay_priority" iif "$tun_interface" lookup "$relay_table"
   echo "configured $tun_interface; client traffic is relayed through $upstream_interface"
   if $local_exit; then
     echo "accounts may select the local exit through $external_interface"
