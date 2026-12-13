@@ -325,6 +325,7 @@ async fn run() -> Result<Stop> {
             .collect(),
             exits: exit_rules.clone(),
             names: Some(registry.clone()),
+            subnet_registry: Some(registry.clone()),
         },
     );
     if config.peer_to_peer {

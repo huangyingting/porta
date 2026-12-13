@@ -109,13 +109,15 @@ pub struct Resolver {
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 struct DnsCacheKey {
-    name: String,
+    /// Case-folded raw wire QNAME labels (preserving exact label boundaries).
+    wire_qname: Vec<u8>,
     qtype: u16,
     qclass: u16,
     ecs_scope: Option<[u8; 8]>,
     client_edns: bool,
     edns_do_bit: bool,
     cd_bit: bool,
+    rd_bit: bool,
 }
 
 const STALE_DNS_MAX_AGE: Duration = Duration::from_secs(3600);
@@ -586,13 +588,14 @@ impl Resolver {
             query_cache_edns_profile(query, question.end).map(|(client_edns, edns_do_bit)| {
                 let qclass = u16::from_be_bytes([query[question.end - 2], query[question.end - 1]]);
                 DnsCacheKey {
-                    name: question.name.clone(),
+                    wire_qname: canonical_wire_qname(query, question.end),
                     qtype: question.kind,
                     qclass,
                     ecs_scope: ecs_client_ip.map(mask_ecs_scope_key),
                     client_edns,
                     edns_do_bit,
                     cd_bit: (query[3] & 0x10) != 0,
+                    rd_bit: question.recursion_desired,
                 }
             })
         } else {
@@ -686,21 +689,36 @@ impl Resolver {
                 }
                 continue;
             }
-            self.mark_upstream_healthy(upstream);
             let truncated = response[2] & 0x02 != 0;
             if truncated {
                 let mut tcp_wire = effective_query;
                 tcp_wire[0..2].copy_from_slice(&upstream_id);
-                if let Ok(Ok(full)) =
-                    tokio::time::timeout(UPSTREAM_TIMEOUT, forward_tcp(upstream, &tcp_wire)).await
-                {
-                    if valid_upstream_response(&full, upstream_id)
-                        && !is_upstream_failure_rcode(full[3] & 0x0f)
+                let tcp_ok =
+                    match tokio::time::timeout(UPSTREAM_TIMEOUT, forward_tcp(upstream, &tcp_wire))
+                        .await
                     {
-                        response = full;
+                        Ok(Ok(full))
+                            if valid_upstream_response(&full, upstream_id)
+                                && !is_upstream_failure_rcode(full[3] & 0x0f) =>
+                        {
+                            response = full;
+                            true
+                        }
+                        _ => false,
+                    };
+                if !tcp_ok {
+                    self.mark_upstream_failed(upstream);
+                    if !tcp && fallback_error_response.is_none() {
+                        if used_fresh_opt {
+                            strip_trailing_opt(&mut response, question.end);
+                        }
+                        response[0..2].copy_from_slice(&client_id);
+                        fallback_error_response = Some(response);
                     }
+                    continue;
                 }
             }
+            self.mark_upstream_healthy(upstream);
             response[0..2].copy_from_slice(&client_id);
             if used_fresh_opt {
                 strip_trailing_opt(&mut response, question.end);
@@ -843,6 +861,25 @@ fn parse_question(query: &[u8]) -> Option<Question> {
         kind,
         end: offset + 4,
     })
+}
+
+fn canonical_wire_qname(query: &[u8], question_end: usize) -> Vec<u8> {
+    let qname_end = question_end.saturating_sub(4);
+    let mut out = Vec::with_capacity(qname_end.saturating_sub(12));
+    let mut offset = 12;
+    while offset < qname_end {
+        let len = usize::from(query[offset]);
+        out.push(query[offset]);
+        offset += 1;
+        if len == 0 || offset + len > qname_end {
+            break;
+        }
+        for &b in &query[offset..offset + len] {
+            out.push(b.to_ascii_lowercase());
+        }
+        offset += len;
+    }
+    out
 }
 
 fn header_only(id: u16, recursion_desired: bool, rcode: u8) -> Vec<u8> {
@@ -1254,6 +1291,12 @@ fn inspect_cacheable_response(
         let secs = u64::from(min_answer_ttl?);
         Duration::from_secs(secs).clamp(MIN_POSITIVE_CACHE_TTL, MAX_POSITIVE_CACHE_TTL)
     } else {
+        let rd = (response[2] & 0x01) != 0;
+        let aa = (response[2] & 0x04) != 0;
+        let ra = (response[3] & 0x80) != 0;
+        if !(rd && (ra || aa)) {
+            return None;
+        }
         NEGATIVE_CACHE_TTL
     };
     Some((ttl, ttl_offsets))
@@ -2065,5 +2108,35 @@ mod tests {
         assert_eq!(rcode(&udp_edns), 0);
         assert_eq!(udp_edns[2] & 0x02, 0);
         assert!(udp_edns.len() > 600 && udp_edns.len() <= 1232);
+    }
+
+    #[test]
+    fn wire_qname_cache_key_preserves_label_boundaries_and_rd_negative_guard() {
+        let mut normal = vec![0, 1, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0];
+        normal.extend_from_slice(b"\x03www\x06google\x03com\x00");
+        normal.extend_from_slice(&[0, 1, 0, 1]);
+
+        let mut dotted_label = vec![0, 2, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0];
+        dotted_label.extend_from_slice(b"\x0awww.google\x03com\x00");
+        dotted_label.extend_from_slice(&[0, 1, 0, 1]);
+
+        let q1 = parse_question(&normal).unwrap();
+        let q2 = parse_question(&dotted_label).unwrap();
+        assert_eq!(q1.name, q2.name);
+        assert_ne!(
+            canonical_wire_qname(&normal, q1.end),
+            canonical_wire_qname(&dotted_label, q2.end)
+        );
+
+        // An RD=0 referral/empty response must NOT be cached as a negative answer.
+        let mut rd0_resp = normal.clone();
+        rd0_resp[2] = 0x80; // QR=1, RD=0, AA=0
+        rd0_resp[3] = 0x80; // RA=1, NOERROR, ANCOUNT=0
+        assert!(inspect_cacheable_response(&rd0_resp, q1.end).is_none());
+
+        // An RD=1, RA=1 NXDOMAIN IS cacheable.
+        rd0_resp[2] = 0x81; // QR=1, RD=1
+        rd0_resp[3] = 0x80 | RCODE_NXDOMAIN;
+        assert!(inspect_cacheable_response(&rd0_resp, q1.end).is_some());
     }
 }

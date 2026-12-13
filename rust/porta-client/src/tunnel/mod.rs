@@ -1227,10 +1227,18 @@ pub(crate) fn prepare_tls_and_sni_with_ech(
         } else {
             browser.tls_with_evasion(base_tls, quic, ech_evasion)
         };
-        let ech_tls = crate::tls::apply_ech_config(&base_browser, ech_bytes)
-            .map_err(|err| ClientError::permanent(err.to_string()))?;
-        crate::evasion::record_ech_handshake();
-        return Ok((ech_tls, clean_host.to_owned()));
+        match crate::tls::apply_ech_config(&base_browser, ech_bytes) {
+            Ok(ech_tls) => {
+                crate::evasion::record_ech_handshake();
+                return Ok((ech_tls, clean_host.to_owned()));
+            }
+            Err(err) => {
+                if evasion.tls_ech == porta_wire::evasion::TlsEchMode::Require {
+                    return Err(ClientError::permanent(err.to_string()));
+                }
+                crate::evasion::record_ech_fallback();
+            }
+        }
     }
     let mut tls = if http1_only {
         browser.tls_http1_with_evasion(base_tls, evasion)

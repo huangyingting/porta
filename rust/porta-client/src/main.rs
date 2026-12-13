@@ -1546,11 +1546,12 @@ mod token_tests {
         )
         .is_err());
 
-        let valid_b64 = "AAIAAQ=="; // length=2, 2 payload bytes
+        let valid_b64 = "AAT+DQAA"; // length=4, ECHConfig version=0xfe0d, len=0
         assert_eq!(
             super::resolve_cli_ech_config("", Some(valid_b64)).unwrap(),
-            Some(vec![0, 2, 0, 1])
+            Some(vec![0x00, 0x04, 0xfe, 0x0d, 0x00, 0x00])
         );
+        assert!(super::resolve_cli_ech_config("", Some("AAIAAQ==")).is_err());
         assert!(super::resolve_cli_ech_config("", Some("not-valid")).is_err());
     }
 }

@@ -389,13 +389,38 @@ pub fn decode_ech_config_base64(value: &str) -> Result<Vec<u8>, EvasionParseErro
 }
 
 /// Validates raw RFC 9849 `ECHConfigList` bytes (outer 2-byte length prefix
-/// matching payload length, bounded to [`MAX_ECH_CONFIG_BYTES`]).
+/// matching payload length and complete inner `ECHConfig` entries with non-zero
+/// contents length, bounded to [`MAX_ECH_CONFIG_BYTES`]).
 pub fn valid_ech_config_list_bytes(bytes: &[u8]) -> bool {
-    if bytes.len() < 4 || bytes.len() > MAX_ECH_CONFIG_BYTES {
+    if bytes.len() < 6 || bytes.len() > MAX_ECH_CONFIG_BYTES {
         return false;
     }
     let declared = u16::from_be_bytes([bytes[0], bytes[1]]) as usize;
-    declared >= 2 && declared + 2 == bytes.len()
+    if declared + 2 != bytes.len() {
+        return false;
+    }
+    let mut offset = 2;
+    let mut entries = 0_usize;
+    while offset < bytes.len() {
+        if offset + 4 > bytes.len() {
+            return false;
+        }
+        let version = u16::from_be_bytes([bytes[offset], bytes[offset + 1]]);
+        if version == 0 {
+            return false;
+        }
+        let contents_len = u16::from_be_bytes([bytes[offset + 2], bytes[offset + 3]]) as usize;
+        offset += 4;
+        if offset
+            .checked_add(contents_len)
+            .is_none_or(|end| end > bytes.len())
+        {
+            return false;
+        }
+        offset += contents_len;
+        entries += 1;
+    }
+    entries > 0
 }
 
 /// Returns true when `value` is a structurally valid base64/base64url
@@ -686,12 +711,16 @@ mod tests {
         );
         let valid_url = URL_SAFE_NO_PAD.encode([0x00, 0x04, 0xfe, 0x0d, 0x00, 0x00]);
         assert!(valid_ech_config_base64(&valid_url));
-        // Wrong length prefix
+        // Wrong length prefix and truncated/zero-version inner ECHConfig entry
         let bad_len = STANDARD.encode([0x00, 0x08, 0xfe, 0x0d, 0x00, 0x00]);
         assert_eq!(
             decode_ech_config_base64(&bad_len),
             Err(EvasionParseError::InvalidEchConfig)
         );
+        assert!(!valid_ech_config_list_bytes(&[0x00, 0x02, 0x00, 0x00]));
+        assert!(!valid_ech_config_list_bytes(&[
+            0x00, 0x04, 0xfe, 0x0d, 0x00, 0x02
+        ]));
         assert!(!valid_ech_config_base64("not-valid-base64!!!"));
     }
 
