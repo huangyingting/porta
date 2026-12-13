@@ -192,6 +192,9 @@ struct Group {
     config: ClientConfig,
     endpoint: Url,
     session: String,
+    /// Backend IP pinned by the first lane so round-robin DNS never splits
+    /// lanes across different gateway instances with mismatched leases.
+    pinned_address: Mutex<Option<SocketAddr>>,
     lanes: [Arc<Lane>; LANE_COUNT],
     lease: Mutex<Option<Lease>>,
     /// Account status from the most recently established lane.
@@ -244,10 +247,12 @@ pub(super) async fn connect(config: ClientConfig) -> Result<Connection, ClientEr
             remote_address: Mutex::new(None),
         })
     });
+    let initial_pinned = config.dial_address;
     let group = Arc::new(Group {
         config,
         endpoint,
         session,
+        pinned_address: Mutex::new(initial_pinned),
         lanes,
         lease: Mutex::new(None),
         account: Arc::default(),
@@ -462,10 +467,16 @@ async fn establish_lane(group: &Group, index: usize) -> Result<LaneConnection, C
         .endpoint
         .port_or_known_default()
         .ok_or_else(|| ClientError::permanent("gateway URL has no port"))?;
+    let dial_target = group.config.dial_address.or_else(|| {
+        *group
+            .pinned_address
+            .lock()
+            .expect("HTTP/2 pin lock poisoned")
+    });
     let (stream, remote_address) = dial_and_handshake_tls(
         host,
         port,
-        group.config.dial_address,
+        dial_target,
         &group.config.doh_urls,
         &group.config.tls,
         group.config.browser,
@@ -477,6 +488,15 @@ async fn establish_lane(group: &Group, index: usize) -> Result<LaneConnection, C
         &group.cancellation,
     )
     .await?;
+    {
+        let mut pinned = group
+            .pinned_address
+            .lock()
+            .expect("HTTP/2 pin lock poisoned");
+        if pinned.is_none() {
+            *pinned = Some(remote_address);
+        }
+    }
     if stream.get_ref().1.alpn_protocol() != Some(b"h2") {
         return Err(ClientError::unavailable("gateway did not negotiate HTTP/2"));
     }
@@ -1152,7 +1172,6 @@ where
 
     // If we started at rung 0 (clean), climb to rung 1 (Header fragmentation).
     if initial_level == 0 {
-        crate::failover::record_tls_evasion_escalation_level(remote_address, 1);
         crate::evasion::record_tls_fragmented_handshake();
         let (retry_tcp, _) =
             crate::doh::connect_tcp_with_nat64_fallback(&[remote_address], protector, cancellation)
@@ -1165,10 +1184,14 @@ where
             crate::evasion::TlsFragmentMode::Header,
         );
         if build_hex_punycode.is_none() {
-            return tokio::select! {
-                _ = cancellation.cancelled() => Err(ClientError::Closed),
+            let res = tokio::select! {
+                _ = cancellation.cancelled() => return Err(ClientError::Closed),
                 res = connector.connect(server_name, retry_wrapped) => res.map_err(classify_tls_error),
             };
+            if res.is_ok() {
+                crate::failover::record_tls_evasion_escalation_level(remote_address, 1);
+            }
+            return res;
         }
         let rung1_attempt = tokio::select! {
             _ = cancellation.cancelled() => return Err(ClientError::Closed),
@@ -1178,7 +1201,10 @@ where
             ) => res,
         };
         match rung1_attempt {
-            Ok(Ok(stream)) => return Ok(stream),
+            Ok(Ok(stream)) => {
+                crate::failover::record_tls_evasion_escalation_level(remote_address, 1);
+                return Ok(stream);
+            }
             Ok(Err(io_err)) if !crate::evasion::is_dpi_indicative_io_error(&io_err) => {
                 return Err(classify_tls_error(io_err));
             }
@@ -1188,9 +1214,10 @@ where
 
     // Rung 2: Header fragmentation + HexPunycode SNI rewrite (for DPIs that
     // reassemble fragmented TLS ClientHello records and filter plaintext SNI).
+    // Only cache level 2 after the handshake succeeds; clear cached escalation
+    // on rejection so ordinary CDNs are never locked out.
     let build_hex = build_hex_punycode.take().expect("rung 2 requires builder");
     let hex_connector = build_hex()?;
-    crate::failover::record_tls_evasion_escalation_level(remote_address, 2);
     crate::evasion::record_tls_fragmented_handshake();
     crate::evasion::record_tls_hex_punycode_handshake();
     let (rung2_tcp, _) =
@@ -1201,9 +1228,19 @@ where
         .map_err(ClientError::unavailable)?;
     let rung2_wrapped =
         crate::evasion::TlsFragmentStream::new(rung2_tcp, crate::evasion::TlsFragmentMode::Header);
-    tokio::select! {
+    let rung2_res = tokio::select! {
         _ = cancellation.cancelled() => Err(ClientError::Closed),
         res = hex_connector.connect(server_name, rung2_wrapped) => res.map_err(classify_tls_error),
+    };
+    match rung2_res {
+        Ok(stream) => {
+            crate::failover::record_tls_evasion_escalation_level(remote_address, 2);
+            Ok(stream)
+        }
+        Err(err) => {
+            crate::failover::clear_tls_evasion_escalation(remote_address);
+            Err(err)
+        }
     }
 }
 
@@ -2256,6 +2293,7 @@ mod tests {
                 },
                 endpoint: Url::parse("https://porta.test/v1/tunnel").unwrap(),
                 session: "test".to_owned(),
+                pinned_address: Mutex::new(None),
                 lanes,
                 lease: Mutex::new(None),
                 account: Arc::default(),

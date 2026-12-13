@@ -201,6 +201,14 @@ pub fn record_tls_evasion_escalation(addr: SocketAddr) {
     record_tls_evasion_escalation_level(addr, 1);
 }
 
+/// Clears any cached adaptive TLS evasion escalation for `addr` so a failed
+/// escalated rung falls back to clean handshakes instead of locking out peers.
+pub fn clear_tls_evasion_escalation(addr: SocketAddr) {
+    if let Ok(mut map) = TLS_EVASION_ESCALATIONS.lock() {
+        map.remove(&addr);
+    }
+}
+
 /// Number of gateway endpoints currently escalated to TLS evasion under
 /// `TlsFragmentMode::Auto`.
 pub fn active_tls_evasion_escalation_count() -> usize {
@@ -276,6 +284,14 @@ pub fn record_quic_evasion_escalation_level(addr: SocketAddr, level: u8) {
 /// `addr` lasting [`EVASION_ESCALATION_TTL`].
 pub fn record_quic_evasion_escalation(addr: SocketAddr) {
     record_quic_evasion_escalation_level(addr, 1);
+}
+
+/// Clears any cached adaptive QUIC evasion escalation for `addr` so a failed
+/// escalated mode falls back to clean QUIC Initials instead of locking out peers.
+pub fn clear_quic_evasion_escalation(addr: SocketAddr) {
+    if let Ok(mut map) = QUIC_EVASION_ESCALATIONS.lock() {
+        map.remove(&addr);
+    }
 }
 
 /// Number of gateway endpoints currently escalated to QUIC Initial evasion

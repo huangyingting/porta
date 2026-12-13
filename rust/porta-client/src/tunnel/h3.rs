@@ -41,8 +41,9 @@ use super::{
 };
 
 const CAPSULE_PROTOCOL_HEADER: &str = "capsule-protocol";
-const MTU_BUDGET: Duration = Duration::from_millis(750);
-const MTU_ATTEMPT: Duration = Duration::from_millis(150);
+const MTU_BUDGET: Duration = Duration::from_millis(2500);
+const MTU_ATTEMPT_MIN: Duration = Duration::from_millis(250);
+const MTU_ATTEMPT_MAX: Duration = Duration::from_millis(750);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 const PER_CANDIDATE_QUIC_BUDGET: Duration = Duration::from_secs(4);
 const QUIC_KEEPALIVE_MIN_MS: u64 = 9_000;
@@ -389,8 +390,9 @@ async fn connect_address(
         crate::evasion::effective_quic_evasion_flags(config.evasion.quic_evasion, escalation_level);
     let is_auto = config.evasion.quic_evasion == porta_wire::evasion::QuicEvasionMode::Auto;
 
-    let (endpoint, quic) = if is_auto && escalation_level < 2 {
+    let (endpoint, quic) = if is_auto {
         let mut current_level = escalation_level;
+        let mut tried_clean_fallback = current_level == 0;
         loop {
             let remaining = deadline.saturating_duration_since(Instant::now());
             let steps_after = usize::from(2u8.saturating_sub(current_level));
@@ -399,13 +401,18 @@ async fn connect_address(
                 current_level,
             );
             let can_escalate = steps_after > 0;
+            let can_fallback_clean = current_level > 0 && !tried_clean_fallback;
             let stage_budget = if can_escalate {
                 let divisor = u32::try_from(steps_after + 1).unwrap_or(2);
                 crate::evasion::ADAPTIVE_CLEAN_QUIC_TIMEOUT.min(remaining / divisor)
+            } else if can_fallback_clean {
+                crate::evasion::ADAPTIVE_CLEAN_QUIC_TIMEOUT.min(remaining / 2)
             } else {
                 remaining
             };
-            let stage_deadline = if can_escalate && stage_budget >= Duration::from_millis(300) {
+            let stage_deadline = if (can_escalate || can_fallback_clean)
+                && stage_budget >= Duration::from_millis(300)
+            {
                 Instant::now() + stage_budget
             } else {
                 deadline
@@ -421,19 +428,37 @@ async fn connect_address(
             )
             .await
             {
-                Ok(pair) => break pair,
+                Ok(pair) => {
+                    if current_level > 0 {
+                        crate::failover::record_quic_evasion_escalation_level(
+                            remote_address,
+                            current_level,
+                        );
+                    }
+                    break pair;
+                }
                 Err(err)
                     if err.is_transport_unavailable()
                         && can_escalate
                         && stage_deadline < deadline =>
                 {
                     current_level = current_level.saturating_add(1).min(2);
-                    crate::failover::record_quic_evasion_escalation_level(
-                        remote_address,
-                        current_level,
-                    );
                 }
-                Err(err) => return Err(err),
+                Err(err)
+                    if err.is_transport_unavailable()
+                        && can_fallback_clean
+                        && stage_deadline < deadline =>
+                {
+                    crate::failover::clear_quic_evasion_escalation(remote_address);
+                    current_level = 0;
+                    tried_clean_fallback = true;
+                }
+                Err(err) => {
+                    if current_level > 0 {
+                        crate::failover::clear_quic_evasion_escalation(remote_address);
+                    }
+                    return Err(err);
+                }
             }
         }
     } else {
@@ -583,6 +608,7 @@ async fn connect_address(
                 config,
                 response.headers(),
                 datagrams,
+                quic.rtt(),
                 &outbound_tx,
                 &mut inbound_rx,
                 &failure,
@@ -911,10 +937,12 @@ fn response_lease(headers: &HeaderMap) -> Result<Lease, ClientError> {
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn configure_mtu(
     config: &ClientConfig,
     headers: &HeaderMap,
     datagrams: bool,
+    path_rtt: Duration,
     outbound: &mpsc::Sender<Outbound>,
     inbound: &mut mpsc::Receiver<Inbound>,
     failure: &FailureSignal,
@@ -931,7 +959,7 @@ async fn configure_mtu(
         ));
     }
     let maximum = lease.mtu.min(MAX_DISCOVERED_MTU);
-    let selected = discover_mtu(token, maximum, outbound, inbound, failure).await?;
+    let selected = discover_mtu(token, maximum, path_rtt, outbound, inbound, failure).await?;
     send_capsule(
         outbound,
         failure,
@@ -973,11 +1001,15 @@ fn effective_lease_mtu(selected: u16, ceiling: Option<u16>, has_ipv6: bool) -> u
 async fn discover_mtu(
     token: masque::MtuToken,
     maximum: u16,
+    path_rtt: Duration,
     outbound: &mpsc::Sender<Outbound>,
     inbound: &mut mpsc::Receiver<Inbound>,
     failure: &FailureSignal,
 ) -> Result<u16, ClientError> {
     let deadline = Instant::now() + MTU_BUDGET;
+    let attempt_timeout = path_rtt
+        .saturating_mul(3)
+        .clamp(MTU_ATTEMPT_MIN, MTU_ATTEMPT_MAX);
     let mut sizes = vec![SAFE_MTU];
     for size in [1152, 1200, 1280, 1360, 1400] {
         if size < maximum {
@@ -991,11 +1023,14 @@ async fn discover_mtu(
     let mut sequence = 0_u16;
     for size in sizes {
         let mut confirmed = false;
-        for _ in 0..2 {
+        let mut pending_sequences = [0_u16; 2];
+        for (attempt_idx, _) in (0..2).enumerate() {
             if Instant::now() >= deadline {
                 return Ok(best);
             }
             sequence = sequence.saturating_add(1);
+            pending_sequences[attempt_idx] = sequence;
+            let pending_count = attempt_idx + 1;
             let probe = MtuProbe {
                 token,
                 sequence,
@@ -1008,11 +1043,17 @@ async fn discover_mtu(
             {
                 return Ok(best);
             }
-            let attempt = (Instant::now() + MTU_ATTEMPT).min(deadline);
+            let attempt = (Instant::now() + attempt_timeout).min(deadline);
             let echoed = timeout_at(attempt, async {
                 loop {
                     match failure.next(inbound).await? {
-                        Inbound::MtuProbe(value) if value == probe => return Ok(true),
+                        Inbound::MtuProbe(value)
+                            if value.token == token
+                                && value.size == size
+                                && pending_sequences[..pending_count].contains(&value.sequence) =>
+                        {
+                            return Ok(true);
+                        }
                         Inbound::Failure(error) => return Err(error),
                         _ => {}
                     }
@@ -1895,6 +1936,11 @@ fn header<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
 
 fn classify_quic_connection(error: quinn::ConnectionError) -> ClientError {
     match &error {
+        // TLS 1.3 `no_application_protocol` (alert 120 -> QUIC CRYPTO_ERROR 0x178)
+        // means this endpoint does not speak HTTP/3; allow Auto fallback to HTTP/2/WS.
+        quinn::ConnectionError::TransportError(transport) if u64::from(transport.code) == 0x178 => {
+            ClientError::unavailable(format!("QUIC peer rejected HTTP/3 ALPN: {error}"))
+        }
         // TLS 1.3 certificate alerts 42..=48 map to QUIC CRYPTO_ERROR 0x12a..=0x130.
         quinn::ConnectionError::TransportError(transport)
             if (0x12a..=0x130).contains(&u64::from(transport.code)) =>
@@ -2941,9 +2987,16 @@ mod tests {
         });
 
         assert_eq!(
-            discover_mtu(token, 1400, &outbound, &mut responses, &failure)
-                .await
-                .unwrap(),
+            discover_mtu(
+                token,
+                1400,
+                Duration::from_millis(50),
+                &outbound,
+                &mut responses,
+                &failure
+            )
+            .await
+            .unwrap(),
             1280
         );
         let probe = MtuProbe {
@@ -2963,6 +3016,17 @@ mod tests {
         );
         drop(outbound);
         assert_eq!(writer.await.unwrap(), 1);
+    }
+
+    #[test]
+    fn alpn_rejection_is_classified_as_transport_unavailable_for_auto_fallback() {
+        let alpn_err = quinn::ConnectionError::TransportError(quinn_proto::TransportError {
+            code: quinn_proto::TransportErrorCode::crypto(120), // TLS no_application_protocol -> 0x178
+            frame: None,
+            reason: "no application protocol".to_owned(),
+        });
+        let classified = classify_quic_connection(alpn_err);
+        assert!(classified.is_transport_unavailable());
     }
 
     #[tokio::test]

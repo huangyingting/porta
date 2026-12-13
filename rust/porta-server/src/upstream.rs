@@ -208,6 +208,7 @@ enum RelayExit {
     DrainCurrentTarget,
 }
 
+#[derive(Clone)]
 struct TargetSelector {
     cooldowns: Vec<Option<Instant>>,
     strikes: Vec<u32>,
@@ -446,6 +447,14 @@ impl TargetSelector {
         }
     }
 
+    fn is_ready(&self, index: usize, now: Instant) -> bool {
+        self.cooldowns
+            .get(index)
+            .copied()
+            .flatten()
+            .is_none_or(|until| until <= now)
+    }
+
     fn is_permanently_failed(&self, index: usize) -> bool {
         self.permanent_failures.get(index).copied().unwrap_or(false)
     }
@@ -635,8 +644,19 @@ fn merge_fleet_targets(
     for target in dynamic_targets.iter().filter(|t| t.weight > 0) {
         push_unique(&mut merged, target);
     }
+    let drained_keys: Vec<TargetKey> = dynamic_targets
+        .iter()
+        .filter(|t| t.weight == 0)
+        .map(PreparedTarget::key)
+        .collect();
     for target in static_targets {
-        push_unique(&mut merged, target);
+        if drained_keys.iter().any(|k| *k == target.key()) {
+            let mut drained = target.clone();
+            drained.weight = 0;
+            push_unique(&mut merged, &drained);
+        } else {
+            push_unique(&mut merged, target);
+        }
     }
     for target in dynamic_targets.iter().filter(|t| t.weight == 0) {
         push_unique(&mut merged, target);
@@ -986,6 +1006,7 @@ impl Upstream {
                     target_idx,
                     primary_wait,
                     selector.is_permanently_failed(0),
+                    &selector,
                     connection,
                     &cancellation,
                 )
@@ -998,6 +1019,8 @@ impl Upstream {
             }
             let reason = match exit {
                 RelayExit::FailbackToPrimary => {
+                    self.status
+                        .failed("failing back to primary next-hop gateway");
                     failures = 0;
                     selector.record_stable(target_idx);
                     selector.record_stable(0);
@@ -1005,6 +1028,8 @@ impl Upstream {
                     continue;
                 }
                 RelayExit::DrainCurrentTarget => {
+                    self.status
+                        .failed("switching away from draining next-hop exit");
                     failures = 0;
                     selector.record_stable(target_idx);
                     continue;
@@ -1239,12 +1264,14 @@ impl Upstream {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn relay(
         &self,
         targets: &[PreparedTarget],
         target_idx: usize,
         initial_failback_wait: Duration,
         primary_failed_permanently: bool,
+        selector_snapshot: &TargetSelector,
         connection: Connection,
         cancellation: &CancellationToken,
     ) -> RelayExit {
@@ -1359,7 +1386,6 @@ impl Upstream {
         let download_abort = download.abort_handle();
         let failback_check = async {
             if target_idx == 0
-                || primary_failed_permanently
                 || targets.len() <= 1
                 || targets
                     .first()
@@ -1367,12 +1393,17 @@ impl Upstream {
             {
                 return std::future::pending::<()>().await;
             }
-            let mut delay = initial_failback_wait;
+            let retry_interval = if primary_failed_permanently {
+                Duration::from_secs(15 * 60)
+            } else {
+                PRIMARY_FAILBACK_INTERVAL
+            };
+            let mut delay = initial_failback_wait.max(retry_interval);
             loop {
                 if !sleep_or_cancel(delay, &pumps).await {
                     return std::future::pending::<()>().await;
                 }
-                delay = PRIMARY_FAILBACK_INTERVAL;
+                delay = retry_interval;
                 if let Some(rtt) = self.probe_target_rtt(&targets[0], &pumps).await {
                     tracing::info!(
                         primary = %targets[0].url,
@@ -1419,19 +1450,24 @@ impl Upstream {
                 if !current_draining {
                     continue;
                 }
-                let selector_check = TargetSelector::from_targets(&refreshed);
+                let now = Instant::now();
+                let old_keys: Vec<TargetKey> = targets.iter().map(PreparedTarget::key).collect();
+                let mut selector_check = selector_snapshot.clone();
+                selector_check.sync_targets(&old_keys, &refreshed);
                 if !selector_check.has_ready_positive_weight_alternative(
                     &current_key,
                     &refreshed,
-                    Instant::now(),
+                    now,
                 ) {
                     continue;
                 }
-                for candidate in refreshed
-                    .iter()
-                    .filter(|c| c.weight > 0 && c.key() != current_key)
-                    .take(MAX_CONCURRENT_RTT_PROBES)
-                {
+                for (idx, candidate) in refreshed.iter().enumerate() {
+                    if candidate.weight == 0
+                        || candidate.key() == current_key
+                        || !selector_check.is_ready(idx, now)
+                    {
+                        continue;
+                    }
                     if let Some(rtt) = self.probe_target_rtt(candidate, &pumps).await {
                         tracing::info!(
                             draining_exit = %current_target.url,
