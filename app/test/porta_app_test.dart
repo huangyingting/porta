@@ -9,6 +9,7 @@ import 'package:porta_app/models/porta_models.dart';
 import 'package:porta_app/services/gateway_prober.dart';
 import 'package:porta_app/services/porta_backend.dart';
 import 'package:porta_app/services/porta_controller.dart';
+import 'package:porta_app/services/update_checker.dart';
 import 'package:porta_app/theme/porta_theme.dart';
 import 'package:porta_app/theme/responsive.dart';
 import 'package:porta_app/widgets/profile_card.dart';
@@ -1127,6 +1128,43 @@ void main() {
     expect(reparsed, isNotNull);
     expect(reparsed!.excludeRoutes, <String>['10.90.0.0/16']);
     expect(reparsed.excludeDomains, <String>['intranet.company.com']);
+  });
+
+  testWidgets('UpdateChecker detects newer gateway release and renders dismissible banner',
+      (WidgetTester tester) async {
+    expect(compareSemver('0.1.77', '0.1.76'), greaterThan(0));
+    expect(compareSemver('v0.1.76+1073', '0.1.76'), 0);
+    expect(isNewerVersion('0.2.0', '0.1.99'), isTrue);
+    expect(isNewerVersion('0.1.75', '0.1.76'), isFalse);
+
+    tester.view.physicalSize = const Size(768, 1024);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(() {
+      tester.view.resetPhysicalSize();
+      tester.view.resetDevicePixelRatio();
+    });
+
+    final backend = _FakeBackend();
+    final controller = PortaController(
+      backend: backend,
+      updateChecker: UpdateChecker(
+        fetchVersion: (uri, _) async {
+          expect(uri.path, '/v1/version');
+          return '9.9.9';
+        },
+      ),
+    );
+    await tester.pumpWidget(PortaApp(controller: controller));
+    await tester.pumpAndSettle();
+
+    expect(find.text('Update available: v9.9.9'), findsOneWidget);
+    expect(find.text('Copy Portal URL'), findsOneWidget);
+
+    await tester.tap(find.byIcon(Icons.close_rounded));
+    await tester.pumpAndSettle();
+    expect(find.text('Update available: v9.9.9'), findsNothing);
+
+    controller.dispose();
   });
 }
 

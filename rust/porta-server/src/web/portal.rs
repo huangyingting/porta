@@ -1142,6 +1142,7 @@ impl Portal {
             return None;
         }
         match request.path.as_str() {
+            "/v1/version" if request.is_get_or_head() => Some(self.serve_version(request)),
             PORTAL_JOIN_SCRIPT_PATH => Some(serve_portal_script(request, PORTAL_JOIN_SCRIPT)),
             PORTAL_CLIENT_SCRIPT_PATH => Some(serve_portal_script(request, PORTAL_CLIENT_SCRIPT)),
             "/join" => {
@@ -1184,6 +1185,18 @@ impl Portal {
             }
             _ => None,
         }
+    }
+
+    fn serve_version(&self, request: &RequestContext) -> Response {
+        let body = serde_json::to_vec(&serde_json::json!({
+            "version": env!("CARGO_PKG_VERSION"),
+            "portal_path": "/portal/downloads",
+        }))
+        .unwrap_or_else(|_| b"{}".to_vec());
+        let mut response = Response::json(200, body);
+        response.set_header("Cache-Control", "no-store");
+        response.set_header("X-Content-Type-Options", "nosniff");
+        response.without_body_for_head(request)
     }
 
     fn sign_in(&self, request: &RequestContext, now: u64) -> Response {
@@ -4905,5 +4918,28 @@ mod tests {
             healthy: true,
         };
         assert_eq!(scale_gateway_weight(0, load), 0);
+    }
+
+    #[tokio::test]
+    async fn version_endpoint_serves_semver_only_when_public_portal_enabled() {
+        let registry: Arc<dyn ClientRegistry> = Arc::new(Registry::new(
+            "client-token-0123456789abcdef0123456789abcdef",
+        ));
+        let portal = Portal::new(registry.clone(), "admin-token-0123456789", "", false).unwrap();
+        let resp = portal
+            .handle(&RequestContext::new("GET", "/v1/version").with_host("gw.example"))
+            .await
+            .unwrap();
+        assert_eq!(resp.status, 200);
+        let body: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
+        assert_eq!(body["version"], env!("CARGO_PKG_VERSION"));
+        assert_eq!(body["portal_path"], "/portal/downloads");
+
+        let mut stealth = Portal::new(registry, "admin-token-0123456789", "", false).unwrap();
+        stealth.set_public_portal_disabled(true);
+        assert!(stealth
+            .handle(&RequestContext::new("GET", "/v1/version").with_host("gw.example"))
+            .await
+            .is_none());
     }
 }

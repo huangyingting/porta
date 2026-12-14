@@ -5,6 +5,12 @@ name: Apple release
 # out. It needs the App Store Connect secrets described in apple/README.md.
 on:
   workflow_dispatch:
+    inputs:
+      build_macos_dmg:
+        description: "Also package a direct-distribution macOS .dmg artifact"
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -33,3 +39,27 @@ jobs:
           ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
           ASC_KEY_P8: ${{ secrets.ASC_KEY_P8 }}
         run: ./scripts/upload-apple.sh "${{ github.run_number }}"
+
+  macos-dmg:
+    if: ${{ github.ref == 'refs/heads/main' && inputs.build_macos_dmg == true }}
+    runs-on: macos-latest
+    environment: app-store
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/setup-rust
+        with:
+          shared-key: apple
+      - uses: ./.github/actions/setup-flutter
+      - name: Build the Rust tunnel framework and macOS app
+        run: |
+          make build-apple
+          (cd app && flutter pub get && flutter build macos --release)
+          app_path=$(find app/build/macos/Build/Products/Release -maxdepth 1 -name '*.app' | head -n 1)
+          test -d "$app_path"
+          hdiutil create -volname "Porta" -srcfolder "$app_path" -ov -format UDZO porta-macos.dmg
+      - name: Upload macOS DMG artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: porta-macos-dmg
+          path: porta-macos.dmg
+          if-no-files-found: error

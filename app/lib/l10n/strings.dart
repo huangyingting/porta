@@ -148,6 +148,11 @@ class PortaStrings {
       t('Bypass domains (one per line)', '直连绕过域名（每行一个）');
   String get excludeDomainsHint =>
       t('e.g. corp.example.com or bank.cn', '例如 corp.example.com 或 bank.cn');
+  String updateAvailableTitle(String version) =>
+      t('Update available: v$version', '发现新版本：v$version');
+  String get copyDownloadLink => t('Copy Portal URL', '复制下载链接');
+  String get downloadLinkCopied =>
+      t('Portal download URL copied to clipboard.', '已复制客户端下载页链接。');
 
   String statusLabel(String raw) {
     if (!isZh) return raw;

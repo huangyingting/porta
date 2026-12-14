@@ -1,8 +1,10 @@
+import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../l10n/strings.dart';
 import '../models/porta_models.dart';
 import '../services/porta_controller.dart';
+import '../services/update_checker.dart';
 import '../theme/porta_theme.dart';
 import '../theme/responsive.dart';
 import '../widgets/activity_log_view.dart';
@@ -198,6 +200,23 @@ class _HomeScreenState extends State<HomeScreen> {
                       palette: palette,
                       onRetry: _ctrl.refresh,
                       onDismiss: _ctrl.clearError,
+                    ),
+                  if (_ctrl.availableUpdate != null)
+                    _UpdateBanner(
+                      update: _ctrl.availableUpdate!,
+                      strings: s,
+                      palette: palette,
+                      onCopyLink: () async {
+                        await Clipboard.setData(
+                          ClipboardData(text: _ctrl.availableUpdate!.downloadUrl),
+                        );
+                        if (context.mounted) {
+                          ScaffoldMessenger.of(context).showSnackBar(
+                            SnackBar(content: Text(s.downloadLinkCopied)),
+                          );
+                        }
+                      },
+                      onDismiss: _ctrl.dismissUpdate,
                     ),
                   Expanded(
                     child: _buildTabContent(snap, palette),
@@ -818,6 +837,60 @@ class _ErrorBanner extends StatelessWidget {
               onPressed: onRetry,
               child: Text(strings.retry),
             ),
+          IconButton(
+            onPressed: onDismiss,
+            icon: Icon(Icons.close_rounded, size: 16, color: palette.textMuted),
+            visualDensity: VisualDensity.compact,
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _UpdateBanner extends StatelessWidget {
+  const _UpdateBanner({
+    required this.update,
+    required this.strings,
+    required this.palette,
+    required this.onCopyLink,
+    required this.onDismiss,
+  });
+
+  final UpdateInfo update;
+  final PortaStrings strings;
+  final PortaPalette palette;
+  final VoidCallback onCopyLink;
+  final VoidCallback onDismiss;
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      margin: const EdgeInsets.only(bottom: 12),
+      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+      decoration: BoxDecoration(
+        color: palette.info.withValues(alpha: 0.12),
+        borderRadius: BorderRadius.circular(14),
+        border: Border.all(color: palette.info.withValues(alpha: 0.45)),
+      ),
+      child: Row(
+        children: <Widget>[
+          Icon(Icons.system_update_alt_rounded, size: 18, color: palette.info),
+          const SizedBox(width: 10),
+          Expanded(
+            child: Text(
+              strings.updateAvailableTitle(update.latestVersion),
+              style: TextStyle(
+                fontSize: 12.5,
+                fontWeight: FontWeight.w600,
+                color: palette.textPrimary,
+              ),
+            ),
+          ),
+          TextButton(
+            onPressed: onCopyLink,
+            child: Text(strings.copyDownloadLink),
+          ),
           IconButton(
             onPressed: onDismiss,
             icon: Icon(Icons.close_rounded, size: 16, color: palette.textMuted),

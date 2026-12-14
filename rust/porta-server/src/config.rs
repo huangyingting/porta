@@ -2369,6 +2369,7 @@ pub fn reserved_server_path(path: &str) -> bool {
             | "/metrics"
             | "/api/gateway"
             | "/api/client-access"
+            | "/v1/version"
             | crate::transport::session::TUNNEL_PATH
             | porta_wire::attestation::ATTESTATION_PATH
             | porta_wire::attestation::ATTESTATION_CHALLENGE_PATH
