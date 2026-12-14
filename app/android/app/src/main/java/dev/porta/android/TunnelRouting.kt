@@ -25,6 +25,19 @@ internal data class TunnelRouting(
         get() = isFullTunnel || dnsDomains.isNotEmpty()
 }
 
+/** Parses a single IPv4 or IPv6 CIDR prefix such as `1.2.3.4/32` or `2001:db8::/32`. */
+internal fun parseRoutePrefix(raw: String): RoutePrefix? {
+    val parts = raw.trim().split('/')
+    if (parts.size != 2) return null
+    val maximum = when {
+        parseIPv4Address(parts[0]) != null -> 32
+        parseIPv6Address(parts[0]) != null -> 128
+        else -> return null
+    }
+    val length = parts[1].toIntOrNull()?.takeIf { it in 1..maximum } ?: return null
+    return RoutePrefix(parts[0], length)
+}
+
 /**
  * Parses the native bridge's `route,route|domain,domain[|excluded,excluded]`
  * encoding. Malformed input yields null because guessing a split could leak

@@ -125,12 +125,63 @@ int32_t porta_send(const PortaSession *session, const uint8_t *packet,
                    size_t length, char *error, size_t error_capacity);
 
 /*
+ * Sends a batch of IP packets packed as repeated `[u16 big-endian length][bytes]`
+ * frames in a single FFI crossing and writes total accepted packet bytes to
+ * `*sent_bytes_out` (if non-NULL). Returns PORTA_OK or a failure class.
+ */
+int32_t porta_send_batch(const PortaSession *session, const uint8_t *packed,
+                         size_t packed_length, uint64_t *sent_bytes_out,
+                         char *error, size_t error_capacity);
+
+/*
  * Waits up to timeout_ms for an IP packet and copies it into buffer.
  * Returns its length, 0 on timeout, or a negative failure class.
  */
 int64_t porta_receive(const PortaSession *session, uint8_t *buffer,
                       size_t capacity, uint32_t timeout_ms, char *error,
                       size_t error_capacity);
+
+/*
+ * Waits up to timeout_ms for the first IP packet, then drains up to
+ * max_packets - 1 immediately queued packets into buffer as repeated
+ * `[u16 big-endian length][bytes]` frames. Returns total bytes written,
+ * 0 on timeout, or a negative failure class.
+ */
+int64_t porta_receive_batch(const PortaSession *session, uint8_t *buffer,
+                            size_t capacity, uint32_t max_packets,
+                            uint32_t timeout_ms, char *error,
+                            size_t error_capacity);
+
+/*
+ * Toggles adaptive mobile power-saving keepalive mode (enabled != 0) on an
+ * active session (e.g., during iOS NEPacketTunnelProvider sleep/wake).
+ */
+void porta_set_power_save(const PortaSession *session, uint32_t enabled);
+
+/*
+ * Attempts live QUIC connection migration onto a fresh UDP socket without
+ * tearing down the tunnel lease. Returns PORTA_OK on confirmed migration,
+ * or PORTA_RETRYABLE / PORTA_PERMANENT so the caller can fall back to reconnect.
+ */
+int32_t porta_migrate_network(const PortaSession *session, char *error,
+                              size_t error_capacity);
+
+/*
+ * Configures comma-separated exclude domain patterns (exact or `*.example.com`)
+ * for live lease-DNS-authenticated response snooping on this session.
+ */
+int32_t porta_session_set_exclude_domains(const PortaSession *session,
+                                          const char *domains_csv);
+
+/*
+ * Polls dynamically learned IPv4/IPv6 bypass CIDRs (comma-separated) when the
+ * dynamic domain cache version advances past `*last_version_inout`. Updates
+ * `*last_version_inout` and returns the required byte length (0 when unchanged,
+ * -1 on invalid session).
+ */
+int64_t porta_session_poll_dynamic_excludes(const PortaSession *session,
+                                            uint64_t *last_version_inout,
+                                            char *buffer, size_t capacity);
 
 /* Ends the tunnel; blocked and later receives fail. Free with porta_close. */
 void porta_cancel(const PortaSession *session);

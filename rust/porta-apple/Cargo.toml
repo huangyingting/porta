@@ -12,6 +12,7 @@ crate-type = ["staticlib", "rlib"]
 
 [dependencies]
 base64.workspace = true
+bytes.workspace = true
 porta-client-rust.workspace = true
 porta-wire.workspace = true
 rand.workspace = true

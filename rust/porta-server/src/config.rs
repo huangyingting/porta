@@ -1845,8 +1845,8 @@ impl Config {
         self.resolver_china_upstreams()?;
         self.resolver_forwards()?;
         if let Some(path) = &self.dns_blocklist {
-            if !path.is_absolute() {
-                bail!("--dns-blocklist must be an absolute path");
+            if path.to_str() != Some(crate::dns::BUILTIN_SAFE_BLOCKLIST) && !path.is_absolute() {
+                bail!("--dns-blocklist must be an absolute path or 'builtin:safe'");
             }
         }
         // Clients use the built-in resolver; split tunnels resolve device

@@ -1816,7 +1816,9 @@ name = "porta-android"
 version = "0.1.82"
 dependencies = [
  "base64 0.23.1",
+ "bytes",
  "jni",
+ "libc",
  "porta-client-rust",
  "porta-wire",
  "rustls-platform-verifier",
@@ -1833,6 +1835,7 @@ name = "porta-apple"
 version = "0.1.82"
 dependencies = [
  "base64 0.23.1",
+ "bytes",
  "p256",
  "porta-client-rust",
  "porta-wire",

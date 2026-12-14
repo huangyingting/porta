@@ -183,6 +183,67 @@ class Session internal constructor(handle: Long) : AutoCloseable {
     fun receive(): ByteArray =
         Portamobile.callNative { Portamobile.sessionReceive(requireHandle()) }
 
+    /**
+     * Runs the zero-copy native Rust TUN pump directly against Android's TUN
+     * file descriptor (blocking until the tunnel ends or is cancelled).
+     */
+    fun runTun(tunFd: Int, excludeDomains: List<String> = emptyList()) {
+        Portamobile.callNative {
+            Portamobile.sessionRunTun(requireHandle(), tunFd, excludeDomains.joinToString(","))
+        }
+    }
+
+    /** Hot-swaps the active TUN descriptor without dropping the tunnel session. */
+    fun updateTunFd(tunFd: Int) {
+        Portamobile.callNative { Portamobile.sessionUpdateTunFd(requireHandle(), tunFd) }
+    }
+
+    fun setFailClosed(enabled: Boolean) {
+        val h = handle.get()
+        if (h != 0L) Portamobile.sessionSetFailClosed(h, enabled)
+    }
+
+    /** Returns `(uploadedBytes, downloadedBytes)` from the native TUN pump. */
+    fun stats(): Pair<Long, Long> {
+        val h = handle.get()
+        if (h == 0L) return 0L to 0L
+        val raw = Portamobile.sessionStats(h)
+        val parts = raw.split('|')
+        if (parts.size != 2) return 0L to 0L
+        return (parts[0].toLongOrNull() ?: 0L) to (parts[1].toLongOrNull() ?: 0L)
+    }
+
+    fun setPowerSave(enabled: Boolean) {
+        val h = handle.get()
+        if (h != 0L) Portamobile.sessionSetPowerSave(h, enabled)
+    }
+
+    /**
+     * Attempts live QUIC connection migration onto the physical network bound
+     * by [protector]; returns true when the migrated path validated cleanly.
+     */
+    fun migrateNetwork(protector: Protector): Boolean {
+        val h = handle.get()
+        if (h == 0L) return false
+        return runCatching { Portamobile.sessionMigrateNetwork(h, protector) }.getOrDefault(false)
+    }
+
+    /**
+     * Polls dynamically learned wildcard-domain bypass CIDRs; returns null
+     * when unchanged since [lastVersion].
+     */
+    fun pollDynamicExcludes(lastVersion: Long): Pair<Long, List<String>>? {
+        val h = handle.get()
+        if (h == 0L) return null
+        val raw = runCatching { Portamobile.sessionDynamicExcludes(h, lastVersion) }.getOrNull().orEmpty()
+        if (raw.isEmpty()) return null
+        val sep = raw.indexOf('|')
+        if (sep <= 0) return null
+        val version = raw.substring(0, sep).toLongOrNull() ?: return null
+        val list = raw.substring(sep + 1).split(',').map { it.trim() }.filter { it.isNotEmpty() }
+        return version to list
+    }
+
     fun address(): String =
         Portamobile.callNative { Portamobile.sessionAddress(requireHandle()) }
 
@@ -428,6 +489,19 @@ object Portamobile {
     internal fun closeDialer(handle: Long) = nativeCloseDialer(handle)
     internal fun sessionSend(handle: Long, packet: ByteArray) = nativeSessionSend(handle, packet)
     internal fun sessionReceive(handle: Long): ByteArray = nativeSessionReceive(handle)
+    internal fun sessionRunTun(handle: Long, tunFd: Int, excludeDomainsCsv: String) =
+        nativeSessionRunTun(handle, tunFd, excludeDomainsCsv)
+    internal fun sessionUpdateTunFd(handle: Long, tunFd: Int) =
+        nativeSessionUpdateTunFd(handle, tunFd)
+    internal fun sessionSetFailClosed(handle: Long, enabled: Boolean) =
+        nativeSessionSetFailClosed(handle, enabled)
+    internal fun sessionStats(handle: Long): String = nativeSessionStats(handle)
+    internal fun sessionSetPowerSave(handle: Long, enabled: Boolean) =
+        nativeSessionSetPowerSave(handle, enabled)
+    internal fun sessionMigrateNetwork(handle: Long, protector: Protector): Boolean =
+        nativeSessionMigrateNetwork(handle, protector)
+    internal fun sessionDynamicExcludes(handle: Long, lastVersion: Long): String =
+        nativeSessionDynamicExcludes(handle, lastVersion)
     internal fun sessionAddress(handle: Long): String = nativeSessionAddress(handle)
     internal fun sessionAddress6(handle: Long): String = nativeSessionAddress6(handle)
     internal fun sessionPrefixLength(handle: Long): Int = nativeSessionPrefixLength(handle)
@@ -571,6 +645,13 @@ object Portamobile {
     ): Long
     @JvmStatic private external fun nativeSessionSend(handle: Long, packet: ByteArray)
     @JvmStatic private external fun nativeSessionReceive(handle: Long): ByteArray
+    @JvmStatic private external fun nativeSessionRunTun(handle: Long, tunFd: Int, excludeDomainsCsv: String)
+    @JvmStatic private external fun nativeSessionUpdateTunFd(handle: Long, tunFd: Int)
+    @JvmStatic private external fun nativeSessionSetFailClosed(handle: Long, enabled: Boolean)
+    @JvmStatic private external fun nativeSessionStats(handle: Long): String
+    @JvmStatic private external fun nativeSessionSetPowerSave(handle: Long, enabled: Boolean)
+    @JvmStatic private external fun nativeSessionMigrateNetwork(handle: Long, protector: Protector): Boolean
+    @JvmStatic private external fun nativeSessionDynamicExcludes(handle: Long, lastVersion: Long): String
     @JvmStatic private external fun nativeSessionAddress(handle: Long): String
     @JvmStatic private external fun nativeSessionAddress6(handle: Long): String
     @JvmStatic private external fun nativeSessionPrefixLength(handle: Long): Int

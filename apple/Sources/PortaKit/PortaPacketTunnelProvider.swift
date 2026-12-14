@@ -26,16 +26,21 @@ open class PortaPacketTunnelProvider: NEPacketTunnelProvider {
     private let backoffCondition = NSCondition()
     private var session: TunnelSession?
     private var manifestRefreshTask: Task<Void, Never>?
+    private var activeManifestSpec: ManifestRefreshSpec?
+    private var activeRemoteAddress: String?
     private var pathObservation: NSKeyValueObservation?
     private var lastNetworkPath: NetworkExtension.NWPath?
     private var lastNetworkSignature: String?
     private var running = false
     private var stopped = false
     private var reconnecting = false
+    private var migrating = false
+    private var sleeping = false
     private var consecutiveShortFailures = 0
     private var connectedAt: Date?
     private var connectedServer: String?
     private var cachedDomainExcludeRoutes: [String] = []
+    private var configuredExcludeDomains: [String] = []
     private var bytesSent: UInt64 = 0
     private var bytesReceived: UInt64 = 0
     private var log = EventLog()
@@ -47,8 +52,13 @@ open class PortaPacketTunnelProvider: NEPacketTunnelProvider {
         lock.withLock {
             stopped = false
             reconnecting = false
+            migrating = false
+            sleeping = false
             consecutiveShortFailures = 0
             cachedDomainExcludeRoutes = []
+            configuredExcludeDomains = []
+            activeManifestSpec = nil
+            activeRemoteAddress = nil
             lastNetworkPath = initialPath
             lastNetworkSignature = Self.networkSignature(initialPath)
         }
@@ -67,6 +77,10 @@ open class PortaPacketTunnelProvider: NEPacketTunnelProvider {
                     completionHandler(PortaError.retryable("tunnel was stopped during connection"))
                     return
                 }
+                let excludeDomains = self.lock.withLock { self.configuredExcludeDomains }
+                if !excludeDomains.isEmpty {
+                    connected.session.setExcludeDomains(excludeDomains)
+                }
                 let settings = TunnelSettings.make(info: connected.session.info, remoteAddress: connected.remoteAddress)
                 self.setTunnelNetworkSettings(settings) { error in
                     if let error {
@@ -84,10 +98,15 @@ open class PortaPacketTunnelProvider: NEPacketTunnelProvider {
                         }
                         self.manifestRefreshTask?.cancel()
                         self.manifestRefreshTask = refresher
+                        self.activeManifestSpec = connected.manifestRefresh
+                        self.activeRemoteAddress = connected.remoteAddress
                         self.session = connected.session
                         self.running = true
                         self.connectedAt = Date()
                         self.connectedServer = connected.server
+                        if self.sleeping {
+                            connected.session.setPowerSave(true)
+                        }
                         return true
                     }
                     guard installed else {
@@ -107,15 +126,54 @@ open class PortaPacketTunnelProvider: NEPacketTunnelProvider {
         }
     }
 
+    open override func sleep(completionHandler: @escaping () -> Void) {
+        let (activeSession, refresher) = lock.withLock { () -> (TunnelSession?, Task<Void, Never>?) in
+            sleeping = true
+            let task = self.manifestRefreshTask
+            self.manifestRefreshTask = nil
+            return (self.session, task)
+        }
+        refresher?.cancel()
+        activeSession?.setPowerSave(true)
+        record("Device entering sleep; switching tunnel to low-power keepalive")
+        completionHandler()
+    }
+
+    open override func wake() {
+        let (activeSession, specToRestart) = lock.withLock { () -> (TunnelSession?, ManifestRefreshSpec?) in
+            sleeping = false
+            let spec = (running && !stopped && manifestRefreshTask == nil) ? activeManifestSpec : nil
+            return (self.session, spec)
+        }
+        activeSession?.setPowerSave(false)
+        if let specToRestart {
+            let refresher = Self.startManifestRefresher(specToRestart, provider: self)
+            lock.withLock {
+                if running && !stopped && !sleeping {
+                    manifestRefreshTask?.cancel()
+                    manifestRefreshTask = refresher
+                } else {
+                    refresher.cancel()
+                }
+            }
+        }
+        record("Device woke from sleep; restoring active tunnel keepalive")
+    }
+
     open override func stopTunnel(with reason: NEProviderStopReason, completionHandler: @escaping () -> Void) {
         record("Disconnected (reason \(reason.rawValue))")
         let (session, refresher, observation) = lock.withLock { () -> (TunnelSession?, Task<Void, Never>?, NSKeyValueObservation?) in
             stopped = true
             running = false
             reconnecting = false
+            migrating = false
+            sleeping = false
             connectedAt = nil
             connectedServer = nil
+            activeManifestSpec = nil
+            activeRemoteAddress = nil
             cachedDomainExcludeRoutes = []
+            configuredExcludeDomains = []
             let task = self.manifestRefreshTask
             self.manifestRefreshTask = nil
             let obs = self.pathObservation
@@ -150,7 +208,7 @@ open class PortaPacketTunnelProvider: NEPacketTunnelProvider {
             guard let self else { return }
             let path = provider.defaultPath
             let nextSignature = Self.networkSignature(path)
-            let sessionToCancel: TunnelSession? = self.lock.withLock {
+            let sessionToHandle: TunnelSession? = self.lock.withLock {
                 let previousPath = self.lastNetworkPath
                 let previousSignature = self.lastNetworkSignature
                 self.lastNetworkPath = path
@@ -167,12 +225,30 @@ open class PortaPacketTunnelProvider: NEPacketTunnelProvider {
                 guard path?.status == .satisfied else {
                     return nil
                 }
+                if self.migrating {
+                    return nil
+                }
+                if self.session != nil {
+                    self.migrating = true
+                }
                 return self.session
             }
-            if let path, path.status == .satisfied, sessionToCancel != nil || lock.withLock({ self.reconnecting }) {
+            if let path, path.status == .satisfied, sessionToHandle != nil || lock.withLock({ self.reconnecting }) {
                 TunnelSession.notifyNetworkChange()
-                self.record("Underlying network changed; refreshing gateway paths")
-                sessionToCancel?.cancel()
+                if let active = sessionToHandle {
+                    self.connectQueue.async {
+                        defer { self.lock.withLock { self.migrating = false } }
+                        guard self.lock.withLock({ self.running && !self.stopped && self.session === active }) else {
+                            return
+                        }
+                        if active.info.transport == "h3", active.migrateNetwork() {
+                            self.record("Underlying network changed; migrated HTTP/3 session seamlessly")
+                            return
+                        }
+                        self.record("Underlying network changed; refreshing gateway paths")
+                        active.cancel()
+                    }
+                }
             }
         }
         lock.withLock {
@@ -525,38 +601,45 @@ open class PortaPacketTunnelProvider: NEPacketTunnelProvider {
         record(line)
     }
 
-    /// Moves packets from the system into the tunnel.
+    /// Moves packets from the system into the tunnel in a single batched FFI call.
     private func readPackets() {
         packetFlow.readPackets { [weak self] packets, _ in
             guard let self else { return }
             let (session, running) = self.lock.withLock { (self.session, self.running) }
             guard running else { return }
-            if let session {
-                var sent: UInt64 = 0
-                for packet in packets {
-                    // Packets the tunnel does not carry are dropped.
-                    if (try? session.send(packet)) != nil {
-                        sent += UInt64(packet.count)
-                    }
+            if let session, !packets.isEmpty {
+                if let sent = try? session.sendBatch(packets), sent > 0 {
+                    self.lock.withLock { self.bytesSent += sent }
                 }
-                self.lock.withLock { self.bytesSent += sent }
             }
             self.readPackets()
         }
     }
 
-    /// Moves packets from the tunnel to the system, and reconnects when the
-    /// tunnel drops.
+    /// Moves packets from the tunnel to the system in batches using one reused
+    /// scratch buffer, polls dynamic DNS-snooped wildcard exclusions, and
+    /// reconnects when the tunnel drops.
     private func startReceiving() {
         let thread = Thread { [weak self] in
+            var scratch = [UInt8](repeating: 0, count: 65_536)
+            var lastDynamicVersion: UInt64 = 0
+            var lastDynamicPoll = Date.distantPast
             while let self {
                 let (session, running) = self.lock.withLock { (self.session, self.running) }
                 guard running, let session else { return }
                 do {
-                    guard let packet = try session.receive(timeout: 1) else { continue }
-                    self.lock.withLock { self.bytesReceived += UInt64(packet.count) }
-                    let family = packet.first.map { $0 >> 4 } == 6 ? AF_INET6 : AF_INET
-                    self.packetFlow.writePackets([packet], withProtocols: [NSNumber(value: family)])
+                    let batch = try session.receiveBatch(into: &scratch, maxPackets: 64, timeout: 1)
+                    if !batch.packets.isEmpty {
+                        self.lock.withLock { self.bytesReceived += batch.totalBytes }
+                        self.packetFlow.writePackets(batch.packets, withProtocols: batch.protocols)
+                    }
+                    let now = Date()
+                    if now.timeIntervalSince(lastDynamicPoll) >= 2.0 {
+                        lastDynamicPoll = now
+                        if let dynamicPrefixes = session.pollDynamicExcludeRoutes(lastVersion: &lastDynamicVersion) {
+                            self.applyDynamicDomainExcludes(dynamicPrefixes, for: session)
+                        }
+                    }
                 } catch let error as PortaError {
                     guard self.lock.withLock({ self.running && !self.stopped && self.session === session }) else { return }
                     if case .retryable = error {
@@ -577,6 +660,31 @@ open class PortaPacketTunnelProvider: NEPacketTunnelProvider {
         }
         thread.name = "dev.porta.tunnel.receive"
         thread.start()
+    }
+
+    private func applyDynamicDomainExcludes(_ prefixes: [String], for activeSession: TunnelSession) {
+        let remoteAddr = lock.withLock { () -> String? in
+            guard running, !stopped, session === activeSession else { return nil }
+            return activeRemoteAddress
+        }
+        guard let remoteAddr else { return }
+        var updatedInfo = activeSession.info
+        guard updatedInfo.fullTunnel else { return }
+        for prefix in prefixes {
+            if prefix.contains(":") {
+                if !updatedInfo.excludeRoutes6.contains(prefix) {
+                    updatedInfo.excludeRoutes6.append(prefix)
+                }
+            } else if !updatedInfo.excludeRoutes.contains(prefix) {
+                updatedInfo.excludeRoutes.append(prefix)
+            }
+        }
+        let settings = TunnelSettings.make(info: updatedInfo, remoteAddress: remoteAddr)
+        setTunnelNetworkSettings(settings) { [weak self] error in
+            if let error {
+                self?.record("Could not update dynamic domain routes: \(error.localizedDescription)")
+            }
+        }
     }
 
     private func reconnect() {
@@ -615,6 +723,10 @@ open class PortaPacketTunnelProvider: NEPacketTunnelProvider {
                         connected.session.cancel()
                         return
                     }
+                    let excludeDomains = self.lock.withLock { self.configuredExcludeDomains }
+                    if !excludeDomains.isEmpty {
+                        connected.session.setExcludeDomains(excludeDomains)
+                    }
                     let settings = TunnelSettings.make(info: connected.session.info, remoteAddress: connected.remoteAddress)
                     self.setTunnelNetworkSettings(settings) { error in
                         if let error {
@@ -633,10 +745,15 @@ open class PortaPacketTunnelProvider: NEPacketTunnelProvider {
                             }
                             self.manifestRefreshTask?.cancel()
                             self.manifestRefreshTask = refresher
+                            self.activeManifestSpec = connected.manifestRefresh
+                            self.activeRemoteAddress = connected.remoteAddress
                             self.session = connected.session
                             self.connectedAt = Date()
                             self.connectedServer = connected.server
                             self.reconnecting = false
+                            if self.sleeping {
+                                connected.session.setPowerSave(true)
+                            }
                             return true
                         }
                         guard installed else {
@@ -724,7 +841,15 @@ open class PortaPacketTunnelProvider: NEPacketTunnelProvider {
               let rawDomains = configuration.providerConfiguration?["excludeDomains"] as? [String],
               !rawDomains.isEmpty
         else { return }
-        let prefixes = Self.resolveExcludeDomains(rawDomains, timeout: 2.0) { [weak self] in
+        let cleaned = rawDomains
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+            .filter { !$0.isEmpty }
+        lock.withLock {
+            if !stopped {
+                configuredExcludeDomains = cleaned
+            }
+        }
+        let prefixes = Self.resolveExcludeDomains(cleaned, timeout: 2.0) { [weak self] in
             self?.lock.withLock { self?.stopped ?? true } ?? true
         }
         lock.withLock {

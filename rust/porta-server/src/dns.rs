@@ -138,9 +138,50 @@ enum ForwardResult {
     Forwarded(Vec<u8>),
 }
 
+/// Sentinel `--dns-blocklist` value enabling the curated built-in ad and
+/// telemetry Safe-DNS filter without managing an external file.
+pub const BUILTIN_SAFE_BLOCKLIST: &str = "builtin:safe";
+
+/// Zero-false-positive curated ad-network and tracking domains enabled by
+/// `--dns-blocklist builtin:safe`.
+const BUILTIN_SAFE_DOMAINS: &[&str] = &[
+    "doubleclick.net",
+    "googlesyndication.com",
+    "googleadservices.com",
+    "adservice.google.com",
+    "adnxs.com",
+    "adsrvr.org",
+    "criteo.com",
+    "taboola.com",
+    "outbrain.com",
+    "pubmatic.com",
+    "rubiconproject.com",
+    "openx.net",
+    "casalemedia.com",
+    "scorecardresearch.com",
+    "quantserve.com",
+    "appsflyer.com",
+    "adjust.com",
+    "unityads.unity3d.com",
+    "applovin.com",
+    "vungle.com",
+    "ironsrc.com",
+    "chartboost.com",
+    "pangle-global.com",
+    "pangolin-sdk-toutiao.com",
+    "ad.qq.com",
+    "gdt.qq.com",
+    "pos.baidu.com",
+    "cpro.baidu.com",
+    "eclick.baidu.com",
+    "tanx.com",
+    "mmstat.com",
+];
+
 #[derive(Default)]
 struct Blocklist {
     domains: HashSet<String>,
+    allow: HashSet<String>,
     modified: Option<SystemTime>,
 }
 
@@ -367,6 +408,19 @@ impl Resolver {
         let blocklist = self.blocklist.read();
         if blocklist.domains.is_empty() {
             return false;
+        }
+        // Check allowlist exceptions (`@@||safe.example^`) before block rules.
+        if !blocklist.allow.is_empty() {
+            let mut suffix = name;
+            loop {
+                if blocklist.allow.contains(suffix) {
+                    return false;
+                }
+                match suffix.split_once('.') {
+                    Some((_, parent)) => suffix = parent,
+                    None => break,
+                }
+            }
         }
         let mut suffix = name;
         loop {
@@ -744,6 +798,28 @@ impl Resolver {
         let Some(path) = &self.config.blocklist else {
             return Ok(());
         };
+        if path.to_str() == Some(BUILTIN_SAFE_BLOCKLIST) {
+            if !self.blocklist.read().domains.is_empty() {
+                return Ok(());
+            }
+            let domains: HashSet<String> = BUILTIN_SAFE_DOMAINS
+                .iter()
+                .map(|d| (*d).to_owned())
+                .collect();
+            let count = domains.len();
+            self.metrics.set_dns_blocklist_domains(count as u64);
+            tracing::info!(
+                domains = count,
+                preset = BUILTIN_SAFE_BLOCKLIST,
+                "loaded built-in Safe-DNS blocklist"
+            );
+            *self.blocklist.write() = Blocklist {
+                domains,
+                allow: HashSet::new(),
+                modified: None,
+            };
+            return Ok(());
+        }
         let modified = std::fs::metadata(path)
             .and_then(|metadata| metadata.modified())
             .with_context(|| format!("read DNS blocklist {}", path.display()))?;
@@ -752,37 +828,88 @@ impl Resolver {
         }
         let text = std::fs::read_to_string(path)
             .with_context(|| format!("read DNS blocklist {}", path.display()))?;
-        let domains = parse_blocklist(&text);
-        tracing::info!(domains = domains.len(), path = %path.display(), "loaded DNS blocklist");
+        let (domains, allow) = parse_blocklist_rules(&text);
+        let count = domains.len();
+        self.metrics.set_dns_blocklist_domains(count as u64);
+        tracing::info!(
+            domains = count,
+            exceptions = allow.len(),
+            path = %path.display(),
+            "loaded DNS blocklist"
+        );
         *self.blocklist.write() = Blocklist {
             domains,
+            allow,
             modified: Some(modified),
         };
         Ok(())
     }
 }
 
-/// Domains of a blocklist in plain or hosts-file format.
+fn normalize_blocklist_domain(raw: &str) -> Option<String> {
+    let trimmed = raw
+        .trim()
+        .trim_start_matches("*.")
+        .trim_start_matches('.')
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    (!trimmed.is_empty()
+        && trimmed != "localhost"
+        && trimmed
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_')))
+    .then_some(trimmed)
+}
+
+/// Parses plain domains, `*.wildcard`, hosts-file lines (`0.0.0.0 ads.example`),
+/// AdGuard/OISD rules (`||ads.example^`), and allowlist exceptions (`@@||safe.example^`).
+fn parse_blocklist_rules(text: &str) -> (HashSet<String>, HashSet<String>) {
+    let mut domains = HashSet::new();
+    let mut allow = HashSet::new();
+    for raw_line in text.lines() {
+        let stripped = raw_line.split('#').next().unwrap_or_default().trim();
+        if stripped.is_empty() || stripped.starts_with('!') || stripped.starts_with('[') {
+            continue;
+        }
+        if let Some(rest) = stripped.strip_prefix("@@") {
+            let candidate = rest
+                .trim_start_matches("||")
+                .split(['^', '$', '/'])
+                .next()
+                .unwrap_or_default();
+            if let Some(domain) = normalize_blocklist_domain(candidate) {
+                allow.insert(domain);
+            }
+            continue;
+        }
+        if let Some(rest) = stripped.strip_prefix("||") {
+            let candidate = rest.split(['^', '$', '/']).next().unwrap_or_default();
+            if let Some(domain) = normalize_blocklist_domain(candidate) {
+                domains.insert(domain);
+            }
+            continue;
+        }
+        let mut fields = stripped.split_whitespace();
+        let Some(first) = fields.next() else {
+            continue;
+        };
+        // hosts files: "0.0.0.0 ads.example"
+        let token = match fields.next() {
+            Some(second) if first.parse::<IpAddr>().is_ok() => second,
+            _ => first,
+        };
+        let candidate = token.split(['^', '$']).next().unwrap_or_default();
+        if let Some(domain) = normalize_blocklist_domain(candidate) {
+            domains.insert(domain);
+        }
+    }
+    (domains, allow)
+}
+
+/// Domains of a blocklist in plain, hosts-file, wildcard, or AdGuard format.
+#[cfg(test)]
 fn parse_blocklist(text: &str) -> HashSet<String> {
-    text.lines()
-        .map(|line| line.split('#').next().unwrap_or_default())
-        .filter_map(|line| {
-            let mut fields = line.split_whitespace();
-            let first = fields.next()?;
-            // hosts files: "0.0.0.0 ads.example"
-            let domain = match fields.next() {
-                Some(second) if first.parse::<IpAddr>().is_ok() => second,
-                _ => first,
-            };
-            let domain = domain.trim_end_matches('.').to_ascii_lowercase();
-            (!domain.is_empty()
-                && domain != "localhost"
-                && domain
-                    .bytes()
-                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_')))
-            .then_some(domain)
-        })
-        .collect()
+    parse_blocklist_rules(text).0
 }
 
 /// For a name in [`ZONE`]: `Some(None)` for the zone apex, `Some(Some(relative))`
@@ -2009,6 +2136,52 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(rcode(&nx_dead), RCODE_SERVFAIL);
+    }
+
+    #[tokio::test]
+    async fn adguard_allowlist_and_builtin_safe_blocklist_filter_cleanly() {
+        let (domains, allow) = parse_blocklist_rules(
+            "! AdGuard comment\n\
+             [Adblock Plus]\n\
+             ||ads.example.com^$important\n\
+             @@||safe.ads.example.com^\n\
+             *.tracker.example.net\n\
+             0.0.0.0 metrics.example.org # inline comment\n\
+             127.0.0.1 localhost\n",
+        );
+        assert!(domains.contains("ads.example.com"));
+        assert!(domains.contains("tracker.example.net"));
+        assert!(domains.contains("metrics.example.org"));
+        assert!(!domains.contains("localhost"));
+        assert!(allow.contains("safe.ads.example.com"));
+
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("safe.txt");
+        std::fs::write(
+            &file,
+            "||ads.example.com^\n@@||safe.ads.example.com^\n*.tracker.example.net\n",
+        )
+        .unwrap();
+        let resolver_custom = resolver(vec!["127.0.0.1:9".parse().unwrap()], Some(file)).await;
+        assert!(resolver_custom.blocked("sub.ads.example.com"));
+        assert!(!resolver_custom.blocked("safe.ads.example.com"));
+        assert!(!resolver_custom.blocked("api.safe.ads.example.com"));
+        assert!(resolver_custom.blocked("a.tracker.example.net"));
+
+        let resolver_builtin = resolver(
+            vec!["127.0.0.1:9".parse().unwrap()],
+            Some(PathBuf::from(BUILTIN_SAFE_BLOCKLIST)),
+        )
+        .await;
+        assert!(resolver_builtin.blocked("stats.g.doubleclick.net"));
+        assert!(!resolver_builtin.blocked("example.com"));
+        assert!(resolver_builtin
+            .metrics
+            .render_prometheus()
+            .contains(&format!(
+                "porta_dns_blocklist_domains {}",
+                BUILTIN_SAFE_DOMAINS.len()
+            )));
     }
 
     #[tokio::test]

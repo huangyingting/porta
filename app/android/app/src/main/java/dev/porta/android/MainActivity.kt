@@ -1,13 +1,21 @@
 package dev.porta.android
 
 import android.app.Activity
+import android.app.KeyguardManager
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.content.pm.ApplicationInfo
+import android.hardware.biometrics.BiometricManager
+import android.hardware.biometrics.BiometricPrompt
+import android.net.Uri
 import android.net.VpnService
 import android.os.Build
 import android.os.Bundle
+import android.os.CancellationSignal
+import android.os.PowerManager
+import android.provider.Settings
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.EventChannel
@@ -296,6 +304,39 @@ class MainActivity : FlutterActivity() {
                 "listInstalledApps" -> {
                     result.success(installedLaunchableAppsJson().toString())
                 }
+                "isIgnoringBatteryOptimizations" -> {
+                    val pm = getSystemService(PowerManager::class.java)
+                    result.success(pm?.isIgnoringBatteryOptimizations(packageName) ?: true)
+                }
+                "requestIgnoreBatteryOptimizations" -> {
+                    val pm = getSystemService(PowerManager::class.java)
+                    if (pm?.isIgnoringBatteryOptimizations(packageName) == true) {
+                        result.success(true)
+                        return
+                    }
+                    val intent = Intent(
+                        Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                        Uri.parse("package:$packageName"),
+                    )
+                    val launched = runCatching {
+                        startActivity(intent)
+                        true
+                    }.getOrElse {
+                        runCatching {
+                            startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+                            true
+                        }.getOrDefault(false)
+                    }
+                    result.success(launched)
+                }
+                "canAuthenticateBiometrics" -> {
+                    result.success(canAuthenticateBiometrics())
+                }
+                "authenticateBiometric" -> {
+                    val reason = call.argument<String>("reason")?.trim().orEmpty()
+                        .ifEmpty { "Unlock Porta" }
+                    authenticateWithBiometrics(reason, result)
+                }
                 else -> result.notImplemented()
             }
         } catch (error: Exception) {
@@ -517,27 +558,109 @@ class MainActivity : FlutterActivity() {
         return profile
     }
 
+    private fun canAuthenticateBiometrics(): Boolean {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val bm = getSystemService(BiometricManager::class.java)
+            if (bm != null) {
+                val allowed = BiometricManager.Authenticators.BIOMETRIC_STRONG or
+                    BiometricManager.Authenticators.BIOMETRIC_WEAK or
+                    BiometricManager.Authenticators.DEVICE_CREDENTIAL
+                if (bm.canAuthenticate(allowed) == BiometricManager.BIOMETRIC_SUCCESS) {
+                    return true
+                }
+            }
+        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val bm = getSystemService(BiometricManager::class.java)
+            @Suppress("DEPRECATION")
+            if (bm?.canAuthenticate() == BiometricManager.BIOMETRIC_SUCCESS) {
+                return true
+            }
+        }
+        val km = getSystemService(KeyguardManager::class.java)
+        return km?.isDeviceSecure == true
+    }
+
+    private fun authenticateWithBiometrics(reason: String, result: MethodChannel.Result) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) {
+            result.success(false)
+            return
+        }
+        val responded = java.util.concurrent.atomic.AtomicBoolean(false)
+        fun finish(ok: Boolean) {
+            if (responded.compareAndSet(false, true)) {
+                runOnUiThread { result.success(ok) }
+            }
+        }
+        try {
+            val builder = BiometricPrompt.Builder(this)
+                .setTitle(getString(R.string.app_name))
+                .setSubtitle(reason)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                builder.setAllowedAuthenticators(
+                    BiometricManager.Authenticators.BIOMETRIC_STRONG or
+                        BiometricManager.Authenticators.BIOMETRIC_WEAK or
+                        BiometricManager.Authenticators.DEVICE_CREDENTIAL,
+                )
+            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                @Suppress("DEPRECATION")
+                builder.setDeviceCredentialAllowed(true)
+            } else {
+                builder.setNegativeButton(getString(R.string.cancel), mainExecutor) { _, _ ->
+                    finish(false)
+                }
+            }
+            val prompt = builder.build()
+            prompt.authenticate(
+                CancellationSignal(),
+                mainExecutor,
+                object : BiometricPrompt.AuthenticationCallback() {
+                    override fun onAuthenticationSucceeded(authResult: BiometricPrompt.AuthenticationResult?) {
+                        finish(true)
+                    }
+
+                    override fun onAuthenticationError(errorCode: Int, errString: CharSequence?) {
+                        finish(false)
+                    }
+
+                    override fun onAuthenticationFailed() {
+                        // Let the system prompt allow retries until cancelled or locked out.
+                    }
+                },
+            )
+        } catch (_: Exception) {
+            finish(false)
+        }
+    }
+
     private fun installedLaunchableAppsJson(): JSONArray {
         val pm = packageManager
         val launchIntent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
         @Suppress("DEPRECATION")
         val resolved = pm.queryIntentActivities(launchIntent, 0)
-        val seen = LinkedHashMap<String, String>()
+        val seen = LinkedHashMap<String, Pair<String, Boolean>>()
         for (info in resolved) {
             val pkg = info.activityInfo?.packageName?.trim().orEmpty()
             if (pkg.isEmpty() || pkg == packageName || !isPackageName(pkg)) continue
             if (seen.containsKey(pkg)) continue
             val label = runCatching { info.loadLabel(pm)?.toString()?.trim().orEmpty() }
                 .getOrDefault("")
-            seen[pkg] = label.ifEmpty { pkg }
+            val appFlags = info.activityInfo?.applicationInfo?.flags ?: 0
+            val isSystem = (appFlags and ApplicationInfo.FLAG_SYSTEM) != 0 &&
+                (appFlags and ApplicationInfo.FLAG_UPDATED_SYSTEM_APP) == 0
+            seen[pkg] = (label.ifEmpty { pkg }) to isSystem
         }
         val sorted = seen.entries.sortedWith(
-            compareBy<Map.Entry<String, String>> { it.value.lowercase(Locale.ROOT) }
+            compareBy<Map.Entry<String, Pair<String, Boolean>>> { it.value.first.lowercase(Locale.ROOT) }
                 .thenBy { it.key },
         )
         val out = JSONArray()
-        for ((pkg, label) in sorted) {
-            out.put(JSONObject().put("packageName", pkg).put("label", label))
+        for ((pkg, entry) in sorted) {
+            out.put(
+                JSONObject()
+                    .put("packageName", pkg)
+                    .put("label", entry.first)
+                    .put("isSystemApp", entry.second),
+            )
         }
         return out
     }

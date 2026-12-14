@@ -33,6 +33,7 @@ pub struct Metrics {
     bytes_from_client: AtomicU64,
     bytes_to_client: AtomicU64,
     dns_answers: [AtomicU64; DNS_OUTCOMES.len()],
+    dns_blocklist_domains: AtomicU64,
     active_tunnels: AtomicI64,
     connections_total: AtomicU64,
     auth_failures: AtomicU64,
@@ -93,6 +94,10 @@ impl Metrics {
         if let Some(index) = DNS_OUTCOMES.iter().position(|known| *known == outcome) {
             self.dns_answers[index].fetch_add(1, Ordering::Relaxed);
         }
+    }
+
+    pub fn set_dns_blocklist_domains(&self, count: u64) {
+        self.dns_blocklist_domains.store(count, Ordering::Relaxed);
     }
 
     pub fn set_upstream_configured(&self, configured: bool) {
@@ -315,6 +320,13 @@ impl Metrics {
                 .map(|(outcome, value)| {
                     (format!("outcome={outcome:?}"), value.load(Ordering::Relaxed))
                 }),
+        );
+        metric(
+            &mut output,
+            "porta_dns_blocklist_domains",
+            "gauge",
+            "Domains currently active in the built-in Safe-DNS blocklist.",
+            self.dns_blocklist_domains.load(Ordering::Relaxed),
         );
         metric(
             &mut output,

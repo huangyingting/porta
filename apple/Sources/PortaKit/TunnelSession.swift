@@ -526,6 +526,50 @@ public final class TunnelSession {
         }
     }
 
+    /// Sends a batch of IP packets in a single FFI crossing and returns the
+    /// total accepted packet bytes sent.
+    public func sendBatch(_ packets: [Data]) throws -> UInt64 {
+        guard !packets.isEmpty else { return 0 }
+        var totalSize = 0
+        for p in packets where !p.isEmpty && p.count <= Int(UInt16.max) {
+            totalSize += 2 + p.count
+        }
+        guard totalSize > 0 else { return 0 }
+        var packed = [UInt8]()
+        packed.reserveCapacity(totalSize)
+        var sentTotal: UInt64 = 0
+        var chunkCount = 0
+
+        func flushChunk() throws {
+            guard !packed.isEmpty else { return }
+            var chunkSent: UInt64 = 0
+            let (status, message) = withErrorBuffer { error, capacity in
+                packed.withUnsafeBufferPointer { ptr in
+                    porta_send_batch(handle, ptr.baseAddress, ptr.count, &chunkSent, error, capacity)
+                }
+            }
+            packed.removeAll(keepingCapacity: true)
+            chunkCount = 0
+            sentTotal += chunkSent
+            if status != PORTA_OK {
+                throw PortaError(status: status, message: message)
+            }
+        }
+
+        for p in packets where !p.isEmpty && p.count <= Int(UInt16.max) {
+            let len = UInt16(p.count)
+            packed.append(UInt8(len >> 8))
+            packed.append(UInt8(len & 0xff))
+            packed.append(contentsOf: p)
+            chunkCount += 1
+            if chunkCount >= 64 || packed.count >= 60_000 {
+                try flushChunk()
+            }
+        }
+        try flushChunk()
+        return sentTotal
+    }
+
     /// The next IP packet for the device, or nil after `timeout`.
     public func receive(timeout: TimeInterval) throws -> Data? {
         var buffer = [UInt8](repeating: 0, count: 65_536)
@@ -539,6 +583,103 @@ public final class TunnelSession {
             throw PortaError(status: Int32(length), message: message)
         }
         return length == 0 ? nil : Data(buffer[0 ..< Int(length)])
+    }
+
+    /// Receives up to `maxPackets` inbound IP packets in a single FFI crossing
+    /// using a caller-owned reusable scratch buffer.
+    public func receiveBatch(
+        into buffer: inout [UInt8],
+        maxPackets: Int = 64,
+        timeout: TimeInterval = 1
+    ) throws -> (packets: [Data], protocols: [NSNumber], totalBytes: UInt64) {
+        if buffer.count < 65_536 {
+            buffer = [UInt8](repeating: 0, count: 65_536)
+        }
+        let capacity = buffer.count
+        let (written, message) = withErrorBuffer { error, errorCapacity in
+            buffer.withUnsafeMutableBufferPointer { pointer in
+                porta_receive_batch(
+                    handle,
+                    pointer.baseAddress,
+                    capacity,
+                    UInt32(max(1, min(maxPackets, 64))),
+                    UInt32(max(0, timeout * 1000)),
+                    error,
+                    errorCapacity
+                )
+            }
+        }
+        if written < 0 {
+            throw PortaError(status: Int32(written), message: message)
+        }
+        guard written > 0 else {
+            return ([], [], 0)
+        }
+        var packets: [Data] = []
+        var protocols: [NSNumber] = []
+        packets.reserveCapacity(8)
+        protocols.reserveCapacity(8)
+        var totalBytes: UInt64 = 0
+        var offset = 0
+        let limit = Int(written)
+        while offset + 2 <= limit {
+            let len = (Int(buffer[offset]) << 8) | Int(buffer[offset + 1])
+            offset += 2
+            guard len > 0, offset + len <= limit else { break }
+            let firstByte = buffer[offset]
+            let family: Int32 = (firstByte >> 4) == 6 ? AF_INET6 : AF_INET
+            packets.append(Data(buffer[offset ..< (offset + len)]))
+            protocols.append(NSNumber(value: family))
+            totalBytes += UInt64(len)
+            offset += len
+        }
+        return (packets, protocols, totalBytes)
+    }
+
+    /// Enables or disables adaptive mobile power-saving keepalives.
+    public func setPowerSave(_ enabled: Bool) {
+        porta_set_power_save(handle, enabled ? 1 : 0)
+    }
+
+    /// Attempts live QUIC connection migration onto a fresh UDP socket. Returns
+    /// `true` when path validation succeeded without dropping the session.
+    public func migrateNetwork() -> Bool {
+        let (status, _) = withErrorBuffer { error, capacity in
+            porta_migrate_network(handle, error, capacity)
+        }
+        return status == PORTA_OK
+    }
+
+    /// Installs exact or wildcard (`*.example.com`) exclude-domain patterns for
+    /// live lease-DNS-authenticated response snooping on this session.
+    public func setExcludeDomains(_ domains: [String]) {
+        let csv = domains.joined(separator: ",")
+        csv.withCString { cStr in
+            _ = porta_session_set_exclude_domains(handle, cStr)
+        }
+    }
+
+    /// Returns updated dynamically learned bypass CIDRs when the session's
+    /// DNS snooping cache version advances past `lastVersion`.
+    public func pollDynamicExcludeRoutes(lastVersion: inout UInt64) -> [String]? {
+        var version = lastVersion
+        var needed = porta_session_poll_dynamic_excludes(handle, &version, nil, 0)
+        guard needed > 0 else { return nil }
+        for _ in 0 ..< 3 {
+            let capacity = Int(needed) + 64
+            var buffer = [CChar](repeating: 0, count: capacity)
+            version = lastVersion
+            let actual = porta_session_poll_dynamic_excludes(handle, &version, &buffer, buffer.count)
+            guard actual > 0 else { return nil }
+            if Int(actual) < capacity {
+                lastVersion = version
+                let csv = buffer.withUnsafeBufferPointer { String(cString: $0.baseAddress!) }
+                if csv.isEmpty { return [] }
+                return csv.split(separator: ",").map(String.init).filter { !$0.isEmpty }
+            }
+            needed = actual
+        }
+        return nil
     }
 
     /// Ends the tunnel; blocked and later calls fail.
