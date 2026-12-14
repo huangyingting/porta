@@ -510,6 +510,43 @@ class PortaController extends ChangeNotifier {
     }
   }
 
+  /// Probes all gateways in [profile] and promotes the reachable exit with the
+  /// lowest measured TCP RTT to primary. Returns the chosen URL, or `null` if
+  /// no gateway responded.
+  Future<String?> selectFastestGateway(PortaProfile profile) async {
+    if (_disposed) return null;
+    final all = <String>[
+      if (profile.serverUrl.isNotEmpty) profile.serverUrl,
+      ...profile.backupServers,
+    ];
+    if (all.isEmpty) return null;
+    _probingGateways = true;
+    _notify();
+    Map<String, GatewayProbeResult> results;
+    try {
+      results = await gatewayProber.probeAll(all);
+      if (_disposed) return null;
+      _gatewayProbes.addAll(results);
+    } finally {
+      _probingGateways = false;
+      _notify();
+    }
+    GatewayProbeResult? best;
+    for (final url in all) {
+      final probe = results[url];
+      if (probe == null || !probe.reachable || probe.latencyMs == null) {
+        continue;
+      }
+      if (best == null || probe.latencyMs! < best.latencyMs!) {
+        best = probe;
+      }
+    }
+    if (best == null) return null;
+    if (best.url == profile.serverUrl) return best.url;
+    final ok = await preferGateway(profile, best.url);
+    return ok ? best.url : null;
+  }
+
   /// Promotes [preferredUrl] to primary `serverUrl` within [profile] while
   /// keeping all other gateways as `backupServers` for automatic failover.
   /// On Linux/Windows desktops where active profiles cannot be edited live,

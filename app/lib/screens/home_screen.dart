@@ -478,6 +478,7 @@ class _HomeScreenState extends State<HomeScreen> {
                       builder: (context) {
                         final isPrimary = url == latest.serverUrl;
                         final probe = _ctrl.gatewayProbes[url];
+                        final region = inferGatewayRegion(url);
                         final host = url
                             .replaceFirst(RegExp(r'^https?://'), '')
                             .replaceAll(RegExp(r'/$'), '');
@@ -496,17 +497,47 @@ class _HomeScreenState extends State<HomeScreen> {
                         return ListTile(
                           dense: true,
                           contentPadding: EdgeInsets.zero,
-                          title: Text(
-                            host,
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: const TextStyle(
-                              fontSize: 13.5,
-                              fontWeight: FontWeight.w600,
-                            ),
+                          title: Row(
+                            children: <Widget>[
+                              if (region != null) ...<Widget>[
+                                Container(
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 6,
+                                    vertical: 1.5,
+                                  ),
+                                  decoration: BoxDecoration(
+                                    color: palette.surfaceElevated,
+                                    borderRadius: BorderRadius.circular(6),
+                                    border: Border.all(color: palette.border),
+                                  ),
+                                  child: Text(
+                                    region.code,
+                                    style: TextStyle(
+                                      fontSize: 10.5,
+                                      fontWeight: FontWeight.w700,
+                                      color: palette.info,
+                                    ),
+                                  ),
+                                ),
+                                const SizedBox(width: 6),
+                              ],
+                              Expanded(
+                                child: Text(
+                                  host,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: const TextStyle(
+                                    fontSize: 13.5,
+                                    fontWeight: FontWeight.w600,
+                                  ),
+                                ),
+                              ),
+                            ],
                           ),
                           subtitle: Text(
-                            rttText,
+                            region != null
+                                ? '${region.isZhLabel(s.isZh)} · $rttText'
+                                : rttText,
                             style: TextStyle(fontSize: 12, color: rttColor),
                           ),
                           trailing: isPrimary
@@ -546,6 +577,16 @@ class _HomeScreenState extends State<HomeScreen> {
               ),
             ),
             actions: <Widget>[
+              if (gateways.length > 1)
+                TextButton.icon(
+                  onPressed: (_ctrl.probingGateways || _ctrl.busy)
+                      ? null
+                      : () async {
+                          await _ctrl.selectFastestGateway(latest);
+                        },
+                  icon: const Icon(Icons.auto_awesome_rounded, size: 16),
+                  label: Text(s.autoBestExit),
+                ),
               TextButton(
                 onPressed: () => Navigator.of(ctx).pop(),
                 child: Text(s.done),

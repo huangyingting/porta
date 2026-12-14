@@ -165,6 +165,12 @@ mod linux {
         )]
         exclude_routes: Vec<ipnet::IpNet>,
         #[arg(
+            long = "exclude-domain",
+            value_name = "DOMAIN",
+            help = "Bypass this domain and its subdomains outside a full tunnel via pre-connect & live DNS routing (repeatable)"
+        )]
+        exclude_domains: Vec<String>,
+        #[arg(
             long,
             action = ArgAction::SetTrue,
             help = "Bypass Mainland China domestic ISP/ICP IPv4 and IPv6 supernets outside a full tunnel"
@@ -389,6 +395,7 @@ mod linux {
         let mut token = super::token(arguments.token_file.as_deref())?;
         let mut bypass_china = arguments.bypass_china;
         let mut profile_excludes: Vec<String> = Vec::new();
+        let mut profile_exclude_domains: Vec<String> = Vec::new();
         let mut ws_path = arguments
             .ws_path
             .or_else(|| super::env_non_empty("PORTA_WS_PATH"))
@@ -445,6 +452,7 @@ mod linux {
             }
             bypass_china |= p.bypass_china;
             profile_excludes = p.exclude_routes;
+            profile_exclude_domains = p.exclude_domains;
             profile_evasion = p.evasion;
             profile_ech_config = p.ech_config;
         }
@@ -470,6 +478,17 @@ mod linux {
                 .parse()
                 .map_err(|_| format!("invalid profile excluded route CIDR {cidr:?}"))?;
             raw_exclude_nets.push(net);
+        }
+        let mut exclude_domains = Vec::new();
+        for raw in profile_exclude_domains
+            .into_iter()
+            .chain(arguments.exclude_domains)
+        {
+            let norm = porta_wire::profile::normalize_exclude_domain(&raw)
+                .ok_or_else(|| format!("invalid excluded domain {raw:?}"))?;
+            if !exclude_domains.contains(&norm) {
+                exclude_domains.push(norm);
+            }
         }
         let exclude_routes =
             porta_client::tunnel::expand_client_exclude_ipnets(&raw_exclude_nets, bypass_china)?;
@@ -507,6 +526,7 @@ mod linux {
             gateway_evasions: Vec::new(),
             gateway_ech_configs: Vec::new(),
             exclude_routes,
+            exclude_domains,
             hardware_key: arguments.hardware_key,
             tcp_evasion: arguments.tcp_evasion,
             tcp_evasion_queue: arguments.tcp_evasion_queue,
@@ -762,6 +782,12 @@ mod windows {
         )]
         exclude_routes: Vec<ipnet::IpNet>,
         #[arg(
+            long = "exclude-domain",
+            value_name = "DOMAIN",
+            help = "Bypass this domain and its subdomains outside a full tunnel via pre-connect & live DNS routing (repeatable)"
+        )]
+        exclude_domains: Vec<String>,
+        #[arg(
             long,
             action = ArgAction::SetTrue,
             help = "Bypass Mainland China domestic ISP/ICP IPv4 and IPv6 supernets outside a full tunnel"
@@ -892,6 +918,7 @@ mod windows {
         .map_err(client::RunError::Invalid)?;
         let mut bypass_china = arguments.bypass_china;
         let mut profile_excludes: Vec<String> = Vec::new();
+        let mut profile_exclude_domains: Vec<String> = Vec::new();
         let mut thumbprint = arguments
             .thumbprint
             .or_else(|| super::env_non_empty("PORTA_THUMBPRINT"));
@@ -960,6 +987,7 @@ mod windows {
             }
             bypass_china |= p.bypass_china;
             profile_excludes = p.exclude_routes;
+            profile_exclude_domains = p.exclude_domains;
             profile_evasion = p.evasion;
             profile_ech_config = p.ech_config;
         }
@@ -1014,6 +1042,18 @@ mod windows {
                 client::RunError::Invalid(format!("invalid profile excluded route CIDR {cidr:?}"))
             })?;
             raw_exclude_nets.push(net);
+        }
+        let mut exclude_domains = Vec::new();
+        for raw in profile_exclude_domains
+            .into_iter()
+            .chain(arguments.exclude_domains)
+        {
+            let norm = porta_wire::profile::normalize_exclude_domain(&raw).ok_or_else(|| {
+                client::RunError::Invalid(format!("invalid excluded domain {raw:?}"))
+            })?;
+            if !exclude_domains.contains(&norm) {
+                exclude_domains.push(norm);
+            }
         }
         let exclude_routes =
             porta_client::tunnel::expand_client_exclude_ipnets(&raw_exclude_nets, bypass_china)
@@ -1079,6 +1119,7 @@ mod windows {
                 gateway_evasions: Vec::new(),
                 gateway_ech_configs: Vec::new(),
                 exclude_routes,
+                exclude_domains,
                 protect_before_connect: false,
                 fallback_endpoints: Vec::new(),
             },

@@ -1026,6 +1026,7 @@ impl Controller {
                     gateway_evasions: Vec::new(),
                     gateway_ech_configs: Vec::new(),
                     exclude_routes,
+                    exclude_domains: profile.exclude_domains.clone(),
                     protect_before_connect,
                     fallback_endpoints,
                 },

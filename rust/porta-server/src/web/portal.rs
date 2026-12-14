@@ -90,6 +90,7 @@ pub struct Portal {
     user_sign_in: Option<UserSso>,
     federation: Option<FederationSource>,
     federation_hub: Option<Arc<crate::ops::federation::FederationHub>>,
+    federation_proxy: Option<crate::ops::federation::FederationClient>,
     download_base_url: Option<String>,
     manifest: Option<Arc<ManifestPublisher>>,
     mirrored_manifest: Option<(crate::ops::federation::MirroredManifest, String)>,
@@ -733,6 +734,7 @@ impl Portal {
             user_sign_in: None,
             federation: None,
             federation_hub: None,
+            federation_proxy: None,
             download_base_url: None,
             manifest: None,
             mirrored_manifest: None,
@@ -802,6 +804,16 @@ impl Portal {
     /// aggregation, and enrollment/attestation proxying) from this primary.
     pub fn set_federation_hub(&mut self, hub: Option<Arc<crate::ops::federation::FederationHub>>) {
         self.federation_hub = hub;
+    }
+
+    /// Configures a replica federation proxy client so signed-in portal users
+    /// on edge replicas with `--federation-proxy-enrollment` can self-service
+    /// forget their own devices directly without switching to the primary URL.
+    pub fn set_federation_proxy(
+        &mut self,
+        proxy: Option<crate::ops::federation::FederationClient>,
+    ) {
+        self.federation_proxy = proxy;
     }
 
     /// Redirects verified `/download/<artifact>` requests to an external CDN
@@ -1233,6 +1245,7 @@ impl Portal {
         let Some(client) = clients.into_iter().find(|c| c.id == session.client_id) else {
             return Response::json(404, br#"{"error":"account not found"}"#.to_vec());
         };
+        let can_forget_devices = !self.registry.is_read_only() || self.federation_proxy.is_some();
         let body = serde_json::to_vec(&serde_json::json!({
             "id": client.id,
             "name": client.name,
@@ -1248,6 +1261,7 @@ impl Portal {
             "quota_used_bytes": client.quota_used_bytes,
             "rate_limit_kbps": client.rate_limit_kbps,
             "read_only": self.registry.is_read_only(),
+            "can_forget_devices": can_forget_devices,
             "devices": client.devices,
         }))
         .unwrap_or_else(|_| b"{}".to_vec());
@@ -1267,7 +1281,7 @@ impl Portal {
         else {
             return Response::json(401, br#"{"error":"sign in required"}"#.to_vec());
         };
-        if self.registry.is_read_only() {
+        if self.registry.is_read_only() && self.federation_proxy.is_none() {
             return Response::json(
                 403,
                 br#"{"error":"devices must be managed on the primary gateway"}"#.to_vec(),
@@ -1293,6 +1307,45 @@ impl Portal {
             .is_some_and(|c| c.devices.iter().any(|d| d.id == device_id));
         if !owns_device {
             return Response::json(404, br#"{"error":"device not found"}"#.to_vec());
+        }
+        if self.registry.is_read_only() {
+            let Some(proxy) = &self.federation_proxy else {
+                return Response::json(
+                    403,
+                    br#"{"error":"devices must be managed on the primary gateway"}"#.to_vec(),
+                );
+            };
+            return match proxy.forget_device(&session.client_id, &device_id).await {
+                Ok(()) => {
+                    self.record(
+                        AuditEvent::new(
+                            crate::ops::audit::Actor {
+                                kind: "client",
+                                id: session.client_id.clone(),
+                                name: session.client_name.clone(),
+                            },
+                            "portal.device.forget",
+                            &device_id,
+                        )
+                        .address(request.client_ip.or(request.peer_ip)),
+                    );
+                    let mut resp = Response::json(
+                        200,
+                        serde_json::to_vec(&serde_json::json!({ "forgotten": device_id }))
+                            .unwrap_or_else(|_| b"{}".to_vec()),
+                    );
+                    resp.set_header("Cache-Control", "private, no-store");
+                    resp
+                }
+                Err(crate::state::registry::RegistryError::NotFound) => {
+                    Response::json(404, br#"{"error":"device not found"}"#.to_vec())
+                }
+                Err(_) => Response::json(
+                    502,
+                    br#"{"error":"primary gateway could not be reached to remove device"}"#
+                        .to_vec(),
+                ),
+            };
         }
         match self
             .registry

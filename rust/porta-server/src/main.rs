@@ -598,6 +598,7 @@ async fn run() -> Result<Stop> {
             }
         });
     }
+    let portal_federation_proxy = federation_proxy_client.clone();
     let mut attestation = AttestationService::new(registry.clone(), android_attestation)
         .with_federation_proxy(federation_proxy_client)
         .with_abuse_guard(Some(abuse.clone()))
@@ -638,6 +639,7 @@ async fn run() -> Result<Stop> {
     portal.set_metrics(Some(metrics.clone()));
     portal.set_gateway_status(gateway_status.clone());
     portal.set_identity(Some(admins.clone()), Some(audit.clone()), oidc);
+    portal.set_federation_proxy(portal_federation_proxy);
     portal.set_download_base_url(config.download_base_url.clone());
     let self_origin = config.public_origin.clone().or_else(|| {
         let inferred_domain = config

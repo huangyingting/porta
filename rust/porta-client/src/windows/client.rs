@@ -77,6 +77,8 @@ pub struct Config {
     pub gateway_ech_configs: Vec<Option<Vec<u8>>>,
     /// Full-tunnel prefixes bypassed locally (`--exclude-route`, `--bypass-china`).
     pub exclude_routes: Vec<ipnet::IpNet>,
+    /// Full-tunnel domains/wildcards bypassed dynamically via live DNS snooping.
+    pub exclude_domains: Vec<String>,
     /// Install fail-closed WFP protection before attempting the first handshake
     /// (used when reconnecting after a temporary captive-portal sign-in pause).
     pub protect_before_connect: bool,
@@ -996,9 +998,13 @@ pub async fn run(
         };
 
         let session_started = Instant::now();
+        let domain_matcher =
+            crate::domain_router::DomainRuleMatcher::from_domains(&config.exclude_domains);
         let session = run_session(
             Arc::clone(&connection),
             device,
+            &mut network,
+            &domain_matcher,
             &mut packet_rx,
             &mut device_error_rx,
             &cancellation,
@@ -1306,9 +1312,12 @@ async fn refresh_windows_manifest_in_tunnel(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_session(
     connection: Arc<Connection>,
     tun: &Tun,
+    network: &mut Option<NetworkManager>,
+    domain_matcher: &crate::domain_router::DomainRuleMatcher,
     packets: &mut mpsc::Receiver<Vec<u8>>,
     device_errors: &mut mpsc::Receiver<TunError>,
     cancellation: &CancellationToken,
@@ -1317,6 +1326,8 @@ async fn run_session(
 ) -> SessionEnd {
     let mut uploaded_bytes = 0_u64;
     let mut downloaded_bytes = 0_u64;
+    let mut dynamic_domains = crate::domain_router::DynamicDomainCache::new();
+    let mut active_routing = connection.routing.clone();
     let mut progress = tokio::time::interval(Duration::from_secs(1));
     progress.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     progress.tick().await;
@@ -1354,6 +1365,35 @@ async fn run_session(
             packet = connection.receive() => {
                 match packet {
                     Ok(packet) => {
+                        if !domain_matcher.is_empty() && active_routing.is_full_tunnel() {
+                            if let Some((_domain, ips)) =
+                                crate::domain_router::extract_dns_bypass_ips(&packet, domain_matcher)
+                            {
+                                let mut protected = vec![connection.remote_address.ip()];
+                                if let Some(dns_ip) = connection.lease.dns {
+                                    protected.push(std::net::IpAddr::V4(dns_ip));
+                                }
+                                let added =
+                                    dynamic_domains.record(&ips, &protected, Instant::now());
+                                if !added.is_empty() {
+                                    let updated_routing = active_routing.with_exclusions(&added);
+                                    if let Some(manager) = network.as_mut() {
+                                        if manager
+                                            .up(
+                                                tun.name(),
+                                                &connection.remote_address,
+                                                connection.lease,
+                                                &updated_routing,
+                                            )
+                                            .await
+                                            .is_ok()
+                                        {
+                                            active_routing = updated_routing;
+                                        }
+                                    }
+                                }
+                            }
+                        }
                         match tun.write_packet(&packet) {
                             Ok(outcome) => downloaded_bytes = downloaded_bytes
                                 .saturating_add(outcome.delivered_bytes(packet.len())),
