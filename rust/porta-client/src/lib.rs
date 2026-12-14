@@ -7,6 +7,7 @@ pub mod fingerprint;
 pub mod identity;
 #[cfg(all(target_os = "linux", not(target_os = "android")))]
 pub mod linux;
+pub mod local_proxy;
 pub mod manifest;
 pub mod tcp_evasion;
 pub mod tls;

@@ -159,6 +159,12 @@ class ProfileCard extends StatelessWidget {
                           ),
                         if (profile.allowLan)
                           _Tag(label: 'LAN', color: palette.textMuted, palette: palette),
+                        if (profile.localProxy.isNotEmpty)
+                          _Tag(
+                            label: 'PROXY ${profile.localProxy}',
+                            color: palette.info,
+                            palette: palette,
+                          ),
                         if (profile.appMode != 'all' && profile.apps.isNotEmpty)
                           _Tag(
                             label: profile.appMode == 'only'

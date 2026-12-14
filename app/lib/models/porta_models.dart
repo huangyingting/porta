@@ -101,6 +101,30 @@ bool isValidExcludeCidr(String raw) {
   return true;
 }
 
+bool isValidLocalProxyAddr(String raw) {
+  final trimmed = raw.trim();
+  if (trimmed.isEmpty) return true;
+  final barePort = int.tryParse(trimmed);
+  if (barePort != null) {
+    return barePort >= 1 && barePort <= 65535;
+  }
+  final colon = trimmed.lastIndexOf(':');
+  if (colon <= 0) return false;
+  final host = trimmed.substring(0, colon);
+  final port = int.tryParse(trimmed.substring(colon + 1));
+  if (port == null || port < 1 || port > 65535) return false;
+  if (host.startsWith('[') && host.endsWith(']')) {
+    final inner = host.substring(1, host.length - 1);
+    return inner.isNotEmpty && RegExp(r'^[0-9a-fA-F:]+$').hasMatch(inner);
+  }
+  final parts = host.split('.');
+  if (parts.length != 4) return false;
+  return parts.every((p) {
+    final v = int.tryParse(p);
+    return v != null && v >= 0 && v <= 255;
+  });
+}
+
 class PortaProfile {
   const PortaProfile({
     required this.id,
@@ -120,6 +144,7 @@ class PortaProfile {
     this.excludeRoutes = const <String>[],
     this.excludeDomains = const <String>[],
     this.trustedWifiSsids = const <String>[],
+    this.localProxy = '',
     this.appMode = 'all',
     this.apps = const <String>[],
     this.selected = false,
@@ -144,6 +169,7 @@ class PortaProfile {
   final List<String> excludeRoutes;
   final List<String> excludeDomains;
   final List<String> trustedWifiSsids;
+  final String localProxy;
   final String appMode;
   final List<String> apps;
   final bool selected;
@@ -169,6 +195,7 @@ class PortaProfile {
       excludeRoutes: _asStringList(json['excludeRoutes']),
       excludeDomains: _asStringList(json['excludeDomains']),
       trustedWifiSsids: _asStringList(json['trustedWifiSsids']),
+      localProxy: _asString(json['localProxy']),
       appMode: normalizeAppMode(_asString(json['appMode'], fallback: 'all')),
       apps: _asStringList(json['apps']),
       selected: _asBool(json['selected']),
@@ -195,6 +222,7 @@ class PortaProfile {
         'excludeRoutes': excludeRoutes,
         'excludeDomains': excludeDomains,
         'trustedWifiSsids': trustedWifiSsids,
+        'localProxy': localProxy,
         'appMode': appMode,
         'apps': apps,
         'selected': selected,
@@ -234,6 +262,7 @@ class ProfileDraft {
     this.excludeRoutes,
     this.excludeDomains,
     this.trustedWifiSsids,
+    this.localProxy,
     this.appMode,
     this.apps,
   });
@@ -255,6 +284,7 @@ class ProfileDraft {
   final List<String>? excludeRoutes;
   final List<String>? excludeDomains;
   final List<String>? trustedWifiSsids;
+  final String? localProxy;
   final String? appMode;
   final List<String>? apps;
 
@@ -285,6 +315,9 @@ class ProfileDraft {
     }
     if (trustedWifiSsids != null) {
       map['trustedWifiSsids'] = trustedWifiSsids;
+    }
+    if (localProxy != null) {
+      map['localProxy'] = localProxy;
     }
     if (appMode != null) {
       map['appMode'] = appMode;

@@ -78,6 +78,9 @@ pub struct Profile {
     /// Full-tunnel excluded DNS domains resolved to host bypass routes.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub exclude_domains: Vec<String>,
+    /// Optional local HTTP/SOCKS5 proxy bind address (e.g. `127.0.0.1:1080`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub local_proxy: String,
     /// Custom HTTP/1.1 WebSocket tunnel upgrade path (empty uses `/v1/ws`).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub ws_path: String,
@@ -148,6 +151,7 @@ impl Profile {
             bypass_china: false,
             exclude_routes: Vec::new(),
             exclude_domains: Vec::new(),
+            local_proxy: String::new(),
             ws_path: String::new(),
             tls_sni: String::new(),
             evasion: porta_wire::evasion::EvasionConfig::default(),

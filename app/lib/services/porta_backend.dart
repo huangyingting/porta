@@ -35,6 +35,10 @@ abstract class PortaBackend {
   bool get supportsBrowserFingerprint =>
       platformName == 'linux' || platformName == 'windows';
 
+  /// True when the native engine supports a local HTTP/SOCKS5 proxy listener.
+  bool get supportsLocalProxy =>
+      platformName == 'linux' || platformName == 'windows';
+
   Stream<PortaSnapshot> get snapshots;
   Stream<PortaTrafficSample> get traffic;
 

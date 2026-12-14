@@ -1274,6 +1274,18 @@ void main() {
     expect(savedDraft, isNotNull);
     expect(savedDraft!.trustedWifiSsids, <String>['Home-WiFi', 'Office-5G']);
   });
+
+  test('isValidLocalProxyAddr validates loopback, LAN, IPv6, and bare port addresses', () {
+    expect(isValidLocalProxyAddr(''), isTrue);
+    expect(isValidLocalProxyAddr('1080'), isTrue);
+    expect(isValidLocalProxyAddr('127.0.0.1:1080'), isTrue);
+    expect(isValidLocalProxyAddr('0.0.0.0:1080'), isTrue);
+    expect(isValidLocalProxyAddr('[::1]:1080'), isTrue);
+    expect(isValidLocalProxyAddr('0'), isFalse);
+    expect(isValidLocalProxyAddr('127.0.0.1:0'), isFalse);
+    expect(isValidLocalProxyAddr('127.0.0.1:70000'), isFalse);
+    expect(isValidLocalProxyAddr('bad:addr'), isFalse);
+  });
 }
 
 class _StaleRefreshBackend extends _FakeBackend {
