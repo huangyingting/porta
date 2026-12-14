@@ -6,9 +6,9 @@ mod peer;
 pub mod ws;
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
 use ipnet::{IpNet, Ipv4Net, Ipv6Net};
@@ -456,6 +456,113 @@ pub struct Connection {
     inner: Arc<ConnectionInner>,
 }
 
+/// Transport buffer & queue sizing profile.
+///
+/// iOS `NEPacketTunnelProvider` extensions are killed by jetsam at a hard 50 MiB
+/// RSS ceiling, so iOS uses `CONSTRAINED` windows while desktop/Android use
+/// `STANDARD` high-BDP windows.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct MemoryProfile {
+    pub quic_receive_window: u32,
+    pub quic_stream_receive_window: u32,
+    pub quic_send_window: u64,
+    pub quic_datagram_buffer: usize,
+    pub udp_socket_buffer: usize,
+    pub channel_capacity: usize,
+    pub h2_stream_window: u32,
+    pub h2_conn_window: u32,
+}
+
+impl MemoryProfile {
+    pub const STANDARD: Self = Self {
+        quic_receive_window: 15 << 20,
+        quic_stream_receive_window: 6 << 20,
+        quic_send_window: 16 << 20,
+        quic_datagram_buffer: 4 << 20,
+        udp_socket_buffer: 4 << 20,
+        channel_capacity: 256,
+        h2_stream_window: 6 << 20,
+        h2_conn_window: 15 << 20,
+    };
+
+    pub const CONSTRAINED: Self = Self {
+        quic_receive_window: 4 << 20,
+        quic_stream_receive_window: 2 << 20,
+        quic_send_window: 4 << 20,
+        quic_datagram_buffer: 512 << 10,
+        udp_socket_buffer: 512 << 10,
+        channel_capacity: 96,
+        h2_stream_window: 1 << 20,
+        h2_conn_window: 3 << 20,
+    };
+
+    pub const fn current() -> Self {
+        if cfg!(target_os = "ios") {
+            Self::CONSTRAINED
+        } else {
+            Self::STANDARD
+        }
+    }
+}
+
+/// Shared adaptive power-saving keepalive state for a live tunnel session.
+#[derive(Debug)]
+pub(crate) struct PowerSaveState {
+    enabled: AtomicBool,
+    changed: Notify,
+    last_tx_epoch_ms: AtomicU64,
+}
+
+impl Default for PowerSaveState {
+    fn default() -> Self {
+        Self {
+            enabled: AtomicBool::new(false),
+            changed: Notify::new(),
+            last_tx_epoch_ms: AtomicU64::new(epoch_ms_now()),
+        }
+    }
+}
+
+impl PowerSaveState {
+    pub(crate) fn is_enabled(&self) -> bool {
+        self.enabled.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn set(&self, enabled: bool) {
+        let prev = self.enabled.swap(enabled, Ordering::AcqRel);
+        if prev != enabled {
+            self.changed.notify_waiters();
+        }
+    }
+
+    pub(crate) fn record_tx(&self) {
+        self.last_tx_epoch_ms
+            .store(epoch_ms_now(), Ordering::Relaxed);
+    }
+
+    pub(crate) fn idle_since_tx(&self) -> Duration {
+        let last = self.last_tx_epoch_ms.load(Ordering::Relaxed);
+        Duration::from_millis(epoch_ms_now().saturating_sub(last))
+    }
+
+    pub(crate) fn notified(&self) -> tokio::sync::futures::Notified<'_> {
+        self.changed.notified()
+    }
+}
+
+fn epoch_ms_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+}
+
+#[derive(Clone)]
+pub(crate) struct QuicMigrationHandle {
+    pub(crate) endpoint: quinn::Endpoint,
+    pub(crate) quic: quinn::Connection,
+    pub(crate) remote_address: SocketAddr,
+}
+
 struct ConnectionInner {
     outbound: mpsc::Sender<Outbound>,
     inbound: Mutex<mpsc::Receiver<Inbound>>,
@@ -463,6 +570,8 @@ struct ConnectionInner {
     cancellation: CancellationToken,
     tasks: TaskTracker,
     closed: AtomicBool,
+    power_save: Arc<PowerSaveState>,
+    quic_migration: Option<QuicMigrationHandle>,
 }
 
 struct CancellationGuard {
@@ -733,7 +842,56 @@ impl Connection {
         self.peers.as_ref().map(|peers| peers.status())
     }
 
+    /// Toggles adaptive mobile power-saving keepalive mode on this connection
+    /// (e.g., screen-off, Android Doze, or iOS `NEPacketTunnelProvider.sleep`).
+    pub fn set_power_save(&self, enabled: bool) {
+        self.inner.power_save.set(enabled);
+    }
+
+    /// Returns whether adaptive mobile power-saving keepalive mode is active.
+    pub fn is_power_save(&self) -> bool {
+        self.inner.power_save.is_enabled()
+    }
+
+    /// Attempts live QUIC connection migration onto a freshly bound (and, on
+    /// Android, newly protected/bound) UDP socket without tearing down the
+    /// tunnel lease or dropping active TCP flows.
+    ///
+    /// Returns `Err(ClientError::Unavailable)` on non-QUIC transports (HTTP/2,
+    /// WebSocket) or `Err(ClientError::Retryable)` if the migrated path fails
+    /// liveness validation within the probe deadline, allowing callers to fall
+    /// back seamlessly to full reconnect.
+    pub async fn migrate_network(
+        &self,
+        protector: Option<&Arc<dyn SocketProtector>>,
+    ) -> Result<(), ClientError> {
+        if self.inner.closed.load(Ordering::Acquire) {
+            return Err(ClientError::Closed);
+        }
+        if let Some(error) = self.inner.failure.current() {
+            return Err(error);
+        }
+        let Some(handle) = self.inner.quic_migration.as_ref() else {
+            return Err(ClientError::unavailable(
+                "active transport does not support live connection migration",
+            ));
+        };
+        h3::migrate_connection(
+            handle,
+            &self.inner.outbound,
+            &self.inner.failure,
+            &self.inner.cancellation,
+            protector,
+        )
+        .await
+    }
+
     pub async fn send(&self, packet: &[u8]) -> Result<(), ClientError> {
+        self.send_bytes(Bytes::copy_from_slice(packet)).await
+    }
+
+    /// Sends an already-owned IP packet buffer without an extra heap copy.
+    pub async fn send_bytes(&self, packet: Bytes) -> Result<(), ClientError> {
         if self.inner.closed.load(Ordering::Acquire) {
             return Err(ClientError::Closed);
         }
@@ -747,7 +905,7 @@ impl Connection {
                 self.lease.mtu
             )));
         }
-        let info = porta_wire::ip::parse_ip(packet)
+        let info = porta_wire::ip::parse_ip(&packet)
             .map_err(|error| ClientError::permanent(error.to_string()))?;
         if !self.lease.owns(info.source) && !self.routing.serves(info.source) {
             return Err(ClientError::permanent(format!(
@@ -755,18 +913,45 @@ impl Connection {
                 info.source, self.lease.address
             )));
         }
+        self.inner.power_save.record_tx();
         if let Some(peers) = &self.peers {
-            if self.lease.owns(info.source) && peers.send(info.destination, packet) {
+            if self.lease.owns(info.source) && peers.send(info.destination, &packet) {
                 return Ok(());
             }
         }
         send_outbound(&self.inner.outbound, &self.inner.failure, |result| {
-            Outbound::Packet {
-                packet: Bytes::copy_from_slice(packet),
-                result,
-            }
+            Outbound::Packet { packet, result }
         })
         .await
+    }
+
+    /// Non-blocking drain of the next already-queued inbound IP packet, for
+    /// batch FFI consumers (such as Apple `porta_receive_batch`).
+    pub fn try_receive(&self) -> Option<Result<Bytes, ClientError>> {
+        let mut inbound = self.inner.inbound.try_lock().ok()?;
+        loop {
+            match inbound.try_recv() {
+                Ok(Inbound::Packet(packet)) => {
+                    if packet.len() > usize::from(self.lease.mtu) {
+                        continue;
+                    }
+                    let Ok(info) = porta_wire::ip::parse_ip(&packet) else {
+                        continue;
+                    };
+                    if self.lease.owns(info.destination) || self.routing.serves(info.destination) {
+                        return Some(Ok(packet));
+                    }
+                }
+                Ok(Inbound::Peers(listed)) => {
+                    if let Some(peers) = &self.peers {
+                        peers.update(listed);
+                    }
+                }
+                Ok(Inbound::Failure(error)) => return Some(Err(error)),
+                Ok(_) => {}
+                Err(_) => return self.inner.failure.current().map(Err),
+            }
+        }
     }
 
     pub async fn receive(&self) -> Result<Bytes, ClientError> {
@@ -1760,6 +1945,8 @@ mod tests {
                     cancellation: cancellation.clone(),
                     tasks: tasks.clone(),
                     closed: AtomicBool::new(false),
+                    power_save: Arc::new(PowerSaveState::default()),
+                    quic_migration: None,
                 }),
             });
             let first_connection = connection.clone();

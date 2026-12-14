@@ -33,11 +33,11 @@ use super::{
     Transport, HEADER_CLIENT_VERSION, REASON_HEADER,
 };
 
-const CHANNEL_CAPACITY: usize = 256;
 const WRITE_BATCH_MAX_PACKETS: usize = 16;
 const WRITE_BATCH_MAX_BYTES: usize = 32 * 1024;
 const MAX_HANDSHAKE_HEAD: usize = 16 * 1024;
 const PING_INTERVAL: Duration = Duration::from_secs(25);
+const POWER_SAVE_PING_INTERVAL: Duration = Duration::from_secs(50);
 const READ_IDLE_TIMEOUT: Duration = Duration::from_secs(75);
 const STARTUP_CHAFF_BATCHES: usize = 16;
 const SMALL_BATCH_THRESHOLD: usize = 600;
@@ -188,10 +188,12 @@ pub(super) async fn connect(config: ClientConfig) -> Result<Connection, ClientEr
     let (stream, remote_address, lease, account_val, routing, leftover) = established;
     let (reader, writer) = tokio::io::split(stream);
 
-    let (outbound_tx, outbound_rx) = mpsc::channel(CHANNEL_CAPACITY);
-    let (inbound_tx, inbound_rx) = mpsc::channel(CHANNEL_CAPACITY);
+    let chan_cap = super::MemoryProfile::current().channel_capacity;
+    let (outbound_tx, outbound_rx) = mpsc::channel(chan_cap);
+    let (inbound_tx, inbound_rx) = mpsc::channel(chan_cap);
     let (ctrl_tx, ctrl_rx) = mpsc::channel::<(Opcode, Bytes)>(32);
     let failure = Arc::new(FailureSignal::default());
+    let power_save = Arc::new(super::PowerSaveState::default());
     let tasks = TaskTracker::new();
 
     tasks.spawn(run_ws_writer(
@@ -199,6 +201,7 @@ pub(super) async fn connect(config: ClientConfig) -> Result<Connection, ClientEr
         outbound_rx,
         ctrl_rx,
         failure.clone(),
+        power_save.clone(),
         cancellation.clone(),
     ));
     tasks.spawn(run_ws_reader(
@@ -231,6 +234,8 @@ pub(super) async fn connect(config: ClientConfig) -> Result<Connection, ClientEr
             cancellation,
             tasks,
             closed: AtomicBool::new(false),
+            power_save,
+            quic_migration: None,
         }),
     })
 }
@@ -382,12 +387,20 @@ async fn run_ws_writer<W>(
     mut outbound: mpsc::Receiver<Outbound>,
     mut ctrl: mpsc::Receiver<(Opcode, Bytes)>,
     failure: Arc<FailureSignal>,
+    power_save: Arc<super::PowerSaveState>,
     cancellation: tokio_util::sync::CancellationToken,
 ) where
     W: tokio::io::AsyncWrite + Unpin,
 {
     let mut batch = Vec::with_capacity(WRITE_BATCH_MAX_BYTES + 2048);
-    let mut next_ping = TokioInstant::now() + jitter_keepalive(PING_INTERVAL);
+    let ping_interval = || {
+        if power_save.is_enabled() {
+            POWER_SAVE_PING_INTERVAL
+        } else {
+            PING_INTERVAL
+        }
+    };
+    let mut next_ping = TokioInstant::now() + jitter_keepalive(ping_interval());
     let mut chaff_remaining = STARTUP_CHAFF_BATCHES;
 
     let fail_with = |error: ClientError| {
@@ -432,8 +445,12 @@ async fn run_ws_writer<W>(
                     return;
                 }
             }
+            _ = power_save.notified() => {
+                next_ping = TokioInstant::now() + jitter_keepalive(ping_interval());
+                continue;
+            }
             _ = sleep_until(next_ping) => {
-                next_ping = TokioInstant::now() + jitter_keepalive(PING_INTERVAL);
+                next_ping = TokioInstant::now() + jitter_keepalive(ping_interval());
                 let mut mask = [0_u8; 4];
                 rand::rng().fill_bytes(&mut mask);
                 let payload = random_ping_payload();
@@ -811,6 +828,7 @@ mod tests {
             outbound_rx,
             ctrl_rx,
             failure,
+            Arc::new(super::super::PowerSaveState::default()),
             cancellation.clone(),
         ));
 

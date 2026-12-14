@@ -1,4 +1,5 @@
 use super::router::PacketDevice;
+use bytes::{Bytes, BytesMut};
 use std::future::Future;
 use std::io;
 use std::pin::Pin;
@@ -6,6 +7,7 @@ use thiserror::Error;
 
 pub const MIN_MTU: usize = 576;
 pub const MAX_MTU: usize = 9000;
+pub const MAX_TUN_QUEUES: usize = 16;
 
 #[derive(Debug, Error)]
 pub enum TunError {
@@ -45,8 +47,9 @@ fn validate(name: &str, mtu: usize) -> Result<(), TunError> {
 #[cfg(target_os = "linux")]
 mod native {
     use super::*;
+    use parking_lot::Mutex;
     use std::fs::{File, OpenOptions};
-    use std::io::{Read, Write};
+    use std::io::Write;
     use std::net::{Ipv4Addr, UdpSocket};
     use std::os::fd::{AsFd, AsRawFd, RawFd};
     use std::os::unix::fs::OpenOptionsExt;
@@ -60,7 +63,9 @@ mod native {
     const SIOCSIFFLAGS: libc::c_ulong = 0x8914;
     const SIOCSIFADDR: libc::c_ulong = 0x8916;
     const IFF_TUN: libc::c_short = 0x0001;
+    const IFF_MULTI_QUEUE: libc::c_short = 0x0100;
     const IFF_NO_PI: libc::c_short = 0x1000;
+    const READ_SLAB_BYTES: usize = 64 * 1024;
     #[cfg(target_pointer_width = "64")]
     const IFREQ_DATA_SIZE: usize = 24;
     #[cfg(target_pointer_width = "32")]
@@ -110,8 +115,53 @@ mod native {
         }
     }
 
-    pub struct NativeTun {
+    struct TunQueue {
         fd: AsyncFd<File>,
+        read_slab: Mutex<BytesMut>,
+    }
+
+    impl TunQueue {
+        fn new(file: File) -> io::Result<Self> {
+            // SAFETY: the File keeps its descriptor open and unchanged until
+            // the AsyncFd that owns it is dropped.
+            let fd = unsafe { AsyncFd::register(file) }.map_err(|error| error.into_parts().1)?;
+            Ok(Self {
+                fd,
+                read_slab: Mutex::new(BytesMut::with_capacity(READ_SLAB_BYTES)),
+            })
+        }
+    }
+
+    /// Returns the checked-out `BytesMut` slab to its queue even if an async
+    /// read future is cancelled while awaiting readiness.
+    struct SlabGuard<'a> {
+        slot: &'a Mutex<BytesMut>,
+        slab: BytesMut,
+    }
+
+    impl<'a> SlabGuard<'a> {
+        fn checkout(slot: &'a Mutex<BytesMut>, min_capacity: usize) -> Self {
+            let mut slab = std::mem::take(&mut *slot.lock());
+            slab.clear();
+            if slab.capacity() < min_capacity {
+                slab = BytesMut::with_capacity(min_capacity.max(READ_SLAB_BYTES));
+            }
+            Self { slot, slab }
+        }
+    }
+
+    impl Drop for SlabGuard<'_> {
+        fn drop(&mut self) {
+            let mut guard = self.slot.lock();
+            if guard.capacity() < self.slab.capacity() {
+                *guard = std::mem::take(&mut self.slab);
+            }
+        }
+    }
+
+    pub struct NativeTun {
+        queues: Vec<TunQueue>,
+        next_write: AtomicUsize,
         name: String,
         mtu: AtomicUsize,
     }
@@ -121,17 +171,38 @@ mod native {
         /// previous program after an in-place restart. Either way the device
         /// is kept for the next restart.
         pub fn open(name: &str, mtu: usize) -> Result<Self, TunError> {
+            Self::open_queues(name, mtu, 1)
+        }
+
+        /// Opens `name` with up to `requested_queues` parallel Linux
+        /// `IFF_MULTI_QUEUE` queues (falling back gracefully to a single queue
+        /// when adopting an inherited restart descriptor or on kernels that
+        /// reject `IFF_MULTI_QUEUE`).
+        pub fn open_queues(
+            name: &str,
+            mtu: usize,
+            requested_queues: usize,
+        ) -> Result<Self, TunError> {
             validate(name, mtu)?;
+            let desired = requested_queues.clamp(1, MAX_TUN_QUEUES);
             let device = match crate::ops::handoff::take_tun(name) {
-                Some(fd) => Self::adopt(fd, name, mtu)?,
-                None => Self::create(name, mtu)?,
+                Some(fd) => {
+                    if desired > 1 {
+                        tracing::info!(
+                            interface = %name,
+                            requested_queues = desired,
+                            "adopting inherited TUN descriptor in single-queue mode"
+                        );
+                    }
+                    Self::adopt(fd, name, mtu)?
+                }
+                None => Self::create(name, mtu, desired)?,
             };
-            crate::ops::handoff::pass_tun(&device.name, device.fd.get_ref().as_fd()).map_err(
-                |source| TunError::Io {
+            crate::ops::handoff::pass_tun(&device.name, device.queues[0].fd.get_ref().as_fd())
+                .map_err(|source| TunError::Io {
                     context: "keep TUN device for restarts",
                     source,
-                },
-            )?;
+                })?;
             Ok(device)
         }
 
@@ -157,14 +228,14 @@ mod native {
                 libc::fcntl(file.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK);
             }
             set_mtu(name, mtu)?;
-            Self::from_file(file, name.to_owned(), mtu).map_err(|source| TunError::Io {
+            Self::from_files(vec![file], name.to_owned(), mtu).map_err(|source| TunError::Io {
                 context: "register TUN with async runtime",
                 source,
             })
         }
 
-        fn create(name: &str, mtu: usize) -> Result<Self, TunError> {
-            let file = OpenOptions::new()
+        fn open_tun_file() -> Result<File, TunError> {
+            OpenOptions::new()
                 .read(true)
                 .write(true)
                 .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC)
@@ -172,16 +243,78 @@ mod native {
                 .map_err(|source| TunError::Io {
                     context: "open /dev/net/tun",
                     source,
-                })?;
+                })
+        }
+
+        fn create(name: &str, mtu: usize, desired_queues: usize) -> Result<Self, TunError> {
+            let mut files = Vec::with_capacity(desired_queues);
+            let mut actual_name = String::new();
+            let mut multi_queue = desired_queues > 1;
+
+            let first = Self::open_tun_file()?;
             let mut request = IfReq::new(name);
-            request.data.flags = IFF_TUN | IFF_NO_PI;
-            ioctl(file.as_raw_fd(), TUNSETIFF, &mut request).map_err(|source| TunError::Io {
-                context: "configure TUNSETIFF",
-                source,
-            })?;
-            let actual_name = request.actual_name();
+            request.data.flags = if multi_queue {
+                IFF_TUN | IFF_NO_PI | IFF_MULTI_QUEUE
+            } else {
+                IFF_TUN | IFF_NO_PI
+            };
+            if let Err(err) = ioctl(first.as_raw_fd(), TUNSETIFF, &mut request) {
+                if multi_queue
+                    && matches!(
+                        err.raw_os_error(),
+                        Some(libc::EINVAL) | Some(libc::EOPNOTSUPP)
+                    )
+                {
+                    tracing::warn!(
+                        interface = %name,
+                        %err,
+                        "kernel rejected IFF_MULTI_QUEUE; falling back to single-queue TUN"
+                    );
+                    multi_queue = false;
+                    request = IfReq::new(name);
+                    request.data.flags = IFF_TUN | IFF_NO_PI;
+                    ioctl(first.as_raw_fd(), TUNSETIFF, &mut request).map_err(|source| {
+                        TunError::Io {
+                            context: "configure TUNSETIFF",
+                            source,
+                        }
+                    })?;
+                } else {
+                    return Err(TunError::Io {
+                        context: "configure TUNSETIFF",
+                        source: err,
+                    });
+                }
+            }
+            actual_name.push_str(&request.actual_name());
+            files.push(first);
+
+            if multi_queue {
+                for queue_idx in 1..desired_queues {
+                    let extra = Self::open_tun_file()?;
+                    let mut extra_req = IfReq::new(&actual_name);
+                    extra_req.data.flags = IFF_TUN | IFF_NO_PI | IFF_MULTI_QUEUE;
+                    if let Err(err) = ioctl(extra.as_raw_fd(), TUNSETIFF, &mut extra_req) {
+                        tracing::warn!(
+                            interface = %actual_name,
+                            attached_queues = queue_idx,
+                            requested_queues = desired_queues,
+                            %err,
+                            "stopped attaching additional TUN queues"
+                        );
+                        break;
+                    }
+                    files.push(extra);
+                }
+                tracing::info!(
+                    interface = %actual_name,
+                    queues = files.len(),
+                    "opened multi-queue Linux TUN interface"
+                );
+            }
+
             set_mtu(&actual_name, mtu)?;
-            Self::from_file(file, actual_name, mtu).map_err(|source| TunError::Io {
+            Self::from_files(files, actual_name, mtu).map_err(|source| TunError::Io {
                 context: "register TUN with async runtime",
                 source,
             })
@@ -193,6 +326,10 @@ mod native {
 
         pub fn mtu(&self) -> usize {
             self.mtu.load(Ordering::Relaxed)
+        }
+
+        pub fn queue_count(&self) -> usize {
+            self.queues.len()
         }
 
         /// Changes the live interface MTU and the packet bound used by reads and writes.
@@ -241,10 +378,12 @@ mod native {
         }
 
         pub async fn read_packet(&self) -> io::Result<Vec<u8>> {
+            use std::io::Read as _;
             let mtu = self.mtu();
             let mut packet = vec![0; mtu + 1];
+            let queue = &self.queues[0];
             loop {
-                let mut ready = self.fd.readable().await?;
+                let mut ready = queue.fd.readable().await?;
                 match ready.try_io(|inner| {
                     let mut file = inner.get_ref();
                     file.read(&mut packet)
@@ -272,6 +411,60 @@ mod native {
             }
         }
 
+        /// Reads a single IP packet from `queue_index` into a reusable slab
+        /// buffer, returning an immutable zero-copy `Bytes` slice without a
+        /// per-packet heap allocation or zero-fill.
+        pub async fn read_packet_queue(&self, queue_index: usize) -> io::Result<Bytes> {
+            let queue = self.queues.get(queue_index).ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidInput, "TUN queue index out of range")
+            })?;
+            let mtu = self.mtu();
+            let cap = mtu + 1;
+            let mut guard = SlabGuard::checkout(&queue.read_slab, cap);
+            loop {
+                let mut ready = queue.fd.readable().await?;
+                match ready.try_io(|inner| {
+                    let raw_fd = inner.get_ref().as_raw_fd();
+                    // SAFETY: `guard.slab` is empty and has capacity >= `cap`.
+                    // `libc::read` writes at most `cap` bytes into the spare
+                    // region and returns the exact count initialized.
+                    let n = unsafe {
+                        libc::read(raw_fd, guard.slab.as_mut_ptr().cast::<libc::c_void>(), cap)
+                    };
+                    if n < 0 {
+                        Err(io::Error::last_os_error())
+                    } else {
+                        Ok(n as usize)
+                    }
+                }) {
+                    Ok(Ok(0)) => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::UnexpectedEof,
+                            "TUN device closed",
+                        ));
+                    }
+                    Ok(Ok(length)) if length > mtu => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!("TUN packet length {length} exceeds MTU {mtu}"),
+                        ));
+                    }
+                    Ok(Ok(length)) => {
+                        // SAFETY: `libc::read` initialized `0..length` bytes (`length <= mtu < cap`).
+                        unsafe { guard.slab.set_len(length) };
+                        return Ok(guard.slab.split_to(length).freeze());
+                    }
+                    Ok(Err(error)) if error.kind() == io::ErrorKind::Interrupted => continue,
+                    Ok(Err(error)) => return Err(error),
+                    Err(_) => continue,
+                }
+            }
+        }
+
+        pub async fn read_packet_bytes(&self) -> io::Result<Bytes> {
+            self.read_packet_queue(0).await
+        }
+
         pub async fn write_packet(&self, packet: &[u8]) -> io::Result<()> {
             if packet.is_empty() {
                 return Err(io::Error::new(
@@ -286,8 +479,14 @@ mod native {
                     format!("packet length {} exceeds TUN MTU {mtu}", packet.len()),
                 ));
             }
+            let queue_index = if self.queues.len() == 1 {
+                0
+            } else {
+                self.next_write.fetch_add(1, Ordering::Relaxed) % self.queues.len()
+            };
+            let queue = &self.queues[queue_index];
             loop {
-                let mut ready = self.fd.writable().await?;
+                let mut ready = queue.fd.writable().await?;
                 match ready.try_io(|inner| {
                     let mut file = inner.get_ref();
                     file.write(packet)
@@ -311,12 +510,19 @@ mod native {
             Ok(())
         }
 
+        #[cfg(test)]
         fn from_file(file: File, name: String, mtu: usize) -> io::Result<Self> {
-            // SAFETY: the File keeps its descriptor open and unchanged until
-            // the AsyncFd that owns it is dropped.
-            let fd = unsafe { AsyncFd::register(file) }.map_err(|error| error.into_parts().1)?;
+            Self::from_files(vec![file], name, mtu)
+        }
+
+        fn from_files(files: Vec<File>, name: String, mtu: usize) -> io::Result<Self> {
+            let mut queues = Vec::with_capacity(files.len());
+            for file in files {
+                queues.push(TunQueue::new(file)?);
+            }
             Ok(Self {
-                fd,
+                queues,
+                next_write: AtomicUsize::new(0),
                 name,
                 mtu: AtomicUsize::new(mtu),
             })
@@ -326,6 +532,23 @@ mod native {
     impl PacketDevice for NativeTun {
         fn read_packet(&self) -> Pin<Box<dyn Future<Output = io::Result<Vec<u8>>> + Send + '_>> {
             Box::pin(NativeTun::read_packet(self))
+        }
+
+        fn read_packet_bytes(
+            &self,
+        ) -> Pin<Box<dyn Future<Output = io::Result<Bytes>> + Send + '_>> {
+            Box::pin(NativeTun::read_packet_bytes(self))
+        }
+
+        fn queue_count(&self) -> usize {
+            NativeTun::queue_count(self)
+        }
+
+        fn read_packet_queue(
+            &self,
+            queue: usize,
+        ) -> Pin<Box<dyn Future<Output = io::Result<Bytes>> + Send + '_>> {
+            Box::pin(NativeTun::read_packet_queue(self, queue))
         }
 
         fn write_packet<'a>(
@@ -370,6 +593,7 @@ mod native {
     #[cfg(test)]
     mod tests {
         use super::*;
+        use std::io::Read as _;
         use std::os::fd::OwnedFd;
         use std::os::unix::net::UnixStream;
 
@@ -432,6 +656,39 @@ mod native {
             #[cfg(target_pointer_width = "32")]
             assert_eq!(std::mem::size_of::<IfReq>(), 32);
         }
+
+        #[tokio::test]
+        async fn slab_reads_zero_copy_bytes_and_multi_queue_round_robins() {
+            use std::io::Read as _;
+            let (d0, mut p0) = UnixStream::pair().unwrap();
+            let (d1, mut p1) = UnixStream::pair().unwrap();
+            d0.set_nonblocking(true).unwrap();
+            d1.set_nonblocking(true).unwrap();
+            let tun = NativeTun::from_files(
+                vec![File::from(OwnedFd::from(d0)), File::from(OwnedFd::from(d1))],
+                "fake-mq0".to_owned(),
+                1300,
+            )
+            .unwrap();
+            assert_eq!(tun.queue_count(), 2);
+
+            p0.write_all(&[0x45, 0, 0, 20]).unwrap();
+            p1.write_all(&[0x45, 0, 0, 21]).unwrap();
+            let b0 = tun.read_packet_queue(0).await.unwrap();
+            let b1 = tun.read_packet_queue(1).await.unwrap();
+            assert_eq!(&b0[..], &[0x45, 0, 0, 20]);
+            assert_eq!(&b1[..], &[0x45, 0, 0, 21]);
+
+            // Round-robin writes alternate across queues 0 and 1.
+            tun.write_packet(&[0x45, 1, 0, 20]).await.unwrap();
+            tun.write_packet(&[0x45, 2, 0, 20]).await.unwrap();
+            let mut r0 = [0_u8; 4];
+            let mut r1 = [0_u8; 4];
+            p0.read_exact(&mut r0).unwrap();
+            p1.read_exact(&mut r1).unwrap();
+            assert_eq!(r0, [0x45, 1, 0, 20]);
+            assert_eq!(r1, [0x45, 2, 0, 20]);
+        }
     }
 }
 
@@ -444,6 +701,10 @@ pub struct NativeTun;
 #[cfg(not(target_os = "linux"))]
 impl NativeTun {
     pub fn open(name: &str, mtu: usize) -> Result<Self, TunError> {
+        Self::open_queues(name, mtu, 1)
+    }
+
+    pub fn open_queues(name: &str, mtu: usize, _queues: usize) -> Result<Self, TunError> {
         validate(name, mtu)?;
         Err(TunError::Unsupported)
     }

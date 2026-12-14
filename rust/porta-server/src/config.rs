@@ -297,6 +297,11 @@ pub struct Config {
     pub dns: String,
     #[arg(long, default_value_t = 1400)]
     pub mtu: u16,
+    /// Number of Linux `IFF_MULTI_QUEUE` TUN queues (`1..=16`, env
+    /// `PORTA_TUN_QUEUES`). Values above 1 spread packet I/O across CPU cores
+    /// and fall back gracefully to single-queue on unsupported kernels.
+    #[arg(long, default_value_t = 1)]
+    pub tun_queues: usize,
     /// IPv4 or IPv6 prefix routed through the tunnel (repeatable). Without
     /// any, clients use a full tunnel. IPv6 prefixes need --ipv6-pool.
     #[arg(long = "route", value_name = "CIDR")]
@@ -825,6 +830,13 @@ impl Config {
                 self.metrics_token = value;
             }
         }
+        if self.tun_queues == 1 {
+            if let Ok(value) = std::env::var("PORTA_TUN_QUEUES") {
+                if let Ok(parsed) = value.trim().parse::<usize>() {
+                    self.tun_queues = parsed;
+                }
+            }
+        }
         self.admin_token = std::env::var("PORTA_ADMIN_TOKEN").unwrap_or_default();
         self.upstream_token = std::env::var("PORTA_UPSTREAM_TOKEN").unwrap_or_default();
         self.oidc_client_secret = std::env::var("PORTA_OIDC_CLIENT_SECRET").unwrap_or_default();
@@ -1078,6 +1090,13 @@ impl Config {
         }
         if self.mtu < 576 || self.mtu > 9000 {
             bail!("MTU {} is outside 576..9000", self.mtu);
+        }
+        if !(1..=crate::data::tun::MAX_TUN_QUEUES).contains(&self.tun_queues) {
+            bail!(
+                "--tun-queues {} must be between 1 and {}",
+                self.tun_queues,
+                crate::data::tun::MAX_TUN_QUEUES
+            );
         }
         if self.max_egress_mbps == Some(0) {
             bail!("--max-egress-mbps must be at least 1");

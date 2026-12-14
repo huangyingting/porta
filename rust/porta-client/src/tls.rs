@@ -1,10 +1,10 @@
 use std::fmt;
 use std::fs;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
-use rustls::client::{EchConfig, EchMode};
+use rustls::client::{ClientSessionMemoryCache, EchConfig, EchMode, Resumption};
 use rustls::crypto::CryptoProvider;
 use rustls::pki_types::pem::PemObject as _;
 use rustls::pki_types::{CertificateDer, EchConfigListBytes, ServerName, UnixTime};
@@ -42,6 +42,15 @@ pub fn platform_config() -> Result<Arc<ClientConfig>, TlsConfigError> {
     config(None, None, false)
 }
 
+fn shared_platform_resumption() -> Resumption {
+    static STORE: OnceLock<Arc<dyn rustls::client::ClientSessionStore>> = OnceLock::new();
+    let store = STORE.get_or_init(|| {
+        let capacity = if cfg!(target_os = "ios") { 32 } else { 64 };
+        Arc::new(ClientSessionMemoryCache::new(capacity))
+    });
+    Resumption::store(Arc::clone(store))
+}
+
 pub fn config(
     ca_path: Option<&Path>,
     thumbprint: Option<&str>,
@@ -70,11 +79,17 @@ pub fn config(
     } else {
         platform_verifier(ca_path, provider.clone())?
     };
-    let config = ClientConfig::builder_with_provider(provider)
+    let mut config = ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()?
         .dangerous()
         .with_custom_certificate_verifier(verifier)
         .with_no_client_auth();
+    // Share TLS 1.3 session ticket resumption across verified platform dials
+    // so mobile/desktop reconnects skip full handshake RTTs without ever
+    // sharing session caches across distinct custom-CA/pinned/insecure trust domains.
+    if ca_path.is_none() && thumbprint.is_none() && !insecure {
+        config.resumption = shared_platform_resumption();
+    }
     Ok(Arc::new(config))
 }
 

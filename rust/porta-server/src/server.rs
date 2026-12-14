@@ -79,14 +79,35 @@ pub fn listen_tcp(address: SocketAddr) -> Result<TcpListener> {
     bind_tcp_listener(address)
 }
 
+/// Target UDP socket receive/send buffer size for high-BDP QUIC links.
+pub const HIGH_BDP_UDP_SOCKET_BUFFER: usize = 4 << 20;
+
+/// Enlarges UDP socket receive and send buffers for high-BDP cross-border QUIC
+/// links, stepping down gracefully if kernel `rmem_max`/`wmem_max` limits are lower.
+pub fn tune_high_bdp_udp_socket(socket: &std::net::UdpSocket) {
+    let sock_ref = SockRef::from(socket);
+    for &size in &[HIGH_BDP_UDP_SOCKET_BUFFER, 2 << 20, 1 << 20] {
+        if sock_ref.set_recv_buffer_size(size).is_ok() {
+            break;
+        }
+    }
+    for &size in &[HIGH_BDP_UDP_SOCKET_BUFFER, 2 << 20, 1 << 20] {
+        if sock_ref.set_send_buffer_size(size).is_ok() {
+            break;
+        }
+    }
+}
+
 /// Like [`listen_tcp`] for the HTTP/3 UDP socket.
 #[cfg(unix)]
 pub fn listen_udp(address: SocketAddr) -> Result<std::net::UdpSocket> {
     use std::os::fd::AsFd;
-    let socket = match crate::ops::handoff::take_socket(Type::DGRAM, address) {
+    let socket: std::net::UdpSocket = match crate::ops::handoff::take_socket(Type::DGRAM, address) {
         Some(socket) => {
             socket.set_nonblocking(true)?;
-            socket.into()
+            let udp: std::net::UdpSocket = socket.into();
+            tune_high_bdp_udp_socket(&udp);
+            udp
         }
         None => bind_udp_socket(address)?,
     };
@@ -131,7 +152,9 @@ pub fn bind_udp_socket(address: SocketAddr) -> Result<std::net::UdpSocket> {
     }
     socket.set_nonblocking(true)?;
     socket.bind(&SockAddr::from(address))?;
-    Ok(socket.into())
+    let udp: std::net::UdpSocket = socket.into();
+    tune_high_bdp_udp_socket(&udp);
+    Ok(udp)
 }
 
 pub async fn serve_tcp(

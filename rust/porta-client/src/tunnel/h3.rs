@@ -27,7 +27,7 @@ use porta_wire::mtu::{
 use porta_wire::peer::{self, CAPSULE_PEERS, CAPSULE_PEER_OFFER, PEERS_HEADER};
 use quinn::crypto::rustls::QuicClientConfig;
 use quinn::{ClientConfig as QuinnClientConfig, Endpoint};
-use rand::RngExt as _;
+use rand::{Rng as _, RngExt as _};
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::{timeout, timeout_at, Instant};
 use tokio_util::sync::CancellationToken;
@@ -36,8 +36,9 @@ use url::Url;
 
 use super::{
     send_outbound, valid_unicast, CancellationGuard, ClientConfig, ClientError, Connection,
-    ConnectionInner, DatagramSend, DeliveryMode, FailureSignal, Inbound, Lease, Outbound,
-    Transport, MASQUE_AUTH_PATH, MASQUE_PATH,
+    ConnectionInner, DatagramSend, DeliveryMode, FailureSignal, Inbound, Lease, MemoryProfile,
+    Outbound, PowerSaveState, QuicMigrationHandle, SocketProtector, Transport, MASQUE_AUTH_PATH,
+    MASQUE_PATH,
 };
 
 const CAPSULE_PROTOCOL_HEADER: &str = "capsule-protocol";
@@ -48,9 +49,155 @@ const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 const PER_CANDIDATE_QUIC_BUDGET: Duration = Duration::from_secs(4);
 const QUIC_KEEPALIVE_MIN_MS: u64 = 9_000;
 const QUIC_KEEPALIVE_MAX_MS: u64 = 15_000;
+const QUIC_POWER_SAVE_FLOOR_KEEPALIVE: Duration = Duration::from_secs(45);
+const QUIC_IDLE_TIMEOUT: Duration = Duration::from_secs(55);
+const QUIC_MIGRATION_PROBE_TIMEOUT: Duration = Duration::from_millis(1_500);
 const DATAGRAM_RACE_RETRIES: usize = 2;
 const REQUEST_ID: u64 = 1;
 const REQUEST_ID6: u64 = 2;
+
+/// Enlarges UDP socket receive/send buffers up to `target` bytes, stepping down
+/// gracefully when OS `rmem_max`/`wmem_max` limits are lower.
+pub(super) fn tune_udp_socket(socket: &std::net::UdpSocket, target: usize) {
+    let sock_ref = socket2::SockRef::from(socket);
+    let mut candidates = [target, target / 2, target / 4];
+    for size in &mut candidates {
+        *size = (*size).max(256 << 10);
+    }
+    for &size in &candidates {
+        if sock_ref.set_recv_buffer_size(size).is_ok() {
+            break;
+        }
+    }
+    for &size in &candidates {
+        if sock_ref.set_send_buffer_size(size).is_ok() {
+            break;
+        }
+    }
+}
+
+/// Migrates a live HTTP/3 QUIC session onto a fresh UDP socket via
+/// `quinn::Endpoint::rebind` and validates path liveness with a standard
+/// RFC 9297 §5.4 GREASE capsule probe.
+pub(super) async fn migrate_connection(
+    handle: &QuicMigrationHandle,
+    outbound: &mpsc::Sender<Outbound>,
+    failure: &Arc<FailureSignal>,
+    cancellation: &CancellationToken,
+    protector: Option<&Arc<dyn SocketProtector>>,
+) -> Result<(), ClientError> {
+    let bind_address = match handle.remote_address {
+        SocketAddr::V4(_) => SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
+        SocketAddr::V6(_) => SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0),
+    };
+    let socket = std::net::UdpSocket::bind(bind_address).map_err(ClientError::retryable)?;
+    socket
+        .set_nonblocking(true)
+        .map_err(ClientError::retryable)?;
+    tune_udp_socket(&socket, MemoryProfile::current().udp_socket_buffer);
+    if let Some(protector) = protector {
+        protector.prepare(socket_descriptor(&socket))?;
+    }
+    let before_rx = handle.quic.stats().udp_rx.datagrams;
+    handle
+        .endpoint
+        .rebind(socket)
+        .map_err(ClientError::retryable)?;
+    // Send a tiny RFC 9297 §5.4 GREASE capsule so Quinn immediately transmits
+    // over the rebound socket and triggers server path validation + ACK.
+    let probe_type =
+        porta_wire::masque::grease_capsule_type(rand::rng().random_range(2_u64..=0x00ff_ffff_u64));
+    let mut payload = [0_u8; 4];
+    rand::rng().fill_bytes(&mut payload);
+    send_capsule(
+        outbound,
+        failure,
+        probe_type,
+        Bytes::copy_from_slice(&payload),
+    )
+    .await?;
+
+    let deadline = Instant::now() + QUIC_MIGRATION_PROBE_TIMEOUT;
+    loop {
+        if handle.quic.stats().udp_rx.datagrams > before_rx {
+            return Ok(());
+        }
+        if handle.quic.close_reason().is_some() {
+            return Err(ClientError::retryable(
+                "QUIC connection closed during network migration",
+            ));
+        }
+        if let Some(err) = failure.current() {
+            return Err(err);
+        }
+        if Instant::now() >= deadline {
+            return Err(ClientError::retryable(
+                "QUIC connection migration path probe timed out",
+            ));
+        }
+        tokio::select! {
+            _ = cancellation.cancelled() => return Err(ClientError::Closed),
+            _ = tokio::time::sleep(Duration::from_millis(25)) => {}
+        }
+    }
+}
+
+/// Drives active-mode jittered GREASE keepalive capsules (9–15s) while
+/// yielding completely during `power_save` (relying on Quinn's 45s safety
+/// keepalive floor) to minimize mobile cellular radio wakeups.
+async fn run_adaptive_keepalive(
+    outbound: mpsc::Sender<Outbound>,
+    failure: Arc<FailureSignal>,
+    power_save: Arc<PowerSaveState>,
+    cancellation: CancellationToken,
+) {
+    loop {
+        if power_save.is_enabled() {
+            tokio::select! {
+                _ = cancellation.cancelled() => return,
+                _ = power_save.notified() => {
+                    if !power_save.is_enabled()
+                        && power_save.idle_since_tx() >= Duration::from_millis(QUIC_KEEPALIVE_MIN_MS)
+                    {
+                        let probe_type = porta_wire::masque::grease_capsule_type(
+                            rand::rng().random_range(2_u64..=0x00ff_ffff_u64),
+                        );
+                        if send_capsule(&outbound, &failure, probe_type, Bytes::from_static(&[0]))
+                            .await
+                            .is_err()
+                        {
+                            return;
+                        }
+                        power_save.record_tx();
+                    }
+                }
+            }
+            continue;
+        }
+        let interval = jittered_quic_keepalive_interval();
+        tokio::select! {
+            _ = cancellation.cancelled() => return,
+            _ = power_save.notified() => continue,
+            _ = tokio::time::sleep(interval) => {
+                if power_save.is_enabled() {
+                    continue;
+                }
+                if power_save.idle_since_tx() >= Duration::from_millis(QUIC_KEEPALIVE_MIN_MS) {
+                    let probe_type = porta_wire::masque::grease_capsule_type(
+                        rand::rng().random_range(2_u64..=0x00ff_ffff_u64),
+                    );
+                    if send_capsule(&outbound, &failure, probe_type, Bytes::from_static(&[0]))
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                    power_save.record_tx();
+                }
+            }
+        }
+    }
+}
 
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn measure_verified_quic(
@@ -289,6 +436,8 @@ async fn connect_quic_once(
     socket
         .set_nonblocking(true)
         .map_err(ClientError::unavailable)?;
+    let memory = MemoryProfile::current();
+    tune_udp_socket(&socket, memory.udp_socket_buffer);
     if let Some(protector) = &config.socket_protector {
         protector.prepare(socket_descriptor(&socket))?;
     }
@@ -319,7 +468,7 @@ async fn connect_quic_once(
         .map_err(|error| ClientError::permanent(format!("configure QUIC TLS: {error}")))?;
     let mut quinn_config = QuinnClientConfig::new(Arc::new(crypto));
     let mut transport = quinn::TransportConfig::default();
-    if let Ok(idle_timeout) = quinn::IdleTimeout::try_from(Duration::from_secs(24)) {
+    if let Ok(idle_timeout) = quinn::IdleTimeout::try_from(QUIC_IDLE_TIMEOUT) {
         config.browser.quic_client_with_idle_and_evasion(
             &mut quinn_config,
             &mut transport,
@@ -339,10 +488,12 @@ async fn connect_quic_once(
         transport.initial_mtu(1232);
     }
     transport.congestion_controller_factory(Arc::new(quinn::congestion::BbrConfig::default()));
-    transport.send_window(16 << 20);
-    transport.keep_alive_interval(Some(jittered_quic_keepalive_interval()));
-    transport.datagram_receive_buffer_size(Some(4 << 20));
-    transport.datagram_send_buffer_size(4 << 20);
+    transport.receive_window(quinn::VarInt::from_u32(memory.quic_receive_window));
+    transport.stream_receive_window(quinn::VarInt::from_u32(memory.quic_stream_receive_window));
+    transport.send_window(memory.quic_send_window);
+    transport.keep_alive_interval(Some(QUIC_POWER_SAVE_FLOOR_KEEPALIVE));
+    transport.datagram_receive_buffer_size(Some(memory.quic_datagram_buffer));
+    transport.datagram_send_buffer_size(memory.quic_datagram_buffer);
     quinn_config.transport_config(Arc::new(transport));
     endpoint.set_default_client_config(quinn_config);
 
@@ -474,10 +625,12 @@ async fn connect_address(
         .await?
     };
     let tasks = TaskTracker::new();
-    let (inbound_tx, mut inbound_rx) = mpsc::channel(256);
-    let (outbound_tx, outbound_rx) = mpsc::channel(256);
+    let chan_cap = MemoryProfile::current().channel_capacity;
+    let (inbound_tx, mut inbound_rx) = mpsc::channel(chan_cap);
+    let (outbound_tx, outbound_rx) = mpsc::channel(chan_cap);
     let (writer_lease_tx, writer_lease_rx) = oneshot::channel();
     let failure = Arc::new(FailureSignal::default());
+    let power_save = Arc::new(PowerSaveState::default());
 
     let h3_connection = h3_quinn::Connection::new(quic.clone());
     let mut builder = h3::client::builder();
@@ -702,6 +855,19 @@ async fn connect_address(
         None
     };
 
+    let migration_handle = QuicMigrationHandle {
+        endpoint: endpoint.clone(),
+        quic: quic.clone(),
+        remote_address,
+    };
+
+    tasks.spawn(run_adaptive_keepalive(
+        outbound_tx.clone(),
+        failure.clone(),
+        power_save.clone(),
+        cancellation.clone(),
+    ));
+
     let close_cancellation = cancellation.clone();
     tasks.spawn(async move {
         close_cancellation.cancelled().await;
@@ -732,6 +898,8 @@ async fn connect_address(
             cancellation,
             tasks,
             closed: std::sync::atomic::AtomicBool::new(false),
+            power_save,
+            quic_migration: Some(migration_handle),
         }),
     })
 }
@@ -2129,6 +2297,8 @@ mod tests {
                     cancellation,
                     tasks,
                     closed: std::sync::atomic::AtomicBool::new(false),
+                    power_save: Arc::new(PowerSaveState::default()),
+                    quic_migration: None,
                 }),
             },
             state,
@@ -3075,6 +3245,8 @@ mod tests {
                 cancellation,
                 tasks,
                 closed: std::sync::atomic::AtomicBool::new(false),
+                power_save: Arc::new(PowerSaveState::default()),
+                quic_migration: None,
             }),
         };
 
