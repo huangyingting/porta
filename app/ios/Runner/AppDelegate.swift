@@ -2,6 +2,7 @@ import AppIntents
 import AVFoundation
 import Flutter
 import Foundation
+import LocalAuthentication
 import NetworkExtension
 import Security
 import UIKit
@@ -563,6 +564,17 @@ private final class PortaAppleBridge: NSObject, FlutterStreamHandler {
       result(link)
     case "scanQrCode":
       presentQrScanner(result: result)
+    case "canAuthenticateBiometrics":
+      let ctx = LAContext()
+      var authErr: NSError?
+      result(ctx.canEvaluatePolicy(.deviceOwnerAuthentication, error: &authErr))
+    case "authenticateBiometric":
+      let reason = (args["reason"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+      let prompt = (reason?.isEmpty == false) ? reason! : "Unlock Porta"
+      let ctx = LAContext()
+      ctx.evaluatePolicy(.deviceOwnerAuthentication, localizedReason: prompt) { ok, _ in
+        DispatchQueue.main.async { result(ok) }
+      }
     default:
       result(FlutterMethodNotImplemented)
     }
@@ -981,14 +993,33 @@ private final class PortaAppleBridge: NSObject, FlutterStreamHandler {
     if let wsPath, !wsPath.isEmpty { options["wsPath"] = wsPath }
     if let tlsSni, !tlsSni.isEmpty { options["tlsSni"] = tlsSni }
     if let thumbprint, !thumbprint.isEmpty { options["thumbprint"] = thumbprint }
+    let strictLeakGuard = (args["strictLeakGuard"] as? Bool) ?? (prevOpts["strictLeakGuard"] as? Bool) ?? true
+    let rawOnDemandMode = ((args["onDemandMode"] as? String) ?? (prevOpts["onDemandMode"] as? String) ?? "")
+      .trimmingCharacters(in: .whitespacesAndNewlines)
+      .lowercased()
+    let onDemandMode: String
+    switch rawOnDemandMode {
+    case "always", "untrusted_wifi", "wifi_only", "cellular_only", "off":
+      onDemandMode = rawOnDemandMode
+    default:
+      onDemandMode = connectAtLogin ? "always" : "off"
+    }
     if !excludeRoutes.isEmpty { options["excludeRoutes"] = excludeRoutes }
     if !excludeDomains.isEmpty { options["excludeDomains"] = excludeDomains }
     if !trustedWifiSsids.isEmpty { options["trustedWifiSsids"] = trustedWifiSsids }
+    options["strictLeakGuard"] = strictLeakGuard
+    options["onDemandMode"] = onDemandMode
 
     proto.providerConfiguration = options
-    proto.includeAllNetworks = fullTunnel && !hasBypassRoutes
+    proto.includeAllNetworks = strictLeakGuard && fullTunnel && !hasBypassRoutes
     if #available(iOS 14.2, *) {
       proto.enforceRoutes = !proto.includeAllNetworks
+    }
+    if #available(iOS 16.4, *) {
+      // Keep VoLTE, Wi-Fi Calling, and Apple Push Notifications reliable even
+      // under strict includeAllNetworks leak protection.
+      proto.excludeCellularServices = true
+      proto.excludeAPNs = true
     }
     proto.excludeLocalNetworks = allowLan
 
@@ -1007,12 +1038,29 @@ private final class PortaAppleBridge: NSObject, FlutterStreamHandler {
       disconnectOnTrusted.ssidMatch = trustedWifiSsids
       onDemandRules.append(disconnectOnTrusted)
     }
-    let connectRule = NEOnDemandRuleConnect()
-    connectRule.interfaceTypeMatch = .any
-    onDemandRules.append(connectRule)
+    switch onDemandMode {
+    case "wifi_only", "untrusted_wifi":
+      let connectWifi = NEOnDemandRuleConnect()
+      connectWifi.interfaceTypeMatch = .wiFi
+      onDemandRules.append(connectWifi)
+      let disconnectOther = NEOnDemandRuleDisconnect()
+      disconnectOther.interfaceTypeMatch = .any
+      onDemandRules.append(disconnectOther)
+    case "cellular_only":
+      let connectCell = NEOnDemandRuleConnect()
+      connectCell.interfaceTypeMatch = .cellular
+      onDemandRules.append(connectCell)
+      let disconnectOther = NEOnDemandRuleDisconnect()
+      disconnectOther.interfaceTypeMatch = .any
+      onDemandRules.append(disconnectOther)
+    default:
+      let connectRule = NEOnDemandRuleConnect()
+      connectRule.interfaceTypeMatch = .any
+      onDemandRules.append(connectRule)
+    }
     manager.onDemandRules = onDemandRules
     manager.isEnabled = true
-    manager.isOnDemandEnabled = connectAtLogin
+    manager.isOnDemandEnabled = (onDemandMode != "off") && (connectAtLogin || onDemandMode != "always" || args["onDemandMode"] != nil)
 
     manager.saveToPreferences { [weak self] error in
       DispatchQueue.main.async {
@@ -1173,9 +1221,10 @@ private final class PortaAppleBridge: NSObject, FlutterStreamHandler {
     else { return }
     var opts = proto.providerConfiguration ?? [:]
     let savedFull = opts["fullTunnel"] as? Bool ?? true
+    let strictLeakGuard = opts["strictLeakGuard"] as? Bool ?? true
     let bypassChina = opts["bypassChina"] as? Bool ?? false
     let advExcludes = (info["excludeRoutes"] as? [String] ?? []) + (info["excludeRoutes6"] as? [String] ?? [])
-    let expectedIncludeAll = isFull && !bypassChina && advExcludes.isEmpty
+    let expectedIncludeAll = strictLeakGuard && isFull && !bypassChina && advExcludes.isEmpty
     if savedFull != isFull || proto.includeAllNetworks != expectedIncludeAll {
       let wasIncludeAll = proto.includeAllNetworks
       opts["fullTunnel"] = isFull
@@ -1183,6 +1232,10 @@ private final class PortaAppleBridge: NSObject, FlutterStreamHandler {
       proto.includeAllNetworks = expectedIncludeAll
       if #available(iOS 14.2, *) {
         proto.enforceRoutes = !expectedIncludeAll
+      }
+      if #available(iOS 16.4, *) {
+        proto.excludeCellularServices = true
+        proto.excludeAPNs = true
       }
       manager.protocolConfiguration = proto
       let expectedGen = connectGeneration
@@ -1348,6 +1401,8 @@ private final class PortaAppleBridge: NSObject, FlutterStreamHandler {
         "excludeRoutes": opts["excludeRoutes"] as? [String] ?? [],
         "excludeDomains": opts["excludeDomains"] as? [String] ?? [],
         "trustedWifiSsids": opts["trustedWifiSsids"] as? [String] ?? [],
+        "strictLeakGuard": opts["strictLeakGuard"] as? Bool ?? true,
+        "onDemandMode": opts["onDemandMode"] as? String ?? ((opts["connectAutomatically"] as? Bool ?? false) ? "always" : "off"),
         "selected": id == selectedProfileID,
         "active": isActive,
         "status": statusString(st),

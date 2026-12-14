@@ -41,10 +41,12 @@ class InstalledAppInfo {
   const InstalledAppInfo({
     required this.packageName,
     required this.label,
+    this.isSystemApp = false,
   });
 
   final String packageName;
   final String label;
+  final bool isSystemApp;
 
   factory InstalledAppInfo.fromJson(Map<String, dynamic> json) {
     final pkg = _asString(json['packageName']);
@@ -52,7 +54,51 @@ class InstalledAppInfo {
     return InstalledAppInfo(
       packageName: pkg,
       label: lbl.isNotEmpty ? lbl : pkg,
+      isSystemApp: _asBool(json['isSystemApp']),
     );
+  }
+}
+
+/// Curated Mainland China domestic Android app package IDs used by the one-tap
+/// Per-App split-tunnel exclusion preset (only installed packages are added).
+const Set<String> kCommonChinaAppPackages = <String>{
+  'com.tencent.mm',
+  'com.eg.android.AlipayGphone',
+  'com.autonavi.minimap',
+  'com.baidu.BaiduMap',
+  'com.taobao.taobao',
+  'com.jingdong.app.mall',
+  'com.sankuai.meituan',
+  'com.ss.android.ugc.aweme',
+  'tv.danmaku.bili',
+  'com.xingin.xhs',
+  'com.xunmeng.pinduoduo',
+  'com.sina.weibo',
+  'com.alibaba.android.rimet',
+  'com.ss.android.lark',
+  'com.unionpay',
+  'com.icbc',
+  'cmb.pb',
+  'com.android.bankabc',
+  'com.chinamworld.main',
+  'com.chinamworld.bocmbci',
+  'com.tencent.mobileqq',
+  'com.netease.cloudmusic',
+  'com.tencent.qqmusic',
+  'com.ctrip.android.view',
+  'com.sdu.didi.psnger',
+};
+
+String normalizeOnDemandMode(String raw) {
+  switch (raw.trim().toLowerCase()) {
+    case 'always':
+    case 'untrusted_wifi':
+    case 'wifi_only':
+    case 'cellular_only':
+    case 'off':
+      return raw.trim().toLowerCase();
+    default:
+      return '';
   }
 }
 
@@ -170,6 +216,8 @@ class PortaProfile {
     this.excludeRoutes = const <String>[],
     this.excludeDomains = const <String>[],
     this.trustedWifiSsids = const <String>[],
+    this.strictLeakGuard = true,
+    this.onDemandMode = '',
     this.localProxy = '',
     this.appMode = 'all',
     this.apps = const <String>[],
@@ -195,6 +243,8 @@ class PortaProfile {
   final List<String> excludeRoutes;
   final List<String> excludeDomains;
   final List<String> trustedWifiSsids;
+  final bool strictLeakGuard;
+  final String onDemandMode;
   final String localProxy;
   final String appMode;
   final List<String> apps;
@@ -203,6 +253,8 @@ class PortaProfile {
   final String status;
 
   factory PortaProfile.fromJson(Map<String, dynamic> json) {
+    final connectAtLogin = _asBool(json['connectAtLogin']);
+    final rawMode = normalizeOnDemandMode(_asString(json['onDemandMode']));
     return PortaProfile(
       id: _asString(json['id']),
       name: _asString(json['name']),
@@ -212,7 +264,7 @@ class PortaProfile {
       bypassChina: _asBool(json['bypassChina']),
       transport: _asString(json['transport'], fallback: 'auto'),
       allowLan: _asBool(json['allowLan']),
-      connectAtLogin: _asBool(json['connectAtLogin']),
+      connectAtLogin: connectAtLogin,
       relay: _asString(json['relay']),
       browser: _asString(json['browser'], fallback: 'auto'),
       evasion: normalizeEvasion(_asString(json['evasion'], fallback: 'auto')),
@@ -221,6 +273,12 @@ class PortaProfile {
       excludeRoutes: _asStringList(json['excludeRoutes']),
       excludeDomains: _asStringList(json['excludeDomains']),
       trustedWifiSsids: _asStringList(json['trustedWifiSsids']),
+      strictLeakGuard: json.containsKey('strictLeakGuard')
+          ? _asBool(json['strictLeakGuard'])
+          : true,
+      onDemandMode: rawMode.isNotEmpty
+          ? rawMode
+          : (connectAtLogin ? 'always' : 'off'),
       localProxy: _asString(json['localProxy']),
       appMode: normalizeAppMode(_asString(json['appMode'], fallback: 'all')),
       apps: _asStringList(json['apps']),
@@ -248,6 +306,8 @@ class PortaProfile {
         'excludeRoutes': excludeRoutes,
         'excludeDomains': excludeDomains,
         'trustedWifiSsids': trustedWifiSsids,
+        'strictLeakGuard': strictLeakGuard,
+        'onDemandMode': onDemandMode,
         'localProxy': localProxy,
         'appMode': appMode,
         'apps': apps,
@@ -288,6 +348,8 @@ class ProfileDraft {
     this.excludeRoutes,
     this.excludeDomains,
     this.trustedWifiSsids,
+    this.strictLeakGuard,
+    this.onDemandMode,
     this.localProxy,
     this.appMode,
     this.apps,
@@ -310,6 +372,8 @@ class ProfileDraft {
   final List<String>? excludeRoutes;
   final List<String>? excludeDomains;
   final List<String>? trustedWifiSsids;
+  final bool? strictLeakGuard;
+  final String? onDemandMode;
   final String? localProxy;
   final String? appMode;
   final List<String>? apps;
@@ -341,6 +405,12 @@ class ProfileDraft {
     }
     if (trustedWifiSsids != null) {
       map['trustedWifiSsids'] = trustedWifiSsids;
+    }
+    if (strictLeakGuard != null) {
+      map['strictLeakGuard'] = strictLeakGuard;
+    }
+    if (onDemandMode != null) {
+      map['onDemandMode'] = onDemandMode;
     }
     if (localProxy != null) {
       map['localProxy'] = localProxy;

@@ -443,11 +443,13 @@ regional routing automatically.
 | **Allow local network** | All | Keeps local printers, NAS file shares, AirPlay/Chromecast, and LAN devices reachable directly while internet traffic and all DNS queries still use the encrypted tunnel. |
 | **Bypass IP/CIDR routes** | All | Explicit IPv4/IPv6 prefixes (one per line, e.g. `198.51.100.0/24` or `2001:db8::/32`) routed directly outside a full tunnel. Strictly validated at save time. |
 | **Bypass domains** | All | Hostnames (one per line, e.g. `corp.example.com`) resolved at connect time into `/32` and `/128` direct bypass routes outside a full tunnel. Note: sites sharing the same CDN anycast IP as a bypassed domain may also bypass. |
-| **Local HTTP/SOCKS5 proxy** | Windows, Linux | Optional local `IP:port` or bare port (e.g. `127.0.0.1:1080`, or `0.0.0.0:1080` with **Allow local network** for trusted LAN sharing) forwarding through the active VPN tunnel. |
-| **Connect automatically** | Windows, Linux, macOS, iOS | Starts this profile automatically at Windows sign-in, at Linux boot, or via Apple VPN On-Demand on Mac, iPhone, and iPad. Only one profile enables this at a time. |
+| **Local HTTP/SOCKS5 proxy** | Windows, Linux, macOS | Optional local `IP:port` or bare port (e.g. `127.0.0.1:1080`, or `0.0.0.0:1080` with **Allow local network** for trusted LAN sharing) forwarding through the active VPN tunnel. |
+| **Strict Leak Guard** | iOS, iPadOS, macOS | Enables `includeAllNetworks` on full tunnels without bypass routes while explicitly keeping VoLTE, Wi-Fi Calling (`excludeCellularServices`), and Apple Push Notifications (`excludeAPNs`) reachable. |
+| **Auto-Connect Rule / On-Demand** | Windows, Linux, macOS, iOS | Starts automatically at Windows sign-in, Linux boot, or via rich Apple VPN On-Demand modes (**Always**, **Untrusted Wi-Fi**, **Wi-Fi only**, **Cellular only**, or **Off**). |
 | **Trusted Wi-Fi SSIDs** | iOS, iPadOS, macOS | One Wi-Fi network name per line (commas inside an SSID are preserved). Automatically pauses Apple VPN On-Demand when connected to listed trusted Wi-Fi networks. |
-| **Reconnect after device restart** | Android | Reconnects this profile automatically when the phone or tablet boots. Android **Always-On VPN** is also supported in system VPN settings, and OS sticky restarts resume the previously active profile. |
-| **Apps** | Android | Selects whether all apps, only chosen apps, or all apps except chosen ones use the tunnel. |
+| **Reconnect after device restart** | Android | Reconnects automatically at boot and supports Android **Always-On VPN**, API 33+ native `excludeRoute`, dynamic `setMetered`, Quick Settings tile, **Home Screen Widget**, notification quick actions (**Disconnect** / **Fastest**), and battery-optimization whitelist guidance in **Security & Backup**. |
+| **Apps** | Android | Selects whether all apps, only chosen apps, or all apps except chosen ones use the tunnel, with live search, a **Show system apps** filter, and a one-tap **Exclude China apps** preset. |
+| **Security & Backup (App Bar lock icon)** | All platforms | Configure **App Lock** (Face ID, Touch ID, Android BiometricPrompt, or PIN fallback) and export/restore passphrase-encrypted `.porta-backup` profiles across devices. |
 
 ### Choosing which apps use the tunnel (Android)
 

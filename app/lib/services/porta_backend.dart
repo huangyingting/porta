@@ -31,6 +31,12 @@ abstract class PortaBackend {
   /// True when the native platform supports Wi-Fi SSID On-Demand exclusions (iOS/macOS).
   bool get supportsTrustedWifiSsids => false;
 
+  /// True when the native platform supports Apple strict `includeAllNetworks` leak guard toggles.
+  bool get supportsStrictLeakGuard => false;
+
+  /// True when the native platform supports Android battery-optimization whitelist prompts.
+  bool get supportsBatteryOptimization => false;
+
   /// True when the native platform applies per-profile browser fingerprint selection.
   bool get supportsBrowserFingerprint =>
       platformName == 'linux' || platformName == 'windows';
@@ -62,6 +68,10 @@ abstract class PortaBackend {
   Future<String?> scanQrCode() async => null;
   Future<List<InstalledAppInfo>> listInstalledApps() async =>
       const <InstalledAppInfo>[];
+  Future<bool> isIgnoringBatteryOptimizations() async => true;
+  Future<bool> requestIgnoreBatteryOptimizations() async => false;
+  Future<bool> canAuthenticateBiometrics() async => false;
+  Future<bool> authenticateBiometric(String reason) async => false;
   Future<PortaSnapshot?> connectAtLogin() async => null;
 
   void dispose();

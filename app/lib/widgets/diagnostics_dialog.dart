@@ -10,10 +10,12 @@ class DiagnosticsDialog extends StatefulWidget {
     super.key,
     required this.strings,
     required this.onRun,
+    this.onExport,
   });
 
   final PortaStrings strings;
   final Future<DiagnosticReport> Function() onRun;
+  final Future<String?> Function(String redactedText)? onExport;
 
   @override
   State<DiagnosticsDialog> createState() => _DiagnosticsDialogState();
@@ -101,6 +103,19 @@ class _DiagnosticsDialogState extends State<DiagnosticsDialog> {
             },
             icon: const Icon(Icons.copy_rounded, size: 15),
             label: Text(s.copyDiagnostics),
+          ),
+        if (report != null && widget.onExport != null)
+          TextButton.icon(
+            onPressed: () async {
+              final path = await widget.onExport!(report.toRedactedText());
+              if (context.mounted && path != null && path.isNotEmpty) {
+                ScaffoldMessenger.of(context).showSnackBar(
+                  SnackBar(content: Text('${s.diagnosticsExported}: $path')),
+                );
+              }
+            },
+            icon: const Icon(Icons.download_rounded, size: 15),
+            label: Text(s.exportDiagnostics),
           ),
         FilledButton(
           onPressed: () => Navigator.of(context).pop(),

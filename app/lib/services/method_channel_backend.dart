@@ -37,6 +37,12 @@ class MethodChannelBackend extends PortaBackend {
   bool get supportsTrustedWifiSsids => Platform.isIOS || Platform.isMacOS;
 
   @override
+  bool get supportsStrictLeakGuard => Platform.isIOS || Platform.isMacOS;
+
+  @override
+  bool get supportsBatteryOptimization => Platform.isAndroid;
+
+  @override
   bool get supportsLocalProxy => Platform.isMacOS;
 
   @override
@@ -233,6 +239,65 @@ class MethodChannelBackend extends PortaBackend {
       return const <InstalledAppInfo>[];
     } on MissingPluginException {
       return const <InstalledAppInfo>[];
+    }
+  }
+
+  @override
+  Future<bool> isIgnoringBatteryOptimizations() async {
+    if (!supportsBatteryOptimization) return true;
+    try {
+      return (await _methodChannel.invokeMethod<bool>(
+            'isIgnoringBatteryOptimizations',
+          )) ??
+          true;
+    } on PlatformException {
+      return true;
+    } on MissingPluginException {
+      return true;
+    }
+  }
+
+  @override
+  Future<bool> requestIgnoreBatteryOptimizations() async {
+    if (!supportsBatteryOptimization) return false;
+    try {
+      return (await _methodChannel.invokeMethod<bool>(
+            'requestIgnoreBatteryOptimizations',
+          )) ??
+          false;
+    } on PlatformException {
+      return false;
+    } on MissingPluginException {
+      return false;
+    }
+  }
+
+  @override
+  Future<bool> canAuthenticateBiometrics() async {
+    try {
+      return (await _methodChannel.invokeMethod<bool>(
+            'canAuthenticateBiometrics',
+          )) ??
+          false;
+    } on PlatformException {
+      return false;
+    } on MissingPluginException {
+      return false;
+    }
+  }
+
+  @override
+  Future<bool> authenticateBiometric(String reason) async {
+    try {
+      return (await _methodChannel.invokeMethod<bool>(
+            'authenticateBiometric',
+            <String, dynamic>{'reason': reason},
+          )) ??
+          false;
+    } on PlatformException {
+      return false;
+    } on MissingPluginException {
+      return false;
     }
   }
 

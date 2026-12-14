@@ -51,8 +51,12 @@ flowchart LR
     picker and diagnostics.
   - `update_checker.dart`: queries the user's own gateway `GET /v1/version`
     with redirects disabled (`followRedirects = false`) and compares semver.
-  - `diagnostics.dart`: runs one-tap profile, gateway reachability, and DNS
-    checks and exports secret-redacted diagnostic reports.
+  - `diagnostics.dart`: runs one-tap profile, gateway reachability (with region
+    badges), DNS resolution & sinkhole/poisoning checks, and copies or exports
+    secret-redacted diagnostic reports.
+  - `profile_backup.dart` & `app_lock_service.dart`: passphrase-encrypted
+    (PBKDF2-HMAC-SHA256 + Encrypt-then-MAC) `.porta-backup` export/restore and
+    optional Biometric (`BiometricPrompt` / `LAContext`) + salted-PIN App Lock.
 - **Profile editor (`app/lib/widgets/profile_editor_sheet.dart`):** Parses and
   previews `porta://profile?...` links (including manifest/fleet, `allow_lan`,
   `bypass_china`, `exclude`, and `exclude_domain` / `exclude_domains` flags),

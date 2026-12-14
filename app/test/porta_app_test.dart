@@ -7,11 +7,13 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:porta_app/l10n/strings.dart';
 import 'package:porta_app/main.dart';
 import 'package:porta_app/models/porta_models.dart';
+import 'package:porta_app/services/app_lock_service.dart';
 import 'package:porta_app/services/diagnostics.dart';
 import 'package:porta_app/services/gateway_prober.dart';
 import 'package:porta_app/services/notification_service.dart';
 import 'package:porta_app/services/porta_backend.dart';
 import 'package:porta_app/services/porta_controller.dart';
+import 'package:porta_app/services/profile_backup.dart';
 import 'package:porta_app/services/update_checker.dart';
 import 'package:porta_app/theme/porta_theme.dart';
 import 'package:porta_app/theme/responsive.dart';
@@ -1696,6 +1698,143 @@ void main() {
       PortaNoticeKind.transportFallback,
       PortaNoticeKind.gatewayMigrated,
     ]));
+  });
+
+  test('ProfileBackupCodec encrypts, decrypts, and rejects wrong passphrase or tampering', () {
+    final profiles = <PortaProfile>[
+      const PortaProfile(
+        id: 'p1',
+        name: 'Asia Fleet',
+        serverUrl: 'https://porta-sg.i-csu.org:443',
+        backupServers: <String>['https://porta-jp.i-csu.org:443'],
+        bypassChina: true,
+        strictLeakGuard: false,
+        onDemandMode: 'untrusted_wifi',
+        excludeDomains: <String>['corp.example.com'],
+      ),
+    ];
+    final encoded = ProfileBackupCodec.encryptProfiles(
+      profiles: profiles,
+      passphrase: 'correct-horse-battery',
+      tokensByProfileId: const <String, String>{'p1': 'tok_secret_123'},
+      iterations: 2000,
+    );
+    expect(encoded, isNot(contains('tok_secret_123')));
+    expect(encoded, isNot(contains('porta-sg.i-csu.org')));
+
+    final restored = ProfileBackupCodec.decryptProfiles(
+      encoded: encoded,
+      passphrase: 'correct-horse-battery',
+    );
+    expect(restored.length, 1);
+    expect(restored.first.name, 'Asia Fleet');
+    expect(restored.first.serverUrl, 'https://porta-sg.i-csu.org:443');
+    expect(restored.first.token, 'tok_secret_123');
+    expect(restored.first.strictLeakGuard, isFalse);
+    expect(restored.first.onDemandMode, 'untrusted_wifi');
+    expect(restored.first.excludeDomains, <String>['corp.example.com']);
+
+    expect(
+      () => ProfileBackupCodec.decryptProfiles(
+        encoded: encoded,
+        passphrase: 'wrong-passphrase',
+      ),
+      throwsA(isA<ProfileBackupException>()),
+    );
+
+    final tampered = encoded.replaceFirst('"ciphertext": "', '"ciphertext": "AA');
+    expect(
+      () => ProfileBackupCodec.decryptProfiles(
+        encoded: tampered,
+        passphrase: 'correct-horse-battery',
+      ),
+      throwsA(isA<ProfileBackupException>()),
+    );
+  });
+
+  test('AppLockService persists salted PIN lock, verifies PIN, and disables cleanly', () async {
+    final dir = await Directory.systemTemp.createTemp('porta-lock-test-');
+    addTearDown(() => dir.delete(recursive: true));
+    final file = File('${dir.path}/lock.json');
+
+    final lock1 = AppLockService(storageFile: file);
+    await lock1.load();
+    expect(lock1.enabled, isFalse);
+    expect(lock1.locked, isFalse);
+
+    await lock1.enable(pin: '258099', useBiometrics: false);
+    expect(lock1.enabled, isTrue);
+    expect(lock1.locked, isFalse);
+
+    // Reloading from disk starts locked and rejects wrong PINs.
+    final lock2 = AppLockService(storageFile: file);
+    await lock2.load();
+    expect(lock2.enabled, isTrue);
+    expect(lock2.locked, isTrue);
+    expect(lock2.verifyPin('000000'), isFalse);
+    expect(lock2.locked, isTrue);
+    expect(lock2.verifyPin('258099'), isTrue);
+    expect(lock2.locked, isFalse);
+
+    await lock2.disable();
+    final lock3 = AppLockService(storageFile: file);
+    await lock3.load();
+    expect(lock3.enabled, isFalse);
+    expect(lock3.locked, isFalse);
+  });
+
+  test('NetworkDiagnosticsRunner detects DNS sinkhole answers and redacts Bearer tokens', () async {
+    final runner = NetworkDiagnosticsRunner(
+      dnsLookup: (_) async => <InternetAddress>[InternetAddress('127.0.0.1')],
+    );
+    final report = await runner.run(
+      snapshot: const PortaSnapshot(
+        platform: 'android',
+        version: '1.0.0',
+        profiles: <PortaProfile>[
+          PortaProfile(
+            id: 'p1',
+            name: 'SG',
+            serverUrl: 'https://porta-sg.i-csu.org:443',
+            selected: true,
+          ),
+        ],
+        selectedProfileId: 'p1',
+        status: 'Disconnected',
+      ),
+      strings: const PortaStrings(PortaLocale.en),
+      prober: GatewayProber(
+        probeEndpoint: (url, _) async => GatewayProbeResult(
+          url: url,
+          host: Uri.parse(url).host,
+          reachable: true,
+          latencyMs: 42,
+        ),
+      ),
+    );
+    final dnsCheck = report.checks.firstWhere((c) => c.title == 'DNS resolution');
+    expect(dnsCheck.severity, DiagnosticSeverity.warn);
+    expect(dnsCheck.detail, contains('sinkhole'));
+    final gwCheck = report.checks.firstWhere((c) => c.title == 'Gateway reachability');
+    expect(gwCheck.detail, contains('[SG]'));
+
+    final sampleReport = DiagnosticReport(
+      generatedAt: DateTime.utc(2026, 1, 1),
+      platform: 'android',
+      version: '1.0.0',
+      checks: const <DiagnosticCheck>[
+        DiagnosticCheck(
+          title: 'Auth',
+          detail: 'Authorization: Bearer secretTok999 token=abc123',
+          severity: DiagnosticSeverity.warn,
+        ),
+      ],
+    );
+    final redacted = sampleReport.toRedactedText();
+    expect(redacted, isNot(contains('secretTok999')));
+    expect(redacted, isNot(contains('abc123')));
+    expect(redacted, contains('Bearer <redacted>'));
+    expect(redacted, contains('token=<redacted>'));
   });
 }
 

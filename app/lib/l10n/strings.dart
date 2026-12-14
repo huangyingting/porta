@@ -175,6 +175,61 @@ class PortaStrings {
   String get localProxyHint =>
       t('e.g. 127.0.0.1:1080 or 0.0.0.0:1080 for LAN', '例如 127.0.0.1:1080，局域网共享可填 0.0.0.0:1080');
 
+  String get showSystemApps => t('Show system apps', '显示系统应用');
+  String get excludeChinaApps => t('Exclude China apps', '一键排除国内应用');
+  String chinaAppsExcludedToast(int count) => t(
+        'Selected $count installed domestic app(s)',
+        '已勾选 $count 个已安装的国内常用应用',
+      );
+  String get strictLeakGuardLabel => t(
+        'Strict Leak Guard (keep APNs & calls)',
+        '严格防泄漏模式（保留推送与通话）',
+      );
+  String get strictLeakGuardHint => t(
+        'Routes all traffic via tunnel while keeping VoLTE, Wi-Fi Calling & Push reachable',
+        '启用系统级全网防泄漏，同时保留 VoLTE、Wi-Fi 通话和苹果推送',
+      );
+  String get onDemandModeLabel => t('Auto-Connect Rule', '按需自动连接规则');
+  String get onDemandOff => t('Off (Manual)', '关闭（手动连接）');
+  String get onDemandAlways => t('Always (Any network)', '始终自动连接（任意网络）');
+  String get onDemandUntrustedWifi =>
+      t('Untrusted Wi-Fi only', '仅非信任 Wi-Fi 自动连接');
+  String get onDemandWifiOnly => t('Wi-Fi only', '仅 Wi-Fi 自动连接');
+  String get onDemandCellularOnly => t('Cellular only', '仅蜂窝网络自动连接');
+
+  String get toolsTitle => t('Security & Backup', '安全与备份');
+  String get appLockTitle => t('App Lock (Biometrics / PIN)', '应用锁（生物识别 / PIN）');
+  String get appLockSubtitle => t(
+        'Require Face ID, fingerprint, or PIN when opening Porta',
+        '打开或切回 Porta 时需要面容、指纹或 PIN 解锁',
+      );
+  String get unlockPorta => t('Unlock Porta', '解锁 Porta');
+  String get unlockWithBiometrics => t('Unlock with Biometrics', '使用生物识别解锁');
+  String get enterPinHint => t('Enter PIN (4–12 digits)', '请输入 PIN 码（4–12 位）');
+  String get invalidPin => t('Incorrect PIN', 'PIN 码不正确');
+  String get backupTitle => t('Encrypted Profile Backup', '加密配置备份');
+  String get backupSubtitle => t(
+        'Export or restore profiles using a passphrase-encrypted .porta-backup payload',
+        '使用口令加密导出或恢复 .porta-backup 配置，换机无需重新申请链接',
+      );
+  String get exportBackup => t('Export Backup', '导出备份');
+  String get importBackup => t('Import Backup', '恢复备份');
+  String get passphraseLabel => t('Passphrase (min 6 chars)', '加密口令（至少 6 位）');
+  String get backupDataLabel => t('Encrypted Backup JSON', '加密备份内容');
+  String get batteryOptTitle => t('Background Reliability', '后台保活与电池优化');
+  String get batteryOptExempt => t(
+        'Unrestricted background execution is enabled.',
+        '已开启无限制后台运行，系统不会主动休眠杀进程。',
+      );
+  String get batteryOptRestricted => t(
+        'Allow Porta to ignore battery optimization to prevent background disconnects on OEM ROMs.',
+        '建议将 Porta 加入电池优化白名单，避免锁屏或国产 ROM 杀后台导致断连。',
+      );
+  String get allowUnrestricted => t('Allow Unrestricted', '加入白名单');
+  String get exportDiagnostics => t('Export', '导出报告');
+  String get diagnosticsExported =>
+      t('Diagnostics report exported', '网络体检报告已导出');
+
   String statusLabel(String raw) {
     if (!isZh) return raw;
     switch (raw.toLowerCase()) {

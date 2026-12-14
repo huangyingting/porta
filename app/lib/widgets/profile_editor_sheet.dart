@@ -13,6 +13,8 @@ class ProfileEditorSheet extends StatefulWidget {
     required this.supportsQrScan,
     this.supportsPerAppSplitTunnel = false,
     this.supportsTrustedWifiSsids = false,
+    this.supportsStrictLeakGuard = false,
+    this.isIOS = false,
     this.supportsBrowserFingerprint = true,
     this.supportsLocalProxy = false,
     this.asDialog = false,
@@ -29,6 +31,8 @@ class ProfileEditorSheet extends StatefulWidget {
   final bool supportsQrScan;
   final bool supportsPerAppSplitTunnel;
   final bool supportsTrustedWifiSsids;
+  final bool supportsStrictLeakGuard;
+  final bool isIOS;
   final bool supportsBrowserFingerprint;
   final bool supportsLocalProxy;
   final bool asDialog;
@@ -62,10 +66,12 @@ class _ProfileEditorSheetState extends State<ProfileEditorSheet> {
   String _evasion = 'auto';
   String _tlsEch = 'auto';
   String _appMode = 'all';
+  String _onDemandMode = 'off';
   final Set<String> _selectedApps = <String>{};
   bool _allowLan = false;
   bool _bypassChina = false;
   bool _connectAtLogin = false;
+  bool _strictLeakGuard = true;
   bool _obscureToken = true;
   bool _showAdvanced = false;
   bool _saving = false;
@@ -130,6 +136,11 @@ class _ProfileEditorSheetState extends State<ProfileEditorSheet> {
     _allowLan = existing?.allowLan ?? false;
     _bypassChina = existing?.bypassChina ?? false;
     _connectAtLogin = existing?.connectAtLogin ?? false;
+    _strictLeakGuard = existing?.strictLeakGuard ?? true;
+    final rawOnDemand = normalizeOnDemandMode(existing?.onDemandMode ?? '');
+    _onDemandMode = rawOnDemand.isNotEmpty
+        ? rawOnDemand
+        : (_connectAtLogin ? 'always' : 'off');
     _showAdvanced = (existing?.backupServers.isNotEmpty ?? false) ||
         (existing?.relay.isNotEmpty ?? false) ||
         (existing?.echConfig.isNotEmpty ?? false) ||
@@ -137,6 +148,8 @@ class _ProfileEditorSheetState extends State<ProfileEditorSheet> {
         (existing?.excludeDomains.isNotEmpty ?? false) ||
         (existing?.trustedWifiSsids.isNotEmpty ?? false) ||
         (existing?.localProxy.isNotEmpty ?? false) ||
+        !_strictLeakGuard ||
+        (_onDemandMode != 'off' && _onDemandMode != 'always') ||
         _appMode != 'all' ||
         _selectedApps.isNotEmpty ||
         _evasion != 'auto' ||
@@ -363,6 +376,9 @@ class _ProfileEditorSheetState extends State<ProfileEditorSheet> {
               .toSet()
               .toList(growable: false)
           : null,
+      strictLeakGuard:
+          widget.supportsStrictLeakGuard ? _strictLeakGuard : null,
+      onDemandMode: widget.supportsTrustedWifiSsids ? _onDemandMode : null,
       localProxy: widget.supportsLocalProxy ? _localProxyCtrl.text.trim() : null,
       appMode: widget.supportsPerAppSplitTunnel ? _appMode : null,
       apps: widget.supportsPerAppSplitTunnel
@@ -801,7 +817,22 @@ class _ProfileEditorSheetState extends State<ProfileEditorSheet> {
                   activeTrackColor: palette.accent,
                   onChanged: (v) => setState(() => _allowLan = v),
                 ),
-                if (widget.supportsConnectAtLogin)
+                if (widget.supportsStrictLeakGuard)
+                  SwitchListTile.adaptive(
+                    contentPadding: EdgeInsets.zero,
+                    title: Text(
+                      s.strictLeakGuardLabel,
+                      style: const TextStyle(fontSize: 14),
+                    ),
+                    subtitle: Text(
+                      s.strictLeakGuardHint,
+                      style: TextStyle(fontSize: 11.5, color: palette.textMuted),
+                    ),
+                    value: _strictLeakGuard,
+                    activeTrackColor: palette.accent,
+                    onChanged: (v) => setState(() => _strictLeakGuard = v),
+                  ),
+                if (widget.supportsConnectAtLogin && !widget.supportsTrustedWifiSsids)
                   SwitchListTile.adaptive(
                     contentPadding: EdgeInsets.zero,
                     title: Text(
@@ -812,7 +843,38 @@ class _ProfileEditorSheetState extends State<ProfileEditorSheet> {
                     activeTrackColor: palette.accent,
                     onChanged: (v) => setState(() => _connectAtLogin = v),
                   ),
-                if (widget.supportsTrustedWifiSsids && _connectAtLogin) ...<Widget>[
+                if (widget.supportsTrustedWifiSsids) ...<Widget>[
+                  const SizedBox(height: 8),
+                  DropdownButtonFormField<String>(
+                    key: ValueKey<String>('ondemand-$_onDemandMode'),
+                    initialValue: _onDemandMode,
+                    isExpanded: true,
+                    decoration: InputDecoration(labelText: s.onDemandModeLabel),
+                    items: <DropdownMenuItem<String>>[
+                      DropdownMenuItem(value: 'off', child: Text(s.onDemandOff)),
+                      DropdownMenuItem(value: 'always', child: Text(s.onDemandAlways)),
+                      DropdownMenuItem(
+                        value: 'untrusted_wifi',
+                        child: Text(s.onDemandUntrustedWifi),
+                      ),
+                      DropdownMenuItem(value: 'wifi_only', child: Text(s.onDemandWifiOnly)),
+                      if (widget.isIOS)
+                        DropdownMenuItem(
+                          value: 'cellular_only',
+                          child: Text(s.onDemandCellularOnly),
+                        ),
+                    ],
+                    onChanged: (v) {
+                      if (v != null) {
+                        setState(() {
+                          _onDemandMode = v;
+                          _connectAtLogin = v != 'off';
+                        });
+                      }
+                    },
+                  ),
+                ],
+                if (widget.supportsTrustedWifiSsids && _onDemandMode != 'off') ...<Widget>[
                   const SizedBox(height: 8),
                   TextFormField(
                     controller: _trustedWifiSsidsCtrl,
@@ -924,6 +986,8 @@ class _AppPickerDialogState extends State<_AppPickerDialog> {
   late final Set<String> _selected;
   final TextEditingController _searchCtrl = TextEditingController();
   String _query = '';
+  bool _showSystemApps = false;
+  String? _presetNote;
 
   @override
   void initState() {
@@ -937,6 +1001,20 @@ class _AppPickerDialogState extends State<_AppPickerDialog> {
     super.dispose();
   }
 
+  void _applyChinaAppsPreset() {
+    var added = 0;
+    for (final app in widget.installedApps) {
+      if (kCommonChinaAppPackages.contains(app.packageName)) {
+        if (_selected.add(app.packageName)) {
+          added++;
+        }
+      }
+    }
+    setState(() {
+      _presetNote = widget.strings.chinaAppsExcludedToast(added);
+    });
+  }
+
   @override
   Widget build(BuildContext context) {
     final palette = PortaPalette.of(context);
@@ -948,10 +1026,15 @@ class _AppPickerDialogState extends State<_AppPickerDialog> {
         all.add(InstalledAppInfo(packageName: pkg, label: pkg));
       }
     }
-    final q = _query.trim().toLowerCase();
-    final visible = q.isEmpty
+    final filteredByType = _showSystemApps
         ? all
         : all
+            .where((a) => !a.isSystemApp || _selected.contains(a.packageName))
+            .toList(growable: false);
+    final q = _query.trim().toLowerCase();
+    final visible = q.isEmpty
+        ? filteredByType
+        : filteredByType
             .where(
               (a) =>
                   a.label.toLowerCase().contains(q) ||
@@ -963,7 +1046,7 @@ class _AppPickerDialogState extends State<_AppPickerDialog> {
       title: Text(s.selectApps),
       content: SizedBox(
         width: 420,
-        height: 420,
+        height: 460,
         child: Column(
           children: <Widget>[
             TextField(
@@ -975,7 +1058,43 @@ class _AppPickerDialogState extends State<_AppPickerDialog> {
               ),
               onChanged: (v) => setState(() => _query = v),
             ),
-            const SizedBox(height: 10),
+            const SizedBox(height: 8),
+            Wrap(
+              spacing: 8,
+              runSpacing: 6,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              children: <Widget>[
+                FilterChip(
+                  label: Text(
+                    s.showSystemApps,
+                    style: const TextStyle(fontSize: 12),
+                  ),
+                  selected: _showSystemApps,
+                  onSelected: (v) => setState(() => _showSystemApps = v),
+                  visualDensity: VisualDensity.compact,
+                ),
+                ActionChip(
+                  avatar: Icon(Icons.public_rounded, size: 15, color: palette.accent),
+                  label: Text(
+                    s.excludeChinaApps,
+                    style: const TextStyle(fontSize: 12),
+                  ),
+                  onPressed: _applyChinaAppsPreset,
+                  visualDensity: VisualDensity.compact,
+                ),
+              ],
+            ),
+            if (_presetNote != null) ...<Widget>[
+              const SizedBox(height: 6),
+              Align(
+                alignment: Alignment.centerLeft,
+                child: Text(
+                  _presetNote!,
+                  style: TextStyle(fontSize: 11.5, color: palette.accent),
+                ),
+              ),
+            ],
+            const SizedBox(height: 8),
             Expanded(
               child: visible.isEmpty
                   ? Center(

@@ -72,10 +72,25 @@ Native HTTP/3 clients wait for the server's
 `SETTINGS_ENABLE_CONNECT_PROTOCOL` permission before sending Extended CONNECT
 or generating its device proof, send randomized RFC 9297 GREASE startup padding
 capsules to decorrelate inner handshake sizes, run QUIC BBR congestion control
-with 16 MiB windows and 4 MiB datagram buffers on both client and server while
-preserving exact browser `max_idle_timeout` (`30s`) wire parity, and race
+with 16 MiB windows and 4 MiB datagram buffers (or a 4 MiB / 512 KiB constrained
+memory profile on iOS to stay well below the 50 MiB NetworkExtension jetsam
+ceiling) plus enlarged high-BDP UDP socket buffers (`SO_RCVBUF`/`SO_SNDBUF`),
+support live QUIC connection migration (`quinn::Endpoint::rebind` + RFC 9297
+GREASE path validation) for seamless Wi-Fi ↔ 5G handoffs, share verified
+TLS 1.3 session ticket resumption caches across reconnects, and race
 family-interleaved IPv6/IPv4 QUIC candidates with bounded per-IP handshake
-budgets and anti-DPI jittered (`9..=15s`) keepalives. Their HTTP/2 fallback uses
+budgets and adaptive keepalives (`9..=15s` active, `45s` low-power floor during
+mobile screen-off / Android Doze / iOS `sleep`). On Linux servers and clients,
+TUN packet reads reuse zero-copy `BytesMut` slabs without per-packet heap
+allocations, and Linux servers optionally support multi-queue `IFF_MULTI_QUEUE`
+TUN concurrency (`--tun-queues`). On Android, `libporta_android.so` pumps
+packets directly between a `dup()`'d non-blocking TUN `AsyncFd` and the native
+transport without per-packet JNI `ByteArray` copies or JVM GC churn; on Apple
+platforms, `PortaKit` uses batched C-ABI calls (`porta_send_batch` /
+`porta_receive_batch`) with a single reused scratch buffer. Built-in Safe-DNS
+(`--dns-blocklist`) supports plain domains, wildcards, hosts files, AdGuard/OISD
+rules (`||domain^`), allowlist exceptions (`@@||safe^`), and the zero-config
+`builtin:safe` preset alongside the `porta_dns_blocklist_domains` gauge. Their HTTP/2 fallback uses
 two-byte length-prefixed packets over independent `POST /v1/tunnel` streams
 with 16 MiB stream/connection flow-control windows, randomized startup padding
 frames, and bidirectional idle watchdogs instead of one ordered MASQUE stream,
