@@ -53,12 +53,12 @@ table inet ${NFT_TABLE} {
   comment "porta-managed-router-gateway"
   chain forward {
     type filter hook forward priority filter - 5; policy accept;
-    ct state established,related accept
+    # Fail-closed kill-switch evaluated before established/related so even
+    # pre-existing LAN -> WAN connections cannot leak around the VPN tunnel.
+    iifname "${lan_if}" oifname "${wan_if}" counter drop
     iifname "${lan_if}" oifname "${tun_if}" tcp flags syn tcp option maxseg size set rt mtu
     iifname "${lan_if}" oifname "${tun_if}" accept
     iifname "${tun_if}" oifname "${lan_if}" ct state established,related accept
-    # Fail-closed kill-switch: block LAN clients from leaking directly to WAN.
-    iifname "${lan_if}" oifname "${wan_if}" counter drop
   }
   chain postrouting {
     type nat hook postrouting priority srcnat; policy accept;
@@ -154,7 +154,7 @@ case "$cmd" in
 
     extra_args=("--allow-lan" "--interface" "$tun_if")
     if $bypass_china; then
-      extra_args+=("--bypass-china")
+      die "--bypass-china is incompatible with the strict LAN->WAN kill-switch; route all LAN clients through the tunnel or use per-client profiles"
     fi
     if [[ -n $local_proxy ]]; then
       extra_args+=("--local-proxy" "$local_proxy")

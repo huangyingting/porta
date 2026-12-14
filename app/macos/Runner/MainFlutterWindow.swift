@@ -1545,7 +1545,16 @@ private final class PortaMacLocalProxy {
   }
 
   func stop() {
-    setTunnelActive(false)
+    var toCancel: [(NWConnection, NWConnection?)] = []
+    lock.lock()
+    tunnelActive = false
+    toCancel = Array(activeConnections.values)
+    activeConnections.removeAll()
+    lock.unlock()
+    for (c, u) in toCancel {
+      c.cancel()
+      u?.cancel()
+    }
     listener.cancel()
   }
 
@@ -1622,14 +1631,22 @@ private final class PortaMacLocalProxy {
   }
 
   private func readSocks5Request(client: NWConnection, key: ObjectIdentifier, buffer: Data) {
-    client.receive(minimumIncompleteLength: 4, maximumLength: 512) { [weak self] data, _, _, error in
+    client.receive(minimumIncompleteLength: 1, maximumLength: 512) { [weak self] data, _, isComplete, error in
       guard let self, error == nil, let data, !data.isEmpty else {
-        self?.dropPair(key)
+        if isComplete || error != nil { self?.dropPair(key) }
         return
       }
       var acc = buffer
       acc.append(data)
-      guard acc.count >= 4, acc[0] == 0x05 else {
+      if acc.count > 512 {
+        self.dropPair(key)
+        return
+      }
+      guard acc.count >= 4 else {
+        self.readSocks5Request(client: client, key: key, buffer: acc)
+        return
+      }
+      guard acc[0] == 0x05 else {
         self.dropPair(key)
         return
       }
@@ -1647,7 +1664,11 @@ private final class PortaMacLocalProxy {
       case 0x03:
         guard acc.count >= 5 else { self.readSocks5Request(client: client, key: key, buffer: acc); return }
         let len = Int(acc[4])
-        guard len > 0, acc.count >= 5 + len + 2 else { self.readSocks5Request(client: client, key: key, buffer: acc); return }
+        if len == 0 {
+          self.sendAndClose(client, key: key, payload: Data([0x05, 0x04, 0x00, 0x01, 0, 0, 0, 0, 0, 0]))
+          return
+        }
+        guard acc.count >= 5 + len + 2 else { self.readSocks5Request(client: client, key: key, buffer: acc); return }
         guard let h = String(data: acc[5..<(5 + len)], encoding: .utf8) else {
           self.sendAndClose(client, key: key, payload: Data([0x05, 0x04, 0x00, 0x01, 0, 0, 0, 0, 0, 0]))
           return
@@ -1745,7 +1766,8 @@ private final class PortaMacLocalProxy {
       }
       let localIPs = Self.hostInterfaceIPs()
       for (family, ip) in resolved {
-        if Self.isForbiddenTarget(family: family, ip: ip) || localIPs.contains(ip) {
+        let canonical = Self.canonicalIPString(family: family, ip: ip)
+        if Self.isForbiddenTarget(family: family, ip: ip) || localIPs.contains(canonical) {
           let reply = isSocks5
             ? Data([0x05, 0x02, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
             : Data("HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n".utf8)
@@ -1876,13 +1898,27 @@ private final class PortaMacLocalProxy {
           let len = socklen_t(fam == AF_INET ? MemoryLayout<sockaddr_in>.size : MemoryLayout<sockaddr_in6>.size)
           if getnameinfo(sa, len, &name, socklen_t(name.count), nil, 0, NI_NUMERICHOST) == 0 {
             let ip = String(cString: name).split(separator: "%").first.map(String.init) ?? ""
-            if !ip.isEmpty { out.insert(ip) }
+            if !ip.isEmpty { out.insert(canonicalIPString(family: fam, ip: ip)) }
           }
         }
       }
       cur = entry.pointee.ifa_next
     }
     return out
+  }
+
+  /// Canonicalizes IPv4-mapped IPv6 literals (`::ffff:a.b.c.d`) to their plain
+  /// IPv4 form so host-interface SSRF checks cannot be bypassed via IPv6 aliases.
+  private static func canonicalIPString(family: Int32, ip: String) -> String {
+    guard family == AF_INET6 else { return ip }
+    var addr = in6_addr()
+    guard inet_pton(AF_INET6, ip, &addr) == 1 else { return ip }
+    let bytes = withUnsafeBytes(of: &addr) { Array($0) }
+    guard bytes.count == 16,
+          bytes[0..<10].allSatisfy({ $0 == 0 }),
+          bytes[10] == 0xff, bytes[11] == 0xff
+    else { return ip }
+    return "\(bytes[12]).\(bytes[13]).\(bytes[14]).\(bytes[15])"
   }
 
   private static func isForbiddenTarget(family: Int32, ip: String) -> Bool {

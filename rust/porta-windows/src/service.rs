@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use serde_json::{json, Value};
-use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
 use tokio::net::windows::named_pipe::{ClientOptions, ServerOptions};
 use tokio::runtime::Runtime;
 use tokio::sync::Semaphore;
@@ -212,15 +212,22 @@ async fn handle_pipe_client(
 ) {
     let mut reader = BufReader::new(stream);
     let mut buf = Vec::with_capacity(1024);
-    let Ok(n) = reader.read_until(b'\n', &mut buf).await else {
+    let read_res = tokio::time::timeout(Duration::from_secs(10), async {
+        (&mut reader)
+            .take((MAX_PIPE_LINE_BYTES + 1) as u64)
+            .read_until(b'\n', &mut buf)
+            .await
+    })
+    .await;
+    let Ok(Ok(n)) = read_res else {
         return;
     };
     if n == 0 || buf.len() > MAX_PIPE_LINE_BYTES {
         return;
     }
     let response = match serde_json::from_slice::<Value>(&buf) {
-        Ok(request) => {
-            if request.get("command").and_then(Value::as_str) == Some("poll_events") {
+        Ok(request) => match request.get("command").and_then(Value::as_str) {
+            Some("poll_events") => {
                 let mut events = Vec::new();
                 for _ in 0..32 {
                     match controller.pop_event() {
@@ -229,26 +236,40 @@ async fn handle_pipe_client(
                     }
                 }
                 json!({"events": events})
-            } else {
-                controller.dispatch(&rt, request)
             }
-        }
+            // Closing an unprivileged GUI window detaches from the Windows
+            // Service without stopping the tunnel or setting state.quitting.
+            Some("quit") => controller.dispatch(&rt, json!({"command": "snapshot"})),
+            _ => controller.dispatch(&rt, request),
+        },
         Err(err) => json!({"error": format!("invalid JSON request: {err}")}),
     };
     let mut out = response.to_string();
     out.push('\n');
     let mut stream = reader.into_inner();
-    let _ = stream.write_all(out.as_bytes()).await;
-    let _ = stream.flush().await;
+    let _ = tokio::time::timeout(Duration::from_secs(10), async {
+        let _ = stream.write_all(out.as_bytes()).await;
+        let _ = stream.flush().await;
+    })
+    .await;
 }
 
 /// Runs the Named Pipe control daemon until `cancel` is triggered.
-pub fn run_pipe_daemon(cancel: CancellationToken) -> Result<(), String> {
-    let (runtime, controller) = create_in_process_controller()?;
+/// Calls `on_ready` only after the controller and first pipe instance are ready.
+pub fn run_pipe_daemon(
+    cancel: CancellationToken,
+    on_ready: Option<Box<dyn FnOnce() + Send>>,
+) -> Result<(), String> {
+    let (runtime, controller) = create_in_process_controller(true)?;
     let result = runtime.block_on(async {
         let semaphore = Arc::new(Semaphore::new(MAX_PIPE_CLIENTS));
         let mut server = create_hardened_pipe_server(true)?;
         let rt_handle = tokio::runtime::Handle::current();
+        // Auto-connect any profile marked `connect_at_login` when the service starts.
+        let _ = controller.dispatch(&rt_handle, json!({"command": "connect_at_login"}));
+        if let Some(cb) = on_ready {
+            cb();
+        }
 
         loop {
             tokio::select! {
@@ -257,10 +278,33 @@ pub fn run_pipe_daemon(cancel: CancellationToken) -> Result<(), String> {
                 res = server.connect() => {
                     if let Err(err) = res {
                         eprintln!("porta-service: named pipe accept failed: {err}");
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                        match create_hardened_pipe_server(false) {
+                            Ok(next) => server = next,
+                            Err(create_err) => {
+                                eprintln!("porta-service: recreate pipe failed: {create_err}");
+                                tokio::time::sleep(Duration::from_millis(500)).await;
+                            }
+                        }
                         continue;
                     }
                     let connected = server;
-                    server = create_hardened_pipe_server(false)?;
+                    loop {
+                        match create_hardened_pipe_server(false) {
+                            Ok(next) => {
+                                server = next;
+                                break;
+                            }
+                            Err(err) => {
+                                eprintln!("porta-service: create next pipe instance failed: {err}");
+                                if cancel.is_cancelled() {
+                                    drop(connected);
+                                    return Ok::<(), String>(());
+                                }
+                                tokio::time::sleep(Duration::from_millis(200)).await;
+                            }
+                        }
+                    }
                     let Ok(permit) = Arc::clone(&semaphore).try_acquire_owned() else {
                         drop(connected);
                         continue;
@@ -350,8 +394,10 @@ unsafe extern "system" fn service_main(_argc: u32, _argv: *mut *mut u16) {
         *guard = Some(cancel.clone());
     }
 
-    report_scm_status(SERVICE_RUNNING, 0, 0);
-    let exit_code = match run_pipe_daemon(cancel) {
+    let exit_code = match run_pipe_daemon(
+        cancel,
+        Some(Box::new(|| report_scm_status(SERVICE_RUNNING, 0, 0))),
+    ) {
         Ok(()) => 0,
         Err(_) => 1,
     };
@@ -376,7 +422,7 @@ pub extern "C" fn porta_win_run_service(foreground: bool) -> i32 {
                     sig_cancel.cancel();
                 }
             });
-            return match run_pipe_daemon(cancel) {
+            return match run_pipe_daemon(cancel, None) {
                 Ok(()) => 0,
                 Err(err) => {
                     eprintln!("porta-service: {err}");

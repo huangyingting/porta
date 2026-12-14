@@ -6,7 +6,7 @@
 //! newly discovered routable unicast `/32` and `/128` host bypass routes with
 //! bounded TTL-aware caching.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::time::{Duration, Instant};
 
@@ -66,7 +66,7 @@ impl DomainRuleMatcher {
 }
 
 /// Bounded TTL-aware cache of dynamically discovered bypass host routes.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct DynamicDomainCache {
     entries: HashMap<IpAddr, Instant>,
 }
@@ -160,17 +160,19 @@ pub fn is_routable_bypass_ip(ip: IpAddr) -> bool {
 }
 
 /// Inspects an incoming IPv4/IPv6 packet from the tunnel; if it is a UDP/53
-/// DNS `NOERROR` response whose queried name matches `matcher`, extracts all
-/// routable `A` and `AAAA` answer IPs and their TTLs.
+/// DNS `NOERROR` response **sourced from `trusted_dns`** whose queried name
+/// matches `matcher`, extracts all routable `A` and `AAAA` answer IPs bound to
+/// the matched question / CNAME chain along with their TTLs.
 pub fn extract_dns_bypass_ips(
     ip_packet: &[u8],
+    trusted_dns: IpAddr,
     matcher: &DomainRuleMatcher,
 ) -> Option<(String, Vec<(IpAddr, u32)>)> {
     if matcher.is_empty() || ip_packet.len() < 28 {
         return None;
     }
     let version = ip_packet[0] >> 4;
-    let udp = match version {
+    let (src_ip, udp) = match version {
         4 => {
             let ihl = usize::from(ip_packet[0] & 0x0f) * 4;
             if ihl < 20 || ip_packet.len() < ihl + 8 {
@@ -184,16 +186,27 @@ pub fn extract_dns_bypass_ips(
             if ip_packet[9] != 17 {
                 return None;
             }
-            &ip_packet[ihl..]
+            let src = IpAddr::V4(Ipv4Addr::new(
+                ip_packet[12],
+                ip_packet[13],
+                ip_packet[14],
+                ip_packet[15],
+            ));
+            (src, &ip_packet[ihl..])
         }
         6 => {
             if ip_packet.len() < 48 || ip_packet[6] != 17 {
                 return None;
             }
-            &ip_packet[40..]
+            let mut octets = [0_u8; 16];
+            octets.copy_from_slice(&ip_packet[8..24]);
+            (IpAddr::V6(Ipv6Addr::from(octets)), &ip_packet[40..])
         }
         _ => return None,
     };
+    if src_ip != trusted_dns {
+        return None;
+    }
     let src_port = u16::from_be_bytes([udp[0], udp[1]]);
     if src_port != 53 {
         return None;
@@ -237,10 +250,12 @@ fn parse_dns_response(
         offset = next + 4;
     }
     let domain = matched_domain?;
+    let mut allowed_owners = HashSet::new();
+    allowed_owners.insert(domain.clone());
 
     let mut results = Vec::new();
     for _ in 0..ancount {
-        let (_owner, next) = read_dns_name(dns, offset)?;
+        let (owner, next) = read_dns_name(dns, offset)?;
         if next + 10 > dns.len() {
             break;
         }
@@ -253,8 +268,16 @@ fn parse_dns_response(
         if rdata_end > dns.len() {
             break;
         }
-        if rclass == 1 {
-            if rtype == 1 && rdlength == 4 {
+        let owner_authorized = allowed_owners.contains(&owner) || matcher.matches(&owner);
+        if rclass == 1 && owner_authorized {
+            if rtype == 5 {
+                // Follow CNAME chain so A/AAAA records for the canonical alias are bound to `domain`.
+                if let Some((cname_target, _)) = read_dns_name(dns, rdata_start) {
+                    if !cname_target.is_empty() {
+                        allowed_owners.insert(cname_target);
+                    }
+                }
+            } else if rtype == 1 && rdlength == 4 {
                 let ip = IpAddr::V4(Ipv4Addr::new(
                     dns[rdata_start],
                     dns[rdata_start + 1],
@@ -424,6 +447,8 @@ mod tests {
     #[test]
     fn snoops_a_and_aaaa_records_and_skips_protected_or_non_routable_ips() {
         let matcher = DomainRuleMatcher::from_domains(["*.corp.example.com"]);
+        let trusted_dns: IpAddr = "1.1.1.1".parse().unwrap();
+        let untrusted_src: IpAddr = "198.51.100.200".parse().unwrap();
         let pkt = build_ipv4_udp_dns_response(
             "api.corp.example.com",
             &[
@@ -434,7 +459,10 @@ mod tests {
             ],
             120,
         );
-        let (domain, ips) = extract_dns_bypass_ips(&pkt, &matcher).expect("matched");
+        // Forged UDP/53 packets not from the trusted tunnel DNS IP must be ignored.
+        assert!(extract_dns_bypass_ips(&pkt, untrusted_src, &matcher).is_none());
+
+        let (domain, ips) = extract_dns_bypass_ips(&pkt, trusted_dns, &matcher).expect("matched");
         assert_eq!(domain, "api.corp.example.com");
         assert_eq!(
             ips,
@@ -449,7 +477,7 @@ mod tests {
             &["198.51.100.99".parse().unwrap()],
             120,
         );
-        assert!(extract_dns_bypass_ips(&unrelated, &matcher).is_none());
+        assert!(extract_dns_bypass_ips(&unrelated, trusted_dns, &matcher).is_none());
 
         let mut cache = DynamicDomainCache::new();
         let now = Instant::now();
@@ -466,11 +494,12 @@ mod tests {
     #[test]
     fn malformed_compression_loop_never_panics() {
         let matcher = DomainRuleMatcher::from_domains(["example.com"]);
+        let trusted_dns: IpAddr = "1.1.1.1".parse().unwrap();
         let mut pkt =
             build_ipv4_udp_dns_response("a.example.com", &["1.1.1.1".parse().unwrap()], 60);
         // Corrupt the QNAME into a self-referential compression pointer at DNS offset 12.
         pkt[28 + 12] = 0xc0;
         pkt[28 + 13] = 0x0c;
-        assert!(extract_dns_bypass_ips(&pkt, &matcher).is_none());
+        assert!(extract_dns_bypass_ips(&pkt, trusted_dns, &matcher).is_none());
     }
 }

@@ -227,6 +227,7 @@ pub(crate) struct Controller {
     network_state: PathBuf,
     log: ActivityLog,
     startup_error: Option<String>,
+    running_as_service: bool,
     state: Mutex<DesktopState>,
     log_lock: Mutex<()>,
     events: Mutex<VecDeque<String>>,
@@ -238,6 +239,7 @@ impl Controller {
         network_state: PathBuf,
         log: ActivityLog,
         startup_error: Option<String>,
+        running_as_service: bool,
     ) -> Result<Self, String> {
         let profiles = store.list().map_err(|error| error.to_string())?;
         let selected_id = profiles
@@ -291,6 +293,7 @@ impl Controller {
             network_state,
             log,
             startup_error,
+            running_as_service,
             state: Mutex::new(DesktopState {
                 selected_id,
                 active_id: String::new(),
@@ -722,6 +725,11 @@ impl Controller {
 
     /// Keeps this user's per-SID logon task in step with the profiles.
     fn sync_login_task(&self) -> Result<(), String> {
+        if self.running_as_service {
+            // The PortaClient Windows Service auto-starts on boot and connects
+            // any profile marked `connect_at_login` directly without schtasks.
+            return Ok(());
+        }
         use std::os::windows::process::CommandExt as _;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         let enabled = self
@@ -1811,7 +1819,9 @@ impl Controller {
     }
 }
 
-pub(crate) fn create_in_process_controller() -> Result<(Runtime, Arc<Controller>), String> {
+pub(crate) fn create_in_process_controller(
+    running_as_service: bool,
+) -> Result<(Runtime, Arc<Controller>), String> {
     let data_directory = paths::roaming_app_data()
         .map_err(|error| error.to_string())?
         .join("Porta");
@@ -1832,7 +1842,13 @@ pub(crate) fn create_in_process_controller() -> Result<(Runtime, Arc<Controller>
         .enable_all()
         .build()
         .map_err(|error| error.to_string())?;
-    let controller = Arc::new(Controller::new(store, network_state, log, startup_error)?);
+    let controller = Arc::new(Controller::new(
+        store,
+        network_state,
+        log,
+        startup_error,
+        running_as_service,
+    )?);
     Ok((runtime, controller))
 }
 
@@ -1850,7 +1866,7 @@ fn create_handle() -> Result<PortaWinHandle, String> {
         }));
     }
     drop(pipe_runtime);
-    let (runtime, controller) = create_in_process_controller()?;
+    let (runtime, controller) = create_in_process_controller(false)?;
     Ok(PortaWinHandle(HandleInner::InProcess {
         runtime,
         controller,

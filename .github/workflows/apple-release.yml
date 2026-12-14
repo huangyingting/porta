@@ -63,7 +63,17 @@ jobs:
           app_path=$(find app/build/macos/Build/Products/Release -maxdepth 1 -name '*.app' | head -n 1)
           test -d "$app_path"
           if [ -n "${APPLE_DEVELOPER_ID_APP:-}" ]; then
-            codesign --force --deep --options runtime --timestamp \
+            # Sign nested binaries/frameworks inside-out preserving entitlements,
+            # then sign the outer .app bundle with Release.entitlements (no --deep).
+            find "$app_path/Contents/Frameworks" "$app_path/Contents/PlugIns" \
+              -maxdepth 3 \( -name '*.dylib' -o -name '*.framework' -o -name '*.appex' \) 2>/dev/null | \
+              while IFS= read -r item; do
+                codesign --force --options runtime --timestamp \
+                  --preserve-metadata=entitlements \
+                  --sign "$APPLE_DEVELOPER_ID_APP" "$item"
+              done
+            codesign --force --options runtime --timestamp \
+              --entitlements app/macos/Runner/Release.entitlements \
               --sign "$APPLE_DEVELOPER_ID_APP" "$app_path"
             codesign --verify --deep --strict --verbose=2 "$app_path"
           else

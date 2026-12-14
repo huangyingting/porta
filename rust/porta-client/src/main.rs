@@ -957,6 +957,10 @@ mod windows {
         check_update: bool,
     }
 
+    pub fn run_service_sync(foreground: bool) -> Result<(), client::RunError> {
+        run_windows_service_dll(foreground)
+    }
+
     fn run_windows_service_dll(foreground: bool) -> Result<(), client::RunError> {
         use std::os::windows::ffi::OsStrExt as _;
         use windows_sys::Win32::Foundation::FreeLibrary;
@@ -1880,16 +1884,34 @@ async fn main() {
 }
 
 #[cfg(target_os = "windows")]
-#[tokio::main]
-async fn main() {
-    let mut arguments = std::env::args_os().skip(1);
-    if let (Some(first), None) = (arguments.next(), arguments.next()) {
-        if first == "--version" || first == "-version" {
-            println!("{}", porta_client::VERSION.trim());
-            return;
-        }
+fn main() {
+    let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+    if args.len() == 1 && (args[0] == "--version" || args[0] == "-version") {
+        println!("{}", porta_client::VERSION.trim());
+        return;
     }
-    if let Err(error) = windows::run().await {
+    // Run Windows Service / foreground Named Pipe daemon before creating any
+    // Tokio runtime in porta-client.exe so porta_windows.dll owns its runtime
+    // cleanly without nested block_on panics.
+    if args.iter().any(|a| a == "--service" || a == "--daemon") {
+        let foreground = args.iter().any(|a| a == "--daemon");
+        if let Err(error) = windows::run_service_sync(foreground) {
+            eprintln!("porta-client: {error}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    let runtime = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(error) => {
+            eprintln!("porta-client: failed to initialize async runtime: {error}");
+            std::process::exit(1);
+        }
+    };
+    if let Err(error) = runtime.block_on(windows::run()) {
         if !matches!(error, porta_client::windows::client::RunError::Cancelled) {
             eprintln!("porta-client: {error}");
             std::process::exit(1);

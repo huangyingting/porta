@@ -1674,6 +1674,8 @@ async fn run_connection(
     let (errors_tx, mut errors_rx) = mpsc::channel::<PumpError>(2);
     let (dns_bypass_tx, mut dns_bypass_rx) =
         mpsc::channel::<(String, Vec<(std::net::IpAddr, u32)>)>(32);
+    let base_routing = connection.routing.clone();
+    let trusted_dns = connection.lease.dns.map(std::net::IpAddr::V4);
     let mut dynamic_domains = crate::domain_router::DynamicDomainCache::new();
 
     let upload_connection = connection.clone();
@@ -1738,9 +1740,9 @@ async fn run_connection(
                     }
                 }
             };
-            if !download_matcher.is_empty() {
+            if let Some(dns_ip) = trusted_dns.filter(|_| !download_matcher.is_empty()) {
                 if let Some(matched) =
-                    crate::domain_router::extract_dns_bypass_ips(&packet, &download_matcher)
+                    crate::domain_router::extract_dns_bypass_ips(&packet, dns_ip, &download_matcher)
                 {
                     let _ = download_dns_tx.try_send(matched);
                 }
@@ -1794,14 +1796,18 @@ async fn run_connection(
                 });
             }
             Some((domain, ips)) = dns_bypass_rx.recv(), if !domain_matcher.is_empty() => {
-                if runtime.routing.is_full_tunnel() {
+                if base_routing.is_full_tunnel() {
                     let mut protected = vec![connection.remote_address.ip()];
-                    if let Some(dns_ip) = connection.lease.dns {
-                        protected.push(std::net::IpAddr::V4(dns_ip));
+                    if let Some(dns_ip) = trusted_dns {
+                        protected.push(dns_ip);
                     }
-                    let added = dynamic_domains.record(&ips, &protected, Instant::now());
+                    let now = Instant::now();
+                    let mut candidate_cache = dynamic_domains.clone();
+                    let added = candidate_cache.record(&ips, &protected, now);
                     if !added.is_empty() {
-                        let updated_routing = runtime.routing.with_exclusions(&added);
+                        // Rebuild from base_routing so expired dynamic entries are pruned.
+                        let active_dynamic = candidate_cache.active_prefixes(now);
+                        let updated_routing = base_routing.with_exclusions(&active_dynamic);
                         if let (Some(network), Some(dev)) = (runtime.network.as_mut(), runtime.device.as_ref()) {
                             if network
                                 .up(
@@ -1813,6 +1819,7 @@ async fn run_connection(
                                 .await
                                 .is_ok()
                             {
+                                dynamic_domains = candidate_cache;
                                 runtime.routing = updated_routing;
                                 observer(runtime.event(
                                     State::Connected,

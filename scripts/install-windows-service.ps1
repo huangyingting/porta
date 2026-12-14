@@ -52,14 +52,19 @@ if ($existing) {
     if ($existing.Status -ne "Stopped") {
         Stop-Service -Name $serviceName -Force -ErrorAction SilentlyContinue
     }
-    & sc.exe config $serviceName binPath= $binPath start= auto | Out-Null
-    if ($LASTEXITCODE -ne 0) { throw "sc.exe config failed ($LASTEXITCODE)" }
-} else {
-    & sc.exe create $serviceName binPath= $binPath start= auto DisplayName= "Porta VPN Service" | Out-Null
-    if ($LASTEXITCODE -ne 0) { throw "sc.exe create failed ($LASTEXITCODE)" }
+    & sc.exe delete $serviceName | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "sc.exe delete $serviceName failed ($LASTEXITCODE)" }
+    Start-Sleep -Seconds 1
 }
 
-& sc.exe description $serviceName "Privileged Porta VPN tunnel, Wintun, and WFP leak-protection service." | Out-Null
+# Use New-Service so PowerShell 5.1 preserves embedded quotes around paths with spaces.
+New-Service `
+    -Name $serviceName `
+    -BinaryPathName $binPath `
+    -DisplayName "Porta VPN Service" `
+    -Description "Privileged Porta VPN tunnel, Wintun, and WFP leak-protection service." `
+    -StartupType Automatic | Out-Null
+
 & sc.exe failure $serviceName reset= 86400 actions= restart/5000/restart/15000/restart/30000 | Out-Null
 Start-Service -Name $serviceName
 Write-Host "PortaClient Windows Service installed and started ($binPath)."

@@ -15,7 +15,7 @@ LAN_IF="${PORTA_LAN_IF:-br-lan}"
 WAN_IF="${PORTA_WAN_IF:-wan}"
 TUN_IF="${PORTA_TUN_IF:-porta0}"
 PROFILE_FILE="${PORTA_PROFILE_FILE:-/etc/porta-profile.uri}"
-EXTRA_ARGS="${PORTA_EXTRA_ARGS:---allow-lan --bypass-china}"
+EXTRA_ARGS="${PORTA_EXTRA_ARGS:---allow-lan}"
 
 apply_nft_rules() {
     nft -f - <<EOF
@@ -25,11 +25,10 @@ table inet porta_router_gw {
   comment "porta-managed-router-gateway"
   chain forward {
     type filter hook forward priority filter - 5; policy accept;
-    ct state established,related accept
+    iifname "${LAN_IF}" oifname "${WAN_IF}" counter drop
     iifname "${LAN_IF}" oifname "${TUN_IF}" tcp flags syn tcp option maxseg size set rt mtu
     iifname "${LAN_IF}" oifname "${TUN_IF}" accept
     iifname "${TUN_IF}" oifname "${LAN_IF}" ct state established,related accept
-    iifname "${LAN_IF}" oifname "${WAN_IF}" counter drop
   }
   chain postrouting {
     type nat hook postrouting priority srcnat; policy accept;

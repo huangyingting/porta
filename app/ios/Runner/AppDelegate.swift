@@ -1679,7 +1679,7 @@ struct PortaStatusIntent: AppIntent {
   }
 }
 
-@available(iOS 16.0, *)
+@available(iOS 17.0, *)
 struct PortaShortcutsProvider: AppShortcutsProvider {
   static var appShortcuts: [AppShortcut] {
     AppShortcut(
