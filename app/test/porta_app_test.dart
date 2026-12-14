@@ -24,7 +24,7 @@ class _FakeBackend extends PortaBackend {
 
   PortaSnapshot state = const PortaSnapshot(
     platform: 'linux',
-    version: '0.1.77',
+    version: '0.1.78',
     selectedProfileId: 'p1',
     status: 'Disconnected',
     detail: 'Choose a profile to connect securely.',
