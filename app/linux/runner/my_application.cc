@@ -38,9 +38,12 @@ struct _MyApplication {
   GtkWindow* main_window;
   FlMethodChannel* tray_channel;
   GDBusConnection* dbus;
+  GCancellable* dbus_cancellable;
   guint sni_registration_id;
+  guint sni_watcher_id;
   gchar* tray_title;
   gboolean tray_connected;
+  gchar* initial_deep_link;
 };
 
 G_DEFINE_TYPE(MyApplication, my_application, GTK_TYPE_APPLICATION)
@@ -110,12 +113,36 @@ static const GDBusInterfaceVTable kSniVTable = {
     {nullptr},
 };
 
+static void sni_watcher_appeared_cb(GDBusConnection* connection,
+                                    const gchar* /*name*/,
+                                    const gchar* /*name_owner*/,
+                                    gpointer user_data) {
+  MyApplication* self = MY_APPLICATION(user_data);
+  if (self->sni_registration_id == 0) {
+    return;
+  }
+  g_dbus_connection_call(
+      connection, "org.kde.StatusNotifierWatcher", "/StatusNotifierWatcher",
+      "org.kde.StatusNotifierWatcher", "RegisterStatusNotifierItem",
+      g_variant_new("(s)", "/StatusNotifierItem"), nullptr,
+      G_DBUS_CALL_FLAGS_NONE, -1, self->dbus_cancellable, nullptr, nullptr);
+}
+
 static void register_sni_on_bus(GObject* /*source*/, GAsyncResult* res,
                                 gpointer user_data) {
-  MyApplication* self = MY_APPLICATION(user_data);
   g_autoptr(GError) error = nullptr;
   GDBusConnection* bus = g_bus_get_finish(res, &error);
   if (bus == nullptr) {
+    return;
+  }
+  if (g_error_matches(error, G_IO_ERROR, G_IO_ERROR_CANCELLED)) {
+    g_object_unref(bus);
+    return;
+  }
+  MyApplication* self = MY_APPLICATION(user_data);
+  if (self->dbus_cancellable != nullptr &&
+      g_cancellable_is_cancelled(self->dbus_cancellable)) {
+    g_object_unref(bus);
     return;
   }
   self->dbus = bus;
@@ -130,18 +157,29 @@ static void register_sni_on_bus(GObject* /*source*/, GAsyncResult* res,
   if (self->sni_registration_id == 0) {
     return;
   }
-  g_dbus_connection_call(
-      self->dbus, "org.kde.StatusNotifierWatcher", "/StatusNotifierWatcher",
-      "org.kde.StatusNotifierWatcher", "RegisterStatusNotifierItem",
-      g_variant_new("(s)", "/StatusNotifierItem"), nullptr,
-      G_DBUS_CALL_FLAGS_NONE, -1, nullptr, nullptr, nullptr);
+  self->sni_watcher_id = g_bus_watch_name_on_connection(
+      self->dbus, "org.kde.StatusNotifierWatcher",
+      G_BUS_NAME_WATCHER_FLAGS_NONE, sni_watcher_appeared_cb, nullptr, self,
+      nullptr);
 }
 
 static void tray_method_call_cb(FlMethodChannel* /*channel*/,
                                 FlMethodCall* method_call,
                                 gpointer user_data) {
   MyApplication* self = MY_APPLICATION(user_data);
-  if (g_strcmp0(fl_method_call_get_name(method_call), "updateTray") == 0) {
+  const gchar* name = fl_method_call_get_name(method_call);
+  if (g_strcmp0(name, "consumeInitialLink") == 0) {
+    g_autoptr(FlValue) response = nullptr;
+    if (self->initial_deep_link != nullptr) {
+      response = fl_value_new_string(self->initial_deep_link);
+      std::memset(self->initial_deep_link, 0,
+                  std::strlen(self->initial_deep_link));
+      g_clear_pointer(&self->initial_deep_link, g_free);
+    }
+    fl_method_call_respond_success(method_call, response, nullptr);
+    return;
+  }
+  if (g_strcmp0(name, "updateTray") == 0) {
     FlValue* args = fl_method_call_get_args(method_call);
     const gchar* status = "Disconnected";
     const gchar* profile = "";
@@ -222,7 +260,9 @@ static void my_application_activate(GApplication* application) {
       "dev.porta/desktop_tray", FL_METHOD_CODEC(codec));
   fl_method_channel_set_method_call_handler(
       self->tray_channel, tray_method_call_cb, self, nullptr);
-  g_bus_get(G_BUS_TYPE_SESSION, nullptr, register_sni_on_bus, self);
+  self->dbus_cancellable = g_cancellable_new();
+  g_bus_get(G_BUS_TYPE_SESSION, self->dbus_cancellable, register_sni_on_bus,
+            self);
 
   gtk_widget_grab_focus(GTK_WIDGET(view));
 }
@@ -256,6 +296,14 @@ static void my_application_startup(GApplication* application) {
 // Implements GApplication::shutdown.
 static void my_application_shutdown(GApplication* application) {
   MyApplication* self = MY_APPLICATION(application);
+  if (self->dbus_cancellable != nullptr) {
+    g_cancellable_cancel(self->dbus_cancellable);
+    g_clear_object(&self->dbus_cancellable);
+  }
+  if (self->sni_watcher_id != 0) {
+    g_bus_unwatch_name(self->sni_watcher_id);
+    self->sni_watcher_id = 0;
+  }
   if (self->dbus != nullptr && self->sni_registration_id != 0) {
     g_dbus_connection_unregister_object(self->dbus, self->sni_registration_id);
     self->sni_registration_id = 0;
@@ -271,6 +319,11 @@ static void my_application_dispose(GObject* object) {
   MyApplication* self = MY_APPLICATION(object);
   g_clear_pointer(&self->dart_entrypoint_arguments, g_strfreev);
   g_clear_pointer(&self->tray_title, g_free);
+  if (self->initial_deep_link != nullptr) {
+    std::memset(self->initial_deep_link, 0,
+                std::strlen(self->initial_deep_link));
+    g_clear_pointer(&self->initial_deep_link, g_free);
+  }
   G_OBJECT_CLASS(my_application_parent_class)->dispose(object);
 }
 
@@ -284,6 +337,18 @@ static void my_application_class_init(MyApplicationClass* klass) {
 }
 
 static void my_application_init(MyApplication* self) {}
+
+void my_application_set_initial_deep_link(MyApplication* self,
+                                          const gchar* uri) {
+  if (self->initial_deep_link != nullptr) {
+    std::memset(self->initial_deep_link, 0,
+                std::strlen(self->initial_deep_link));
+    g_clear_pointer(&self->initial_deep_link, g_free);
+  }
+  if (uri != nullptr && *uri != '\0') {
+    self->initial_deep_link = g_strdup(uri);
+  }
+}
 
 MyApplication* my_application_new() {
   // Set the program name to the application ID, which helps various systems

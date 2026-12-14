@@ -43,6 +43,7 @@ import org.json.JSONObject
 
 class TunnelService : VpnService() {
     private val running = AtomicBoolean(false)
+    @Volatile private var latestStartId = -1
     private val generation = AtomicLong(0)
     private val uploadedBytes = AtomicLong(0)
     private val downloadedBytes = AtomicLong(0)
@@ -80,6 +81,7 @@ class TunnelService : VpnService() {
 
     @Synchronized
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        latestStartId = startId
         if (intent?.action == ACTION_STOP) {
             stopTunnel("Disconnected")
             return START_NOT_STICKY
@@ -1455,7 +1457,8 @@ class TunnelService : VpnService() {
         logEvent(message)
         sendStatus(message)
         stopForeground(STOP_FOREGROUND_REMOVE)
-        stopSelfResult(startId)
+        val effectiveStartId = if (latestStartId >= startId) latestStartId else startId
+        stopSelfResult(effectiveStartId)
     }
 
     private fun buildEffectiveExcludeRoutes(network: Network): List<String> {
@@ -1787,6 +1790,7 @@ class TunnelService : VpnService() {
         private const val STATUS_PERMISSION = "dev.porta.android.permission.STATUS"
 
         fun currentStatus(): String = currentStatus
+        fun isRunning(): Boolean = currentSessionId != NO_SESSION
         fun currentProfileId(): String? = currentProfileId
         fun currentConnectedServer(): String = currentConnectedServer
         internal fun currentSessionId(): Long = currentSessionId

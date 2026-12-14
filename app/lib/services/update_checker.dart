@@ -63,6 +63,7 @@ class UpdateChecker {
     final client = HttpClient()..connectionTimeout = timeout;
     try {
       final request = await client.getUrl(versionUri).timeout(timeout);
+      request.followRedirects = false;
       request.headers.set(HttpHeaders.acceptHeader, 'application/json');
       final response = await request.close().timeout(timeout);
       if (response.statusCode != 200) return null;
@@ -96,12 +97,22 @@ class UpdateChecker {
     if (base == null || base.scheme.toLowerCase() != 'https' || base.host.isEmpty) {
       return null;
     }
-    final versionUri = base.replace(path: '/v1/version', query: '');
+    final versionUri = Uri(
+      scheme: base.scheme,
+      host: base.host,
+      port: base.hasPort ? base.port : null,
+      path: '/v1/version',
+    );
     final latest = await fetchVersion(versionUri, timeout);
     if (latest == null || !isNewerVersion(latest, currentVersion)) {
       return null;
     }
-    final downloadUri = base.replace(path: '/portal/downloads', query: '');
+    final downloadUri = Uri(
+      scheme: base.scheme,
+      host: base.host,
+      port: base.hasPort ? base.port : null,
+      path: '/portal/downloads',
+    );
     return UpdateInfo(
       latestVersion: latest,
       currentVersion: currentVersion,

@@ -24,7 +24,7 @@ class _FakeBackend extends PortaBackend {
 
   PortaSnapshot state = const PortaSnapshot(
     platform: 'linux',
-    version: '0.1.78',
+    version: '0.1.79',
     selectedProfileId: 'p1',
     status: 'Disconnected',
     detail: 'Choose a profile to connect securely.',
@@ -504,6 +504,9 @@ void main() {
     // Secret token must not appear unobscured in the visible quick-setup or server URL text fields.
     expect(find.textContaining('token=abc'), findsNothing);
 
+    await tester.ensureVisible(
+      find.widgetWithText(FilledButton, 'Save Profile'),
+    );
     await tester.tap(find.widgetWithText(FilledButton, 'Save Profile'));
     await tester.pumpAndSettle();
 
@@ -1285,6 +1288,159 @@ void main() {
     expect(isValidLocalProxyAddr('127.0.0.1:0'), isFalse);
     expect(isValidLocalProxyAddr('127.0.0.1:70000'), isFalse);
     expect(isValidLocalProxyAddr('bad:addr'), isFalse);
+  });
+
+  test('GatewayProber probes more than 12 gateways in bounded concurrent batches', () async {
+    var active = 0;
+    var maxActive = 0;
+    final prober = GatewayProber(
+      probeEndpoint: (url, _) async {
+        active++;
+        if (active > maxActive) maxActive = active;
+        await Future<void>.delayed(const Duration(milliseconds: 5));
+        active--;
+        return GatewayProbeResult(
+          url: url,
+          host: Uri.parse(url).host,
+          latencyMs: 20,
+          reachable: true,
+        );
+      },
+    );
+    final urls = List<String>.generate(
+      18,
+      (i) => 'https://gw$i.porta.example:443',
+    );
+    final results = await prober.probeAll(urls);
+    expect(results.length, 18);
+    expect(maxActive, lessThanOrEqualTo(8));
+  });
+
+  testWidgets('ProfileEditorSheet auto-expands imported bypasses and preserves raw porta:// exclusions',
+      (WidgetTester tester) async {
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: buildPortaTheme(Brightness.dark),
+        home: Scaffold(
+          body: ProfileEditorSheet(
+            strings: const PortaStrings(PortaLocale.en),
+            supportsConnectAtLogin: false,
+            supportsQrScan: false,
+            initialProfileUri:
+                'porta://profile?v=1&name=Corp&server=https://gw.example.com&token=tok123'
+                '&exclude=198.51.100.0/24&exclude_domain=corp.example.com',
+            onScanQr: () async => null,
+            onSave: (_) async => true,
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    expect(find.text('198.51.100.0/24'), findsOneWidget);
+    expect(find.text('corp.example.com'), findsOneWidget);
+
+    ProfileDraft? rawSaved;
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: buildPortaTheme(Brightness.dark),
+        home: Scaffold(
+          body: ProfileEditorSheet(
+            key: const ValueKey<String>('raw-paste'),
+            strings: const PortaStrings(PortaLocale.en),
+            supportsConnectAtLogin: false,
+            supportsQrScan: false,
+            onScanQr: () async => null,
+            onSave: (draft) async {
+              rawSaved = draft;
+              return true;
+            },
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    await tester.enterText(
+      find.widgetWithText(TextFormField, 'Profile Name'),
+      'DirectPaste',
+    );
+    await tester.enterText(
+      find.widgetWithText(TextFormField, 'Gateway URL or porta://profile'),
+      'porta://profile?v=1&server=https://gw.example.com&token=tok123&exclude=198.51.100.0/24&bypass_china=1',
+    );
+    await tester.pumpAndSettle();
+
+    await tester.ensureVisible(find.widgetWithText(FilledButton, 'Save Profile'));
+    await tester.tap(find.widgetWithText(FilledButton, 'Save Profile'));
+    await tester.pumpAndSettle();
+
+    expect(rawSaved, isNotNull);
+    expect(rawSaved!.excludeRoutes, isNull);
+    expect(rawSaved!.excludeDomains, isNull);
+    expect(rawSaved!.bypassChina, isNull);
+  });
+
+  test('PortaController checks updates once manifest-only profile connects and reports connectedServer',
+      () async {
+    final backend = _FakeBackend();
+    backend.state = const PortaSnapshot(
+      platform: 'linux',
+      version: '1.0.0',
+      profiles: <PortaProfile>[
+        PortaProfile(
+          id: 'm1',
+          name: 'Fleet',
+          serverUrl: '',
+          manifestSources: <String>['https://cdn.example/manifest'],
+          selected: true,
+        ),
+      ],
+      selectedProfileId: 'm1',
+      status: 'Disconnected',
+    );
+    var fetchCount = 0;
+    final controller = PortaController(
+      backend: backend,
+      updateChecker: UpdateChecker(
+        fetchVersion: (uri, _) async {
+          fetchCount++;
+          expect(uri.toString(), 'https://sg.porta.example/v1/version');
+          return '2.0.0';
+        },
+      ),
+    );
+    await controller.start();
+    expect(fetchCount, 0);
+    expect(controller.availableUpdate, isNull);
+
+    backend._snapCtrl.add(
+      const PortaSnapshot(
+        platform: 'linux',
+        version: '1.0.0',
+        profiles: <PortaProfile>[
+          PortaProfile(
+            id: 'm1',
+            name: 'Fleet',
+            serverUrl: '',
+            manifestSources: <String>['https://cdn.example/manifest'],
+            selected: true,
+            active: true,
+          ),
+        ],
+        selectedProfileId: 'm1',
+        activeProfileId: 'm1',
+        status: 'Connected',
+        connected: true,
+        running: true,
+        connectedServer: 'https://sg.porta.example',
+      ),
+    );
+    await Future<void>.delayed(const Duration(milliseconds: 20));
+    expect(fetchCount, 1);
+    expect(controller.availableUpdate?.latestVersion, '2.0.0');
+
+    controller.dispose();
   });
 }
 

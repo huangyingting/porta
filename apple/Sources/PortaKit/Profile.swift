@@ -22,6 +22,7 @@ public struct Profile: Equatable {
     public var echConfig: String?
     public var bypassChina: Bool
     public var excludeRoutes: [String]
+    public var excludeDomains: [String]
 
     public init(
         server: String,
@@ -42,7 +43,8 @@ public struct Profile: Equatable {
         tlsEch: String? = nil,
         echConfig: String? = nil,
         bypassChina: Bool = false,
-        excludeRoutes: [String] = []
+        excludeRoutes: [String] = [],
+        excludeDomains: [String] = []
     ) {
         self.server = server
         self.token = token
@@ -63,6 +65,7 @@ public struct Profile: Equatable {
         self.echConfig = echConfig
         self.bypassChina = bypassChina
         self.excludeRoutes = excludeRoutes
+        self.excludeDomains = excludeDomains
     }
 
     /// Parses a setup link, rejecting anything the Android app rejects.
@@ -82,7 +85,10 @@ public struct Profile: Equatable {
             "tls_fragment", "tls_sni_mode", "tls_padding", "quic_evasion",
             "tls_ech", "ech", "ech_config", "bypass_china",
         ]
-        let repeatableFields: Set<String> = ["backup", "manifest", "manifest_key", "doh", "relay", "exclude"]
+        let repeatableFields: Set<String> = [
+            "backup", "manifest", "manifest_key", "doh", "relay",
+            "exclude", "exclude_domain", "exclude_domains",
+        ]
         var fields: [String: String] = [:]
         var backups: [String] = []
         var manifests: [String] = []
@@ -90,6 +96,7 @@ public struct Profile: Equatable {
         var dohs: [String] = []
         var rawRelays: [String] = []
         var rawExcludes: [String] = []
+        var rawExcludeDomains: [String] = []
         for pair in setupLink.dropFirst(prefix.count).split(separator: "&", omittingEmptySubsequences: false) {
             let parts = pair.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false)
             guard parts.count == 2,
@@ -114,6 +121,13 @@ public struct Profile: Equatable {
                 case "doh": dohs.append(value)
                 case "relay": rawRelays.append(value)
                 case "exclude": rawExcludes.append(value)
+                case "exclude_domain", "exclude_domains":
+                    for part in value.split(separator: ",", omittingEmptySubsequences: true) {
+                        let trimmed = part.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !trimmed.isEmpty {
+                            rawExcludeDomains.append(trimmed)
+                        }
+                    }
                 default: break
                 }
             } else {
@@ -301,6 +315,25 @@ public struct Profile: Equatable {
                 normalizedExcludes.append(exclude)
             }
         }
+        guard rawExcludeDomains.count <= 64 else { throw invalid("too many exclude_domain entries") }
+        var normalizedExcludeDomains: [String] = []
+        for rawDomain in rawExcludeDomains {
+            let clean = rawDomain
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .lowercased()
+                .trimmingCharacters(in: CharacterSet(charactersIn: "."))
+            let stripped = clean.hasPrefix("*.") ? String(clean.dropFirst(2)) : clean
+            guard !stripped.isEmpty, stripped.utf8.count <= 253,
+                  stripped.unicodeScalars.allSatisfy({
+                      ("0"..."9").contains($0) || ("a"..."z").contains($0) || $0 == "-" || $0 == "."
+                  })
+            else {
+                throw invalid("invalid exclude_domain \(rawDomain)")
+            }
+            if !normalizedExcludeDomains.contains(stripped) {
+                normalizedExcludeDomains.append(stripped)
+            }
+        }
         guard !token.isEmpty, token.utf8.count <= 512,
               token.unicodeScalars.allSatisfy({ $0.value > 0x20 && $0.value < 0x7F })
         else { throw invalid("the token must be printable ASCII") }
@@ -326,7 +359,8 @@ public struct Profile: Equatable {
             tlsEch: normalizedTlsEch,
             echConfig: normalizedEchConfig,
             bypassChina: bypassChina,
-            excludeRoutes: normalizedExcludes
+            excludeRoutes: normalizedExcludes,
+            excludeDomains: normalizedExcludeDomains
         )
     }
 

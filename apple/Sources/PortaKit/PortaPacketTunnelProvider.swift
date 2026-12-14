@@ -34,6 +34,8 @@ open class PortaPacketTunnelProvider: NEPacketTunnelProvider {
     private var reconnecting = false
     private var consecutiveShortFailures = 0
     private var connectedAt: Date?
+    private var connectedServer: String?
+    private var cachedDomainExcludeRoutes: [String] = []
     private var bytesSent: UInt64 = 0
     private var bytesReceived: UInt64 = 0
     private var log = EventLog()
@@ -46,6 +48,7 @@ open class PortaPacketTunnelProvider: NEPacketTunnelProvider {
             stopped = false
             reconnecting = false
             consecutiveShortFailures = 0
+            cachedDomainExcludeRoutes = []
             lastNetworkPath = initialPath
             lastNetworkSignature = Self.networkSignature(initialPath)
         }
@@ -57,6 +60,7 @@ open class PortaPacketTunnelProvider: NEPacketTunnelProvider {
             }
             do {
                 self.record("Porta \(Self.version)")
+                self.preResolveExcludeDomains()
                 let connected = try self.connect()
                 if self.lock.withLock({ self.stopped }) {
                     connected.session.cancel()
@@ -83,6 +87,7 @@ open class PortaPacketTunnelProvider: NEPacketTunnelProvider {
                         self.session = connected.session
                         self.running = true
                         self.connectedAt = Date()
+                        self.connectedServer = connected.server
                         return true
                     }
                     guard installed else {
@@ -109,6 +114,8 @@ open class PortaPacketTunnelProvider: NEPacketTunnelProvider {
             running = false
             reconnecting = false
             connectedAt = nil
+            connectedServer = nil
+            cachedDomainExcludeRoutes = []
             let task = self.manifestRefreshTask
             self.manifestRefreshTask = nil
             let obs = self.pathObservation
@@ -183,6 +190,7 @@ open class PortaPacketTunnelProvider: NEPacketTunnelProvider {
         let report = lock.withLock {
             TunnelReport(
                 info: connectedAt == nil ? nil : session?.currentInfo(),
+                server: connectedAt == nil ? nil : connectedServer,
                 connectedAt: connectedAt,
                 bytesSent: bytesSent,
                 bytesReceived: bytesReceived,
@@ -231,6 +239,7 @@ open class PortaPacketTunnelProvider: NEPacketTunnelProvider {
 
     private struct Connected {
         let session: TunnelSession
+        let server: String
         let remoteAddress: String
         let manifestRefresh: ManifestRefreshSpec?
     }
@@ -378,7 +387,11 @@ open class PortaPacketTunnelProvider: NEPacketTunnelProvider {
         let profileEchConfig = (options["echConfig"] as? String).flatMap(Profile.normalizeEchConfig)
         let singleRelay = (options["relayAddress"] as? String) ?? ""
         let bypassChina = (options["bypassChina"] as? Bool) ?? false
-        let excludeRoutes = (options["excludeRoutes"] as? [String] ?? []).filter(Profile.isExcludedPrefix)
+        var excludeRoutes = (options["excludeRoutes"] as? [String] ?? []).filter(Profile.isExcludedPrefix)
+        let domainPrefixes = lock.withLock { cachedDomainExcludeRoutes }
+        for prefix in domainPrefixes where !excludeRoutes.contains(prefix) {
+            excludeRoutes.append(prefix)
+        }
 
         let initialServers: [String] = (server.isEmpty ? [] : [server]) + backups
         var combinedRelays = originRelays
@@ -482,6 +495,7 @@ open class PortaPacketTunnelProvider: NEPacketTunnelProvider {
                     : nil
                 return Connected(
                     session: session,
+                    server: candidate.server,
                     remoteAddress: session.info.remoteAddress ?? Self.relayHost(candidate.remoteAddress),
                     manifestRefresh: refreshSpec
                 )
@@ -581,6 +595,7 @@ open class PortaPacketTunnelProvider: NEPacketTunnelProvider {
             let exp = max(0, min(consecutiveShortFailures - 1, 7))
             let startDelay = min(0.25 * pow(2.0, Double(exp)), 30.0)
             connectedAt = nil
+            connectedServer = nil
             let previousSession = session
             session = nil
             let previousRefresher = manifestRefreshTask
@@ -620,6 +635,7 @@ open class PortaPacketTunnelProvider: NEPacketTunnelProvider {
                             self.manifestRefreshTask = refresher
                             self.session = connected.session
                             self.connectedAt = Date()
+                            self.connectedServer = connected.server
                             self.reconnecting = false
                             return true
                         }
@@ -700,8 +716,116 @@ open class PortaPacketTunnelProvider: NEPacketTunnelProvider {
         #endif
     }
 
-    /// A numeric address of `host`, IPv4 first.
-    static func resolve(host: String) -> String? {
+    /// Resolves configured `excludeDomains` once before tunnel DNS is installed
+    /// (with a bounded 2-second deadline) and caches the prefixes so reconnect
+    /// retries never block on dead tunnel DNS or stall `stopTunnel`.
+    private func preResolveExcludeDomains() {
+        guard let configuration = protocolConfiguration as? NETunnelProviderProtocol,
+              let rawDomains = configuration.providerConfiguration?["excludeDomains"] as? [String],
+              !rawDomains.isEmpty
+        else { return }
+        let prefixes = Self.resolveExcludeDomains(rawDomains, timeout: 2.0) { [weak self] in
+            self?.lock.withLock { self?.stopped ?? true } ?? true
+        }
+        lock.withLock {
+            if !stopped {
+                cachedDomainExcludeRoutes = prefixes
+            }
+        }
+    }
+
+    /// Resolves excluded domain names concurrently (capped at 64 entries and
+    /// bounded by `timeout`) to deduplicated routable unicast `/32` and `/128`
+    /// host bypass prefixes, ignoring invalid or non-routable IPs.
+    static func resolveExcludeDomains(
+        _ domains: [String],
+        timeout: TimeInterval = 2.0,
+        isCancelled: @escaping () -> Bool = { false }
+    ) -> [String] {
+        var hosts: [String] = []
+        var seenHosts: Set<String> = []
+        for raw in domains {
+            for part in raw.split(separator: ",") {
+                let trimmed = String(part)
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                    .lowercased()
+                    .trimmingCharacters(in: CharacterSet(charactersIn: "."))
+                let host = trimmed.hasPrefix("*.") ? String(trimmed.dropFirst(2)) : trimmed
+                guard !host.isEmpty, host.count <= 253, !host.contains(" "), !host.contains("/") else {
+                    continue
+                }
+                if seenHosts.insert(host).inserted {
+                    hosts.append(host)
+                    if hosts.count >= 64 { break }
+                }
+            }
+            if hosts.count >= 64 { break }
+        }
+        guard !hosts.isEmpty, !isCancelled() else { return [] }
+
+        let resultLock = NSLock()
+        var prefixes: [String] = []
+        var seenPrefixes: Set<String> = []
+        let group = DispatchGroup()
+        let queue = DispatchQueue(label: "dev.porta.exclude-dns", attributes: .concurrent)
+
+        for host in hosts {
+            group.enter()
+            queue.async {
+                defer { group.leave() }
+                guard !isCancelled() else { return }
+                let resolved = resolveAll(host: host)
+                guard !isCancelled(), !resolved.isEmpty else { return }
+                resultLock.withLock {
+                    for (family, ip) in resolved {
+                        guard isRoutableUnicastBypass(family: family, ip: ip) else { continue }
+                        let cidr = family == AF_INET6 ? "\(ip)/128" : "\(ip)/32"
+                        if seenPrefixes.insert(cidr).inserted {
+                            prefixes.append(cidr)
+                        }
+                    }
+                }
+            }
+        }
+
+        let deadline = Date().addingTimeInterval(max(0.1, timeout))
+        while Date() < deadline && !isCancelled() {
+            let slice = min(0.05, max(0.01, deadline.timeIntervalSinceNow))
+            if group.wait(timeout: .now() + slice) == .success {
+                break
+            }
+        }
+        return resultLock.withLock { prefixes }
+    }
+
+    private static func isRoutableUnicastBypass(family: Int32, ip: String) -> Bool {
+        if family == AF_INET {
+            var addr = in_addr()
+            guard inet_pton(AF_INET, ip, &addr) == 1 else { return false }
+            let hostOrder = UInt32(bigEndian: addr.s_addr)
+            let b0 = (hostOrder >> 24) & 0xff
+            let b1 = (hostOrder >> 16) & 0xff
+            if b0 == 0 || b0 == 127 || b0 >= 224 { return false }
+            if b0 == 169 && b1 == 254 { return false }
+            return true
+        }
+        if family == AF_INET6 {
+            var addr = in6_addr()
+            guard inet_pton(AF_INET6, ip, &addr) == 1 else { return false }
+            let bytes = withUnsafeBytes(of: &addr) { Array($0) }
+            guard bytes.count == 16 else { return false }
+            let isZero = bytes.allSatisfy { $0 == 0 }
+            let isLoopback = bytes[0..<15].allSatisfy { $0 == 0 } && bytes[15] == 1
+            let isMulticast = bytes[0] == 0xff
+            let isLinkLocal = bytes[0] == 0xfe && (bytes[1] & 0xc0) == 0x80
+            if isZero || isLoopback || isMulticast || isLinkLocal { return false }
+            return true
+        }
+        return false
+    }
+
+    /// All numeric addresses of `host`.
+    static func resolveAll(host: String) -> [(Int32, String)] {
         var hints = addrinfo(
             ai_flags: AI_ADDRCONFIG,
             ai_family: AF_UNSPEC,
@@ -713,7 +837,7 @@ open class PortaPacketTunnelProvider: NEPacketTunnelProvider {
             ai_next: nil
         )
         var result: UnsafeMutablePointer<addrinfo>?
-        guard getaddrinfo(host, nil, &hints, &result) == 0, let first = result else { return nil }
+        guard getaddrinfo(host, nil, &hints, &result) == 0, let first = result else { return [] }
         defer { freeaddrinfo(first) }
         var addresses: [(Int32, String)] = []
         var entry: UnsafeMutablePointer<addrinfo>? = first
@@ -724,6 +848,12 @@ open class PortaPacketTunnelProvider: NEPacketTunnelProvider {
             }
             entry = current.pointee.ai_next
         }
+        return addresses
+    }
+
+    /// A numeric address of `host`, IPv4 first.
+    static func resolve(host: String) -> String? {
+        let addresses = resolveAll(host: host)
         return addresses.first(where: { $0.0 == AF_INET })?.1 ?? addresses.first?.1
     }
 }

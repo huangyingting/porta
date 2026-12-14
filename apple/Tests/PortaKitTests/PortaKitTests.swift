@@ -308,5 +308,19 @@ final class ProfileTests: XCTestCase {
         XCTAssertEqual(info.evasionTelemetry?.dohFragmentRetries, 2)
         XCTAssertEqual(info.evasionTelemetry?.activeTlsEscalations, 1)
         XCTAssertEqual(info.evasionTelemetry?.activeQuicEscalations, 0)
+
+        let report = TunnelReport(
+            info: info,
+            server: "https://jp.example.com",
+            bytesSent: 128,
+            bytesReceived: 256
+        )
+        let decodedReport = TunnelReport.decode(report.encoded())
+        XCTAssertEqual(decodedReport?.server, "https://jp.example.com")
+
+        let domainProfile = try Profile(
+            setupLink: "porta://profile?v=1&server=https%3A%2F%2Fvpn.example.com&token=t0ken&exclude_domain=*.corp.example,bank.example&exclude_domains=intranet.example"
+        )
+        XCTAssertEqual(domainProfile.excludeDomains, ["corp.example", "bank.example", "intranet.example"])
     }
 }

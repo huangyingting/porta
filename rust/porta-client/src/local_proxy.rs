@@ -7,6 +7,7 @@
 
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -15,11 +16,13 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Semaphore;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
+use tokio_util::task::TaskTracker;
 
 const MAX_CONCURRENT_CONNS: usize = 256;
 const MAX_HTTP_HEADER_BYTES: usize = 8 * 1024;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const DIAL_TIMEOUT: Duration = Duration::from_secs(10);
+const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Parses a local proxy bind specification: `IP:PORT`, `[IPv6]:PORT`, or a bare
 /// non-zero `PORT` (which binds `127.0.0.1:PORT` for loopback-only safety).
@@ -43,24 +46,67 @@ pub fn parse_bind_addr(raw: &str) -> Result<SocketAddr, String> {
     Ok(addr)
 }
 
-/// Running local HTTP/SOCKS5 proxy instance; cancels its listener task on drop.
+/// Returns `true` when `ip` points at the host itself or a non-global
+/// link/multicast/unspecified target that must never be reached through the
+/// proxy (including IPv4-mapped IPv6 aliases like `::ffff:127.0.0.1`).
+pub fn is_forbidden_proxy_target(ip: IpAddr) -> bool {
+    let canonical = match ip {
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(IpAddr::V6(v6), IpAddr::V4),
+        other => other,
+    };
+    match canonical {
+        IpAddr::V4(v4) => {
+            v4.is_loopback()
+                || v4.is_unspecified()
+                || v4.is_link_local()
+                || v4.is_multicast()
+                || v4.is_broadcast()
+        }
+        IpAddr::V6(v6) => {
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_unicast_link_local()
+                || v6.is_multicast()
+        }
+    }
+}
+
+/// Running local HTTP/SOCKS5 proxy instance; cancels its listener and all
+/// active client tasks on drop or explicit [`LocalProxy::shutdown`].
 pub struct LocalProxy {
     local_addr: SocketAddr,
     cancel: CancellationToken,
+    tasks: TaskTracker,
     task: Option<JoinHandle<()>>,
 }
 
 impl LocalProxy {
-    pub async fn start(bind_addr: SocketAddr, parent: CancellationToken) -> io::Result<Self> {
+    pub async fn start(
+        bind_addr: SocketAddr,
+        tunnel_active: Arc<AtomicBool>,
+        parent: CancellationToken,
+    ) -> io::Result<Self> {
+        Self::start_inner(bind_addr, tunnel_active, parent, false).await
+    }
+
+    async fn start_inner(
+        bind_addr: SocketAddr,
+        tunnel_active: Arc<AtomicBool>,
+        parent: CancellationToken,
+        allow_loopback_targets: bool,
+    ) -> io::Result<Self> {
         let listener = TcpListener::bind(bind_addr).await?;
         let local_addr = listener.local_addr()?;
         let cancel = parent.child_token();
         let loop_cancel = cancel.clone();
+        let tasks = TaskTracker::new();
+        let loop_tasks = tasks.clone();
         let semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT_CONNS));
 
         let task = tokio::spawn(async move {
             loop {
                 let accepted = tokio::select! {
+                    biased;
                     _ = loop_cancel.cancelled() => break,
                     res = listener.accept() => res,
                 };
@@ -73,9 +119,14 @@ impl LocalProxy {
                     continue;
                 };
                 let conn_cancel = loop_cancel.child_token();
-                tokio::spawn(async move {
+                let active = Arc::clone(&tunnel_active);
+                loop_tasks.spawn(async move {
                     let _permit = permit;
-                    let _ = handle_client(stream, conn_cancel).await;
+                    let _ = tokio::select! {
+                        biased;
+                        _ = conn_cancel.cancelled() => Ok(()),
+                        res = handle_client(stream, active, conn_cancel.clone(), allow_loopback_targets) => res,
+                    };
                 });
             }
         });
@@ -83,6 +134,7 @@ impl LocalProxy {
         Ok(Self {
             local_addr,
             cancel,
+            tasks,
             task: Some(task),
         })
     }
@@ -96,16 +148,24 @@ impl LocalProxy {
         if let Some(task) = self.task.take() {
             let _ = task.await;
         }
+        self.tasks.close();
+        let _ = tokio::time::timeout(SHUTDOWN_DRAIN_TIMEOUT, self.tasks.wait()).await;
     }
 }
 
 impl Drop for LocalProxy {
     fn drop(&mut self) {
         self.cancel.cancel();
+        self.tasks.close();
     }
 }
 
-async fn handle_client(mut client: TcpStream, cancel: CancellationToken) -> io::Result<()> {
+async fn handle_client(
+    mut client: TcpStream,
+    tunnel_active: Arc<AtomicBool>,
+    cancel: CancellationToken,
+    allow_loopback_targets: bool,
+) -> io::Result<()> {
     let _ = client.set_nodelay(true);
     let mut first = [0_u8; 1];
     tokio::time::timeout(HANDSHAKE_TIMEOUT, client.read_exact(&mut first))
@@ -113,10 +173,64 @@ async fn handle_client(mut client: TcpStream, cancel: CancellationToken) -> io::
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "proxy handshake timed out"))??;
 
     if first[0] == 0x05 {
-        handle_socks5(client, cancel).await
+        handle_socks5(client, tunnel_active, cancel, allow_loopback_targets).await
     } else {
-        handle_http_connect(client, first[0], cancel).await
+        handle_http_connect(
+            client,
+            first[0],
+            tunnel_active,
+            cancel,
+            allow_loopback_targets,
+        )
+        .await
     }
+}
+
+enum DialError {
+    TunnelInactive,
+    ForbiddenTarget,
+    ConnectFailed,
+}
+
+async fn dial_validated_target(
+    target: &str,
+    tunnel_active: &AtomicBool,
+    allow_loopback_targets: bool,
+) -> Result<TcpStream, DialError> {
+    if !tunnel_active.load(Ordering::Acquire) {
+        return Err(DialError::TunnelInactive);
+    }
+    let resolved: Vec<SocketAddr> =
+        match tokio::time::timeout(DIAL_TIMEOUT, tokio::net::lookup_host(target)).await {
+            Ok(Ok(iter)) => iter.collect(),
+            _ => return Err(DialError::ConnectFailed),
+        };
+    if resolved.is_empty() {
+        return Err(DialError::ConnectFailed);
+    }
+    let mut allowed = Vec::with_capacity(resolved.len());
+    for addr in resolved {
+        if addr.port() == 0 {
+            continue;
+        }
+        if !allow_loopback_targets && is_forbidden_proxy_target(addr.ip()) {
+            return Err(DialError::ForbiddenTarget);
+        }
+        allowed.push(addr);
+    }
+    if allowed.is_empty() {
+        return Err(DialError::ForbiddenTarget);
+    }
+    for addr in allowed {
+        if !tunnel_active.load(Ordering::Acquire) {
+            return Err(DialError::TunnelInactive);
+        }
+        if let Ok(Ok(stream)) = tokio::time::timeout(DIAL_TIMEOUT, TcpStream::connect(addr)).await {
+            let _ = stream.set_nodelay(true);
+            return Ok(stream);
+        }
+    }
+    Err(DialError::ConnectFailed)
 }
 
 async fn finish_error_reply(client: &mut TcpStream, reply: &[u8]) {
@@ -132,7 +246,12 @@ async fn finish_error_reply(client: &mut TcpStream, reply: &[u8]) {
     .await;
 }
 
-async fn handle_socks5(mut client: TcpStream, cancel: CancellationToken) -> io::Result<()> {
+async fn handle_socks5(
+    mut client: TcpStream,
+    tunnel_active: Arc<AtomicBool>,
+    cancel: CancellationToken,
+    allow_loopback_targets: bool,
+) -> io::Result<()> {
     let mut nmethods_buf = [0_u8; 1];
     tokio::time::timeout(HANDSHAKE_TIMEOUT, client.read_exact(&mut nmethods_buf))
         .await
@@ -226,14 +345,21 @@ async fn handle_socks5(mut client: TcpStream, cancel: CancellationToken) -> io::
         }
     };
 
-    let upstream = match tokio::time::timeout(DIAL_TIMEOUT, TcpStream::connect(&target)).await {
-        Ok(Ok(stream)) => stream,
-        _ => {
-            finish_error_reply(&mut client, &[0x05, 0x05, 0x00, 0x01, 0, 0, 0, 0, 0, 0]).await;
-            return Ok(());
-        }
-    };
-    let _ = upstream.set_nodelay(true);
+    let upstream =
+        match dial_validated_target(&target, &tunnel_active, allow_loopback_targets).await {
+            Ok(stream) => stream,
+            Err(DialError::TunnelInactive | DialError::ForbiddenTarget) => {
+                finish_error_reply(&mut client, &[0x05, 0x02, 0x00, 0x01, 0, 0, 0, 0, 0, 0]).await;
+                return Ok(());
+            }
+            Err(DialError::ConnectFailed) => {
+                finish_error_reply(&mut client, &[0x05, 0x05, 0x00, 0x01, 0, 0, 0, 0, 0, 0]).await;
+                return Ok(());
+            }
+        };
+    if cancel.is_cancelled() || !tunnel_active.load(Ordering::Acquire) {
+        return Ok(());
+    }
     client
         .write_all(&[0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
         .await?;
@@ -243,7 +369,9 @@ async fn handle_socks5(mut client: TcpStream, cancel: CancellationToken) -> io::
 async fn handle_http_connect(
     mut client: TcpStream,
     first_byte: u8,
+    tunnel_active: Arc<AtomicBool>,
     cancel: CancellationToken,
+    allow_loopback_targets: bool,
 ) -> io::Result<()> {
     let mut buf = Vec::with_capacity(512);
     buf.push(first_byte);
@@ -253,11 +381,11 @@ async fn handle_http_connect(
             break pos + 4;
         }
         if buf.len() >= MAX_HTTP_HEADER_BYTES {
-            let _ = client
-                .write_all(
-                    b"HTTP/1.1 431 Request Header Fields Too Large\r\nConnection: close\r\n\r\n",
-                )
-                .await;
+            finish_error_reply(
+                &mut client,
+                b"HTTP/1.1 431 Request Header Fields Too Large\r\nConnection: close\r\n\r\n",
+            )
+            .await;
             return Ok(());
         }
         let n = tokio::time::timeout(HANDSHAKE_TIMEOUT, client.read(&mut chunk))
@@ -275,9 +403,11 @@ async fn handle_http_connect(
     let header_text = match std::str::from_utf8(&buf[..header_end]) {
         Ok(text) => text,
         Err(_) => {
-            let _ = client
-                .write_all(b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n")
-                .await;
+            finish_error_reply(
+                &mut client,
+                b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n",
+            )
+            .await;
             return Ok(());
         }
     };
@@ -303,19 +433,37 @@ async fn handle_http_connect(
         return Ok(());
     }
 
-    let mut upstream = match tokio::time::timeout(DIAL_TIMEOUT, TcpStream::connect(authority)).await
-    {
-        Ok(Ok(stream)) => stream,
-        _ => {
-            finish_error_reply(
-                &mut client,
-                b"HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n",
-            )
-            .await;
-            return Ok(());
-        }
-    };
-    let _ = upstream.set_nodelay(true);
+    let mut upstream =
+        match dial_validated_target(authority, &tunnel_active, allow_loopback_targets).await {
+            Ok(stream) => stream,
+            Err(DialError::TunnelInactive) => {
+                finish_error_reply(
+                    &mut client,
+                    b"HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\n\r\n",
+                )
+                .await;
+                return Ok(());
+            }
+            Err(DialError::ForbiddenTarget) => {
+                finish_error_reply(
+                    &mut client,
+                    b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n",
+                )
+                .await;
+                return Ok(());
+            }
+            Err(DialError::ConnectFailed) => {
+                finish_error_reply(
+                    &mut client,
+                    b"HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n",
+                )
+                .await;
+                return Ok(());
+            }
+        };
+    if cancel.is_cancelled() || !tunnel_active.load(Ordering::Acquire) {
+        return Ok(());
+    }
     client
         .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
         .await?;
@@ -396,15 +544,94 @@ mod tests {
         assert!(parse_bind_addr("0").is_err());
         assert!(parse_bind_addr("127.0.0.1:0").is_err());
         assert!(parse_bind_addr("not-an-addr").is_err());
+
+        assert!(is_forbidden_proxy_target("127.0.0.1".parse().unwrap()));
+        assert!(is_forbidden_proxy_target(
+            "169.254.169.254".parse().unwrap()
+        ));
+        assert!(is_forbidden_proxy_target("::1".parse().unwrap()));
+        assert!(is_forbidden_proxy_target(
+            "::ffff:127.0.0.1".parse().unwrap()
+        ));
+        assert!(is_forbidden_proxy_target("fe80::1".parse().unwrap()));
+        assert!(!is_forbidden_proxy_target("1.1.1.1".parse().unwrap()));
+    }
+
+    #[tokio::test]
+    async fn refuses_traffic_when_tunnel_inactive_and_blocks_host_local_ssrf() {
+        let echo = spawn_echo_server().await;
+        let active = Arc::new(AtomicBool::new(false));
+        let cancel = CancellationToken::new();
+        let proxy = LocalProxy::start(
+            SocketAddr::from(([127, 0, 0, 1], 0)),
+            Arc::clone(&active),
+            cancel,
+        )
+        .await
+        .unwrap();
+        let proxy_addr = proxy.local_addr();
+
+        let mut c1 = TcpStream::connect(proxy_addr).await.unwrap();
+        c1.write_all(format!("CONNECT {echo} HTTP/1.1\r\nHost: {echo}\r\n\r\n").as_bytes())
+            .await
+            .unwrap();
+        let mut resp = [0_u8; 64];
+        let n = c1.read(&mut resp).await.unwrap();
+        assert!(std::str::from_utf8(&resp[..n])
+            .unwrap()
+            .starts_with("HTTP/1.1 503"));
+        drop(c1);
+
+        active.store(true, Ordering::Release);
+        let mut c2 = TcpStream::connect(proxy_addr).await.unwrap();
+        c2.write_all(format!("CONNECT {echo} HTTP/1.1\r\nHost: {echo}\r\n\r\n").as_bytes())
+            .await
+            .unwrap();
+        let n = c2.read(&mut resp).await.unwrap();
+        assert!(std::str::from_utf8(&resp[..n])
+            .unwrap()
+            .starts_with("HTTP/1.1 403"));
+        drop(c2);
+
+        let mut c3 = TcpStream::connect(proxy_addr).await.unwrap();
+        c3.write_all(&[0x05, 0x01, 0x00]).await.unwrap();
+        let mut greeting = [0_u8; 2];
+        c3.read_exact(&mut greeting).await.unwrap();
+        let port_bytes = echo.port().to_be_bytes();
+        c3.write_all(&[
+            0x05,
+            0x01,
+            0x00,
+            0x01,
+            127,
+            0,
+            0,
+            1,
+            port_bytes[0],
+            port_bytes[1],
+        ])
+        .await
+        .unwrap();
+        let mut reply = [0_u8; 10];
+        c3.read_exact(&mut reply).await.unwrap();
+        assert_eq!(reply[1], 0x02);
+        drop(c3);
+
+        let _stalled = TcpStream::connect(proxy_addr).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), proxy.shutdown())
+            .await
+            .expect("shutdown cancels pending handshakes promptly");
     }
 
     #[tokio::test]
     async fn http_connect_and_socks5_tunnel_bidirectionally_and_reject_bad_requests() {
         let echo = spawn_echo_server().await;
+        let active = Arc::new(AtomicBool::new(true));
         let cancel = CancellationToken::new();
-        let proxy = LocalProxy::start(SocketAddr::from(([127, 0, 0, 1], 0)), cancel.clone())
-            .await
-            .unwrap();
+        let proxy =
+            LocalProxy::start_inner(SocketAddr::from(([127, 0, 0, 1], 0)), active, cancel, true)
+                .await
+                .unwrap();
         let proxy_addr = proxy.local_addr();
 
         // 1. HTTP CONNECT round-trip.

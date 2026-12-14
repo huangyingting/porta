@@ -467,10 +467,13 @@ class _HomeScreenState extends State<HomeScreen> {
             ),
             content: SizedBox(
               width: 440,
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                children: <Widget>[
-                  for (final url in gateways) ...<Widget>[
+              child: ConstrainedBox(
+                constraints: const BoxConstraints(maxHeight: 360),
+                child: SingleChildScrollView(
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: <Widget>[
+                      for (final url in gateways) ...<Widget>[
                     Builder(
                       builder: (context) {
                         final isPrimary = url == latest.serverUrl;
@@ -536,6 +539,8 @@ class _HomeScreenState extends State<HomeScreen> {
                     ),
                   ],
                 ],
+                  ),
+                ),
               ),
             ),
             actions: <Widget>[

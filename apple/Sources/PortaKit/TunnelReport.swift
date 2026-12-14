@@ -6,6 +6,8 @@ import Foundation
 public struct TunnelReport: Codable, Equatable {
     /// The current session's settings; nil while connecting or reconnecting.
     public var info: SessionInfo?
+    /// Active gateway origin for the current session (e.g. `https://sg.example.com`).
+    public var server: String?
     /// When the current session connected.
     public var connectedAt: Date?
     /// Bytes from the device into the tunnel and from the tunnel to the
@@ -15,8 +17,16 @@ public struct TunnelReport: Codable, Equatable {
     /// The extension's recent events, oldest first.
     public var log: [LogEntry]
 
-    public init(info: SessionInfo? = nil, connectedAt: Date? = nil, bytesSent: UInt64 = 0, bytesReceived: UInt64 = 0, log: [LogEntry] = []) {
+    public init(
+        info: SessionInfo? = nil,
+        server: String? = nil,
+        connectedAt: Date? = nil,
+        bytesSent: UInt64 = 0,
+        bytesReceived: UInt64 = 0,
+        log: [LogEntry] = []
+    ) {
         self.info = info
+        self.server = server
         self.connectedAt = connectedAt
         self.bytesSent = bytesSent
         self.bytesReceived = bytesReceived

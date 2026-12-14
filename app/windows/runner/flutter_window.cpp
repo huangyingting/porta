@@ -16,6 +16,14 @@ constexpr UINT_PTR kMenuShowId = 2001;
 constexpr UINT_PTR kMenuToggleId = 2002;
 constexpr UINT_PTR kMenuHideId = 2003;
 constexpr UINT_PTR kMenuQuitId = 2004;
+constexpr ULONG_PTR kDeepLinkCopyDataId = 0x504F5254;  // "PORT"
+
+bool StartsWithPortaScheme(const std::string& uri) {
+  if (uri.size() < 8) {
+    return false;
+  }
+  return _strnicmp(uri.c_str(), "porta://", 8) == 0;
+}
 
 std::wstring Utf8ToWide(const std::string& value) {
   if (value.empty()) {
@@ -131,6 +139,14 @@ bool FlutterWindow::OnCreate() {
         result->NotImplemented();
       });
 
+  taskbar_created_msg_ = RegisterWindowMessageW(L"TaskbarCreated");
+  if (taskbar_created_msg_ != 0 && GetHandle()) {
+    // porta.exe runs elevated (requireAdministrator) while explorer.exe runs
+    // at Medium integrity; allow TaskbarCreated across UIPI so the tray icon
+    // recovers after Explorer restarts.
+    ChangeWindowMessageFilterEx(GetHandle(), taskbar_created_msg_, MSGFLT_ALLOW,
+                                nullptr);
+  }
   InitSystemTray();
   RegisterPortaUrlProtocol();
 
@@ -168,8 +184,9 @@ void FlutterWindow::InitSystemTray() {
   tray_icon_.uCallbackMessage = kTrayCallbackMessage;
   tray_icon_.hIcon =
       LoadIcon(GetModuleHandle(nullptr), MAKEINTRESOURCE(IDI_APP_ICON));
-  wcsncpy_s(tray_icon_.szTip, L"Porta — Disconnected", _TRUNCATE);
-  tray_icon_added_ = Shell_NotifyIconW(NIM_ADD, &tray_icon_) == TRUE;
+  wcsncpy_s(tray_icon_.szTip, tray_tip_.c_str(), _TRUNCATE);
+  tray_icon_added_ = Shell_NotifyIconW(NIM_ADD, &tray_icon_) == TRUE ||
+                     Shell_NotifyIconW(NIM_MODIFY, &tray_icon_) == TRUE;
 }
 
 void FlutterWindow::RemoveSystemTray() {
@@ -188,12 +205,12 @@ void FlutterWindow::UpdateTrayTooltip(const std::string& status, bool running,
     wide_status = L"Disconnected";
   }
   tray_status_ = wide_status;
-  std::wstring tip = L"Porta — " + wide_status;
+  tray_tip_ = L"Porta — " + wide_status;
   if (!profile.empty()) {
-    tip += L" (" + Utf8ToWide(profile) + L")";
+    tray_tip_ += L" (" + Utf8ToWide(profile) + L")";
   }
   if (tray_icon_added_) {
-    wcsncpy_s(tray_icon_.szTip, tip.c_str(), _TRUNCATE);
+    wcsncpy_s(tray_icon_.szTip, tray_tip_.c_str(), _TRUNCATE);
     Shell_NotifyIconW(NIM_MODIFY, &tray_icon_);
   }
 }
@@ -236,10 +253,34 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
     }
   }
 
+  if (taskbar_created_msg_ != 0 && message == taskbar_created_msg_) {
+    tray_icon_added_ = false;
+    InitSystemTray();
+    return 0;
+  }
+
   switch (message) {
     case WM_FONTCHANGE:
       flutter_controller_->engine()->ReloadSystemFonts();
       break;
+    case WM_COPYDATA: {
+      const auto* cds = reinterpret_cast<const COPYDATASTRUCT*>(lparam);
+      if (cds != nullptr && cds->dwData == kDeepLinkCopyDataId &&
+          cds->lpData != nullptr && cds->cbData > 0 && cds->cbData <= 16384) {
+        std::string uri(static_cast<const char*>(cds->lpData), cds->cbData);
+        if (StartsWithPortaScheme(uri)) {
+          ShowWindow(hwnd, SW_SHOW);
+          ShowWindow(hwnd, SW_RESTORE);
+          SetForegroundWindow(hwnd);
+          if (tray_channel_) {
+            tray_channel_->InvokeMethod(
+                "deepLink", std::make_unique<flutter::EncodableValue>(uri));
+          }
+          return TRUE;
+        }
+      }
+      break;
+    }
     case kTrayCallbackMessage:
       if (lparam == WM_LBUTTONUP || lparam == WM_LBUTTONDBLCLK) {
         ShowWindow(hwnd, SW_SHOW);
@@ -265,7 +306,9 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
           }
           return 0;
         case kMenuQuitId:
-          DestroyWindow(hwnd);
+          // Use WM_CLOSE so Flutter invokes didRequestAppExit() and disposes
+          // the active VPN controller cleanly before process exit.
+          PostMessage(hwnd, WM_CLOSE, 0, 0);
           return 0;
       }
       break;
