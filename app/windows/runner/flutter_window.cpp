@@ -107,7 +107,21 @@ bool FlutterWindow::OnCreate() {
       [this](const flutter::MethodCall<flutter::EncodableValue>& call,
              std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>>
                  result) {
+        if (call.method_name() == "consumeInitialLink") {
+          tray_dart_ready_ = true;
+          if (!pending_deep_link_.empty()) {
+            std::string link = pending_deep_link_;
+            SecureZeroMemory(pending_deep_link_.data(),
+                             pending_deep_link_.size());
+            pending_deep_link_.clear();
+            result->Success(flutter::EncodableValue(link));
+            return;
+          }
+          result->Success();
+          return;
+        }
         if (call.method_name() == "updateTray") {
+          tray_dart_ready_ = true;
           std::string status = "Disconnected";
           std::string profile;
           bool running = false;
@@ -140,11 +154,15 @@ bool FlutterWindow::OnCreate() {
       });
 
   taskbar_created_msg_ = RegisterWindowMessageW(L"TaskbarCreated");
-  if (taskbar_created_msg_ != 0 && GetHandle()) {
+  if (GetHandle()) {
     // porta.exe runs elevated (requireAdministrator) while explorer.exe runs
-    // at Medium integrity; allow TaskbarCreated across UIPI so the tray icon
-    // recovers after Explorer restarts.
-    ChangeWindowMessageFilterEx(GetHandle(), taskbar_created_msg_, MSGFLT_ALLOW,
+    // at Medium integrity; allow both TaskbarCreated and the tray callback
+    // message across UIPI so tray clicks and Explorer restarts always work.
+    if (taskbar_created_msg_ != 0) {
+      ChangeWindowMessageFilterEx(GetHandle(), taskbar_created_msg_,
+                                  MSGFLT_ALLOW, nullptr);
+    }
+    ChangeWindowMessageFilterEx(GetHandle(), kTrayCallbackMessage, MSGFLT_ALLOW,
                                 nullptr);
   }
   InitSystemTray();
@@ -163,6 +181,11 @@ bool FlutterWindow::OnCreate() {
 }
 
 void FlutterWindow::OnDestroy() {
+  if (!pending_deep_link_.empty()) {
+    SecureZeroMemory(pending_deep_link_.data(), pending_deep_link_.size());
+    pending_deep_link_.clear();
+  }
+  tray_dart_ready_ = false;
   RemoveSystemTray();
   tray_channel_.reset();
   if (flutter_controller_) {
@@ -272,9 +295,15 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
           ShowWindow(hwnd, SW_SHOW);
           ShowWindow(hwnd, SW_RESTORE);
           SetForegroundWindow(hwnd);
-          if (tray_channel_) {
+          if (tray_channel_ && tray_dart_ready_) {
             tray_channel_->InvokeMethod(
                 "deepLink", std::make_unique<flutter::EncodableValue>(uri));
+          } else {
+            if (!pending_deep_link_.empty()) {
+              SecureZeroMemory(pending_deep_link_.data(),
+                               pending_deep_link_.size());
+            }
+            pending_deep_link_ = std::move(uri);
           }
           return TRUE;
         }

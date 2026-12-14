@@ -1144,30 +1144,37 @@ impl Daemon {
                 return;
             }
         };
-        let proxy_active = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let proxy_gate = crate::local_proxy::LocalProxyGate::new(false);
         let local_proxy = if profile.local_proxy.trim().is_empty() {
             None
         } else {
             match crate::local_proxy::parse_bind_addr(&profile.local_proxy) {
-                Ok(addr) => match crate::local_proxy::LocalProxy::start(
-                    addr,
-                    Arc::clone(&proxy_active),
-                    cancellation.clone(),
-                )
-                .await
-                {
-                    Ok(proxy) => {
+                Ok(addr) => {
+                    if !addr.ip().is_loopback() && !profile.allow_lan {
                         self.log(&format!(
-                            "Local HTTP/SOCKS5 proxy listening on {} (active while connected)",
-                            proxy.local_addr()
+                            "Warning: local proxy {addr} binds a non-loopback address while Allow LAN is disabled; enable Allow LAN so LAN devices can reach it."
                         ));
-                        Some(proxy)
                     }
-                    Err(err) => {
-                        self.log(&format!("Local proxy failed to bind {addr}: {err}"));
-                        None
+                    match crate::local_proxy::LocalProxy::start(
+                        addr,
+                        proxy_gate.clone(),
+                        cancellation.clone(),
+                    )
+                    .await
+                    {
+                        Ok(proxy) => {
+                            self.log(&format!(
+                                "Local HTTP/SOCKS5 proxy listening on {} (active while connected)",
+                                proxy.local_addr()
+                            ));
+                            Some(proxy)
+                        }
+                        Err(err) => {
+                            self.log(&format!("Local proxy failed to bind {addr}: {err}"));
+                            None
+                        }
                     }
-                },
+                }
                 Err(err) => {
                     self.log(&format!("Ignoring invalid local proxy setting: {err}"));
                     None
@@ -1175,12 +1182,9 @@ impl Daemon {
             }
         };
         let observer = {
-            let proxy_gate = Arc::clone(&proxy_active);
+            let event_gate = proxy_gate.clone();
             move |event: Event| {
-                proxy_gate.store(
-                    event.state == State::Connected,
-                    std::sync::atomic::Ordering::Release,
-                );
+                event_gate.set_active(event.state == State::Connected);
                 observer(event);
             }
         };
@@ -1238,7 +1242,7 @@ impl Daemon {
             observer,
         )
         .await;
-        proxy_active.store(false, std::sync::atomic::Ordering::Release);
+        proxy_gate.set_active(false);
         if let Some(proxy) = local_proxy {
             proxy.shutdown().await;
         }

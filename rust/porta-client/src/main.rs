@@ -328,12 +328,12 @@ mod linux {
                 .transpose()
                 .map_err(client::RunError::Invalid)?;
             let config = build_linux_config(arguments).map_err(client::RunError::Invalid)?;
-            let tunnel_active = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let proxy_gate = porta_client::local_proxy::LocalProxyGate::new(false);
             let local_proxy = match local_proxy_addr {
                 Some(addr) => {
                     let proxy = porta_client::local_proxy::LocalProxy::start(
                         addr,
-                        std::sync::Arc::clone(&tunnel_active),
+                        proxy_gate.clone(),
                         cancellation.clone(),
                     )
                     .await
@@ -348,16 +348,13 @@ mod linux {
                 }
                 None => None,
             };
-            let proxy_gate = std::sync::Arc::clone(&tunnel_active);
+            let event_gate = proxy_gate.clone();
             let run_result = client::run(config, &cancellation, move |event| {
-                proxy_gate.store(
-                    event.state == State::Connected,
-                    std::sync::atomic::Ordering::Release,
-                );
+                event_gate.set_active(event.state == State::Connected);
                 print_event(event);
             })
             .await;
-            tunnel_active.store(false, std::sync::atomic::Ordering::Release);
+            proxy_gate.set_active(false);
             if let Some(proxy) = local_proxy {
                 proxy.shutdown().await;
             }
@@ -1027,12 +1024,12 @@ mod windows {
             .map(porta_client::local_proxy::parse_bind_addr)
             .transpose()
             .map_err(client::RunError::Invalid)?;
-        let tunnel_active = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let proxy_gate = porta_client::local_proxy::LocalProxyGate::new(false);
         let local_proxy = match local_proxy_addr {
             Some(addr) => {
                 let proxy = porta_client::local_proxy::LocalProxy::start(
                     addr,
-                    Arc::clone(&tunnel_active),
+                    proxy_gate.clone(),
                     cancellation.clone(),
                 )
                 .await
@@ -1047,7 +1044,7 @@ mod windows {
             }
             None => None,
         };
-        let proxy_gate = Arc::clone(&tunnel_active);
+        let event_gate = proxy_gate.clone();
         let result = client::run(
             client::Config {
                 servers,
@@ -1089,12 +1086,12 @@ mod windows {
             Arc::new(move |event: client::Event| {
                 match &event {
                     client::Event::Connected(_) | client::Event::Progress { .. } => {
-                        proxy_gate.store(true, std::sync::atomic::Ordering::Release);
+                        event_gate.set_active(true);
                     }
                     client::Event::Reconnecting { .. }
                     | client::Event::Connecting { .. }
                     | client::Event::ConfiguringNetwork => {
-                        proxy_gate.store(false, std::sync::atomic::Ordering::Release);
+                        event_gate.set_active(false);
                     }
                     _ => {}
                 }
@@ -1102,7 +1099,7 @@ mod windows {
             }),
         )
         .await;
-        tunnel_active.store(false, std::sync::atomic::Ordering::Release);
+        proxy_gate.set_active(false);
         if let Some(proxy) = local_proxy {
             proxy.shutdown().await;
         }

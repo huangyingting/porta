@@ -1194,8 +1194,20 @@ impl Portal {
     }
 
     fn serve_version(&self, request: &RequestContext) -> Response {
+        let staged = read_download_version(&self.downloads_directory);
+        let staged_clean = staged.trim().trim_start_matches(['v', 'V']);
+        let advertised = if !staged_clean.is_empty()
+            && !staged_clean.eq_ignore_ascii_case("unknown")
+            && staged_clean
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '+'))
+        {
+            staged_clean
+        } else {
+            env!("CARGO_PKG_VERSION")
+        };
         let body = serde_json::to_vec(&serde_json::json!({
-            "version": env!("CARGO_PKG_VERSION"),
+            "version": advertised,
             "portal_path": "/portal/downloads",
         }))
         .unwrap_or_else(|_| b"{}".to_vec());
@@ -1207,7 +1219,7 @@ impl Portal {
 
     fn serve_portal_account(&self, request: &RequestContext, now: u64) -> Response {
         let Some(session) = self
-            .session(request, now)
+            .client_status_session(request, now)
             .filter(|s| s.role == PortalRole::Client)
         else {
             return Response::json(401, br#"{"error":"sign in required"}"#.to_vec());
@@ -2395,6 +2407,24 @@ impl Portal {
             && !self
                 .registry
                 .portal_client_active(&session.client_id, &session.token_hash)
+        {
+            self.sessions.remove(id);
+            return None;
+        }
+        Some(session)
+    }
+
+    /// Validates a client session for read-only account-status inspection
+    /// (`/portal/api/account`), keeping enabled accounts with a valid token
+    /// readable even when quota-exhausted or expired while revoking disabled
+    /// or rotated tokens.
+    fn client_status_session(&self, request: &RequestContext, now: u64) -> Option<PortalSession> {
+        let id = request.cookie(PORTAL_COOKIE_NAME)?;
+        let session = self.sessions.get(id, now)?;
+        if session.role == PortalRole::Client
+            && !self
+                .registry
+                .portal_client_token_matches(&session.client_id, &session.token_hash)
         {
             self.sessions.remove(id);
             return None;
@@ -5063,6 +5093,24 @@ mod tests {
         assert_eq!(body["version"], env!("CARGO_PKG_VERSION"));
         assert_eq!(body["portal_path"], "/portal/downloads");
 
+        // When staged CLIENT_VERSION is present, /v1/version advertises it.
+        let dl_dir = tempfile::tempdir().unwrap();
+        std::fs::write(dl_dir.path().join("CLIENT_VERSION"), b"v9.8.7\n").unwrap();
+        let staged_portal = Portal::new(
+            registry.clone(),
+            "admin-token-0123456789",
+            dl_dir.path().to_str().unwrap(),
+            false,
+        )
+        .unwrap();
+        let staged_resp = staged_portal
+            .handle(&RequestContext::new("GET", "/v1/version").with_host("gw.example"))
+            .await
+            .unwrap();
+        assert_eq!(staged_resp.status, 200);
+        let staged_body: serde_json::Value = serde_json::from_slice(&staged_resp.body).unwrap();
+        assert_eq!(staged_body["version"], "9.8.7");
+
         let mut stealth = Portal::new(registry, "admin-token-0123456789", "", false).unwrap();
         stealth.set_public_portal_disabled(true);
         assert!(stealth
@@ -5239,6 +5287,32 @@ mod tests {
         let audit_text = std::fs::read_to_string(&audit_path).unwrap();
         assert!(audit_text.contains("portal.device.forget"));
         assert!(audit_text.contains(&dev_a));
+
+        // 7. An existing client session can still inspect /portal/api/account when
+        // quota-blocked so the user sees why the tunnel stopped, while disabling
+        // the account still revokes the session with 401.
+        let id_a = acct_json["id"].as_str().unwrap().to_owned();
+        let name_a = acct_json["name"].as_str().unwrap().to_owned();
+        state.set_quota_blocked(&id_a, true).await;
+        let quota_resp = portal
+            .handle(
+                &RequestContext::new("GET", "/portal/api/account")
+                    .with_host("gw.example")
+                    .with_header("Cookie", &cookie_a),
+            )
+            .await
+            .unwrap();
+        assert_eq!(quota_resp.status, 200);
+        state.update(&id_a, &name_a, 3, false).await.unwrap();
+        let disabled_resp = portal
+            .handle(
+                &RequestContext::new("GET", "/portal/api/account")
+                    .with_host("gw.example")
+                    .with_header("Cookie", &cookie_a),
+            )
+            .await
+            .unwrap();
+        assert_eq!(disabled_resp.status, 401);
         state.close().await.unwrap();
     }
 }
