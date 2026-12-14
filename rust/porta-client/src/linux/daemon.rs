@@ -92,6 +92,8 @@ struct StoredProfile {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     exclude_domains: Vec<String>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
+    local_proxy: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     ws_path: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     tls_sni: String,
@@ -170,6 +172,9 @@ struct ProfileInput {
     /// Custom bypassed DNS domains; absent keeps the saved setting.
     #[serde(default)]
     exclude_domains: Option<Vec<String>>,
+    /// Optional local HTTP/SOCKS5 proxy bind address (e.g. `127.0.0.1:1080`); absent keeps saved.
+    #[serde(default)]
+    local_proxy: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -230,6 +235,7 @@ struct SnapshotProfile {
     tcp_evasion_queue: u16,
     exclude_routes: Vec<String>,
     exclude_domains: Vec<String>,
+    local_proxy: String,
     selected: bool,
     active: bool,
     status: String,
@@ -496,6 +502,7 @@ impl Daemon {
                     .unwrap_or(self.config.tcp_evasion_queue),
                 exclude_routes: profile.exclude_routes.clone(),
                 exclude_domains: profile.exclude_domains.clone(),
+                local_proxy: profile.local_proxy.clone(),
                 selected: profile.id == store.selected,
                 active: profile.id == status.active_id && status.running,
                 status: if profile.id == status.active_id {
@@ -797,6 +804,13 @@ impl Daemon {
             }
             exclude_domains = normalized;
         }
+        let local_proxy = match input.local_proxy.as_deref().map(str::trim) {
+            None => existing_profile
+                .as_ref()
+                .map_or_else(String::new, |p| p.local_proxy.clone()),
+            Some("") => String::new(),
+            Some(raw) => crate::local_proxy::parse_bind_addr(raw)?.to_string(),
+        };
         if let Some(raw_evasion) = input.evasion.as_deref().map(str::trim) {
             let preserve_uri_evasion = imported_from_uri
                 && raw_evasion.eq_ignore_ascii_case("auto")
@@ -938,6 +952,7 @@ impl Daemon {
             bypass_china,
             exclude_routes,
             exclude_domains,
+            local_proxy,
             ws_path,
             tls_sni,
             thumbprint,
@@ -1120,6 +1135,31 @@ impl Daemon {
                 status.tone = "error".to_owned();
                 add_activity(&mut status.activity, &format!("Connection failed: {err}"));
                 return;
+            }
+        };
+        let _local_proxy = if profile.local_proxy.trim().is_empty() {
+            None
+        } else {
+            match crate::local_proxy::parse_bind_addr(&profile.local_proxy) {
+                Ok(addr) => {
+                    match crate::local_proxy::LocalProxy::start(addr, cancellation.clone()).await {
+                        Ok(proxy) => {
+                            self.log(&format!(
+                                "Local HTTP/SOCKS5 proxy listening on {}",
+                                proxy.local_addr()
+                            ));
+                            Some(proxy)
+                        }
+                        Err(err) => {
+                            self.log(&format!("Local proxy failed to bind {addr}: {err}"));
+                            None
+                        }
+                    }
+                }
+                Err(err) => {
+                    self.log(&format!("Ignoring invalid local proxy setting: {err}"));
+                    None
+                }
             }
         };
         let result = client::run(
@@ -2274,6 +2314,7 @@ mod tests {
                     bypass_china: false,
                     exclude_routes: Vec::new(),
                     exclude_domains: Vec::new(),
+                    local_proxy: String::new(),
                     ws_path: String::new(),
                     tls_sni: String::new(),
                     thumbprint: String::new(),
@@ -2327,6 +2368,7 @@ mod tests {
                 tcp_evasion_queue: None,
                 exclude_routes: None,
                 exclude_domains: None,
+                local_proxy: None,
             })
             .unwrap_err();
         assert!(save_err.contains("busy"));

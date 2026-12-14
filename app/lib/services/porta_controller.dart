@@ -458,6 +458,7 @@ class PortaController extends ChangeNotifier {
         trustedWifiSsids: backend.supportsTrustedWifiSsids
             ? profile.trustedWifiSsids
             : null,
+        localProxy: backend.supportsLocalProxy ? profile.localProxy : null,
         appMode: backend.supportsPerAppSplitTunnel ? profile.appMode : null,
         apps: backend.supportsPerAppSplitTunnel ? profile.apps : null,
       ),

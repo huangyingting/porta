@@ -79,6 +79,9 @@ struct ProfileInput {
     /// Custom bypassed DNS domains; absent keeps the saved setting.
     #[serde(default)]
     exclude_domains: Option<Vec<String>>,
+    /// Optional local HTTP/SOCKS5 proxy bind address; absent keeps the saved setting.
+    #[serde(default)]
+    local_proxy: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -104,6 +107,7 @@ struct DesktopProfile {
     ech_config: String,
     exclude_routes: Vec<String>,
     exclude_domains: Vec<String>,
+    local_proxy: String,
     selected: bool,
     active: bool,
     status: String,
@@ -560,6 +564,14 @@ impl Controller {
             }
             profile.exclude_domains = normalized;
         }
+        if let Some(raw_proxy) = input.local_proxy.as_deref().map(str::trim) {
+            if raw_proxy.is_empty() {
+                profile.local_proxy.clear();
+            } else {
+                profile.local_proxy =
+                    porta_client::local_proxy::parse_bind_addr(raw_proxy)?.to_string();
+            }
+        }
         match input.browser.as_deref().map(str::trim) {
             None => {}
             Some("" | "auto") => profile.browser.clear(),
@@ -926,6 +938,41 @@ impl Controller {
                     porta_wire::evasion::decode_ech_config_base64(profile.ech_config.trim())
                         .map_err(|error| (error.to_string(), None))?,
                 )
+            };
+            let _local_proxy = if profile.local_proxy.trim().is_empty() {
+                None
+            } else {
+                match porta_client::local_proxy::parse_bind_addr(&profile.local_proxy) {
+                    Ok(addr) => match porta_client::local_proxy::LocalProxy::start(
+                        addr,
+                        cancellation.clone(),
+                    )
+                    .await
+                    {
+                        Ok(proxy) => {
+                            if let Ok(mut state) = self.lock_state() {
+                                let _ = add_activity(
+                                    &mut state,
+                                    &format!(
+                                        "Local HTTP/SOCKS5 proxy listening on {}",
+                                        proxy.local_addr()
+                                    ),
+                                );
+                            }
+                            Some(proxy)
+                        }
+                        Err(err) => {
+                            if let Ok(mut state) = self.lock_state() {
+                                let _ = add_activity(
+                                    &mut state,
+                                    &format!("Local proxy failed to bind {addr}: {err}"),
+                                );
+                            }
+                            None
+                        }
+                    },
+                    Err(_) => None,
+                }
             };
             let observer_controller = Arc::clone(&self);
             match client::run(
@@ -2012,6 +2059,7 @@ fn snapshot_from(state: &DesktopState, profiles: Vec<Profile>) -> DesktopSnapsho
                 ech_config: profile.ech_config,
                 exclude_routes: profile.exclude_routes,
                 exclude_domains: profile.exclude_domains,
+                local_proxy: profile.local_proxy,
                 relay: profile.relay,
                 status,
             }

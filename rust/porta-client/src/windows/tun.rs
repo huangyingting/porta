@@ -19,7 +19,10 @@ use super::paths;
 
 const RING_CAPACITY: u32 = 4 * 1024 * 1024;
 const MAX_LIBRARY_SIZE: u64 = 8 * 1024 * 1024;
+#[cfg(not(target_arch = "aarch64"))]
 const WINTUN_SHA256: &str = "e5da8447dc2c320edc0fc52fa01885c103de8c118481f683643cacc3220dafce";
+#[cfg(target_arch = "aarch64")]
+const WINTUN_SHA256: &str = "f7ba89005544be9d85231a9e0d5f23b2d15b3311667e2dad0debd344918a3f80";
 
 #[derive(Debug, Error)]
 pub enum TunError {

@@ -232,7 +232,10 @@ jobs:
           }
       - name: Build and package Windows applications
         shell: pwsh
-        run: ./scripts/package-windows.ps1
+        run: |
+          ./scripts/package-windows.ps1
+          rustup target add aarch64-pc-windows-msvc
+          ./scripts/package-windows.ps1 -Arch arm64 -CliOnly
       - name: Smoke test desktop startup
         shell: pwsh
         run: |

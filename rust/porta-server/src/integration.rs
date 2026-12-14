@@ -804,6 +804,10 @@ pub fn usage_month(now: time::OffsetDateTime) -> String {
 }
 
 impl WebRegistry for WebRegistryAdapter {
+    fn is_read_only(&self) -> bool {
+        self.registry.is_replica()
+    }
+
     fn list_clients(&self) -> Result<Vec<WebClientSummary>, WebRegistryError> {
         let snapshot = self.usage.snapshot();
         let names = self.registry.dns_names();

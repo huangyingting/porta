@@ -165,6 +165,10 @@ class PortaStrings {
       t('Trusted Wi-Fi SSIDs (auto-pause On-Demand)', '受信任 Wi-Fi 名称（自动断开按需连接）');
   String get trustedWifiSsidsHint =>
       t('One SSID per line, e.g. Home-WiFi', '每行一个 Wi-Fi 名称，例如 Home-WiFi');
+  String get localProxyLabel =>
+      t('Local HTTP/SOCKS5 proxy (optional)', '本地 HTTP/SOCKS5 代理端口（可选）');
+  String get localProxyHint =>
+      t('e.g. 127.0.0.1:1080 or 0.0.0.0:1080 for LAN', '例如 127.0.0.1:1080，局域网共享可填 0.0.0.0:1080');
 
   String statusLabel(String raw) {
     if (!isZh) return raw;

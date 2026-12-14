@@ -239,6 +239,12 @@ mod linux {
         hardware_key: bool,
         #[arg(
             long,
+            value_name = "[HOST:]PORT",
+            help = "Start a local HTTP CONNECT + SOCKS5 proxy while connected (e.g. 127.0.0.1:1080 or 0.0.0.0:1080 for LAN sharing)"
+        )]
+        local_proxy: Option<String>,
+        #[arg(
+            long,
             action = ArgAction::SetTrue,
             help = "Restore Porta networking and exit"
         )]
@@ -315,7 +321,31 @@ mod linux {
             )
             .await
         } else {
+            let local_proxy_addr = arguments
+                .local_proxy
+                .as_deref()
+                .map(porta_client::local_proxy::parse_bind_addr)
+                .transpose()
+                .map_err(client::RunError::Invalid)?;
             let config = build_linux_config(arguments).map_err(client::RunError::Invalid)?;
+            let _local_proxy = match local_proxy_addr {
+                Some(addr) => {
+                    let proxy =
+                        porta_client::local_proxy::LocalProxy::start(addr, cancellation.clone())
+                            .await
+                            .map_err(|err| {
+                                client::RunError::Invalid(format!(
+                                    "bind local proxy on {addr}: {err}"
+                                ))
+                            })?;
+                    eprintln!(
+                        "porta-client: local HTTP/SOCKS5 proxy listening on {}",
+                        proxy.local_addr()
+                    );
+                    Some(proxy)
+                }
+                None => None,
+            };
             client::run(config, &cancellation, print_event).await
         };
         signal_task.abort();
@@ -809,6 +839,12 @@ mod windows {
             help = "Restore Porta networking and exit"
         )]
         cleanup_network: bool,
+        #[arg(
+            long,
+            value_name = "[HOST:]PORT",
+            help = "Start a local HTTP CONNECT + SOCKS5 proxy while connected (e.g. 127.0.0.1:1080 or 0.0.0.0:1080 for LAN sharing)"
+        )]
+        local_proxy: Option<String>,
         #[arg(long, help = "Absolute path to the official wintun.dll")]
         wintun: Option<PathBuf>,
     }
@@ -970,6 +1006,28 @@ mod windows {
         let exclude_routes =
             porta_client::tunnel::expand_client_exclude_ipnets(&raw_exclude_nets, bypass_china)
                 .map_err(client::RunError::Invalid)?;
+        let local_proxy_addr = arguments
+            .local_proxy
+            .as_deref()
+            .map(porta_client::local_proxy::parse_bind_addr)
+            .transpose()
+            .map_err(client::RunError::Invalid)?;
+        let _local_proxy = match local_proxy_addr {
+            Some(addr) => {
+                let proxy =
+                    porta_client::local_proxy::LocalProxy::start(addr, cancellation.clone())
+                        .await
+                        .map_err(|err| {
+                            client::RunError::Invalid(format!("bind local proxy on {addr}: {err}"))
+                        })?;
+                eprintln!(
+                    "porta-client: local HTTP/SOCKS5 proxy listening on {}",
+                    proxy.local_addr()
+                );
+                Some(proxy)
+            }
+            None => None,
+        };
         let result = client::run(
             client::Config {
                 servers,

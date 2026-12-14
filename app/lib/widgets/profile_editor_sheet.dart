@@ -14,6 +14,7 @@ class ProfileEditorSheet extends StatefulWidget {
     this.supportsPerAppSplitTunnel = false,
     this.supportsTrustedWifiSsids = false,
     this.supportsBrowserFingerprint = true,
+    this.supportsLocalProxy = false,
     this.asDialog = false,
     this.initialProfileUri,
     required this.onScanQr,
@@ -29,6 +30,7 @@ class ProfileEditorSheet extends StatefulWidget {
   final bool supportsPerAppSplitTunnel;
   final bool supportsTrustedWifiSsids;
   final bool supportsBrowserFingerprint;
+  final bool supportsLocalProxy;
   final bool asDialog;
   final String? initialProfileUri;
   final Future<String?> Function() onScanQr;
@@ -53,6 +55,7 @@ class _ProfileEditorSheetState extends State<ProfileEditorSheet> {
   late final TextEditingController _excludeRoutesCtrl;
   late final TextEditingController _excludeDomainsCtrl;
   late final TextEditingController _trustedWifiSsidsCtrl;
+  late final TextEditingController _localProxyCtrl;
 
   String _transport = 'auto';
   String _browser = 'auto';
@@ -115,6 +118,7 @@ class _ProfileEditorSheetState extends State<ProfileEditorSheet> {
     _trustedWifiSsidsCtrl = TextEditingController(
       text: existing?.trustedWifiSsids.join('\n') ?? '',
     );
+    _localProxyCtrl = TextEditingController(text: existing?.localProxy ?? '');
     _transport = normalizeTransport(existing?.transport ?? 'auto');
     _browser = normalizeBrowser(existing?.browser ?? 'auto');
     _evasion = normalizeEvasion(existing?.evasion ?? 'auto');
@@ -132,6 +136,7 @@ class _ProfileEditorSheetState extends State<ProfileEditorSheet> {
         (existing?.excludeRoutes.isNotEmpty ?? false) ||
         (existing?.excludeDomains.isNotEmpty ?? false) ||
         (existing?.trustedWifiSsids.isNotEmpty ?? false) ||
+        (existing?.localProxy.isNotEmpty ?? false) ||
         _appMode != 'all' ||
         _selectedApps.isNotEmpty ||
         _evasion != 'auto' ||
@@ -182,6 +187,7 @@ class _ProfileEditorSheetState extends State<ProfileEditorSheet> {
     _excludeRoutesCtrl.dispose();
     _excludeDomainsCtrl.dispose();
     _trustedWifiSsidsCtrl.dispose();
+    _localProxyCtrl.dispose();
     super.dispose();
   }
 
@@ -333,6 +339,7 @@ class _ProfileEditorSheetState extends State<ProfileEditorSheet> {
               .toSet()
               .toList(growable: false)
           : null,
+      localProxy: widget.supportsLocalProxy ? _localProxyCtrl.text.trim() : null,
       appMode: widget.supportsPerAppSplitTunnel ? _appMode : null,
       apps: widget.supportsPerAppSplitTunnel
           ? (_selectedApps.toList()..sort())
@@ -705,6 +712,26 @@ class _ProfileEditorSheetState extends State<ProfileEditorSheet> {
                     return null;
                   },
                 ),
+                if (widget.supportsLocalProxy) ...<Widget>[
+                  const SizedBox(height: 12),
+                  TextFormField(
+                    controller: _localProxyCtrl,
+                    decoration: InputDecoration(
+                      labelText: s.localProxyLabel,
+                      hintText: s.localProxyHint,
+                    ),
+                    validator: (val) {
+                      if (val == null || val.trim().isEmpty) return null;
+                      if (!isValidLocalProxyAddr(val)) {
+                        return s.t(
+                          'Enter IP:PORT (e.g. 127.0.0.1:1080) or port number.',
+                          '请输入 IP:端口（如 127.0.0.1:1080）或端口号。',
+                        );
+                      }
+                      return null;
+                    },
+                  ),
+                ],
                 if (widget.supportsPerAppSplitTunnel) ...<Widget>[
                   const SizedBox(height: 12),
                   DropdownButtonFormField<String>(
