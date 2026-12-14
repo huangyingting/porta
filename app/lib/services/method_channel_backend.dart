@@ -37,6 +37,9 @@ class MethodChannelBackend extends PortaBackend {
   bool get supportsTrustedWifiSsids => Platform.isIOS || Platform.isMacOS;
 
   @override
+  bool get supportsLocalProxy => Platform.isMacOS;
+
+  @override
   bool get supportsConnectAtLogin => Platform.isMacOS || Platform.isIOS;
 
   @override

@@ -150,6 +150,35 @@ bool FlutterWindow::OnCreate() {
           result->Success();
           return;
         }
+        if (call.method_name() == "notify") {
+          std::string title = "Porta";
+          std::string body;
+          if (const auto* args =
+                  std::get_if<flutter::EncodableMap>(call.arguments())) {
+            if (auto it = args->find(flutter::EncodableValue("title"));
+                it != args->end()) {
+              if (const auto* s = std::get_if<std::string>(&it->second)) {
+                title = *s;
+              }
+            }
+            if (auto it = args->find(flutter::EncodableValue("body"));
+                it != args->end()) {
+              if (const auto* s = std::get_if<std::string>(&it->second)) {
+                body = *s;
+              }
+            }
+          }
+          if (tray_icon_added_ && !body.empty()) {
+            NOTIFYICONDATAW toast = tray_icon_;
+            toast.uFlags |= NIF_INFO;
+            toast.dwInfoFlags = NIIF_INFO;
+            wcsncpy_s(toast.szInfoTitle, Utf8ToWide(title).c_str(), _TRUNCATE);
+            wcsncpy_s(toast.szInfo, Utf8ToWide(body).c_str(), _TRUNCATE);
+            Shell_NotifyIconW(NIM_MODIFY, &toast);
+          }
+          result->Success();
+          return;
+        }
         result->NotImplemented();
       });
 

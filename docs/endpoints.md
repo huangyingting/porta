@@ -31,8 +31,11 @@
 - `DELETE /portal/api/devices/{device_id}` (active client session, same-origin
   CSRF check) forgets one device belonging to the signed-in account, disconnects
   its live sessions, and records a `portal.device.forget` audit event. Returns
-  `404` for devices owned by other accounts and `403` on read-only federated
-  replicas (devices must be managed on the primary gateway).
+  `404` for devices owned by other accounts. On federated replicas with
+  `--federation-proxy-enrollment`, the request is transparently proxied via
+  `POST /federation/v1/forget-device` to the primary and mirrored back
+  immediately (`can_forget_devices: true`); replicas without proxy-enrollment
+  return `403`.
 
 ## Tunnel and proxy routes
 

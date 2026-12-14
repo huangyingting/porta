@@ -1,9 +1,11 @@
+import AppIntents
 import AVFoundation
 import Flutter
 import Foundation
 import NetworkExtension
 import Security
 import UIKit
+import UserNotifications
 
 @main
 @objc class AppDelegate: FlutterAppDelegate, FlutterImplicitEngineDelegate {
@@ -1289,10 +1291,12 @@ private final class PortaAppleBridge: NSObject, FlutterStreamHandler {
   }
 
   private func sendSnapshotNow() {
+    let snap = snapshotDictionary()
+    PortaWidgetSnapshotStore.save(snapshot: snap)
     guard let sink = eventSink else { return }
     let payload: [String: Any] = [
       "event": "snapshot",
-      "payload": snapshotDictionary(),
+      "payload": snap,
     ]
     if let data = try? JSONSerialization.data(withJSONObject: payload),
        let text = String(data: data, encoding: .utf8) {
@@ -1557,5 +1561,153 @@ private final class PortaQrScannerViewController: UIViewController, AVCaptureMet
     dismiss(animated: true) { [completion] in
       completion(payload)
     }
+  }
+}
+
+/// Persists a compact status snapshot in the shared App Group `UserDefaults`
+/// suite so iOS/iPadOS WidgetKit extensions and Shortcuts read fresh VPN state.
+private enum PortaWidgetSnapshotStore {
+  static let key = "dev.porta.widget.snapshot.v1"
+
+  static func save(snapshot: [String: Any]) {
+    let suite = (Bundle.main.object(forInfoDictionaryKey: "PortaAppGroup") as? String)
+      .flatMap { !$0.isEmpty && !$0.hasPrefix("$(") ? $0 : nil }
+    let defaults = suite.flatMap { UserDefaults(suiteName: $0) } ?? UserDefaults.standard
+    let compact: [String: Any] = [
+      "connected": snapshot["connected"] as? Bool ?? false,
+      "running": snapshot["running"] as? Bool ?? false,
+      "status": snapshot["status"] as? String ?? "Disconnected",
+      "connectedServer": snapshot["connectedServer"] as? String ?? "",
+      "updatedAt": Date().timeIntervalSince1970,
+    ]
+    if let data = try? JSONSerialization.data(withJSONObject: compact) {
+      defaults.set(data, forKey: key)
+    }
+  }
+}
+
+@available(iOS 16.0, *)
+private func loadPrimaryPortaManager() async throws -> NETunnelProviderManager? {
+  try await withCheckedThrowingContinuation { cont in
+    NETunnelProviderManager.loadAllFromPreferences { managers, error in
+      if let error {
+        cont.resume(throwing: error)
+        return
+      }
+      let list = managers ?? []
+      let preferred = list.first(where: { $0.isEnabled }) ?? list.first
+      cont.resume(returning: preferred)
+    }
+  }
+}
+
+@available(iOS 16.0, *)
+struct PortaConnectIntent: AppIntent {
+  static var title: LocalizedStringResource = "Connect Porta VPN"
+  static var description = IntentDescription("Connects your active Porta VPN profile.")
+  static var openAppWhenRun: Bool = false
+
+  func perform() async throws -> some IntentResult & ProvidesDialog {
+    guard let manager = try await loadPrimaryPortaManager() else {
+      return .result(dialog: "No Porta VPN profile is configured yet.")
+    }
+    try manager.connection.startVPNTunnel()
+    let name = manager.localizedDescription ?? "Porta"
+    return .result(dialog: "Connecting Porta (\(name)).")
+  }
+}
+
+@available(iOS 16.0, *)
+struct PortaDisconnectIntent: AppIntent {
+  static var title: LocalizedStringResource = "Disconnect Porta VPN"
+  static var description = IntentDescription("Disconnects any active Porta VPN tunnel.")
+  static var openAppWhenRun: Bool = false
+
+  func perform() async throws -> some IntentResult & ProvidesDialog {
+    let managers = try await withCheckedThrowingContinuation { (cont: CheckedContinuation<[NETunnelProviderManager], Error>) in
+      NETunnelProviderManager.loadAllFromPreferences { list, error in
+        if let error { cont.resume(throwing: error) } else { cont.resume(returning: list ?? []) }
+      }
+    }
+    for manager in managers {
+      manager.connection.stopVPNTunnel()
+    }
+    return .result(dialog: "Disconnected Porta VPN.")
+  }
+}
+
+@available(iOS 16.0, *)
+struct PortaToggleIntent: AppIntent {
+  static var title: LocalizedStringResource = "Toggle Porta VPN"
+  static var description = IntentDescription("Connects or disconnects your Porta VPN profile.")
+  static var openAppWhenRun: Bool = false
+
+  func perform() async throws -> some IntentResult & ProvidesDialog {
+    guard let manager = try await loadPrimaryPortaManager() else {
+      return .result(dialog: "No Porta VPN profile is configured yet.")
+    }
+    let status = manager.connection.status
+    if status == .connected || status == .connecting || status == .reasserting {
+      manager.connection.stopVPNTunnel()
+      return .result(dialog: "Disconnecting Porta VPN.")
+    }
+    try manager.connection.startVPNTunnel()
+    let name = manager.localizedDescription ?? "Porta"
+    return .result(dialog: "Connecting Porta (\(name)).")
+  }
+}
+
+@available(iOS 16.0, *)
+struct PortaStatusIntent: AppIntent {
+  static var title: LocalizedStringResource = "Porta VPN Status"
+  static var description = IntentDescription("Reports the current Porta VPN connection status.")
+  static var openAppWhenRun: Bool = false
+
+  func perform() async throws -> some IntentResult & ProvidesDialog {
+    guard let manager = try await loadPrimaryPortaManager() else {
+      return .result(dialog: "No Porta VPN profile configured.")
+    }
+    let name = manager.localizedDescription ?? "Porta"
+    switch manager.connection.status {
+    case .connected:
+      return .result(dialog: "Porta (\(name)) is connected.")
+    case .connecting, .reasserting:
+      return .result(dialog: "Porta (\(name)) is connecting.")
+    default:
+      return .result(dialog: "Porta (\(name)) is disconnected.")
+    }
+  }
+}
+
+@available(iOS 16.0, *)
+struct PortaShortcutsProvider: AppShortcutsProvider {
+  static var appShortcuts: [AppShortcut] {
+    AppShortcut(
+      intent: PortaToggleIntent(),
+      phrases: [
+        "Toggle \(.applicationName)",
+        "Switch \(.applicationName) VPN",
+      ],
+      shortTitle: "Toggle VPN",
+      systemImageName: "shield.lefthalf.filled"
+    )
+    AppShortcut(
+      intent: PortaConnectIntent(),
+      phrases: ["Connect \(.applicationName)"],
+      shortTitle: "Connect VPN",
+      systemImageName: "lock.shield"
+    )
+    AppShortcut(
+      intent: PortaDisconnectIntent(),
+      phrases: ["Disconnect \(.applicationName)"],
+      shortTitle: "Disconnect VPN",
+      systemImageName: "shield.slash"
+    )
+    AppShortcut(
+      intent: PortaStatusIntent(),
+      phrases: ["Check \(.applicationName) status"],
+      shortTitle: "VPN Status",
+      systemImageName: "info.circle"
+    )
   }
 }

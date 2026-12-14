@@ -1,0 +1,17 @@
+[Unit]
+Description=Porta Whole-Home Transparent VPN Router Gateway
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+EnvironmentFile=/etc/porta-router/router.conf
+ExecStartPre=/usr/local/sbin/porta-router-gateway up
+ExecStart=/bin/sh -c 'exec /usr/local/bin/porta-client --profile-file /etc/porta-router/profile.uri $PORTA_ROUTER_EXTRA_ARGS'
+ExecStopPost=/usr/local/sbin/porta-router-gateway down
+Restart=on-failure
+RestartSec=5s
+LimitNOFILE=65535
+
+[Install]
+WantedBy=multi-user.target

@@ -9,6 +9,7 @@ import 'package:porta_app/main.dart';
 import 'package:porta_app/models/porta_models.dart';
 import 'package:porta_app/services/diagnostics.dart';
 import 'package:porta_app/services/gateway_prober.dart';
+import 'package:porta_app/services/notification_service.dart';
 import 'package:porta_app/services/porta_backend.dart';
 import 'package:porta_app/services/porta_controller.dart';
 import 'package:porta_app/services/update_checker.dart';
@@ -1634,6 +1635,67 @@ void main() {
       'https://jp.porta.example:443',
     );
     controller.dispose();
+  });
+
+  test('PortaNotificationTracker deduplicates quota, expiry, fallback & migration notices', () {
+    final tracker = PortaNotificationTracker();
+    const strings = PortaStrings(PortaLocale.en);
+    final soonEpoch = DateTime.now()
+            .toUtc()
+            .add(const Duration(days: 3))
+            .millisecondsSinceEpoch ~/
+        1000;
+
+    final n1 = tracker.evaluate(
+      PortaSnapshot(
+        connected: true,
+        running: true,
+        transport: 'h3',
+        connectedServer: 'https://porta-sg.i-csu.org',
+        quotaBytes: 1000,
+        quotaUsedBytes: 850,
+        accountExpiresAt: soonEpoch,
+      ),
+      strings,
+    );
+    expect(n1.map((e) => e.kind), containsAll(<PortaNoticeKind>[
+      PortaNoticeKind.quotaWarning,
+      PortaNoticeKind.expirySoon,
+    ]));
+
+    // Repeat identical snapshot must not spam duplicate notices.
+    final n2 = tracker.evaluate(
+      PortaSnapshot(
+        connected: true,
+        running: true,
+        transport: 'h3',
+        connectedServer: 'https://porta-sg.i-csu.org',
+        quotaBytes: 1000,
+        quotaUsedBytes: 860,
+        accountExpiresAt: soonEpoch,
+      ),
+      strings,
+    );
+    expect(n2, isEmpty);
+
+    // Automatic UDP->TCP fallback + seamless gateway migration + quota exhaustion.
+    final n3 = tracker.evaluate(
+      PortaSnapshot(
+        connected: true,
+        running: true,
+        transport: 'h2',
+        connectedServer: 'https://porta-jp.i-csu.org',
+        quotaBytes: 1000,
+        quotaUsedBytes: 1000,
+        accountExpiresAt: soonEpoch,
+      ),
+      strings,
+    );
+    expect(n3.map((e) => e.kind), containsAll(<PortaNoticeKind>[
+      PortaNoticeKind.quotaExhausted,
+      PortaNoticeKind.transportFallback,
+      PortaNoticeKind.gatewayMigrated,
+    ]));
   });
 }
 

@@ -1,8 +1,10 @@
 import Cocoa
 import FlutterMacOS
 import Foundation
+import Network
 import NetworkExtension
 import Security
+import UserNotifications
 
 class MainFlutterWindow: NSWindow, NSWindowDelegate {
   private var portaBridge: PortaMacBridge?
@@ -372,6 +374,8 @@ private final class PortaMacBridge: NSObject, FlutterStreamHandler {
   private var statusMenuItem: NSMenuItem?
   private var toggleMenuItem: NSMenuItem?
   private var pendingInitialLink: String?
+  private var localProxy: PortaMacLocalProxy?
+  private var localProxyBindSpec: String = ""
   private let logTimeFormatter: DateFormatter = {
     let f = DateFormatter()
     f.locale = Locale(identifier: "en_US_POSIX")
@@ -419,6 +423,7 @@ private final class PortaMacBridge: NSObject, FlutterStreamHandler {
   }
 
   deinit {
+    localProxy?.stop()
     reportTimer?.invalidate()
     if let observer { NotificationCenter.default.removeObserver(observer) }
     if let statusItem {
@@ -956,6 +961,12 @@ private final class PortaMacBridge: NSObject, FlutterStreamHandler {
     } else {
       trustedWifiSsids = prevOpts["trustedWifiSsids"] as? [String] ?? []
     }
+    let localProxySpec: String
+    if let explicitProxy = args["localProxy"] as? String {
+      localProxySpec = explicitProxy.trimmingCharacters(in: .whitespacesAndNewlines)
+    } else {
+      localProxySpec = (prevOpts["localProxy"] as? String) ?? ""
+    }
     let hasBypassRoutes = bypassChina || !excludeRoutes.isEmpty || !excludeDomains.isEmpty
     var options: [String: Any] = [
       "profileID": id,
@@ -985,6 +996,7 @@ private final class PortaMacBridge: NSObject, FlutterStreamHandler {
     if !excludeRoutes.isEmpty { options["excludeRoutes"] = excludeRoutes }
     if !excludeDomains.isEmpty { options["excludeDomains"] = excludeDomains }
     if !trustedWifiSsids.isEmpty { options["trustedWifiSsids"] = trustedWifiSsids }
+    if !localProxySpec.isEmpty { options["localProxy"] = localProxySpec }
 
     proto.providerConfiguration = options
     proto.includeAllNetworks = fullTunnel && !hasBypassRoutes
@@ -1287,8 +1299,40 @@ private final class PortaMacBridge: NSObject, FlutterStreamHandler {
     }
   }
 
+  private func syncLocalProxy() {
+    let activeManager = managers.values.first {
+      [.connecting, .connected, .reasserting].contains($0.connection.status)
+    }
+    let connected = activeManager?.connection.status == .connected
+    let desiredSpec = ((activeManager?.protocolConfiguration as? NETunnelProviderProtocol)?
+      .providerConfiguration?["localProxy"] as? String)?
+      .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    if desiredSpec.isEmpty {
+      if localProxy != nil {
+        localProxy?.stop()
+        localProxy = nil
+        localProxyBindSpec = ""
+      }
+      return
+    }
+    if localProxyBindSpec != desiredSpec || localProxy == nil {
+      localProxy?.stop()
+      localProxy = nil
+      localProxyBindSpec = ""
+      if let started = PortaMacLocalProxy.start(bindSpec: desiredSpec) {
+        localProxy = started
+        localProxyBindSpec = desiredSpec
+        appendLog("Local HTTP/SOCKS5 proxy listening on \(desiredSpec) (active while connected)")
+      } else {
+        appendLog("Could not start local proxy on \(desiredSpec)")
+      }
+    }
+    localProxy?.setTunnelActive(connected)
+  }
+
   private func sendSnapshotNow() {
     updateStatusBarItem()
+    syncLocalProxy()
     guard let sink = eventSink else { return }
     let payload: [String: Any] = [
       "event": "snapshot",
@@ -1344,6 +1388,7 @@ private final class PortaMacBridge: NSObject, FlutterStreamHandler {
         "excludeRoutes": opts["excludeRoutes"] as? [String] ?? [],
         "excludeDomains": opts["excludeDomains"] as? [String] ?? [],
         "trustedWifiSsids": opts["trustedWifiSsids"] as? [String] ?? [],
+        "localProxy": opts["localProxy"] as? String ?? "",
         "selected": id == selectedProfileID,
         "active": isActive,
         "status": statusString(st),
@@ -1424,5 +1469,448 @@ private final class PortaMacBridge: NSObject, FlutterStreamHandler {
     case .disconnecting: return "Disconnecting"
     default: return "Disconnected"
     }
+  }
+}
+
+/// Optional native macOS HTTP `CONNECT` + RFC 1928 SOCKS5 proxy running in the
+/// host app process so outbound sockets traverse the active Porta VPN tunnel.
+private final class PortaMacLocalProxy {
+  private let queue = DispatchQueue(label: "dev.porta.macos.local-proxy")
+  private let listener: NWListener
+  private let lock = NSLock()
+  private var tunnelActive = false
+  private var activeConnections: [ObjectIdentifier: (NWConnection, NWConnection?)] = [:]
+  private let maxConns = 256
+
+  private init(listener: NWListener) {
+    self.listener = listener
+  }
+
+  static func start(bindSpec: String) -> PortaMacLocalProxy? {
+    guard let parsed = parseBindSpec(bindSpec) else { return nil }
+    let params = NWParameters.tcp
+    params.allowLocalEndpointReuse = true
+    if let host = parsed.host {
+      params.requiredLocalEndpoint = NWEndpoint.hostPort(
+        host: NWEndpoint.Host(host),
+        port: parsed.port
+      )
+    }
+    guard let listener = try? NWListener(using: params, on: parsed.port) else {
+      return nil
+    }
+    let instance = PortaMacLocalProxy(listener: listener)
+    listener.newConnectionHandler = { [weak instance] conn in
+      instance?.accept(conn)
+    }
+    listener.start(queue: instance.queue)
+    return instance
+  }
+
+  private static func parseBindSpec(_ raw: String) -> (host: String?, port: NWEndpoint.Port)? {
+    let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty else { return nil }
+    if let bare = UInt16(trimmed), bare > 0, let port = NWEndpoint.Port(rawValue: bare) {
+      return ("127.0.0.1", port)
+    }
+    guard let colon = trimmed.lastIndex(of: ":") else { return nil }
+    let portStr = String(trimmed[trimmed.index(after: colon)...])
+    var host = String(trimmed[..<colon])
+    if host.hasPrefix("[") && host.hasSuffix("]") {
+      host = String(host.dropFirst().dropLast())
+    }
+    guard let portNum = UInt16(portStr), portNum > 0,
+          let port = NWEndpoint.Port(rawValue: portNum), !host.isEmpty
+    else { return nil }
+    if host == "0.0.0.0" || host == "::" {
+      return (nil, port)
+    }
+    return (host, port)
+  }
+
+  func setTunnelActive(_ active: Bool) {
+    var toCancel: [(NWConnection, NWConnection?)] = []
+    lock.lock()
+    let prev = tunnelActive
+    tunnelActive = active
+    if !active && prev {
+      toCancel = Array(activeConnections.values)
+      activeConnections.removeAll()
+    }
+    lock.unlock()
+    for (c, u) in toCancel {
+      c.cancel()
+      u?.cancel()
+    }
+  }
+
+  func stop() {
+    setTunnelActive(false)
+    listener.cancel()
+  }
+
+  private func accept(_ client: NWConnection) {
+    let key = ObjectIdentifier(client)
+    lock.lock()
+    let count = activeConnections.count
+    if count >= maxConns {
+      lock.unlock()
+      client.cancel()
+      return
+    }
+    activeConnections[key] = (client, nil)
+    lock.unlock()
+
+    client.stateUpdateHandler = { [weak self] state in
+      if case .failed = state {
+        self?.dropPair(key)
+      } else if case .cancelled = state {
+        self?.dropPair(key)
+      }
+    }
+    client.start(queue: queue)
+    readHandshake(client: client, key: key, buffer: Data())
+  }
+
+  private func dropPair(_ key: ObjectIdentifier) {
+    lock.lock()
+    let pair = activeConnections.removeValue(forKey: key)
+    lock.unlock()
+    pair?.0.cancel()
+    pair?.1?.cancel()
+  }
+
+  private func readHandshake(client: NWConnection, key: ObjectIdentifier, buffer: Data) {
+    client.receive(minimumIncompleteLength: 1, maximumLength: 4096) { [weak self] data, _, isComplete, error in
+      guard let self else { return }
+      guard error == nil, let data, !data.isEmpty else {
+        if isComplete { self.dropPair(key) }
+        return
+      }
+      var acc = buffer
+      acc.append(data)
+      if acc.first == 0x05 {
+        self.handleSocks5Greeting(client: client, key: key, data: acc)
+      } else {
+        self.handleHttpConnect(client: client, key: key, data: acc)
+      }
+    }
+  }
+
+  private func handleSocks5Greeting(client: NWConnection, key: ObjectIdentifier, data: Data) {
+    guard data.count >= 2 else {
+      readHandshake(client: client, key: key, buffer: data)
+      return
+    }
+    let nmethods = Int(data[1])
+    guard data.count >= 2 + nmethods else {
+      readHandshake(client: client, key: key, buffer: data)
+      return
+    }
+    let methods = data[2..<(2 + nmethods)]
+    guard methods.contains(0x00) else {
+      sendAndClose(client, key: key, payload: Data([0x05, 0xFF]))
+      return
+    }
+    client.send(content: Data([0x05, 0x00]), completion: .contentProcessed { [weak self] err in
+      guard let self, err == nil else {
+        self?.dropPair(key)
+        return
+      }
+      self.readSocks5Request(client: client, key: key, buffer: Data())
+    })
+  }
+
+  private func readSocks5Request(client: NWConnection, key: ObjectIdentifier, buffer: Data) {
+    client.receive(minimumIncompleteLength: 4, maximumLength: 512) { [weak self] data, _, _, error in
+      guard let self, error == nil, let data, !data.isEmpty else {
+        self?.dropPair(key)
+        return
+      }
+      var acc = buffer
+      acc.append(data)
+      guard acc.count >= 4, acc[0] == 0x05 else {
+        self.dropPair(key)
+        return
+      }
+      guard acc[1] == 0x01 else {
+        self.sendAndClose(client, key: key, payload: Data([0x05, 0x07, 0x00, 0x01, 0, 0, 0, 0, 0, 0]))
+        return
+      }
+      let host: String
+      let portOffset: Int
+      switch acc[3] {
+      case 0x01:
+        guard acc.count >= 10 else { self.readSocks5Request(client: client, key: key, buffer: acc); return }
+        host = "\(acc[4]).\(acc[5]).\(acc[6]).\(acc[7])"
+        portOffset = 8
+      case 0x03:
+        guard acc.count >= 5 else { self.readSocks5Request(client: client, key: key, buffer: acc); return }
+        let len = Int(acc[4])
+        guard len > 0, acc.count >= 5 + len + 2 else { self.readSocks5Request(client: client, key: key, buffer: acc); return }
+        guard let h = String(data: acc[5..<(5 + len)], encoding: .utf8) else {
+          self.sendAndClose(client, key: key, payload: Data([0x05, 0x04, 0x00, 0x01, 0, 0, 0, 0, 0, 0]))
+          return
+        }
+        host = h
+        portOffset = 5 + len
+      case 0x04:
+        guard acc.count >= 22 else { self.readSocks5Request(client: client, key: key, buffer: acc); return }
+        var addr = in6_addr()
+        _ = withUnsafeMutableBytes(of: &addr) { dst in acc[4..<20].copyBytes(to: dst) }
+        var buf = [CChar](repeating: 0, count: Int(INET6_ADDRSTRLEN))
+        guard inet_ntop(AF_INET6, &addr, &buf, socklen_t(INET6_ADDRSTRLEN)) != nil else {
+          self.sendAndClose(client, key: key, payload: Data([0x05, 0x04, 0x00, 0x01, 0, 0, 0, 0, 0, 0]))
+          return
+        }
+        host = String(cString: buf)
+        portOffset = 20
+      default:
+        self.sendAndClose(client, key: key, payload: Data([0x05, 0x08, 0x00, 0x01, 0, 0, 0, 0, 0, 0]))
+        return
+      }
+      let port = (UInt16(acc[portOffset]) << 8) | UInt16(acc[portOffset + 1])
+      self.dialValidated(client: client, key: key, host: host, port: port, isSocks5: true, earlyData: Data())
+    }
+  }
+
+  private func handleHttpConnect(client: NWConnection, key: ObjectIdentifier, data: Data) {
+    let sep = Data("\r\n\r\n".utf8)
+    guard let range = data.range(of: sep) else {
+      if data.count > 8192 {
+        sendAndClose(client, key: key, payload: Data("HTTP/1.1 431 Request Header Fields Too Large\r\nConnection: close\r\n\r\n".utf8))
+        return
+      }
+      readHandshake(client: client, key: key, buffer: data)
+      return
+    }
+    let headerData = data[..<range.upperBound]
+    let earlyData = data[range.upperBound...]
+    guard let text = String(data: headerData, encoding: .utf8),
+          let firstLine = text.components(separatedBy: "\r\n").first
+    else {
+      sendAndClose(client, key: key, payload: Data("HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n".utf8))
+      return
+    }
+    let parts = firstLine.split(separator: " ")
+    guard parts.count >= 3 else {
+      sendAndClose(client, key: key, payload: Data("HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n".utf8))
+      return
+    }
+    guard parts[0] == "CONNECT" else {
+      sendAndClose(client, key: key, payload: Data("HTTP/1.1 405 Method Not Allowed\r\nAllow: CONNECT\r\nConnection: close\r\n\r\n".utf8))
+      return
+    }
+    let authority = String(parts[1])
+    guard let colon = authority.lastIndex(of: ":"),
+          let port = UInt16(authority[authority.index(after: colon)...]), port > 0
+    else {
+      sendAndClose(client, key: key, payload: Data("HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n".utf8))
+      return
+    }
+    var host = String(authority[..<colon])
+    if host.hasPrefix("[") && host.hasSuffix("]") {
+      host = String(host.dropFirst().dropLast())
+    }
+    dialValidated(client: client, key: key, host: host, port: port, isSocks5: false, earlyData: Data(earlyData))
+  }
+
+  private func dialValidated(
+    client: NWConnection,
+    key: ObjectIdentifier,
+    host: String,
+    port: UInt16,
+    isSocks5: Bool,
+    earlyData: Data
+  ) {
+    lock.lock()
+    let active = tunnelActive
+    lock.unlock()
+    guard active else {
+      let reply = isSocks5
+        ? Data([0x05, 0x02, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+        : Data("HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\n\r\n".utf8)
+      sendAndClose(client, key: key, payload: reply)
+      return
+    }
+    DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+      guard let self else { return }
+      let resolved = Self.resolveAllNumeric(host: host)
+      guard !resolved.isEmpty else {
+        let reply = isSocks5
+          ? Data([0x05, 0x05, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+          : Data("HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n".utf8)
+        self.queue.async { self.sendAndClose(client, key: key, payload: reply) }
+        return
+      }
+      let localIPs = Self.hostInterfaceIPs()
+      for (family, ip) in resolved {
+        if Self.isForbiddenTarget(family: family, ip: ip) || localIPs.contains(ip) {
+          let reply = isSocks5
+            ? Data([0x05, 0x02, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+            : Data("HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n".utf8)
+          self.queue.async { self.sendAndClose(client, key: key, payload: reply) }
+          return
+        }
+      }
+      guard let targetIP = resolved.first?.1, let nwPort = NWEndpoint.Port(rawValue: port) else {
+        self.queue.async { self.dropPair(key) }
+        return
+      }
+      self.queue.async {
+        self.lock.lock()
+        let stillActive = self.tunnelActive
+        self.lock.unlock()
+        guard stillActive else {
+          self.dropPair(key)
+          return
+        }
+        let upstream = NWConnection(host: NWEndpoint.Host(targetIP), port: nwPort, using: .tcp)
+        self.lock.lock()
+        guard self.activeConnections[key] != nil else {
+          self.lock.unlock()
+          upstream.cancel()
+          return
+        }
+        self.activeConnections[key] = (client, upstream)
+        self.lock.unlock()
+        var replied = false
+        upstream.stateUpdateHandler = { [weak self] state in
+          guard let self else { return }
+          switch state {
+          case .ready:
+            guard !replied else { return }
+            replied = true
+            let ok = isSocks5
+              ? Data([0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+              : Data("HTTP/1.1 200 Connection Established\r\n\r\n".utf8)
+            client.send(content: ok, completion: .contentProcessed { err in
+              guard err == nil else { self.dropPair(key); return }
+              if !earlyData.isEmpty {
+                upstream.send(content: earlyData, completion: .contentProcessed { _ in })
+              }
+              self.pump(from: client, to: upstream, key: key)
+              self.pump(from: upstream, to: client, key: key)
+            })
+          case .failed, .cancelled:
+            if !replied {
+              replied = true
+              let fail = isSocks5
+                ? Data([0x05, 0x05, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+                : Data("HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n".utf8)
+              self.sendAndClose(client, key: key, payload: fail)
+            } else {
+              self.dropPair(key)
+            }
+          default:
+            break
+          }
+        }
+        upstream.start(queue: self.queue)
+      }
+    }
+  }
+
+  private func pump(from src: NWConnection, to dst: NWConnection, key: ObjectIdentifier) {
+    src.receive(minimumIncompleteLength: 1, maximumLength: 16384) { [weak self] data, _, isComplete, error in
+      guard let self else { return }
+      if let data, !data.isEmpty {
+        dst.send(content: data, completion: .contentProcessed { sendErr in
+          if sendErr != nil {
+            self.dropPair(key)
+          } else if isComplete {
+            self.dropPair(key)
+          } else {
+            self.pump(from: src, to: dst, key: key)
+          }
+        })
+      } else if isComplete || error != nil {
+        self.dropPair(key)
+      }
+    }
+  }
+
+  private func sendAndClose(_ client: NWConnection, key: ObjectIdentifier, payload: Data) {
+    client.send(content: payload, completion: .contentProcessed { [weak self] _ in
+      self?.dropPair(key)
+    })
+  }
+
+  private static func resolveAllNumeric(host: String) -> [(Int32, String)] {
+    var hints = addrinfo(
+      ai_flags: AI_ADDRCONFIG,
+      ai_family: AF_UNSPEC,
+      ai_socktype: SOCK_STREAM,
+      ai_protocol: 0,
+      ai_addrlen: 0,
+      ai_canonname: nil,
+      ai_addr: nil,
+      ai_next: nil
+    )
+    var res: UnsafeMutablePointer<addrinfo>?
+    guard getaddrinfo(host, nil, &hints, &res) == 0, let first = res else { return [] }
+    defer { freeaddrinfo(first) }
+    var out: [(Int32, String)] = []
+    var cur: UnsafeMutablePointer<addrinfo>? = first
+    while let entry = cur {
+      var name = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+      if getnameinfo(entry.pointee.ai_addr, entry.pointee.ai_addrlen, &name, socklen_t(name.count), nil, 0, NI_NUMERICHOST) == 0 {
+        out.append((entry.pointee.ai_family, String(cString: name)))
+      }
+      cur = entry.pointee.ai_next
+    }
+    return out
+  }
+
+  private static func hostInterfaceIPs() -> Set<String> {
+    var addrs: UnsafeMutablePointer<ifaddrs>?
+    guard getifaddrs(&addrs) == 0, let first = addrs else { return [] }
+    defer { freeifaddrs(first) }
+    var out: Set<String> = []
+    var cur: UnsafeMutablePointer<ifaddrs>? = first
+    while let entry = cur {
+      if let sa = entry.pointee.ifa_addr {
+        let fam = Int32(sa.pointee.sa_family)
+        if fam == AF_INET || fam == AF_INET6 {
+          var name = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+          let len = socklen_t(fam == AF_INET ? MemoryLayout<sockaddr_in>.size : MemoryLayout<sockaddr_in6>.size)
+          if getnameinfo(sa, len, &name, socklen_t(name.count), nil, 0, NI_NUMERICHOST) == 0 {
+            let ip = String(cString: name).split(separator: "%").first.map(String.init) ?? ""
+            if !ip.isEmpty { out.insert(ip) }
+          }
+        }
+      }
+      cur = entry.pointee.ifa_next
+    }
+    return out
+  }
+
+  private static func isForbiddenTarget(family: Int32, ip: String) -> Bool {
+    if family == AF_INET {
+      var addr = in_addr()
+      guard inet_pton(AF_INET, ip, &addr) == 1 else { return true }
+      let h = UInt32(bigEndian: addr.s_addr)
+      let b0 = (h >> 24) & 0xff
+      let b1 = (h >> 16) & 0xff
+      return b0 == 0 || b0 == 127 || b0 >= 224 || (b0 == 169 && b1 == 254)
+    }
+    if family == AF_INET6 {
+      var addr = in6_addr()
+      guard inet_pton(AF_INET6, ip, &addr) == 1 else { return true }
+      let bytes = withUnsafeBytes(of: &addr) { Array($0) }
+      guard bytes.count == 16 else { return true }
+      let isZero = bytes.allSatisfy { $0 == 0 }
+      let isLoopback = bytes[0..<15].allSatisfy { $0 == 0 } && bytes[15] == 1
+      let isMulticast = bytes[0] == 0xff
+      let isLinkLocal = bytes[0] == 0xfe && (bytes[1] & 0xc0) == 0x80
+      let isV4Mapped = bytes[0..<10].allSatisfy { $0 == 0 } && bytes[10] == 0xff && bytes[11] == 0xff
+      if isV4Mapped {
+        let b0 = bytes[12]
+        let b1 = bytes[13]
+        if b0 == 0 || b0 == 127 || b0 >= 224 || (b0 == 169 && b1 == 254) { return true }
+      }
+      return isZero || isLoopback || isMulticast || isLinkLocal
+    }
+    return true
   }
 }

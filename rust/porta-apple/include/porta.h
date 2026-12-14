@@ -32,6 +32,7 @@ extern "C" {
 
 typedef struct PortaIdentity PortaIdentity;
 typedef struct PortaSession PortaSession;
+typedef struct PortaLocalProxy PortaLocalProxy;
 
 /*
  * Signs message with the device's P-256 key (ECDSA over SHA-256, such as
@@ -180,6 +181,24 @@ void porta_cancel_pending(void);
  * Resets the pending-operation cancellation token before starting a new tunnel.
  */
 void porta_reset_pending_cancellation(void);
+
+/*
+ * Starts an optional local HTTP CONNECT + SOCKS5 proxy bound to bind_addr
+ * (e.g. "127.0.0.1:1080", "0.0.0.0:1080", or "1080"). Outbound forwarding is
+ * gated by porta_local_proxy_set_active(). Returns NULL and writes error on
+ * failure.
+ */
+PortaLocalProxy *porta_local_proxy_start(const char *bind_addr, char *error,
+                                         size_t error_capacity);
+
+/*
+ * Toggles tunnel readiness for an active PortaLocalProxy. Setting active=0
+ * refuses new dials and immediately cancels live relayed streams.
+ */
+void porta_local_proxy_set_active(const PortaLocalProxy *proxy, uint32_t active);
+
+/* Shuts down and frees a PortaLocalProxy; safe on NULL. */
+void porta_local_proxy_stop(PortaLocalProxy *proxy);
 
 #ifdef __cplusplus
 }

@@ -8,6 +8,7 @@ import '../models/porta_models.dart';
 import 'desktop_tray.dart';
 import 'diagnostics.dart';
 import 'gateway_prober.dart';
+import 'notification_service.dart';
 import 'porta_backend.dart';
 import 'update_checker.dart';
 
@@ -49,6 +50,8 @@ class PortaController extends ChangeNotifier {
   String? _dismissedUpdateVersion;
   String? _checkedUpdateOrigin;
   bool _checkingForUpdates = false;
+  final PortaNotificationTracker _noticeTracker = PortaNotificationTracker();
+  PortaNotice? _latestNotice;
   LogFilter _logFilter = LogFilter.all;
   bool _confirmClearArmed = false;
 
@@ -79,6 +82,7 @@ class PortaController extends ChangeNotifier {
               _availableUpdate!.latestVersion != _dismissedUpdateVersion)
           ? _availableUpdate
           : null;
+  PortaNotice? get latestNotice => _latestNotice;
   LogFilter get logFilter => _logFilter;
   bool get confirmClearArmed => _confirmClearArmed;
 
@@ -259,6 +263,13 @@ class PortaController extends ChangeNotifier {
       _trafficHistory.clear();
     }
     _trayBridge?.syncSnapshot(_snapshot);
+    final notices = _noticeTracker.evaluate(_snapshot, strings);
+    if (notices.isNotEmpty) {
+      _latestNotice = notices.last;
+      for (final notice in notices) {
+        _trayBridge?.showNotification(notice.title, notice.body);
+      }
+    }
     final updateOrigin = _resolveUpdateOrigin();
     if (updateOrigin.isNotEmpty &&
         _snapshot.version.isNotEmpty &&
@@ -389,6 +400,12 @@ class PortaController extends ChangeNotifier {
   void dismissUpdate() {
     if (_availableUpdate == null) return;
     _dismissedUpdateVersion = _availableUpdate!.latestVersion;
+    _notify();
+  }
+
+  void dismissNotice() {
+    if (_latestNotice == null) return;
+    _latestNotice = null;
     _notify();
   }
 

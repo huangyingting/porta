@@ -966,6 +966,97 @@ pub extern "C" fn porta_notify_network_change() {
     porta_client::notify_network_change();
 }
 
+/// Opaque handle for an optional local HTTP `CONNECT` + SOCKS5 proxy.
+pub struct PortaLocalProxy {
+    gate: porta_client::local_proxy::LocalProxyGate,
+    proxy: Option<porta_client::local_proxy::LocalProxy>,
+}
+
+/// Starts a local HTTP `CONNECT` + SOCKS5 proxy bound to `bind_addr`.
+///
+/// # Safety
+///
+/// `bind_addr` must be a valid NUL-terminated UTF-8 C string; `error` must
+/// point to `error_capacity` writable bytes or be null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn porta_local_proxy_start(
+    bind_addr: *const c_char,
+    error: *mut c_char,
+    error_capacity: usize,
+) -> *mut PortaLocalProxy {
+    let raw = match optional_string(bind_addr, "bind address") {
+        Ok(Some(v)) => v,
+        Ok(None) => {
+            write_error(error, error_capacity, "bind address is required");
+            return std::ptr::null_mut();
+        }
+        Err(msg) => {
+            write_error(error, error_capacity, &msg);
+            return std::ptr::null_mut();
+        }
+    };
+    let addr = match porta_client::local_proxy::parse_bind_addr(&raw) {
+        Ok(addr) => addr,
+        Err(msg) => {
+            write_error(error, error_capacity, &msg);
+            return std::ptr::null_mut();
+        }
+    };
+    let Ok(rt) = runtime() else {
+        write_error(error, error_capacity, "async runtime unavailable");
+        return std::ptr::null_mut();
+    };
+    let gate = porta_client::local_proxy::LocalProxyGate::new(false);
+    let cancel = CancellationToken::new();
+    match rt.block_on(porta_client::local_proxy::LocalProxy::start(
+        addr,
+        gate.clone(),
+        cancel,
+    )) {
+        Ok(proxy) => Box::into_raw(Box::new(PortaLocalProxy {
+            gate,
+            proxy: Some(proxy),
+        })),
+        Err(err) => {
+            write_error(error, error_capacity, &format!("bind local proxy: {err}"));
+            std::ptr::null_mut()
+        }
+    }
+}
+
+/// Updates tunnel readiness on `proxy`; setting `active == 0` cancels all live
+/// relayed proxy streams immediately.
+///
+/// # Safety
+///
+/// `proxy` must come from [`porta_local_proxy_start`] or be null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn porta_local_proxy_set_active(proxy: *const PortaLocalProxy, active: u32) {
+    if let Some(proxy) = proxy.as_ref() {
+        proxy.gate.set_active(active != 0);
+    }
+}
+
+/// Shuts down and frees `proxy`.
+///
+/// # Safety
+///
+/// `proxy` must come from [`porta_local_proxy_start`] or be null, and must not
+/// be used afterwards.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn porta_local_proxy_stop(proxy: *mut PortaLocalProxy) {
+    if proxy.is_null() {
+        return;
+    }
+    let mut handle = Box::from_raw(proxy);
+    handle.gate.set_active(false);
+    if let Some(proxy) = handle.proxy.take() {
+        if let Ok(rt) = runtime() {
+            rt.block_on(proxy.shutdown());
+        }
+    }
+}
+
 /// Closes the tunnel and frees the session. No other call on the session
 /// may run concurrently; use [`porta_cancel`] first to end blocked calls.
 ///
