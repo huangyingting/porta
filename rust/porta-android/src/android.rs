@@ -1,10 +1,13 @@
 use std::collections::HashMap;
+use std::io;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use base64::Engine;
+use bytes::BytesMut;
 use jni::objects::{Global, JByteArray, JClass, JObject, JString, Reference};
 use jni::sys::{jboolean, jbyteArray, jint, jlong, jstring, JNI_FALSE, JNI_TRUE};
 use jni::{jni_sig, jni_str, Env, EnvUnowned, JValue, JavaVM};
@@ -14,11 +17,14 @@ use porta_client::tunnel::{
 };
 use porta_wire::device_auth::{device_id_from_encoded, signature_payload, Proof};
 use serde::Deserialize;
+use tokio::io::unix::AsyncFd;
 use tokio::runtime::{Builder, Runtime};
+use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 use url::Url;
 
 const MAX_PACKET_SIZE: usize = 65_535;
+const TUN_SLAB_BYTES: usize = 64 * 1024;
 
 static INITIALIZED: AtomicBool = AtomicBool::new(false);
 static RUNTIME: OnceLock<Result<Runtime, String>> = OnceLock::new();
@@ -86,9 +92,64 @@ struct DialerHandle {
     cancellation: CancellationToken,
 }
 
+#[derive(Default)]
+struct DynamicDomainState {
+    version: u64,
+    snapshot: Vec<String>,
+}
+
+type SharedTunFd = Arc<AsyncFd<OwnedFd>>;
+
 struct SessionHandle {
     connection: Arc<Connection>,
     cancellation: CancellationToken,
+    bytes_uploaded: Arc<AtomicU64>,
+    bytes_downloaded: Arc<AtomicU64>,
+    fail_closed: Arc<AtomicBool>,
+    tun_fd_tx: Mutex<Option<watch::Sender<Option<SharedTunFd>>>>,
+    dynamic_domains: Arc<Mutex<DynamicDomainState>>,
+}
+
+fn dup_nonblocking_tun(fd: i32) -> Result<SharedTunFd, BridgeError> {
+    if fd < 0 {
+        return Err(BridgeError::Message(
+            "invalid Android TUN descriptor".to_owned(),
+        ));
+    }
+    let duplicated = unsafe { libc::dup(fd) };
+    if duplicated < 0 {
+        return Err(BridgeError::Message(format!(
+            "dup Android TUN descriptor failed: {}",
+            io::Error::last_os_error()
+        )));
+    }
+    // SAFETY: `duplicated` is a brand-new owned fd from `libc::dup`.
+    let owned = unsafe { OwnedFd::from_raw_fd(duplicated) };
+    unsafe {
+        let fd_flags = libc::fcntl(owned.as_raw_fd(), libc::F_GETFD);
+        if fd_flags >= 0 {
+            let _ = libc::fcntl(
+                owned.as_raw_fd(),
+                libc::F_SETFD,
+                fd_flags | libc::FD_CLOEXEC,
+            );
+        }
+        let fl = libc::fcntl(owned.as_raw_fd(), libc::F_GETFL);
+        if fl < 0 || libc::fcntl(owned.as_raw_fd(), libc::F_SETFL, fl | libc::O_NONBLOCK) < 0 {
+            return Err(BridgeError::Message(format!(
+                "set O_NONBLOCK on Android TUN failed: {}",
+                io::Error::last_os_error()
+            )));
+        }
+    }
+    // SAFETY: `owned` remains open and unchanged for the lifetime of `AsyncFd`.
+    let async_fd = unsafe { AsyncFd::register(owned) }.map_err(|err| {
+        BridgeError::Message(format!(
+            "register Android TUN AsyncFd: {}",
+            err.into_parts().1
+        ))
+    })?;
+    Ok(Arc::new(async_fd))
 }
 
 struct AndroidSocketProtector {
@@ -614,6 +675,11 @@ fn dial_with_transport(
         Arc::new(SessionHandle {
             connection: Arc::new(connection),
             cancellation: session_cancellation,
+            bytes_uploaded: Arc::new(AtomicU64::new(0)),
+            bytes_downloaded: Arc::new(AtomicU64::new(0)),
+            fail_closed: Arc::new(AtomicBool::new(false)),
+            tun_fd_tx: Mutex::new(None),
+            dynamic_domains: Arc::new(Mutex::new(DynamicDomainState::default())),
         }),
     );
     Ok(id)
@@ -1492,6 +1558,412 @@ pub extern "system" fn Java_portamobile_Portamobile_nativeSessionPacketDeliveryM
     .resolve::<jni::errors::ThrowRuntimeExAndDefault>()
 }
 
+/// Zero-copy native Android TUN data-plane pump: duplicates `tun_fd` into a
+/// non-blocking Tokio `AsyncFd`, forwarding IPv4/IPv6 packets directly between
+/// the kernel TUN interface and the active tunnel `Connection` without per-packet
+/// JNI `ByteArray` allocations or JVM GC pressure.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_portamobile_Portamobile_nativeSessionRunTun(
+    mut env: EnvUnowned<'_>,
+    _class: JClass<'_>,
+    id: jlong,
+    tun_fd: jint,
+    exclude_domains_csv: JString<'_>,
+) {
+    env.with_env(|env| -> Result<(), BridgeError> {
+        let session = get_session(id)?;
+        let domains_csv = exclude_domains_csv.try_to_string(env)?;
+        let domain_patterns: Vec<String> = domains_csv
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .collect();
+        let matcher = porta_client::domain_router::DomainRuleMatcher::from_domains(&domain_patterns);
+        let rt = runtime()?;
+        rt.block_on(async {
+            let initial_fd = dup_nonblocking_tun(tun_fd)?;
+            let (tun_tx, mut uplink_tun_rx) = watch::channel(Some(initial_fd));
+            let mut downlink_tun_rx = tun_tx.subscribe();
+            *lock(&session.tun_fd_tx)? = Some(tun_tx);
+
+            let connection = session.connection.clone();
+            let lease = connection.lease;
+            let routing = connection.routing.clone();
+            let cancellation = session.cancellation.child_token();
+            let fail_closed = session.fail_closed.clone();
+            let bytes_uploaded = session.bytes_uploaded.clone();
+            let bytes_downloaded = session.bytes_downloaded.clone();
+            let dynamic_domains = session.dynamic_domains.clone();
+
+            let mut protected_ips = vec![
+                std::net::IpAddr::V4(lease.address.addr()),
+                connection.remote_address.ip(),
+            ];
+            if let Some(gw) = lease.gateway {
+                protected_ips.push(std::net::IpAddr::V4(gw));
+            }
+            if let Some(dns) = lease.dns {
+                protected_ips.push(std::net::IpAddr::V4(dns));
+            }
+            if let Some(v6) = lease.ipv6() {
+                protected_ips.push(std::net::IpAddr::V6(v6.addr()));
+            }
+            let trusted_dns = lease.dns.map(std::net::IpAddr::V4);
+
+            let up_conn = connection.clone();
+            let up_cancel = cancellation.clone();
+            let uplink = tokio::spawn(async move {
+                let cap = usize::from(lease.mtu) + 256;
+                let mut slab = BytesMut::with_capacity(cap.max(TUN_SLAB_BYTES));
+                let mut current_fd = uplink_tun_rx.borrow().clone();
+                loop {
+                    let Some(fd) = current_fd.as_ref() else {
+                        return Ok::<(), BridgeError>(());
+                    };
+                    if slab.capacity() < cap {
+                        slab = BytesMut::with_capacity(cap.max(TUN_SLAB_BYTES));
+                    }
+                    slab.clear();
+                    let read_len = tokio::select! {
+                        biased;
+                        _ = up_cancel.cancelled() => return Ok(()),
+                        changed = uplink_tun_rx.changed() => {
+                            if changed.is_err() {
+                                return Ok(());
+                            }
+                            current_fd = uplink_tun_rx.borrow().clone();
+                            continue;
+                        }
+                        ready = fd.readable() => {
+                            let mut guard = match ready {
+                                Ok(g) => g,
+                                Err(err) => return Err(BridgeError::Message(format!("retryable: TUN readable failed: {err}"))),
+                            };
+                            match guard.try_io(|inner| {
+                                let n = unsafe {
+                                    libc::read(
+                                        inner.get_ref().as_raw_fd(),
+                                        slab.as_mut_ptr().cast::<libc::c_void>(),
+                                        cap,
+                                    )
+                                };
+                                if n < 0 {
+                                    Err(io::Error::last_os_error())
+                                } else {
+                                    Ok(n as usize)
+                                }
+                            }) {
+                                Ok(Ok(0)) => {
+                                    // Old TUN fd may have been retired during a dynamic route swap;
+                                    // check if a replacement descriptor is already queued before failing.
+                                    if uplink_tun_rx.has_changed().unwrap_or(false) {
+                                        current_fd = uplink_tun_rx.borrow_and_update().clone();
+                                        continue;
+                                    }
+                                    return Err(BridgeError::Message("retryable: VPN packet reader reached EOF".to_owned()));
+                                }
+                                Ok(Ok(n)) => n,
+                                Ok(Err(err)) if err.kind() == io::ErrorKind::Interrupted => continue,
+                                Ok(Err(err)) => {
+                                    if uplink_tun_rx.has_changed().unwrap_or(false) {
+                                        current_fd = uplink_tun_rx.borrow_and_update().clone();
+                                        continue;
+                                    }
+                                    return Err(BridgeError::Message(format!("retryable: VPN packet read failed: {err}")));
+                                }
+                                Err(_) => continue,
+                            }
+                        }
+                    };
+                    if fail_closed.load(Ordering::Acquire) {
+                        continue;
+                    }
+                    // SAFETY: `libc::read` initialized `0..read_len` bytes (`read_len <= cap`).
+                    unsafe { slab.set_len(read_len) };
+                    let packet = slab.split_to(read_len).freeze();
+                    let Ok(info) = porta_wire::ip::parse_ip(&packet) else {
+                        continue;
+                    };
+                    if !lease.owns(info.source) && !routing.serves(info.source) {
+                        continue;
+                    }
+                    let packet_len = packet.len() as u64;
+                    let send_res = tokio::select! {
+                        biased;
+                        _ = up_cancel.cancelled() => return Ok(()),
+                        res = up_conn.send_bytes(packet) => res,
+                    };
+                    match send_res {
+                        Ok(()) => {
+                            bytes_uploaded.fetch_add(packet_len, Ordering::Relaxed);
+                        }
+                        Err(ClientError::Permanent(_)) => {}
+                        Err(err) => return Err(BridgeError::from(err)),
+                    }
+                }
+            });
+
+            let down_conn = connection.clone();
+            let down_cancel = cancellation.clone();
+            let downlink = tokio::spawn(async move {
+                let mut current_fd = downlink_tun_rx.borrow().clone();
+                let mut cache = porta_client::domain_router::DynamicDomainCache::new();
+                let mut last_snapshot: Vec<String> = Vec::new();
+                let mut last_prune = Instant::now();
+                loop {
+                    let packet = tokio::select! {
+                        biased;
+                        _ = down_cancel.cancelled() => return Ok::<(), BridgeError>(()),
+                        changed = downlink_tun_rx.changed() => {
+                            if changed.is_err() {
+                                return Ok(());
+                            }
+                            current_fd = downlink_tun_rx.borrow().clone();
+                            continue;
+                        }
+                        res = down_conn.receive() => match res {
+                            Ok(pkt) => pkt,
+                            Err(err) => return Err(BridgeError::from(err)),
+                        },
+                    };
+                    if !matcher.is_empty() {
+                        if let Some(dns_ip) = trusted_dns {
+                            let now = Instant::now();
+                            let mut changed = false;
+                            if let Some((_domain, resolved)) =
+                                porta_client::domain_router::extract_dns_bypass_ips(
+                                    &packet,
+                                    dns_ip,
+                                    &matcher,
+                                )
+                            {
+                                if !cache.record(&resolved, &protected_ips, now).is_empty() {
+                                    changed = true;
+                                }
+                            }
+                            if changed || now.duration_since(last_prune) >= Duration::from_secs(5) {
+                                last_prune = now;
+                                let mut next: Vec<String> = cache
+                                    .active_prefixes(now)
+                                    .into_iter()
+                                    .map(|p| p.to_string())
+                                    .collect();
+                                next.sort();
+                                if next != last_snapshot {
+                                    last_snapshot = next.clone();
+                                    if let Ok(mut st) = dynamic_domains.lock() {
+                                        st.snapshot = next;
+                                        st.version = st.version.saturating_add(1);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if downlink_tun_rx.has_changed().unwrap_or(false) {
+                        current_fd = downlink_tun_rx.borrow_and_update().clone();
+                    }
+                    loop {
+                        let Some(fd) = current_fd.as_ref() else {
+                            return Ok(());
+                        };
+                        let write_outcome = tokio::select! {
+                            biased;
+                            _ = down_cancel.cancelled() => return Ok(()),
+                            changed = downlink_tun_rx.changed() => {
+                                if changed.is_err() {
+                                    return Ok(());
+                                }
+                                current_fd = downlink_tun_rx.borrow().clone();
+                                continue;
+                            }
+                            ready = fd.writable() => {
+                                let mut guard = match ready {
+                                    Ok(g) => g,
+                                    Err(err) => {
+                                        if downlink_tun_rx.has_changed().unwrap_or(false) {
+                                            current_fd = downlink_tun_rx.borrow_and_update().clone();
+                                            continue;
+                                        }
+                                        return Err(BridgeError::Message(format!(
+                                            "retryable: TUN writable failed: {err}"
+                                        )));
+                                    }
+                                };
+                                guard.try_io(|inner| {
+                                    let res = unsafe {
+                                        libc::write(
+                                            inner.get_ref().as_raw_fd(),
+                                            packet.as_ptr().cast::<libc::c_void>(),
+                                            packet.len(),
+                                        )
+                                    };
+                                    if res < 0 {
+                                        Err(io::Error::last_os_error())
+                                    } else {
+                                        Ok(res as usize)
+                                    }
+                                })
+                            }
+                        };
+                        match write_outcome {
+                            Ok(Ok(_)) => {
+                                bytes_downloaded
+                                    .fetch_add(packet.len() as u64, Ordering::Relaxed);
+                                break;
+                            }
+                            Ok(Err(err)) if err.kind() == io::ErrorKind::Interrupted => continue,
+                            Ok(Err(err)) => {
+                                if downlink_tun_rx.has_changed().unwrap_or(false) {
+                                    current_fd = downlink_tun_rx.borrow_and_update().clone();
+                                    continue;
+                                }
+                                return Err(BridgeError::Message(format!(
+                                    "retryable: VPN packet write failed: {err}"
+                                )));
+                            }
+                            Err(_) => {
+                                // `try_io` cleared Tokio's edge-triggered readiness on EAGAIN;
+                                // re-loop to genuinely await epoll writable notification.
+                                continue;
+                            }
+                        }
+                    }
+                }
+            });
+
+            let result = tokio::select! {
+                res = uplink => res.unwrap_or_else(|e| Err(BridgeError::Message(format!("retryable: uplink task failed: {e}")))),
+                res = downlink => res.unwrap_or_else(|e| Err(BridgeError::Message(format!("retryable: downlink task failed: {e}")))),
+            };
+            cancellation.cancel();
+            if let Ok(mut tx_slot) = session.tun_fd_tx.lock() {
+                if let Some(tx) = tx_slot.take() {
+                    let _ = tx.send(None);
+                }
+            }
+            result
+        })
+    })
+    .resolve::<jni::errors::ThrowRuntimeExAndDefault>()
+}
+
+/// Hot-swaps the native Android TUN descriptor (e.g., after dynamic wildcard
+/// domain routes update `VpnService.Builder.establish()`) without dropping the
+/// active tunnel session.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_portamobile_Portamobile_nativeSessionUpdateTunFd(
+    mut env: EnvUnowned<'_>,
+    _class: JClass<'_>,
+    id: jlong,
+    tun_fd: jint,
+) {
+    env.with_env(|_env| -> Result<(), BridgeError> {
+        let session = get_session(id)?;
+        let _enter = runtime()?.enter();
+        let next_fd = dup_nonblocking_tun(tun_fd)?;
+        if let Some(tx) = lock(&session.tun_fd_tx)?.as_ref() {
+            let _ = tx.send(Some(next_fd));
+        }
+        Ok(())
+    })
+    .resolve::<jni::errors::ThrowRuntimeExAndDefault>()
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_portamobile_Portamobile_nativeSessionSetFailClosed(
+    mut env: EnvUnowned<'_>,
+    _class: JClass<'_>,
+    id: jlong,
+    enabled: jboolean,
+) {
+    env.with_env(|_env| -> Result<(), BridgeError> {
+        if let Ok(session) = get_session(id) {
+            session.fail_closed.store(enabled, Ordering::Release);
+        }
+        Ok(())
+    })
+    .resolve::<jni::errors::ThrowRuntimeExAndDefault>()
+}
+
+/// Returns cumulative native TUN byte counters formatted as `uploaded|downloaded`.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_portamobile_Portamobile_nativeSessionStats(
+    mut env: EnvUnowned<'_>,
+    _class: JClass<'_>,
+    id: jlong,
+) -> jstring {
+    env.with_env(|env| -> Result<jstring, BridgeError> {
+        let session = get_session(id)?;
+        let up = session.bytes_uploaded.load(Ordering::Relaxed);
+        let down = session.bytes_downloaded.load(Ordering::Relaxed);
+        Ok(JString::from_str(env, format!("{up}|{down}"))?.into_raw())
+    })
+    .resolve::<jni::errors::ThrowRuntimeExAndDefault>()
+}
+
+/// Toggles adaptive mobile power-saving keepalive mode (screen-off / Android Doze).
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_portamobile_Portamobile_nativeSessionSetPowerSave(
+    mut env: EnvUnowned<'_>,
+    _class: JClass<'_>,
+    id: jlong,
+    enabled: jboolean,
+) {
+    env.with_env(|_env| -> Result<(), BridgeError> {
+        if let Ok(session) = get_session(id) {
+            session.connection.set_power_save(enabled);
+        }
+        Ok(())
+    })
+    .resolve::<jni::errors::ThrowRuntimeExAndDefault>()
+}
+
+/// Attempts live QUIC connection migration onto a new validated physical network
+/// prepared by `protector` (`VpnService.protect` + `newNetwork.bindSocket`).
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_portamobile_Portamobile_nativeSessionMigrateNetwork(
+    mut env: EnvUnowned<'_>,
+    _class: JClass<'_>,
+    id: jlong,
+    protector: JObject<'_>,
+) -> jboolean {
+    env.with_env(|env| -> Result<jboolean, BridgeError> {
+        let session = get_session(id)?;
+        let socket_protector: Arc<dyn SocketProtector> = Arc::new(AndroidSocketProtector {
+            vm: Arc::new(env.get_java_vm()?),
+            protector: env.new_global_ref(protector)?,
+        });
+        let migrated = runtime()?
+            .block_on(session.connection.migrate_network(Some(&socket_protector)))
+            .is_ok();
+        Ok(if migrated { JNI_TRUE } else { JNI_FALSE })
+    })
+    .resolve::<jni::errors::ThrowRuntimeExAndDefault>()
+}
+
+/// Returns updated dynamically learned wildcard-domain bypass CIDRs as
+/// `<version>|<cidr1>,<cidr2>...`, or an empty string if unchanged since `last_version`.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_portamobile_Portamobile_nativeSessionDynamicExcludes(
+    mut env: EnvUnowned<'_>,
+    _class: JClass<'_>,
+    id: jlong,
+    last_version: jlong,
+) -> jstring {
+    env.with_env(|env| -> Result<jstring, BridgeError> {
+        let session = get_session(id)?;
+        let state = lock(&session.dynamic_domains)?;
+        let encoded = if state.version as i64 == last_version {
+            String::new()
+        } else {
+            format!("{}|{}", state.version, state.snapshot.join(","))
+        };
+        Ok(JString::from_str(env, encoded)?.into_raw())
+    })
+    .resolve::<jni::errors::ThrowRuntimeExAndDefault>()
+}
+
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_portamobile_Portamobile_nativeCloseSession(
     mut env: EnvUnowned<'_>,
@@ -1546,7 +2018,8 @@ mod tests {
 
     #[test]
     fn bridge_error_preserves_intercepted_prefix_for_android_failover() {
-        let intercepted = ClientError::intercepted("captive portal certificate mismatch");
+        let intercepted =
+            ClientError::Intercepted("captive portal certificate mismatch".to_owned());
         let bridged = BridgeError::from(intercepted);
         assert!(
             bridged.to_string().starts_with("intercepted: "),

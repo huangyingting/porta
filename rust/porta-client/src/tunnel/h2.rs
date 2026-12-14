@@ -45,6 +45,7 @@ const _: () = assert!(FLOW_LIMIT < NO_FLOW_INDEX as usize);
 const RETRY_INITIAL: Duration = Duration::from_millis(100);
 const RETRY_MAXIMUM: Duration = Duration::from_secs(2);
 const LANE_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(25);
+const LANE_POWER_SAVE_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(55);
 const LANE_IDLE_TIMEOUT: Duration = Duration::from_secs(95);
 const STARTUP_CHAFF_BATCHES: usize = 16;
 const SMALL_BATCH_THRESHOLD: usize = 600;
@@ -207,6 +208,7 @@ struct Group {
     flows: Mutex<FlowTable>,
     established: AtomicBool,
     failure: Arc<FailureSignal>,
+    power_save: Arc<super::PowerSaveState>,
     cancellation: CancellationToken,
     state_changed: Notify,
     download_ready: Notify,
@@ -232,9 +234,11 @@ pub(super) async fn connect(config: ClientConfig) -> Result<Connection, ClientEr
     let cancellation = config.cancellation.child_token();
     let mut setup_guard = CancellationGuard::new(cancellation.clone());
     let tasks = TaskTracker::new();
-    let (inbound_tx, inbound_rx) = mpsc::channel(256);
-    let (outbound_tx, outbound_rx) = mpsc::channel(256);
+    let chan_cap = super::MemoryProfile::current().channel_capacity;
+    let (inbound_tx, inbound_rx) = mpsc::channel(chan_cap);
+    let (outbound_tx, outbound_rx) = mpsc::channel(chan_cap);
     let failure = Arc::new(FailureSignal::default());
+    let power_save = Arc::new(super::PowerSaveState::default());
 
     let mut receivers = Vec::with_capacity(LANE_COUNT);
     let lanes = std::array::from_fn(|index| {
@@ -264,6 +268,7 @@ pub(super) async fn connect(config: ClientConfig) -> Result<Connection, ClientEr
         flows: Mutex::new(FlowTable::default()),
         established: AtomicBool::new(false),
         failure: failure.clone(),
+        power_save: power_save.clone(),
         cancellation: cancellation.clone(),
         state_changed: Notify::new(),
         download_ready: Notify::new(),
@@ -319,6 +324,8 @@ pub(super) async fn connect(config: ClientConfig) -> Result<Connection, ClientEr
             cancellation,
             tasks,
             closed: AtomicBool::new(false),
+            power_save,
+            quic_migration: None,
         }),
     })
 }
@@ -526,10 +533,14 @@ async fn establish_lane(group: &Group, index: usize) -> Result<LaneConnection, C
         return Err(ClientError::unavailable("gateway did not negotiate HTTP/2"));
     }
 
-    let (requests, connection) = group
-        .config
-        .browser
-        .h2_client()
+    let memory = super::MemoryProfile::current();
+    let mut h2_builder = group.config.browser.h2_client();
+    if cfg!(target_os = "ios") {
+        h2_builder
+            .initial_window_size(memory.h2_stream_window)
+            .initial_connection_window_size(memory.h2_conn_window);
+    }
+    let (requests, connection) = h2_builder
         .handshake(stream)
         .await
         .map_err(classify_h2_startup)?;
@@ -1834,22 +1845,28 @@ async fn upload_lane(
 ) -> Result<(), ClientError> {
     let mut chaff_remaining = STARTUP_CHAFF_BATCHES;
     loop {
-        let wait_interval = super::ws::jitter_keepalive(LANE_KEEPALIVE_INTERVAL);
-        let batch = match timeout(
-            wait_interval,
-            lane.upload.take_batch(
-                &group.cancellation,
-                UPLOAD_BATCH_PACKETS,
-                UPLOAD_BATCH_BYTES,
-            ),
-        )
-        .await
-        {
-            Ok(Some(batch)) => batch,
-            Ok(None) => return Err(ClientError::Closed),
-            Err(_) => {
-                send_h2_data(sender, random_h2_chaff(24), &group.cancellation).await?;
-                continue;
+        let base_interval = if group.power_save.is_enabled() {
+            LANE_POWER_SAVE_KEEPALIVE_INTERVAL
+        } else {
+            LANE_KEEPALIVE_INTERVAL
+        };
+        let wait_interval = super::ws::jitter_keepalive(base_interval);
+        let batch = tokio::select! {
+            _ = group.power_save.notified() => continue,
+            res = timeout(
+                wait_interval,
+                lane.upload.take_batch(
+                    &group.cancellation,
+                    UPLOAD_BATCH_PACKETS,
+                    UPLOAD_BATCH_BYTES,
+                ),
+            ) => match res {
+                Ok(Some(batch)) => batch,
+                Ok(None) => return Err(ClientError::Closed),
+                Err(_) => {
+                    send_h2_data(sender, random_h2_chaff(24), &group.cancellation).await?;
+                    continue;
+                }
             }
         };
         let mut framed =
@@ -2327,6 +2344,7 @@ mod tests {
                 flows: Mutex::new(FlowTable::default()),
                 established: AtomicBool::new(true),
                 failure: Arc::new(FailureSignal::default()),
+                power_save: Arc::new(super::super::PowerSaveState::default()),
                 cancellation: CancellationToken::new(),
                 state_changed: Notify::new(),
                 download_ready: Notify::new(),

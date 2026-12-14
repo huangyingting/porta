@@ -31,6 +31,12 @@ abstract class PortaBackend {
   /// True when the native platform supports Wi-Fi SSID On-Demand exclusions (iOS/macOS).
   bool get supportsTrustedWifiSsids => false;
 
+  /// True when the native platform supports Apple strict `includeAllNetworks` leak guard toggles.
+  bool get supportsStrictLeakGuard => false;
+
+  /// True when the native platform supports Android battery-optimization whitelist prompts.
+  bool get supportsBatteryOptimization => false;
+
   /// True when the native platform applies per-profile browser fingerprint selection.
   bool get supportsBrowserFingerprint =>
       platformName == 'linux' || platformName == 'windows';
@@ -62,6 +68,35 @@ abstract class PortaBackend {
   Future<String?> scanQrCode() async => null;
   Future<List<InstalledAppInfo>> listInstalledApps() async =>
       const <InstalledAppInfo>[];
+  Future<bool> isIgnoringBatteryOptimizations() async => true;
+  Future<bool> requestIgnoreBatteryOptimizations() async => false;
+  Future<bool> canAuthenticateBiometrics() async => false;
+  Future<bool> authenticateBiometric(String reason) async => false;
+
+  /// True when the native bridge provides platform-specific App Lock storage
+  /// (iOS/macOS Application Support, Android `filesDir`).
+  bool get usesNativeAppLockStorage => false;
+  Future<String?> readAppLockConfig() async => null;
+  Future<void> writeAppLockConfig(String content) async {}
+
+  /// Exports full stored profiles (including access tokens and manifest
+  /// metadata) for passphrase-encrypted `.porta-backup` creation.
+  Future<List<Map<String, dynamic>>?> exportBackupProfiles() async => null;
+
+  /// Writes a `.porta-backup` file to user-accessible storage and returns its path.
+  Future<String> exportBackupFile(String content) async {
+    final home = Platform.environment['HOME'] ??
+        Platform.environment['USERPROFILE'] ??
+        Directory.systemTemp.path;
+    final sep = Platform.pathSeparator;
+    final dir = Directory('$home${sep}Downloads');
+    final targetDir = dir.existsSync() ? dir : Directory.systemTemp;
+    final stamp = DateTime.now().toUtc().millisecondsSinceEpoch;
+    final file = File('${targetDir.path}${sep}porta-backup-$stamp.porta-backup');
+    await file.writeAsString(content, flush: true);
+    return file.path;
+  }
+
   Future<PortaSnapshot?> connectAtLogin() async => null;
 
   void dispose();

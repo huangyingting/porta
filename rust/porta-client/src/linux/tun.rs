@@ -2,17 +2,48 @@ use std::ffi::CStr;
 use std::io;
 use std::mem::MaybeUninit;
 use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
+use bytes::{Bytes, BytesMut};
 use tokio::io::unix::AsyncFd;
 
 const TUN_PATH: &CStr = c"/dev/net/tun";
+const READ_SLAB_BYTES: usize = 64 * 1024;
+
+struct SlabGuard<'a> {
+    slot: &'a Mutex<BytesMut>,
+    slab: BytesMut,
+}
+
+impl<'a> SlabGuard<'a> {
+    fn checkout(slot: &'a Mutex<BytesMut>, min_capacity: usize) -> Self {
+        let mut slab = {
+            let mut locked = slot.lock().unwrap_or_else(|e| e.into_inner());
+            std::mem::take(&mut *locked)
+        };
+        slab.clear();
+        if slab.capacity() < min_capacity {
+            slab = BytesMut::with_capacity(min_capacity.max(READ_SLAB_BYTES));
+        }
+        Self { slot, slab }
+    }
+}
+
+impl Drop for SlabGuard<'_> {
+    fn drop(&mut self) {
+        let mut locked = self.slot.lock().unwrap_or_else(|e| e.into_inner());
+        if locked.capacity() < self.slab.capacity() {
+            *locked = std::mem::take(&mut self.slab);
+        }
+    }
+}
 
 #[derive(Clone)]
 pub struct Tun {
     name: String,
     mtu: u16,
     descriptor: Arc<AsyncFd<OwnedFd>>,
+    read_slab: Arc<Mutex<BytesMut>>,
 }
 
 impl Tun {
@@ -66,6 +97,7 @@ impl Tun {
             name: actual,
             mtu,
             descriptor: Arc::new(descriptor),
+            read_slab: Arc::new(Mutex::new(BytesMut::with_capacity(READ_SLAB_BYTES))),
         })
     }
 
@@ -78,15 +110,23 @@ impl Tun {
     }
 
     pub async fn read_packet(&self) -> io::Result<Vec<u8>> {
-        let mut packet = vec![0_u8; usize::from(self.mtu) + 256];
+        self.read_packet_bytes().await.map(|bytes| bytes.to_vec())
+    }
+
+    /// Reads one IP packet from the TUN device into a reusable `BytesMut` slab
+    /// without per-packet heap allocation or zero-fill.
+    pub async fn read_packet_bytes(&self) -> io::Result<Bytes> {
+        let cap = usize::from(self.mtu) + 256;
+        let mut guard = SlabGuard::checkout(&self.read_slab, cap);
         loop {
             let mut ready = self.descriptor.readable().await?;
             match ready.try_io(|descriptor| {
+                // SAFETY: `guard.slab` is empty with capacity >= `cap`.
                 let read = unsafe {
                     libc::read(
                         descriptor.get_ref().as_raw_fd(),
-                        packet.as_mut_ptr().cast(),
-                        packet.len(),
+                        guard.slab.as_mut_ptr().cast(),
+                        cap,
                     )
                 };
                 if read < 0 {
@@ -97,9 +137,11 @@ impl Tun {
             }) {
                 Ok(Ok(0)) => return Err(io::Error::from(io::ErrorKind::UnexpectedEof)),
                 Ok(Ok(length)) => {
-                    packet.truncate(length);
-                    return Ok(packet);
+                    // SAFETY: `libc::read` initialized `0..length` bytes (`length <= cap`).
+                    unsafe { guard.slab.set_len(length) };
+                    return Ok(guard.slab.split_to(length).freeze());
                 }
+                Ok(Err(error)) if error.kind() == io::ErrorKind::Interrupted => {}
                 Ok(Err(error)) => return Err(error),
                 Err(_) => {}
             }

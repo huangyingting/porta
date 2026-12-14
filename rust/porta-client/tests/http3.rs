@@ -590,3 +590,117 @@ async fn blocked_real_quic_writer_preserves_receive_and_surfaces_deadline_or_can
         endpoint.wait_idle().await;
     }
 }
+
+#[tokio::test]
+async fn live_quic_connection_migration_and_power_save_keep_session_alive() {
+    let constrained = tunnel::MemoryProfile::CONSTRAINED;
+    let standard = tunnel::MemoryProfile::STANDARD;
+    assert!(constrained.quic_receive_window < standard.quic_receive_window);
+    assert!(constrained.quic_datagram_buffer < standard.quic_datagram_buffer);
+    assert!(
+        u64::from(constrained.quic_receive_window) + constrained.quic_send_window <= 10 << 20,
+        "iOS constrained QUIC window budget must stay safely below 50 MiB jetsam limit"
+    );
+
+    let (endpoint, config, _) = test_pair();
+    let client = tokio::spawn(tunnel::connect(config));
+    let remote = timeout(Duration::from_secs(2), async {
+        endpoint.accept().await.unwrap().await.unwrap()
+    })
+    .await
+    .unwrap();
+    let initial_peer_addr = remote.remote_address();
+    let server_quic = remote.clone();
+    let mut server = h3::server::builder()
+        .enable_extended_connect(true)
+        .enable_datagram(true)
+        .build::<_, Bytes>(h3_quinn::Connection::new(remote))
+        .await
+        .unwrap();
+    let resolver = timeout(Duration::from_secs(2), server.accept())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let (_, mut stream) = resolver.resolve_request().await.unwrap();
+    let stream_id = stream.id();
+    let mut outgoing = server.get_datagram_sender(stream_id);
+    let mut incoming = server.get_datagram_reader();
+    let driver = tokio::spawn(async move { while matches!(server.accept().await, Ok(Some(_))) {} });
+
+    stream.send_response(tunnel_response()).await.unwrap();
+    timeout(Duration::from_secs(2), stream.recv_data())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let assignment = masque::encode_address_assign(&[masque::Address {
+        request_id: 1,
+        prefix: "10.66.0.2/32".parse().unwrap(),
+    }])
+    .unwrap();
+    let mut capsule = Vec::new();
+    masque::Encoder::new(&mut capsule)
+        .write(masque::CAPSULE_ADDRESS_ASSIGN, &assignment)
+        .unwrap();
+    stream.send_data(Bytes::from(capsule)).await.unwrap();
+
+    let connection = timeout(Duration::from_secs(2), client)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+
+    // Toggle adaptive mobile power-save state without interrupting the session.
+    assert!(!connection.is_power_save());
+    connection.set_power_save(true);
+    assert!(connection.is_power_save());
+    connection.set_power_save(false);
+    assert!(!connection.is_power_save());
+
+    // Rebind the live QUIC socket to a fresh ephemeral UDP port and validate path migration.
+    connection.migrate_network(None).await.unwrap();
+    assert_ne!(
+        server_quic.remote_address(),
+        initial_peer_addr,
+        "server should observe the migrated client UDP source port"
+    );
+
+    // Bidirectional IP packet flow continues seamlessly over the migrated path.
+    let uplink = ipv4_packet(80, true);
+    connection
+        .send_bytes(Bytes::copy_from_slice(&uplink))
+        .await
+        .unwrap();
+    let echoed = timeout(Duration::from_secs(2), incoming.read_datagram())
+        .await
+        .unwrap()
+        .unwrap();
+    let decoded_uplink = masque::decode_ip_packet(echoed.payload()).unwrap();
+    assert_eq!(decoded_uplink, uplink.as_slice());
+
+    let mut reply = ipv4_packet(80, true);
+    reply[12..16].copy_from_slice(&[198, 51, 100, 1]);
+    reply[16..20].copy_from_slice(&[10, 66, 0, 2]);
+    porta_wire::ip::set_ipv4_header_checksum(&mut reply).unwrap();
+    outgoing
+        .send_datagram(Bytes::from(masque::encode_ip_packet(&reply)))
+        .unwrap();
+    assert_eq!(
+        timeout(Duration::from_secs(2), connection.receive())
+            .await
+            .unwrap()
+            .unwrap(),
+        reply
+    );
+
+    timeout(Duration::from_secs(2), connection.close())
+        .await
+        .unwrap();
+    endpoint.close(0_u32.into(), b"test complete");
+    timeout(Duration::from_secs(2), driver)
+        .await
+        .unwrap()
+        .unwrap();
+    endpoint.wait_idle().await;
+}

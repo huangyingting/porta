@@ -227,7 +227,11 @@ async fn run() -> Result<Stop> {
         provider
     };
     let ipv6 = config.ipv6();
-    let device = Arc::new(NativeTun::open(&config.interface, usize::from(config.mtu))?);
+    let device = Arc::new(NativeTun::open_queues(
+        &config.interface,
+        usize::from(config.mtu),
+        config.tun_queues,
+    )?);
     let router = Arc::new(Router::with_ipv6(device, Some(metrics.clone()), ipv6));
     let bootstrap_token = Zeroizing::new(std::mem::take(&mut config.token));
     let registry = Arc::new(match &config.federation_primary {

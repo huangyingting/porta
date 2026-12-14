@@ -1,13 +1,21 @@
 package dev.porta.android
 
 import android.app.Activity
+import android.app.KeyguardManager
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.content.pm.ApplicationInfo
+import android.hardware.biometrics.BiometricManager
+import android.hardware.biometrics.BiometricPrompt
+import android.net.Uri
 import android.net.VpnService
 import android.os.Build
 import android.os.Bundle
+import android.os.CancellationSignal
+import android.os.PowerManager
+import android.provider.Settings
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.EventChannel
@@ -296,6 +304,96 @@ class MainActivity : FlutterActivity() {
                 "listInstalledApps" -> {
                     result.success(installedLaunchableAppsJson().toString())
                 }
+                "isIgnoringBatteryOptimizations" -> {
+                    val pm = getSystemService(PowerManager::class.java)
+                    result.success(pm?.isIgnoringBatteryOptimizations(packageName) ?: true)
+                }
+                "requestIgnoreBatteryOptimizations" -> {
+                    val pm = getSystemService(PowerManager::class.java)
+                    if (pm?.isIgnoringBatteryOptimizations(packageName) == true) {
+                        result.success(true)
+                        return
+                    }
+                    val intent = Intent(
+                        Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                        Uri.parse("package:$packageName"),
+                    )
+                    val launched = runCatching {
+                        startActivity(intent)
+                        true
+                    }.getOrElse {
+                        runCatching {
+                            startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+                            true
+                        }.getOrDefault(false)
+                    }
+                    result.success(launched)
+                }
+                "canAuthenticateBiometrics" -> {
+                    result.success(canAuthenticateBiometrics())
+                }
+                "authenticateBiometric" -> {
+                    val reason = call.argument<String>("reason")?.trim().orEmpty()
+                        .ifEmpty { "Unlock Porta" }
+                    authenticateWithBiometrics(reason, result)
+                }
+                "readAppLockConfig" -> {
+                    val file = File(filesDir, "app-lock.json")
+                    result.success(if (file.exists()) file.readText() else null)
+                }
+                "writeAppLockConfig" -> {
+                    val content = call.argument<String>("content").orEmpty()
+                    val file = File(filesDir, "app-lock.json")
+                    val tmp = File(filesDir, "app-lock.json.tmp")
+                    tmp.writeText(content)
+                    if (!tmp.renameTo(file)) {
+                        file.writeText(content)
+                        tmp.delete()
+                    }
+                    result.success(true)
+                }
+                "exportBackupFile" -> {
+                    val content = call.argument<String>("content").orEmpty()
+                    val dir = getExternalFilesDir(null) ?: filesDir
+                    val stamp = SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(Date())
+                    val outFile = File(dir, "porta-backup-$stamp.porta-backup")
+                    outFile.writeText(content)
+                    result.success(outFile.absolutePath)
+                }
+                "exportBackupProfiles" -> {
+                    val arr = JSONArray()
+                    for (p in store.profiles()) {
+                        arr.put(
+                            JSONObject()
+                                .put("id", p.id)
+                                .put("name", p.name)
+                                .put("serverUrl", p.server)
+                                .put("token", p.token)
+                                .put("backupServers", JSONArray(p.backupServers))
+                                .put("manifestSources", JSONArray(p.manifestUrls))
+                                .put("manifestKey", p.manifestKey)
+                                .put("manifestSecret", p.manifestSecret)
+                                .put("dohUrls", JSONArray(p.dohUrls))
+                                .put("wsPath", p.wsPath)
+                                .put("tlsSni", p.tlsSni)
+                                .put("thumbprint", p.thumbprint)
+                                .put("relays", JSONArray(p.relays))
+                                .put("bypassChina", p.bypassChina)
+                                .put("transport", p.transport)
+                                .put("allowLan", p.allowLan)
+                                .put("connectAtLogin", p.autoConnect)
+                                .put("relay", p.relay)
+                                .put("evasion", p.evasion)
+                                .put("tlsEch", p.tlsEch)
+                                .put("echConfig", p.echConfig)
+                                .put("excludeRoutes", JSONArray(p.excludeRoutes))
+                                .put("excludeDomains", JSONArray(p.excludeDomains))
+                                .put("appMode", p.appMode.code)
+                                .put("apps", JSONArray(p.apps)),
+                        )
+                    }
+                    result.success(arr.toString())
+                }
                 else -> result.notImplemented()
             }
         } catch (error: Exception) {
@@ -517,27 +615,105 @@ class MainActivity : FlutterActivity() {
         return profile
     }
 
+    private fun canAuthenticateBiometrics(): Boolean {
+        // Require API 29+ where BiometricManager and device-credential fallback
+        // agree strictly with authenticateWithBiometrics(); API 26-28 uses PIN lock.
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val bm = getSystemService(BiometricManager::class.java) ?: return false
+            val allowed = BiometricManager.Authenticators.BIOMETRIC_STRONG or
+                BiometricManager.Authenticators.BIOMETRIC_WEAK or
+                BiometricManager.Authenticators.DEVICE_CREDENTIAL
+            return bm.canAuthenticate(allowed) == BiometricManager.BIOMETRIC_SUCCESS
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val bm = getSystemService(BiometricManager::class.java)
+            @Suppress("DEPRECATION")
+            if (bm?.canAuthenticate() == BiometricManager.BIOMETRIC_SUCCESS) {
+                return true
+            }
+            val km = getSystemService(KeyguardManager::class.java)
+            return km?.isDeviceSecure == true
+        }
+        return false
+    }
+
+    private fun authenticateWithBiometrics(reason: String, result: MethodChannel.Result) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+            result.success(false)
+            return
+        }
+        val responded = java.util.concurrent.atomic.AtomicBoolean(false)
+        fun finish(ok: Boolean) {
+            if (responded.compareAndSet(false, true)) {
+                runOnUiThread { result.success(ok) }
+            }
+        }
+        try {
+            val builder = BiometricPrompt.Builder(this)
+                .setTitle(getString(R.string.app_name))
+                .setSubtitle(reason)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                builder.setAllowedAuthenticators(
+                    BiometricManager.Authenticators.BIOMETRIC_STRONG or
+                        BiometricManager.Authenticators.BIOMETRIC_WEAK or
+                        BiometricManager.Authenticators.DEVICE_CREDENTIAL,
+                )
+            } else {
+                @Suppress("DEPRECATION")
+                builder.setDeviceCredentialAllowed(true)
+            }
+            val prompt = builder.build()
+            prompt.authenticate(
+                CancellationSignal(),
+                mainExecutor,
+                object : BiometricPrompt.AuthenticationCallback() {
+                    override fun onAuthenticationSucceeded(authResult: BiometricPrompt.AuthenticationResult?) {
+                        finish(true)
+                    }
+
+                    override fun onAuthenticationError(errorCode: Int, errString: CharSequence?) {
+                        finish(false)
+                    }
+
+                    override fun onAuthenticationFailed() {
+                        // Let the system prompt allow retries until cancelled or locked out.
+                    }
+                },
+            )
+        } catch (_: Exception) {
+            finish(false)
+        }
+    }
+
     private fun installedLaunchableAppsJson(): JSONArray {
         val pm = packageManager
         val launchIntent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
         @Suppress("DEPRECATION")
         val resolved = pm.queryIntentActivities(launchIntent, 0)
-        val seen = LinkedHashMap<String, String>()
+        val seen = LinkedHashMap<String, Pair<String, Boolean>>()
         for (info in resolved) {
             val pkg = info.activityInfo?.packageName?.trim().orEmpty()
             if (pkg.isEmpty() || pkg == packageName || !isPackageName(pkg)) continue
             if (seen.containsKey(pkg)) continue
             val label = runCatching { info.loadLabel(pm)?.toString()?.trim().orEmpty() }
                 .getOrDefault("")
-            seen[pkg] = label.ifEmpty { pkg }
+            val appFlags = info.activityInfo?.applicationInfo?.flags ?: 0
+            val isSystem = (appFlags and ApplicationInfo.FLAG_SYSTEM) != 0 &&
+                (appFlags and ApplicationInfo.FLAG_UPDATED_SYSTEM_APP) == 0
+            seen[pkg] = (label.ifEmpty { pkg }) to isSystem
         }
         val sorted = seen.entries.sortedWith(
-            compareBy<Map.Entry<String, String>> { it.value.lowercase(Locale.ROOT) }
+            compareBy<Map.Entry<String, Pair<String, Boolean>>> { it.value.first.lowercase(Locale.ROOT) }
                 .thenBy { it.key },
         )
         val out = JSONArray()
-        for ((pkg, label) in sorted) {
-            out.put(JSONObject().put("packageName", pkg).put("label", label))
+        for ((pkg, entry) in sorted) {
+            out.put(
+                JSONObject()
+                    .put("packageName", pkg)
+                    .put("label", entry.first)
+                    .put("isSystemApp", entry.second),
+            )
         }
         return out
     }
@@ -639,7 +815,7 @@ class MainActivity : FlutterActivity() {
         val versionName = try {
             packageManager.getPackageInfo(packageName, 0).versionName.orEmpty()
         } catch (_: Exception) {
-            "0.1.82"
+            "0.1.83"
         }
 
         val evasionTelemetry = runCatching { JSONObject(Portamobile.evasionTelemetry()) }.getOrNull()

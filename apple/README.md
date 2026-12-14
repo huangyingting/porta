@@ -16,6 +16,9 @@ apple/
     PortaPacketTunnelProvider.swift the packet tunnel extension
   Tunnel/
     PacketTunnelProvider.swift      the packet tunnel extension principal class
+  Widgets/
+    PortaWidgets.swift              WidgetKit, iOS 18 ControlWidget & Live Activity sources
+    README.md                       Xcode target setup guide for Widgets & Dynamic Island
 app/
   ios/Runner/AppDelegate.swift      Flutter bridge & native QR scanner (iOS)
   ios/Runner/SceneDelegate.swift    UIScene porta:// deep-link forwarding (iOS)
@@ -51,11 +54,24 @@ Keychain storage and `PortaKit`:
   most), and **Trusted Wi-Fi SSIDs** (`NEOnDemandRuleDisconnect` with
   `ssidMatch`, one SSID per line). Activating a profile automatically stops any
   other active Porta tunnel first.
-- **Fail closed:** full tunnels set `includeAllNetworks` when no bypass rules
-  are active, so nothing leaves outside the tunnel while it reconnects (plus an
-  explicit IPv6 blackhole shield on IPv4-only gateways). When bypass rules or a
-  split tunnel are configured, `enforceRoutes` is enabled instead so excluded
-  routes keep reaching the local network cleanly.
+- **Fail closed & safe Apple services:** full tunnels set `includeAllNetworks`
+  when `strictLeakGuard` is enabled and no bypass rules are active, while
+  explicitly enabling `excludeCellularServices = true` (iOS 16.4+) and
+  `excludeAPNs = true` (iOS 16.4+ / macOS 13.3+) so VoLTE, Wi-Fi Calling, and
+  Apple Push Notifications stay reliable (plus an explicit IPv6 blackhole
+  shield on IPv4-only gateways). When bypass rules or a split tunnel are
+  configured, `enforceRoutes` is enabled instead so excluded routes keep
+  reaching the local network cleanly.
+- **On-Demand automation, power saving & seamless handoff:** supports rich
+  `NEOnDemandRule` modes (`off`, `always`, `untrusted_wifi`, `wifi_only`,
+  `cellular_only`) alongside Trusted Wi-Fi SSIDs; overrides
+  `NEPacketTunnelProvider.sleep`/`wake` for adaptive mobile keepalives;
+  uses batched FFI (`porta_send_batch`/`porta_receive_batch`) with an iOS
+  50 MiB constrained memory profile; attempts live HTTP/3 QUIC connection
+  migration on `defaultPath` handoffs; and snoops lease-DNS responses for
+  dynamic wildcard `excludeDomains`. See `apple/Widgets/README.md` to attach
+  the included WidgetKit, iOS 18 Control Center `ControlWidget`, and Dynamic
+  Island Live Activity extension target.
 - **Status, diagnostics & updates:** connection state, live active exit origin
   (`TunnelReport.server`, even across failovers or manifest-only profiles),
   ISO-8601 `connectedAt` timestamp, transport, MTU, routing and account limits,

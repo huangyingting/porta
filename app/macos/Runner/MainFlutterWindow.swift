@@ -1,6 +1,7 @@
 import Cocoa
 import FlutterMacOS
 import Foundation
+import LocalAuthentication
 import Network
 import NetworkExtension
 import Security
@@ -42,6 +43,22 @@ class MainFlutterWindow: NSWindow, NSWindowDelegate {
 private enum PortaMacKeychain {
   static let tokenService = "dev.porta.token"
   static let manifestSecretService = "dev.porta.manifest-secret"
+
+  static func read(reference: Data?) -> String? {
+    guard let reference else { return nil }
+    let q: [String: Any] = [
+      kSecClass as String: kSecClassGenericPassword,
+      kSecValuePersistentRef as String: reference,
+      kSecReturnData as String: true,
+      kSecUseDataProtectionKeychain as String: true,
+    ]
+    var item: CFTypeRef?
+    guard SecItemCopyMatching(q as CFDictionary, &item) == errSecSuccess,
+          let data = item as? Data,
+          let value = String(data: data, encoding: .utf8)
+    else { return nil }
+    return value
+  }
 
   static func saveStaged(
     token: String,
@@ -640,6 +657,54 @@ private final class PortaMacBridge: NSObject, FlutterStreamHandler {
       } catch {
         result(FlutterError(code: "EXPORT_FAILED", message: error.localizedDescription, details: nil))
       }
+    case "canAuthenticateBiometrics":
+      let ctx = LAContext()
+      var authErr: NSError?
+      result(ctx.canEvaluatePolicy(.deviceOwnerAuthentication, error: &authErr))
+    case "authenticateBiometric":
+      let reason = (args["reason"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+      let prompt = (reason?.isEmpty == false) ? reason! : "Unlock Porta"
+      let ctx = LAContext()
+      ctx.evaluatePolicy(.deviceOwnerAuthentication, localizedReason: prompt) { ok, _ in
+        DispatchQueue.main.async { result(ok) }
+      }
+    case "readAppLockConfig":
+      if let url = appLockFileURL(), FileManager.default.fileExists(atPath: url.path) {
+        do {
+          result(try String(contentsOf: url, encoding: .utf8))
+        } catch {
+          result(FlutterError(code: "LOCK_READ_FAILED", message: error.localizedDescription, details: nil))
+        }
+      } else {
+        result(nil)
+      }
+    case "writeAppLockConfig":
+      let content = args["content"] as? String ?? ""
+      guard let url = appLockFileURL() else {
+        result(FlutterError(code: "LOCK_WRITE_FAILED", message: "Application Support directory unavailable.", details: nil))
+        return
+      }
+      do {
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try content.write(to: url, atomically: true, encoding: .utf8)
+        result(true)
+      } catch {
+        result(FlutterError(code: "LOCK_WRITE_FAILED", message: error.localizedDescription, details: nil))
+      }
+    case "exportBackupFile":
+      let content = args["content"] as? String ?? ""
+      let stamp = Int(Date().timeIntervalSince1970)
+      let downloads = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first
+        ?? FileManager.default.temporaryDirectory
+      let url = downloads.appendingPathComponent("porta-backup-\(stamp).porta-backup")
+      do {
+        try content.write(to: url, atomically: true, encoding: .utf8)
+        result(url.path)
+      } catch {
+        result(FlutterError(code: "EXPORT_FAILED", message: error.localizedDescription, details: nil))
+      }
+    case "exportBackupProfiles":
+      result(exportBackupProfilesJSON())
     case "consumeInitialLink":
       let link = pendingInitialLink
       pendingInitialLink = nil
@@ -647,6 +712,57 @@ private final class PortaMacBridge: NSObject, FlutterStreamHandler {
     default:
       result(FlutterMethodNotImplemented)
     }
+  }
+
+  private func appLockFileURL() -> URL? {
+    FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first?
+      .appendingPathComponent("Porta", isDirectory: true)
+      .appendingPathComponent("app-lock.json")
+  }
+
+  private func exportBackupProfilesJSON() -> String {
+    var out: [[String: Any]] = []
+    for id in managers.keys.sorted() {
+      guard let m = managers[id],
+            let proto = m.protocolConfiguration as? NETunnelProviderProtocol
+      else { continue }
+      let opts = proto.providerConfiguration ?? [:]
+      let tok = PortaMacKeychain.read(reference: proto.passwordReference) ?? ""
+      let manifestSecret = PortaMacKeychain.read(reference: opts["manifestSecretReference"] as? Data) ?? ""
+      out.append([
+        "id": id,
+        "name": m.localizedDescription ?? "Porta",
+        "serverUrl": (opts["serverOrigin"] as? String) ?? proto.serverAddress ?? "",
+        "token": tok,
+        "backupServers": opts["backupServers"] as? [String] ?? [],
+        "manifestSources": opts["manifestUrls"] as? [String] ?? [],
+        "manifestKey": opts["manifestPublicKey"] as? String ?? "",
+        "manifestSecret": manifestSecret,
+        "dohUrls": opts["dohUrls"] as? [String] ?? [],
+        "wsPath": opts["wsPath"] as? String ?? "",
+        "tlsSni": opts["tlsSni"] as? String ?? "",
+        "thumbprint": opts["thumbprint"] as? String ?? "",
+        "relays": opts["relays"] as? [String] ?? [],
+        "bypassChina": opts["bypassChina"] as? Bool ?? false,
+        "transport": opts["transport"] as? String ?? "auto",
+        "allowLan": proto.excludeLocalNetworks,
+        "connectAtLogin": opts["connectAutomatically"] as? Bool ?? false,
+        "relay": opts["relayAddress"] as? String ?? "",
+        "evasion": opts["evasion"] as? String ?? "off",
+        "tlsEch": opts["tlsEch"] as? String ?? "off",
+        "echConfig": opts["echConfig"] as? String ?? "",
+        "excludeRoutes": opts["excludeRoutes"] as? [String] ?? [],
+        "excludeDomains": opts["excludeDomains"] as? [String] ?? [],
+        "trustedWifiSsids": opts["trustedWifiSsids"] as? [String] ?? [],
+        "localProxy": opts["localProxy"] as? String ?? "",
+        "strictLeakGuard": opts["strictLeakGuard"] as? Bool ?? true,
+        "onDemandMode": opts["onDemandMode"] as? String ?? "off",
+      ])
+    }
+    guard let data = try? JSONSerialization.data(withJSONObject: out),
+          let text = String(data: data, encoding: .utf8)
+    else { return "[]" }
+    return text
   }
 
   private func loadManagers(completion: @escaping () -> Void) {
@@ -993,15 +1109,31 @@ private final class PortaMacBridge: NSObject, FlutterStreamHandler {
     if let wsPath, !wsPath.isEmpty { options["wsPath"] = wsPath }
     if let tlsSni, !tlsSni.isEmpty { options["tlsSni"] = tlsSni }
     if let thumbprint, !thumbprint.isEmpty { options["thumbprint"] = thumbprint }
+    let strictLeakGuard = (args["strictLeakGuard"] as? Bool) ?? (prevOpts["strictLeakGuard"] as? Bool) ?? true
+    let rawOnDemandMode = ((args["onDemandMode"] as? String) ?? (prevOpts["onDemandMode"] as? String) ?? "")
+      .trimmingCharacters(in: .whitespacesAndNewlines)
+      .lowercased()
+    let onDemandMode: String
+    switch rawOnDemandMode {
+    case "always", "untrusted_wifi", "wifi_only", "off":
+      onDemandMode = rawOnDemandMode
+    default:
+      onDemandMode = connectAtLogin ? "always" : "off"
+    }
     if !excludeRoutes.isEmpty { options["excludeRoutes"] = excludeRoutes }
     if !excludeDomains.isEmpty { options["excludeDomains"] = excludeDomains }
     if !trustedWifiSsids.isEmpty { options["trustedWifiSsids"] = trustedWifiSsids }
     if !localProxySpec.isEmpty { options["localProxy"] = localProxySpec }
+    options["strictLeakGuard"] = strictLeakGuard
+    options["onDemandMode"] = onDemandMode
 
     proto.providerConfiguration = options
-    proto.includeAllNetworks = fullTunnel && !hasBypassRoutes
+    proto.includeAllNetworks = strictLeakGuard && fullTunnel && !hasBypassRoutes
     if #available(macOS 11.0, *) {
       proto.enforceRoutes = !proto.includeAllNetworks
+    }
+    if #available(macOS 13.3, *) {
+      proto.excludeAPNs = true
     }
     proto.excludeLocalNetworks = allowLan
 
@@ -1020,12 +1152,22 @@ private final class PortaMacBridge: NSObject, FlutterStreamHandler {
       disconnectOnTrusted.ssidMatch = trustedWifiSsids
       onDemandRules.append(disconnectOnTrusted)
     }
-    let connectRule = NEOnDemandRuleConnect()
-    connectRule.interfaceTypeMatch = .any
-    onDemandRules.append(connectRule)
+    switch onDemandMode {
+    case "wifi_only", "untrusted_wifi":
+      let connectWifi = NEOnDemandRuleConnect()
+      connectWifi.interfaceTypeMatch = .wiFi
+      onDemandRules.append(connectWifi)
+      let disconnectOther = NEOnDemandRuleDisconnect()
+      disconnectOther.interfaceTypeMatch = .any
+      onDemandRules.append(disconnectOther)
+    default:
+      let connectRule = NEOnDemandRuleConnect()
+      connectRule.interfaceTypeMatch = .any
+      onDemandRules.append(connectRule)
+    }
     manager.onDemandRules = onDemandRules
     manager.isEnabled = true
-    manager.isOnDemandEnabled = connectAtLogin
+    manager.isOnDemandEnabled = (onDemandMode != "off") && (connectAtLogin || onDemandMode != "always" || args["onDemandMode"] != nil)
 
     manager.saveToPreferences { [weak self] error in
       DispatchQueue.main.async {
@@ -1182,9 +1324,13 @@ private final class PortaMacBridge: NSObject, FlutterStreamHandler {
     else { return }
     var opts = proto.providerConfiguration ?? [:]
     let savedFull = opts["fullTunnel"] as? Bool ?? true
+    let strictLeakGuard = opts["strictLeakGuard"] as? Bool ?? true
     let bypassChina = opts["bypassChina"] as? Bool ?? false
+    let cfgExcludeRoutes = opts["excludeRoutes"] as? [String] ?? []
+    let cfgExcludeDomains = opts["excludeDomains"] as? [String] ?? []
     let advExcludes = (info["excludeRoutes"] as? [String] ?? []) + (info["excludeRoutes6"] as? [String] ?? [])
-    let expectedIncludeAll = isFull && !bypassChina && advExcludes.isEmpty
+    let expectedIncludeAll = strictLeakGuard && isFull && !bypassChina &&
+      cfgExcludeRoutes.isEmpty && cfgExcludeDomains.isEmpty && advExcludes.isEmpty
     if savedFull != isFull || proto.includeAllNetworks != expectedIncludeAll {
       let wasIncludeAll = proto.includeAllNetworks
       opts["fullTunnel"] = isFull
@@ -1192,6 +1338,9 @@ private final class PortaMacBridge: NSObject, FlutterStreamHandler {
       proto.includeAllNetworks = expectedIncludeAll
       if #available(macOS 11.0, *) {
         proto.enforceRoutes = !expectedIncludeAll
+      }
+      if #available(macOS 13.3, *) {
+        proto.excludeAPNs = true
       }
       manager.protocolConfiguration = proto
       let expectedGen = connectGeneration
@@ -1389,6 +1538,8 @@ private final class PortaMacBridge: NSObject, FlutterStreamHandler {
         "excludeDomains": opts["excludeDomains"] as? [String] ?? [],
         "trustedWifiSsids": opts["trustedWifiSsids"] as? [String] ?? [],
         "localProxy": opts["localProxy"] as? String ?? "",
+        "strictLeakGuard": opts["strictLeakGuard"] as? Bool ?? true,
+        "onDemandMode": opts["onDemandMode"] as? String ?? ((opts["connectAutomatically"] as? Bool ?? false) ? "always" : "off"),
         "selected": id == selectedProfileID,
         "active": isActive,
         "status": statusString(st),
@@ -1400,7 +1551,7 @@ private final class PortaMacBridge: NSObject, FlutterStreamHandler {
     let disconnecting = activeStatus == .disconnecting
     let hasError = !connected && !running && !disconnecting && (!lastDisconnectDetail.isEmpty || !lastAccountDenial.isEmpty)
     let tone = connected ? "connected" : (hasError ? "danger" : (running || disconnecting ? "working" : "offline"))
-    let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.1.82"
+    let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.1.83"
     let connectedAt = (connected ? activeConnectedDate : nil).map { isoFormatter.string(from: $0) } ?? ""
     let reportInfo = connected ? latestReportInfo : nil
     let accountInfo = reportInfo?["account"] as? [String: Any]

@@ -20,9 +20,13 @@
     <string name="reconnecting">将在 %1$d 秒后重新连接</string>
     <string name="notification_channel">VPN 连接</string>
     <string name="notification_disconnect">断开</string>
+    <string name="notification_switch_fastest">最快节点</string>
     <string name="notification_connected">安全隧道已连接</string>
     <string name="notification_connected_transport">已通过 %1$s 连接</string>
     <string name="notification_permission_revoked">VPN 权限已撤销</string>
     <string name="tile_connected">已连接</string>
     <string name="tile_no_profile">添加配置</string>
+    <string name="widget_description">一键开关 Porta VPN 并查看连接状态</string>
+    <string name="widget_toggle_connect">连接</string>
+    <string name="widget_toggle_disconnect">断开</string>
 </resources>

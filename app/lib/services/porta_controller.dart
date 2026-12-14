@@ -5,11 +5,13 @@ import 'package:material_ui/material_ui.dart';
 
 import '../l10n/strings.dart';
 import '../models/porta_models.dart';
+import 'app_lock_service.dart';
 import 'desktop_tray.dart';
 import 'diagnostics.dart';
 import 'gateway_prober.dart';
 import 'notification_service.dart';
 import 'porta_backend.dart';
+import 'profile_backup.dart';
 import 'update_checker.dart';
 
 class PortaController extends ChangeNotifier {
@@ -18,9 +20,19 @@ class PortaController extends ChangeNotifier {
     this.gatewayProber = const GatewayProber(),
     this.updateChecker = const UpdateChecker(),
     this.diagnosticsRunner = const NetworkDiagnosticsRunner(),
+    AppLockService? appLockService,
     ThemeMode initialThemeMode = ThemeMode.dark,
     PortaLocale initialLocale = PortaLocale.en,
-  })  : _themeMode = initialThemeMode,
+  })  : _appLock = appLockService ??
+            AppLockService(
+              readStorage: backend.usesNativeAppLockStorage
+                  ? backend.readAppLockConfig
+                  : null,
+              writeStorage: backend.usesNativeAppLockStorage
+                  ? backend.writeAppLockConfig
+                  : null,
+            ),
+        _themeMode = initialThemeMode,
         _locale = initialLocale;
 
   static const int maxTrafficSamples = 60;
@@ -29,6 +41,7 @@ class PortaController extends ChangeNotifier {
   final GatewayProber gatewayProber;
   final UpdateChecker updateChecker;
   final NetworkDiagnosticsRunner diagnosticsRunner;
+  final AppLockService _appLock;
   ThemeMode _themeMode;
   PortaLocale _locale;
   PortaSnapshot _snapshot = const PortaSnapshot();
@@ -83,6 +96,10 @@ class PortaController extends ChangeNotifier {
           ? _availableUpdate
           : null;
   PortaNotice? get latestNotice => _latestNotice;
+  bool get appLockEnabled => _appLock.enabled;
+  bool get appLocked => _appLock.locked;
+  bool get appLockHasPin => _appLock.config.hasPin;
+  bool get appLockUseBiometrics => _appLock.config.useBiometrics;
   LogFilter get logFilter => _logFilter;
   bool get confirmClearArmed => _confirmClearArmed;
 
@@ -164,6 +181,7 @@ class PortaController extends ChangeNotifier {
     _notify();
 
     try {
+      await _appLock.load();
       await backend.initialize();
       if (_disposed) return;
       _snapSub?.cancel();
@@ -616,6 +634,12 @@ class PortaController extends ChangeNotifier {
           trustedWifiSsids: backend.supportsTrustedWifiSsids
               ? profile.trustedWifiSsids
               : null,
+          strictLeakGuard: backend.supportsStrictLeakGuard
+              ? profile.strictLeakGuard
+              : null,
+          onDemandMode: backend.supportsTrustedWifiSsids
+              ? profile.onDemandMode
+              : null,
           localProxy: backend.supportsLocalProxy ? profile.localProxy : null,
           appMode: backend.supportsPerAppSplitTunnel ? profile.appMode : null,
           apps: backend.supportsPerAppSplitTunnel ? profile.apps : null,
@@ -628,6 +652,93 @@ class PortaController extends ChangeNotifier {
     } finally {
       _busyCount = (_busyCount - 1).clamp(0, 1 << 20);
       _notify();
+    }
+  }
+
+  Future<void> enableAppLock({String? pin, bool useBiometrics = true}) async {
+    await _appLock.enable(pin: pin, useBiometrics: useBiometrics);
+    _notify();
+  }
+
+  Future<void> disableAppLock() async {
+    await _appLock.disable();
+    _notify();
+  }
+
+  void lockAppIfEnabled() {
+    if (_appLock.enabled && !_appLock.locked) {
+      _appLock.lockIfEnabled();
+      _notify();
+    }
+  }
+
+  Future<bool> unlockWithBiometrics() async {
+    final ok = await backend.authenticateBiometric(strings.unlockPorta);
+    if (ok) {
+      _appLock.markUnlocked();
+      _notify();
+    }
+    return ok;
+  }
+
+  bool unlockWithPin(String pin) {
+    final ok = _appLock.verifyPin(pin);
+    if (ok) {
+      _notify();
+    }
+    return ok;
+  }
+
+  Future<bool> unlockWithPinAsync(String pin) async {
+    final ok = await _appLock.verifyPinAsync(pin);
+    if (ok) {
+      _notify();
+    }
+    return ok;
+  }
+
+  /// Builds a passphrase-encrypted `.porta-backup` payload in a background
+  /// isolate (including Keychain/Keystore tokens & fleet metadata when the
+  /// native bridge supplies them) and saves it to a `.porta-backup` file.
+  Future<({String encoded, String? filePath, bool includesSecrets})>
+      exportEncryptedBackup(String passphrase) async {
+    final nativeProfiles = await backend.exportBackupProfiles();
+    final includesSecrets = nativeProfiles != null && nativeProfiles.isNotEmpty;
+    final rawProfiles = includesSecrets
+        ? nativeProfiles
+        : _snapshot.profiles.map((p) => p.toJson()).toList(growable: false);
+    final encoded = await ProfileBackupCodec.encryptRawProfilesAsync(
+      rawProfiles: rawProfiles,
+      passphrase: passphrase,
+    );
+    String? path;
+    try {
+      final p = await backend.exportBackupFile(encoded);
+      if (p.isNotEmpty) path = p;
+    } catch (_) {}
+    return (encoded: encoded, filePath: path, includesSecrets: includesSecrets);
+  }
+
+  Future<int> importEncryptedBackup(String encoded, String passphrase) async {
+    final drafts = await ProfileBackupCodec.decryptProfilesAsync(
+      encoded: encoded,
+      passphrase: passphrase,
+    );
+    var imported = 0;
+    for (final draft in drafts) {
+      if (await saveProfile(draft)) {
+        imported++;
+      }
+    }
+    return imported;
+  }
+
+  Future<String?> exportRawContent(String content) async {
+    try {
+      final path = await backend.exportActivityLog(content);
+      return path.isEmpty ? null : path;
+    } catch (_) {
+      return null;
     }
   }
 

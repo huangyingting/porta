@@ -24,6 +24,18 @@ const _: () = assert!(MAX_TRACKED_FLOWS < NO_FLOW_INDEX as usize);
 
 pub trait PacketDevice: Send + Sync + 'static {
     fn read_packet(&self) -> Pin<Box<dyn Future<Output = io::Result<Vec<u8>>> + Send + '_>>;
+    fn read_packet_bytes(&self) -> Pin<Box<dyn Future<Output = io::Result<Bytes>> + Send + '_>> {
+        Box::pin(async { self.read_packet().await.map(Bytes::from) })
+    }
+    fn queue_count(&self) -> usize {
+        1
+    }
+    fn read_packet_queue(
+        &self,
+        _queue: usize,
+    ) -> Pin<Box<dyn Future<Output = io::Result<Bytes>> + Send + '_>> {
+        self.read_packet_bytes()
+    }
     fn write_packet<'a>(
         &'a self,
         packet: &'a [u8],
@@ -492,11 +504,48 @@ impl Router {
     }
 
     pub async fn run(&self, cancellation: &CancellationToken) -> Result<(), RouterError> {
+        let queue_count = self.inner.device.queue_count().max(1);
+        if queue_count == 1 {
+            return self.run_queue(0, cancellation).await;
+        }
+        let mut tasks = tokio::task::JoinSet::new();
+        for queue in 0..queue_count {
+            let router = self.clone();
+            let token = cancellation.clone();
+            tasks.spawn(async move { router.run_queue(queue, &token).await });
+        }
+        let mut first_error = None;
+        while let Some(joined) = tasks.join_next().await {
+            match joined {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) if first_error.is_none() => {
+                    first_error = Some(error);
+                    tasks.abort_all();
+                }
+                Ok(Err(_)) => {}
+                Err(join_err) if !join_err.is_cancelled() && first_error.is_none() => {
+                    first_error = Some(RouterError::Device(io::Error::other(join_err.to_string())));
+                    tasks.abort_all();
+                }
+                Err(_) => {}
+            }
+        }
+        match first_error {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
+    }
+
+    async fn run_queue(
+        &self,
+        queue: usize,
+        cancellation: &CancellationToken,
+    ) -> Result<(), RouterError> {
         loop {
             let packet = tokio::select! {
                 biased;
                 _ = cancellation.cancelled() => return Ok(()),
-                result = self.inner.device.read_packet() => match result {
+                result = self.inner.device.read_packet_queue(queue) => match result {
                     Ok(packet) => packet,
                     Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => return Ok(()),
                     Err(error) => return Err(error.into()),
@@ -529,7 +578,7 @@ impl Router {
             if cancellation.is_cancelled() {
                 return Ok(());
             }
-            session.enqueue(Bytes::from(packet));
+            session.enqueue(packet);
         }
     }
 

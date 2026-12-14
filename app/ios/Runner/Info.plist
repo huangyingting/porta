@@ -37,6 +37,10 @@
 	</array>
 	<key>NSCameraUsageDescription</key>
 	<string>Porta uses the camera to scan Porta profile setup QR codes.</string>
+	<key>NSFaceIDUsageDescription</key>
+	<string>Porta uses Face ID to unlock the app when App Lock is enabled.</string>
+	<key>PortaAppGroup</key>
+	<string>group.dev.porta.portaApp</string>
 	<key>LSRequiresIPhoneOS</key>
 	<true/>
 	<key>UIApplicationSceneManifest</key>

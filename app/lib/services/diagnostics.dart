@@ -55,11 +55,36 @@ class DiagnosticReport {
   }
 
   static String _redactSecrets(String input) {
-    return input.replaceAllMapped(
-      RegExp(r'(token|manifest_secret|authorization)=[^&\s]+', caseSensitive: false),
-      (m) => '${m.group(1)}=<redacted>',
-    );
+    return input
+        .replaceAllMapped(
+          RegExp(
+            r'(token|manifest_secret|authorization)=[^&\s]+',
+            caseSensitive: false,
+          ),
+          (m) => '${m.group(1)}=<redacted>',
+        )
+        .replaceAllMapped(
+          RegExp(r'Bearer\s+[A-Za-z0-9._~+/-]+=*', caseSensitive: false),
+          (_) => 'Bearer <redacted>',
+        );
   }
+}
+
+bool _isSuspectSinkholeAddress(InternetAddress addr) {
+  if (addr.isLoopback) return true;
+  final raw = addr.rawAddress;
+  if (addr.type == InternetAddressType.IPv4 && raw.length == 4) {
+    // 0.0.0.0, 127.0.0.0/8, 169.254.0.0/16, 224.0.0.0/4 are bogus for public gateways.
+    return raw[0] == 0 ||
+        raw[0] == 127 ||
+        raw[0] >= 224 ||
+        (raw[0] == 169 && raw[1] == 254);
+  }
+  if (addr.type == InternetAddressType.IPv6 && raw.length == 16) {
+    final isZero = raw.every((b) => b == 0);
+    return isZero || raw[0] == 0xff;
+  }
+  return false;
 }
 
 typedef DnsLookupFn = Future<List<InternetAddress>> Function(String host);
@@ -185,13 +210,16 @@ class NetworkDiagnosticsRunner {
           (a, b) => (a.latencyMs ?? 99999).compareTo(b.latencyMs ?? 99999),
         );
         final best = reachable.first;
+        final bestRegion = inferGatewayRegion(best.url);
+        final regionTag =
+            bestRegion != null ? ' [${bestRegion.code}]' : '';
         final isSlow = (best.latencyMs ?? 0) >= 350;
         checks.add(
           DiagnosticCheck(
             title: strings.t('Gateway reachability', '网关连通性'),
             detail: strings.t(
-              '${reachable.length}/${results.length} reachable · fastest ${best.host} (${best.latencyMs} ms)',
-              '${reachable.length}/${results.length} 可达 · 最快 ${best.host} (${best.latencyMs} ms)',
+              '${reachable.length}/${results.length} reachable · fastest ${best.host}$regionTag (${best.latencyMs} ms)',
+              '${reachable.length}/${results.length} 可达 · 最快 ${best.host}$regionTag (${best.latencyMs} ms)',
             ),
             severity:
                 isSlow ? DiagnosticSeverity.warn : DiagnosticSeverity.pass,
@@ -206,22 +234,45 @@ class NetworkDiagnosticsRunner {
       }
     }
 
-    // 4. DNS resolution check.
+    // 4. DNS resolution & sinkhole/poisoning check.
     final dnsTarget = (profile != null && profile.serverUrl.isNotEmpty)
         ? (Uri.tryParse(profile.serverUrl)?.host ?? 'example.com')
         : 'example.com';
     final dnsHost = dnsTarget.isNotEmpty ? dnsTarget : 'example.com';
     try {
       final addrs = await dnsLookup(dnsHost);
+      final isLocalTarget = dnsHost == 'localhost' ||
+          dnsHost.endsWith('.local') ||
+          dnsHost.endsWith('.internal');
+      final hasPoisoned =
+          !isLocalTarget && addrs.any(_isSuspectSinkholeAddress);
+      final v4Count =
+          addrs.where((a) => a.type == InternetAddressType.IPv4).length;
+      final v6Count =
+          addrs.where((a) => a.type == InternetAddressType.IPv6).length;
       checks.add(
         DiagnosticCheck(
           title: strings.t('DNS resolution', 'DNS 解析'),
-          detail: strings.t(
-            'Resolved $dnsHost (${addrs.length} address(es))',
-            '成功解析 $dnsHost（${addrs.length} 条记录）',
-          ),
-          severity:
-              addrs.isNotEmpty ? DiagnosticSeverity.pass : DiagnosticSeverity.warn,
+          detail: hasPoisoned
+              ? strings.t(
+                  'Suspect bogon/sinkhole DNS answer for $dnsHost ($v4Count IPv4, $v6Count IPv6).',
+                  '检测到 $dnsHost 返回疑似污染/黑洞地址（IPv4 $v4Count 条，IPv6 $v6Count 条）。',
+                )
+              : strings.t(
+                  'Resolved $dnsHost ($v4Count IPv4, $v6Count IPv6)',
+                  '成功解析 $dnsHost（IPv4 $v4Count 条，IPv6 $v6Count 条）',
+                ),
+          severity: hasPoisoned
+              ? DiagnosticSeverity.warn
+              : (addrs.isNotEmpty
+                  ? DiagnosticSeverity.pass
+                  : DiagnosticSeverity.warn),
+          remediation: hasPoisoned
+              ? strings.t(
+                  'System DNS appears poisoned; Porta encrypted DoH rescue or a numeric entry relay is recommended.',
+                  '本机系统 DNS 疑似被污染，建议启用 Porta 加密 DoH 救援或配置纯 IP 中转入口。',
+                )
+              : '',
         ),
       );
     } catch (_) {

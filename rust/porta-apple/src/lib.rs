@@ -155,10 +155,99 @@ struct ExternalSigner {
     alive: std::sync::RwLock<bool>,
 }
 
+struct AppleDomainRouter {
+    matcher: porta_client::domain_router::DomainRuleMatcher,
+    cache: porta_client::domain_router::DynamicDomainCache,
+    trusted_dns: Option<std::net::IpAddr>,
+    protected_ips: Vec<std::net::IpAddr>,
+    version: u64,
+    last_snapshot: Vec<String>,
+}
+
+impl AppleDomainRouter {
+    fn new(
+        domains: &[String],
+        lease: &porta_client::tunnel::Lease,
+        remote_ip: std::net::IpAddr,
+    ) -> Option<Self> {
+        let matcher = porta_client::domain_router::DomainRuleMatcher::from_domains(domains);
+        if matcher.is_empty() {
+            return None;
+        }
+        let mut protected_ips = vec![std::net::IpAddr::V4(lease.address.addr()), remote_ip];
+        if let Some(gw) = lease.gateway {
+            protected_ips.push(std::net::IpAddr::V4(gw));
+        }
+        if let Some(dns) = lease.dns {
+            protected_ips.push(std::net::IpAddr::V4(dns));
+        }
+        if let Some(v6) = lease.ipv6() {
+            protected_ips.push(std::net::IpAddr::V6(v6.addr()));
+        }
+        Some(Self {
+            matcher,
+            cache: porta_client::domain_router::DynamicDomainCache::new(),
+            trusted_dns: lease.dns.map(std::net::IpAddr::V4),
+            protected_ips,
+            version: 0,
+            last_snapshot: Vec::new(),
+        })
+    }
+
+    fn sorted_prefixes(&mut self, now: std::time::Instant) -> Vec<String> {
+        let mut prefixes: Vec<String> = self
+            .cache
+            .active_prefixes(now)
+            .into_iter()
+            .map(|p| p.to_string())
+            .collect();
+        prefixes.sort();
+        prefixes
+    }
+
+    fn snoop(&mut self, packet: &[u8]) {
+        let Some(trusted_dns) = self.trusted_dns else {
+            return;
+        };
+        let now = std::time::Instant::now();
+        let mut changed = false;
+        if let Some((_domain, resolved)) =
+            porta_client::domain_router::extract_dns_bypass_ips(packet, trusted_dns, &self.matcher)
+        {
+            if !self
+                .cache
+                .record(&resolved, &self.protected_ips, now)
+                .is_empty()
+            {
+                changed = true;
+            }
+        }
+        let current = self.sorted_prefixes(now);
+        if changed || current != self.last_snapshot {
+            self.last_snapshot = current;
+            self.version = self.version.saturating_add(1);
+        }
+    }
+
+    fn poll(&mut self, last_version: u64) -> Option<(u64, String)> {
+        let now = std::time::Instant::now();
+        let current = self.sorted_prefixes(now);
+        if current != self.last_snapshot {
+            self.last_snapshot = current;
+            self.version = self.version.saturating_add(1);
+        }
+        if self.version == last_version {
+            return None;
+        }
+        Some((self.version, self.last_snapshot.join(",")))
+    }
+}
+
 /// A connected tunnel.
 pub struct PortaSession {
     connection: Arc<Connection>,
     cancellation: CancellationToken,
+    domain_router: std::sync::Mutex<Option<AppleDomainRouter>>,
 }
 
 fn runtime() -> Result<&'static Runtime, String> {
@@ -575,6 +664,7 @@ unsafe fn connect(
     Ok(PortaSession {
         connection: Arc::new(connection),
         cancellation: session_cancellation,
+        domain_router: std::sync::Mutex::new(None),
     })
 }
 
@@ -690,6 +780,87 @@ pub unsafe extern "C" fn porta_send(
     }
 }
 
+/// Sends a packed batch of IP packets (`[u16 BE len][bytes]...`) in a single
+/// FFI crossing. Per-packet source-mismatch drops are skipped so valid packets
+/// in the batch still flow.
+///
+/// # Safety
+///
+/// `session` must come from [`porta_connect`] and not be closed; `packed` must
+/// point to `packed_length` readable bytes (when `packed_length > 0`);
+/// `sent_bytes_out` and `error` must be writable or null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn porta_send_batch(
+    session: *const PortaSession,
+    packed: *const u8,
+    packed_length: usize,
+    sent_bytes_out: *mut u64,
+    error: *mut c_char,
+    error_capacity: usize,
+) -> i32 {
+    if !sent_bytes_out.is_null() {
+        *sent_bytes_out = 0;
+    }
+    let Some(session) = session.as_ref() else {
+        write_error(error, error_capacity, "session is closed");
+        return PORTA_PERMANENT;
+    };
+    if packed_length == 0 {
+        return PORTA_OK;
+    }
+    if packed.is_null() {
+        write_error(error, error_capacity, "packet batch is null");
+        return PORTA_PERMANENT;
+    }
+    let slice = std::slice::from_raw_parts(packed, packed_length);
+    let Ok(runtime) = runtime() else {
+        return PORTA_PERMANENT;
+    };
+    let mut packets: Vec<bytes::Bytes> = Vec::with_capacity(16);
+    let mut offset = 0usize;
+    while offset + 2 <= slice.len() {
+        let len = usize::from(u16::from_be_bytes([slice[offset], slice[offset + 1]]));
+        offset += 2;
+        if len == 0 || offset + len > slice.len() {
+            break;
+        }
+        packets.push(bytes::Bytes::copy_from_slice(&slice[offset..offset + len]));
+        offset += len;
+        if packets.len() >= 64 {
+            break;
+        }
+    }
+    if packets.is_empty() {
+        return PORTA_OK;
+    }
+    let connection = session.connection.clone();
+    let (total_sent, outcome): (u64, Result<(), ClientError>) = runtime.block_on(async move {
+        let mut sent = 0u64;
+        for packet in packets {
+            let len = packet.len() as u64;
+            match connection.send_bytes(packet).await {
+                Ok(()) => sent += len,
+                Err(ClientError::Permanent(_)) => {
+                    // Foreign-source or oversized local packets are dropped per-packet.
+                }
+                Err(failure) => return (sent, Err(failure)),
+            }
+        }
+        (sent, Ok(()))
+    });
+    if !sent_bytes_out.is_null() {
+        *sent_bytes_out = total_sent;
+    }
+    match outcome {
+        Ok(()) => PORTA_OK,
+        Err(failure) => {
+            let (code, message) = classify(&failure);
+            write_error(error, error_capacity, &message);
+            code
+        }
+    }
+}
+
 /// Waits up to `timeout_ms` for an IP packet for the device and copies it
 /// into `buffer`. Returns its length, 0 on timeout, or a negative failure
 /// class once the session has ended.
@@ -726,6 +897,11 @@ pub unsafe extern "C" fn porta_receive(
     match result {
         None => 0,
         Some(Ok(packet)) if packet.len() <= capacity && !buffer.is_null() => {
+            if let Ok(mut guard) = session.domain_router.lock() {
+                if let Some(router) = guard.as_mut() {
+                    router.snoop(&packet);
+                }
+            }
             std::ptr::copy_nonoverlapping(packet.as_ptr(), buffer, packet.len());
             packet.len() as i64
         }
@@ -742,6 +918,228 @@ pub unsafe extern "C" fn porta_receive(
             write_error(error, error_capacity, &message);
             i64::from(code)
         }
+    }
+}
+
+/// Waits up to `timeout_ms` for the first inbound IP packet, then greedily
+/// drains up to `max_packets - 1` immediately queued packets into `buffer` as
+/// repeated `[u16 BE len][bytes]` frames.
+///
+/// # Safety
+///
+/// `session` must come from [`porta_connect`] and not be closed; `buffer`
+/// must point to `capacity` writable bytes; `error` must point to
+/// `error_capacity` writable bytes or be null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn porta_receive_batch(
+    session: *const PortaSession,
+    buffer: *mut u8,
+    capacity: usize,
+    max_packets: u32,
+    timeout_ms: u32,
+    error: *mut c_char,
+    error_capacity: usize,
+) -> i64 {
+    let Some(session) = session.as_ref() else {
+        write_error(error, error_capacity, "session is closed");
+        return i64::from(PORTA_PERMANENT);
+    };
+    if buffer.is_null() || capacity < 4 {
+        write_error(error, error_capacity, "receive batch buffer is too small");
+        return i64::from(PORTA_PERMANENT);
+    }
+    let Ok(runtime) = runtime() else {
+        return i64::from(PORTA_PERMANENT);
+    };
+    let max_pkts = usize::try_from(max_packets.clamp(1, 64)).unwrap_or(64);
+    let connection = session.connection.clone();
+    let cancellation = session.cancellation.clone();
+    let first = runtime.block_on(async move {
+        tokio::select! {
+            _ = cancellation.cancelled() => Some(Err(ClientError::Closed)),
+            packet = tokio::time::timeout(Duration::from_millis(u64::from(timeout_ms)), connection.receive()) => packet.ok(),
+        }
+    });
+    let first_pkt = match first {
+        None => return 0,
+        Some(Ok(pkt)) => pkt,
+        Some(Err(failure)) => {
+            let (code, message) = classify(&failure);
+            write_error(error, error_capacity, &message);
+            return i64::from(code);
+        }
+    };
+    if first_pkt.len() > usize::from(u16::MAX) || 2 + first_pkt.len() > capacity {
+        write_error(
+            error,
+            error_capacity,
+            &format!("packet of {} bytes exceeds batch buffer", first_pkt.len()),
+        );
+        return i64::from(PORTA_RETRYABLE);
+    }
+
+    let out = std::slice::from_raw_parts_mut(buffer, capacity);
+    let mut written = 0usize;
+    let mut count = 0usize;
+    let append_packet = |pkt: &[u8], out: &mut [u8], written: &mut usize| -> bool {
+        let Ok(len16) = u16::try_from(pkt.len()) else {
+            return false;
+        };
+        if *written + 2 + pkt.len() > out.len() {
+            return false;
+        }
+        if let Ok(mut guard) = session.domain_router.lock() {
+            if let Some(router) = guard.as_mut() {
+                router.snoop(pkt);
+            }
+        }
+        out[*written..*written + 2].copy_from_slice(&len16.to_be_bytes());
+        *written += 2;
+        out[*written..*written + pkt.len()].copy_from_slice(pkt);
+        *written += pkt.len();
+        true
+    };
+    if append_packet(&first_pkt, out, &mut written) {
+        count += 1;
+    }
+    let mtu_reserve = 2 + usize::from(session.connection.lease.mtu);
+    while count < max_pkts {
+        if out.len().saturating_sub(written) < mtu_reserve {
+            break;
+        }
+        match session.connection.try_receive() {
+            Some(Ok(pkt)) => {
+                if !append_packet(&pkt, out, &mut written) {
+                    break;
+                }
+                count += 1;
+            }
+            Some(Err(_)) | None => break,
+        }
+    }
+    written as i64
+}
+
+/// Toggles adaptive mobile power-saving keepalive mode on `session`.
+///
+/// # Safety
+///
+/// `session` must come from [`porta_connect`] and not be closed.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn porta_set_power_save(session: *const PortaSession, enabled: u32) {
+    if let Some(session) = session.as_ref() {
+        session.connection.set_power_save(enabled != 0);
+    }
+}
+
+/// Attempts live QUIC connection migration onto a fresh UDP socket without
+/// dropping the tunnel lease.
+///
+/// # Safety
+///
+/// `session` must come from [`porta_connect`] and not be closed; `error` must
+/// point to `error_capacity` writable bytes or be null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn porta_migrate_network(
+    session: *const PortaSession,
+    error: *mut c_char,
+    error_capacity: usize,
+) -> i32 {
+    let Some(session) = session.as_ref() else {
+        write_error(error, error_capacity, "session is closed");
+        return PORTA_PERMANENT;
+    };
+    let Ok(runtime) = runtime() else {
+        return PORTA_PERMANENT;
+    };
+    match runtime.block_on(session.connection.migrate_network(None)) {
+        Ok(()) => PORTA_OK,
+        Err(failure) => {
+            let (code, message) = classify(&failure);
+            write_error(error, error_capacity, &message);
+            code
+        }
+    }
+}
+
+/// Configures comma-separated exclude domain patterns (`example.com`,
+/// `*.example.com`) for live DNS response snooping on `session`.
+///
+/// # Safety
+///
+/// `session` must come from [`porta_connect`] and not be closed; `domains_csv`
+/// may be null or a NUL-terminated UTF-8 string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn porta_session_set_exclude_domains(
+    session: *const PortaSession,
+    domains_csv: *const c_char,
+) -> i32 {
+    let Some(session) = session.as_ref() else {
+        return PORTA_PERMANENT;
+    };
+    let csv = optional_string(domains_csv, "exclude domains")
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+    let patterns: Vec<String> = csv
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .collect();
+    if let Ok(mut guard) = session.domain_router.lock() {
+        *guard = AppleDomainRouter::new(
+            &patterns,
+            &session.connection.lease,
+            session.connection.remote_address.ip(),
+        );
+    }
+    PORTA_OK
+}
+
+/// Polls dynamically learned bypass CIDRs (comma-separated) if the cache
+/// version has changed since `*last_version_inout`.
+///
+/// # Safety
+///
+/// `session` must come from [`porta_connect`] and not be closed;
+/// `last_version_inout` must be non-null and writable; `buffer` must point to
+/// `capacity` writable bytes or be null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn porta_session_poll_dynamic_excludes(
+    session: *const PortaSession,
+    last_version_inout: *mut u64,
+    buffer: *mut c_char,
+    capacity: usize,
+) -> i64 {
+    let Some(session) = session.as_ref() else {
+        return -1;
+    };
+    if last_version_inout.is_null() {
+        return -1;
+    }
+    let last_version = *last_version_inout;
+    let polled = session
+        .domain_router
+        .lock()
+        .ok()
+        .and_then(|mut guard| guard.as_mut().and_then(|r| r.poll(last_version)));
+    let Some((new_version, csv)) = polled else {
+        return 0;
+    };
+    if !buffer.is_null() && capacity > csv.len() {
+        std::ptr::copy_nonoverlapping(csv.as_ptr(), buffer.cast::<u8>(), csv.len());
+        *buffer.add(csv.len()) = 0;
+        *last_version_inout = new_version;
+    }
+    if csv.is_empty() {
+        if !buffer.is_null() && capacity > 0 {
+            *buffer = 0;
+            *last_version_inout = new_version;
+        }
+        1
+    } else {
+        csv.len() as i64
     }
 }
 

@@ -4,23 +4,28 @@ import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.graphics.drawable.Icon
 import android.net.ConnectivityManager
+import android.net.IpPrefix
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
 import android.net.VpnService
 import android.os.Build
 import android.os.ParcelFileDescriptor
+import android.os.PowerManager
 import android.system.ErrnoException
 import android.system.Os
 import android.system.OsConstants
 import android.system.StructPollfd
 import android.util.Log
+import java.net.InetAddress
 import portamobile.Portamobile
 import portamobile.Dialer
 import portamobile.NativeFailureKind
@@ -47,11 +52,23 @@ class TunnelService : VpnService() {
     private val generation = AtomicLong(0)
     private val uploadedBytes = AtomicLong(0)
     private val downloadedBytes = AtomicLong(0)
+    private val sessionUploadedBase = AtomicLong(0)
+    private val sessionDownloadedBase = AtomicLong(0)
     private val descriptor = AtomicReference<ParcelFileDescriptor?>()
     private val vpnReaderFailure = AtomicReference<Exception?>()
     private val failClosed = AtomicBoolean(false)
+    private val powerSaveMode = AtomicBoolean(false)
+    private val migratingNetwork = AtomicBoolean(false)
+    private var powerReceiverRegistered = false
+    @Volatile private var activeBaseVpnConfig: VpnConfiguration? = null
     private val selectedNetwork = AtomicReference<Network?>()
     private val preferredNetwork = AtomicReference<Network?>()
+
+    private val powerSaveReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            refreshPowerSaveState()
+        }
+    }
     private val uplinkPacketPool = PacketBufferPool(
         bufferSize = MAX_VPN_PACKET_SIZE,
         maxCachedBuffers = 128,
@@ -77,6 +94,41 @@ class TunnelService : VpnService() {
         super.onCreate()
         Portamobile.initialize(this)
         createNotificationChannel()
+        registerPowerSaveReceiver()
+    }
+
+    private fun registerPowerSaveReceiver() {
+        if (powerReceiverRegistered) return
+        val filter = IntentFilter().apply {
+            addAction(Intent.ACTION_SCREEN_OFF)
+            addAction(Intent.ACTION_SCREEN_ON)
+            addAction(PowerManager.ACTION_DEVICE_IDLE_MODE_CHANGED)
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            registerReceiver(powerSaveReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
+        } else {
+            @Suppress("UnspecifiedRegisterReceiverFlag")
+            registerReceiver(powerSaveReceiver, filter)
+        }
+        powerReceiverRegistered = true
+        refreshPowerSaveState()
+    }
+
+    private fun unregisterPowerSaveReceiver() {
+        if (!powerReceiverRegistered) return
+        powerReceiverRegistered = false
+        try {
+            unregisterReceiver(powerSaveReceiver)
+        } catch (_: IllegalArgumentException) {
+        }
+    }
+
+    private fun refreshPowerSaveState() {
+        val pm = getSystemService(PowerManager::class.java)
+        val lowPower = pm != null && (!pm.isInteractive || pm.isDeviceIdleMode)
+        if (powerSaveMode.getAndSet(lowPower) != lowPower) {
+            nativeSession.get()?.setPowerSave(lowPower)
+        }
     }
 
     @Synchronized
@@ -86,6 +138,14 @@ class TunnelService : VpnService() {
             VpnProfileStore(this).setLastActiveProfileId(null)
             stopTunnel("Disconnected")
             return START_NOT_STICKY
+        }
+        if (intent?.action == ACTION_SWITCH_FASTEST) {
+            if (running.get()) {
+                logEvent("Re-probing gateways for fastest exit")
+                runCatching { Portamobile.notifyNetworkChange() }
+                cancelCurrentTransportAttempt()
+            }
+            return START_STICKY
         }
         val effectiveIntent = when {
             intent?.action == ACTION_START -> intent
@@ -199,7 +259,10 @@ class TunnelService : VpnService() {
         val clientId = deviceIdentity.id
         uploadedBytes.set(0)
         downloadedBytes.set(0)
+        sessionUploadedBase.set(0)
+        sessionDownloadedBase.set(0)
         failClosed.set(false)
+        activeBaseVpnConfig = null
         currentSnapshot = TrafficSnapshot()
         resetConnectionDetailsState()
         logEvent("Porta ${Portamobile.version()}; protocol ${PacketFraming.VERSION}")
@@ -230,6 +293,7 @@ class TunnelService : VpnService() {
     }
 
     override fun onDestroy() {
+        unregisterPowerSaveReceiver()
         stopTunnel("Disconnected")
         super.onDestroy()
     }
@@ -449,9 +513,10 @@ class TunnelService : VpnService() {
                 if (!this@TunnelService.protect(fd)) {
                     return "configuration: Android refused to protect the transport socket"
                 }
+                val boundNetwork = selectedNetwork.get() ?: network
                 return try {
                     ParcelFileDescriptor.fromFd(fd).use { socket ->
-                        network.bindSocket(socket.fileDescriptor)
+                        boundNetwork.bindSocket(socket.fileDescriptor)
                     }
                     ""
                 } catch (error: IOException) {
@@ -821,36 +886,11 @@ class TunnelService : VpnService() {
             }
         }
 
-        val senderError = AtomicReference<Exception?>()
-        val sender = Thread({
-            try {
-                while (isRunActive(runGeneration) && attemptActive.get()) {
-                    val packet = outboundPackets.poll(1, TimeUnit.SECONDS) ?: continue
-                    if (!isRunActive(runGeneration) || !attemptActive.get()) {
-                        packet.release()
-                        break
-                    }
-                    try {
-                        activeSession.send(packet.copyBytes())
-                        if (isRunActive(runGeneration)) {
-                            uploadedBytes.addAndGet(packet.length.toLong())
-                        }
-                    } finally {
-                        packet.release()
-                    }
-                }
-            } catch (error: Exception) {
-                if (isRunActive(runGeneration) && attemptActive.get()) {
-                    senderError.compareAndSet(null, error)
-                    try {
-                        activeSession.close()
-                    } catch (_: Exception) {
-                    }
-                }
-            }
-        }, "porta-native-upload")
-
         val drainMigrating = AtomicBoolean(false)
+        val previousUploadBase = uploadedBytes.get()
+        val previousDownloadBase = downloadedBytes.get()
+        sessionUploadedBase.set(previousUploadBase)
+        sessionDownloadedBase.set(previousDownloadBase)
         try {
             val address = "${activeSession.address()}/${activeSession.prefixLength()}"
             val address6 = activeSession.address6()
@@ -858,14 +898,9 @@ class TunnelService : VpnService() {
                 ?: throw PermanentTunnelException("Gateway returned an invalid split-tunnel advertisement")
             val dns = activeSession.dns()
             val mtu = activeSession.mtu()
-            configureVpn(
-                address,
-                address6,
-                dns,
-                mtu.toString(),
-                routing,
-                runGeneration,
-            )
+            val parsedConfig = parseVpnConfiguration(address, address6, dns, mtu.toString(), routing)
+            activeBaseVpnConfig = parsedConfig
+            configureVpn(parsedConfig, runGeneration, startLegacyReader = false)
             val transport = when (val selected = activeSession.transport()) {
                 "h2" -> "multi-lane HTTP/2"
                 "h3" -> "HTTP/3 MASQUE"
@@ -895,11 +930,12 @@ class TunnelService : VpnService() {
             if (!publishConnectionDetails(attemptToken, details.toConnectionDetails())) {
                 throw InterruptedException("Native tunnel was replaced")
             }
-            val tunnelFd = descriptor.get()?.fileDescriptor ?: throw IOException("VPN output is unavailable")
+            val vpnPfd = descriptor.get() ?: throw IOException("VPN output is unavailable")
+            activeSession.setFailClosed(failClosed.get())
+            activeSession.setPowerSave(powerSaveMode.get())
             onConnected()
             formatConnectedEvents(details).forEach(::logEvent)
             updateConnectionStatus("Connected over $transport", runGeneration)
-            sender.start()
             val manifestRefresher = manifestRefreshBuilder?.let { buildRefreshJson ->
                 val warmStart = manifestCacheWasEmpty
                 val activeServer = connectedServerUrl
@@ -953,40 +989,23 @@ class TunnelService : VpnService() {
                 }
             }
             try {
-                var directPeers = ""
-                var directCheckedAt = System.nanoTime()
-                while (isRunActive(runGeneration) && attemptActive.get()) {
-                    val now = System.nanoTime()
-                    if (now - directCheckedAt >= DIRECT_PEERS_CHECK_NANOS) {
-                        directCheckedAt = now
-                        val current = activeSession.directPeers()
-                        if (current != directPeers) {
-                            directPeers = current
-                            logEvent(
-                                if (current.isEmpty()) "Direct paths: none; peers are reached through the gateway"
-                                else "Direct paths: ${current.replace(",", ", ")}"
-                            )
-                        }
+                try {
+                    activeSession.runTun(vpnPfd.fd, currentExcludeDomains)
+                } catch (error: Exception) {
+                    if (drainMigrating.get() && isRunActive(runGeneration)) {
+                        throw DrainMigrationRequested()
                     }
-                    val packet = try {
-                        activeSession.receive()
-                    } catch (error: Exception) {
-                        if (drainMigrating.get() && isRunActive(runGeneration)) {
-                            throw DrainMigrationRequested()
-                        }
-                        throw classifyNativeSessionFailure(error, "Native tunnel receive stopped")
-                    }
-                    if (!isRunActive(runGeneration) || !attemptActive.get()) break
-                    writeTunPacket(tunnelFd, packet)
-                    if (isRunActive(runGeneration)) {
-                        downloadedBytes.addAndGet(packet.size.toLong())
-                    }
+                    throw classifyNativeSessionFailure(error, "Native tunnel stopped")
                 }
                 if (drainMigrating.get() && isRunActive(runGeneration)) {
                     throw DrainMigrationRequested()
                 }
                 if (isRunActive(runGeneration)) throw IOException("Gateway closed the native tunnel")
             } finally {
+                activeSession.stats()?.let { (sessionUp, sessionDown) ->
+                    uploadedBytes.updateAndGet { cur -> maxOf(cur, previousUploadBase + sessionUp) }
+                    downloadedBytes.updateAndGet { cur -> maxOf(cur, previousDownloadBase + sessionDown) }
+                }
                 manifestRefresher?.interrupt()
             }
         } catch (error: DrainMigrationRequested) {
@@ -995,27 +1014,16 @@ class TunnelService : VpnService() {
             if (drainMigrating.get() && isRunActive(runGeneration)) {
                 throw DrainMigrationRequested()
             }
-            val uploadError = senderError.get()
-            if (uploadError != null) {
-                throw classifyNativeSessionFailure(uploadError, "Native tunnel upload stopped")
-            }
             if (isRunActive(runGeneration)) throw error
         } finally {
             attemptActive.set(false)
+            activeBaseVpnConfig = null
             nativeDialer.compareAndSet(dialer, null)
             closeDialer(dialer)
             nativeSession.compareAndSet(activeSession, null)
             try {
                 activeSession.close()
             } catch (_: Exception) {
-            }
-            sender.interrupt()
-            if (sender.isAlive && sender !== Thread.currentThread()) {
-                try {
-                    sender.join(NATIVE_SENDER_STOP_TIMEOUT_MILLIS)
-                } catch (_: InterruptedException) {
-                    Thread.currentThread().interrupt()
-                }
             }
         }
     }
@@ -1092,8 +1100,19 @@ class TunnelService : VpnService() {
         )
     }
 
+    private fun isNetworkMetered(network: Network?): Boolean {
+        val target = network ?: return false
+        val connectivity = getSystemService(ConnectivityManager::class.java)
+        val caps = connectivity.getNetworkCapabilities(target) ?: return false
+        return !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)
+    }
+
     @Synchronized
-    private fun configureVpn(configuration: VpnConfiguration, runGeneration: Long) {
+    private fun configureVpn(
+        configuration: VpnConfiguration,
+        runGeneration: Long,
+        startLegacyReader: Boolean = true,
+    ) {
         if (!isRunActive(runGeneration)) throw InterruptedException("Tunnel generation was replaced")
         if (descriptor.get() != null && vpnConfiguration == configuration && vpnReaderFailure.get() == null) return
 
@@ -1107,10 +1126,11 @@ class TunnelService : VpnService() {
             .setMtu(configuration.mtu)
             .addAddress(configuration.address, configuration.prefix)
             .setBlocking(false)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            builder.setMetered(isNetworkMetered(selectedNetwork.get()))
+        }
         if (sourceAddress6 != null) builder.addAddress(configuration.address6, 128)
         if (configuration.routing.isFullTunnel && (configuration.localAccess || configuration.routing.excludedRoutes.isNotEmpty())) {
-            // Local network access and full-tunnel excluded routes (such as
-            // --bypass-china) route everything except the excluded prefixes.
             val excluded = buildList {
                 if (configuration.localAccess) {
                     addAll(configuration.localNetworks)
@@ -1118,10 +1138,25 @@ class TunnelService : VpnService() {
                 }
                 addAll(configuration.routing.excludedRoutes)
             }
-            routesExcluding(ipv6 = false, excluded).forEach { builder.addRoute(it.address, it.prefixLength) }
-            if (configuration.dns.isNotBlank()) builder.addRoute(configuration.dns, 32)
-            if (sourceAddress6 != null) {
-                routesExcluding(ipv6 = true, excluded).forEach { builder.addRoute(it.address, it.prefixLength) }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                // Android 13+ natively supports negative routes via excludeRoute(IpPrefix),
+                // avoiding complement expansion of large China bypass tables.
+                builder.addRoute("0.0.0.0", 0)
+                if (sourceAddress6 != null) builder.addRoute("::", 0)
+                for (prefix in excluded) {
+                    if (prefix.isIPv6 && sourceAddress6 == null) continue
+                    runCatching {
+                        val addr = InetAddress.getByName(prefix.address)
+                        builder.excludeRoute(IpPrefix(addr, prefix.prefixLength))
+                    }
+                }
+                if (configuration.dns.isNotBlank()) builder.addRoute(configuration.dns, 32)
+            } else {
+                routesExcluding(ipv6 = false, excluded).forEach { builder.addRoute(it.address, it.prefixLength) }
+                if (configuration.dns.isNotBlank()) builder.addRoute(configuration.dns, 32)
+                if (sourceAddress6 != null) {
+                    routesExcluding(ipv6 = true, excluded).forEach { builder.addRoute(it.address, it.prefixLength) }
+                }
             }
         } else if (configuration.routing.isFullTunnel) {
             builder.addRoute("0.0.0.0", 0)
@@ -1168,6 +1203,10 @@ class TunnelService : VpnService() {
         vpnReaderFailure.set(null)
         failClosed.set(false)
         selectedNetwork.get()?.let { setUnderlyingNetworks(arrayOf(it)) }
+        if (!startLegacyReader) {
+            // Hot-swap the new TUN fd into an already-running native pump if one exists.
+            runCatching { nativeSession.get()?.updateTunFd(vpn.fd) }
+        }
         retireVpn(previousVpn, previousReader)
         if (previousReader?.isAlive == true) {
             val error = IOException("Previous VPN packet reader did not stop")
@@ -1175,7 +1214,9 @@ class TunnelService : VpnService() {
             throw error
         }
         if (previousVpn != null) outboundPackets.discardForRecovery()
-        startVpnReader(sourceAddress, sourceAddress6)
+        if (startLegacyReader) {
+            startVpnReader(sourceAddress, sourceAddress6)
+        }
     }
 
     private fun startVpnReader(sourceAddress: ByteArray, sourceAddress6: ByteArray?) {
@@ -1310,12 +1351,14 @@ class TunnelService : VpnService() {
         onInvalidated: (String) -> Unit,
     ): SelectedNetworkCallbacks {
         val connectivity = getSystemService(ConnectivityManager::class.java)
+        val attemptNetwork = AtomicReference(network)
+        val lostDuringMigration = AtomicBoolean(false)
         fun invalidate(reason: String, replacement: Network? = null) {
             invalidateTransportAttempt(
                 this,
                 attemptActive,
                 isCurrentAttempt = {
-                    isRunActive(runGeneration) && selectedNetwork.get() == network
+                    isRunActive(runGeneration) && selectedNetwork.get() == attemptNetwork.get()
                 },
                 cancel = {
                     replacement?.let(preferredNetwork::set)
@@ -1325,28 +1368,87 @@ class TunnelService : VpnService() {
         }
         val defaultCallback = object : ConnectivityManager.NetworkCallback() {
             override fun onAvailable(available: Network) {
-                if (available == network) return
+                val activeNetwork = attemptNetwork.get()
+                if (available == activeNetwork) return
                 val capabilities = connectivity.getNetworkCapabilities(available) ?: return
-                if (capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
-                    !capabilities.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
+                if (!capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) ||
+                    capabilities.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
                 ) {
-                    invalidate("Underlying network changed", available)
+                    return
                 }
+                val activeSession = nativeSession.get()
+                if (activeSession != null &&
+                    runCatching { activeSession.transport() }.getOrNull() == "h3" &&
+                    migratingNetwork.compareAndSet(false, true)
+                ) {
+                    lostDuringMigration.set(false)
+                    Thread({
+                        try {
+                            if (!isRunActive(runGeneration) || !attemptActive.get()) return@Thread
+                            val migrationProtector = Protector { fd ->
+                                if (!this@TunnelService.protect(fd)) {
+                                    return@Protector "configuration: Android refused to protect migrated socket"
+                                }
+                                try {
+                                    ParcelFileDescriptor.fromFd(fd).use { socket ->
+                                        available.bindSocket(socket.fileDescriptor)
+                                    }
+                                    ""
+                                } catch (_: IOException) {
+                                    "transport unavailable: could not bind migrated socket"
+                                }
+                            }
+                            runCatching { Portamobile.notifyNetworkChange() }
+                            if (activeSession.migrateNetwork(migrationProtector)) {
+                                synchronized(this@TunnelService) {
+                                    if (isRunActive(runGeneration) && nativeSession.get() === activeSession) {
+                                        attemptNetwork.set(available)
+                                        selectedNetwork.set(available)
+                                        setUnderlyingNetworks(arrayOf(available))
+                                    }
+                                }
+                                lostDuringMigration.set(false)
+                                logEvent("Underlying network changed; migrated HTTP/3 session seamlessly")
+                                return@Thread
+                            }
+                            invalidate("Underlying network changed", available)
+                        } finally {
+                            migratingNetwork.set(false)
+                        }
+                    }, "porta-quic-migrate").apply {
+                        isDaemon = true
+                        start()
+                    }
+                    return
+                }
+                invalidate("Underlying network changed", available)
             }
         }
         val physicalCallback = object : ConnectivityManager.NetworkCallback() {
             override fun onLost(lost: Network) {
-                if (lost == network) invalidate("Underlying network was lost")
+                if (lost == attemptNetwork.get()) {
+                    if (migratingNetwork.get()) {
+                        // Outgoing network dropped while QUIC migration to the new
+                        // network is in flight; let the migration probe decide.
+                        lostDuringMigration.set(true)
+                        return
+                    }
+                    invalidate("Underlying network was lost")
+                }
             }
 
             override fun onCapabilitiesChanged(
                 changed: Network,
                 capabilities: NetworkCapabilities,
             ) {
-                if (changed == network &&
+                if (changed == attemptNetwork.get() &&
                     (!capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) ||
                         capabilities.hasTransport(NetworkCapabilities.TRANSPORT_VPN))
                 ) {
+                    if (migratingNetwork.get()) {
+                        lostDuringMigration.set(true)
+                        return
+                    }
                     invalidate("Underlying network is no longer usable")
                 }
             }
@@ -1586,6 +1688,7 @@ class TunnelService : VpnService() {
             STATUS_PERMISSION,
         )
         PortaTileService.requestRefresh(this)
+        PortaWidgetProvider.requestRefresh(this)
     }
 
     private fun startStats(runGeneration: Long) {
@@ -1594,6 +1697,9 @@ class TunnelService : VpnService() {
             var previousDownload = 0L
             var previousUpload = 0L
             var previousTime = System.nanoTime()
+            var lastDynamicVersion = 0L
+            var directPeers = ""
+            var tickCount = 0L
             while (isRunActive(runGeneration)) {
                 try {
                     Thread.sleep(STATS_INTERVAL_MILLIS)
@@ -1601,13 +1707,40 @@ class TunnelService : VpnService() {
                     break
                 }
                 if (!isRunActive(runGeneration)) break
+                tickCount++
+                val active = nativeSession.get()
+                if (active != null) {
+                    active.stats()?.let { (sessionUp, sessionDown) ->
+                        val upBase = sessionUploadedBase.get()
+                        val downBase = sessionDownloadedBase.get()
+                        uploadedBytes.updateAndGet { cur -> maxOf(cur, upBase + sessionUp) }
+                        downloadedBytes.updateAndGet { cur -> maxOf(cur, downBase + sessionDown) }
+                    }
+                    if (tickCount % 2L == 0L) {
+                        val polled = active.pollDynamicExcludes(lastDynamicVersion)
+                        if (polled != null) {
+                            lastDynamicVersion = polled.first
+                            applyDynamicDomainExcludes(polled.second, runGeneration)
+                        }
+                    }
+                    if (tickCount % 5L == 0L) {
+                        val peersNow = runCatching { active.directPeers() }.getOrDefault("")
+                        if (peersNow != directPeers) {
+                            directPeers = peersNow
+                            logEvent(
+                                if (peersNow.isEmpty()) "Direct paths: none; peers are reached through the gateway"
+                                else "Direct paths: ${peersNow.replace(",", ", ")}",
+                            )
+                        }
+                    }
+                }
                 val now = System.nanoTime()
                 val download = downloadedBytes.get()
                 val upload = uploadedBytes.get()
                 val elapsedNanos = (now - previousTime).coerceAtLeast(1L)
                 val snapshot = TrafficSnapshot(
-                    downloadBytesPerSecond = (download - previousDownload) * NANOS_PER_SECOND / elapsedNanos,
-                    uploadBytesPerSecond = (upload - previousUpload) * NANOS_PER_SECOND / elapsedNanos,
+                    downloadBytesPerSecond = ((download - previousDownload) * NANOS_PER_SECOND / elapsedNanos).coerceAtLeast(0L),
+                    uploadBytesPerSecond = ((upload - previousUpload) * NANOS_PER_SECOND / elapsedNanos).coerceAtLeast(0L),
                     totalDownloadedBytes = download,
                     totalUploadedBytes = upload,
                 )
@@ -1629,6 +1762,20 @@ class TunnelService : VpnService() {
                 )
             }
         }, "porta-traffic-stats").also { it.start() }
+    }
+
+    private fun applyDynamicDomainExcludes(dynamicCidrs: List<String>, runGeneration: Long) {
+        val base = activeBaseVpnConfig ?: return
+        if (!base.routing.isFullTunnel) return
+        val extra = dynamicCidrs.mapNotNull(::parseRoutePrefix)
+        val mergedExcluded = (base.routing.excludedRoutes + extra).distinct()
+        val updated = base.copy(
+            routing = base.routing.copy(excludedRoutes = mergedExcluded),
+        )
+        runCatching { configureVpn(updated, runGeneration, startLegacyReader = false) }
+            .onFailure { err ->
+                logEvent("Dynamic domain route refresh skipped: ${err.message.orEmpty()}")
+            }
     }
 
     private fun stopStatsWorker() {
@@ -1678,7 +1825,13 @@ class TunnelService : VpnService() {
             Intent(this, TunnelService::class.java).setAction(ACTION_STOP),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
         )
-        return Notification.Builder(this, CHANNEL_ID)
+        val fastest = PendingIntent.getService(
+            this,
+            2,
+            Intent(this, TunnelService::class.java).setAction(ACTION_SWITCH_FASTEST),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+        )
+        val builder = Notification.Builder(this, CHANNEL_ID)
             .setContentTitle(currentProfileName ?: "Porta")
             .setContentText(localizedNotificationText(text))
             .setSmallIcon(R.drawable.ic_porta_status)
@@ -1691,7 +1844,16 @@ class TunnelService : VpnService() {
                     disconnect,
                 ).build(),
             )
-            .build()
+        if (currentManifestUrls.isNotEmpty() || currentRelays.isNotEmpty() || running.get()) {
+            builder.addAction(
+                Notification.Action.Builder(
+                    Icon.createWithResource(this, R.drawable.ic_porta_status),
+                    getString(R.string.notification_switch_fastest),
+                    fastest,
+                ).build(),
+            )
+        }
+        return builder.build()
     }
 
     private fun updateNotification(text: String) {
@@ -1732,6 +1894,7 @@ class TunnelService : VpnService() {
     companion object {
         const val ACTION_START = "dev.porta.android.START"
         const val ACTION_STOP = "dev.porta.android.STOP"
+        const val ACTION_SWITCH_FASTEST = "dev.porta.android.SWITCH_FASTEST"
         const val ACTION_STATUS = "dev.porta.android.STATUS"
         const val ACTION_STATS = "dev.porta.android.STATS"
         const val EXTRA_SERVER = "server"

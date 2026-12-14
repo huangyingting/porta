@@ -218,7 +218,7 @@ struct DeviceReader {
 impl DeviceReader {
     fn start(
         device: Tun,
-        outbound: mpsc::Sender<Vec<u8>>,
+        outbound: mpsc::Sender<bytes::Bytes>,
         errors: mpsc::Sender<io::Error>,
         parent: &CancellationToken,
     ) -> Self {
@@ -228,7 +228,7 @@ impl DeviceReader {
             loop {
                 let packet = tokio::select! {
                     _ = task_cancellation.cancelled() => return,
-                    result = device.read_packet() => match result {
+                    result = device.read_packet_bytes() => match result {
                         Ok(packet) => packet,
                         Err(error) => {
                             if !task_cancellation.is_cancelled() {
@@ -271,8 +271,8 @@ struct Runtime {
     network_started: bool,
     device: Option<Tun>,
     reader: Option<DeviceReader>,
-    outbound_tx: mpsc::Sender<Vec<u8>>,
-    outbound_rx: Arc<Mutex<mpsc::Receiver<Vec<u8>>>>,
+    outbound_tx: mpsc::Sender<bytes::Bytes>,
+    outbound_rx: Arc<Mutex<mpsc::Receiver<bytes::Bytes>>>,
     device_error_tx: mpsc::Sender<io::Error>,
     device_error_rx: mpsc::Receiver<io::Error>,
     lease: Option<Lease>,
@@ -1700,9 +1700,10 @@ async fn run_connection(
             if !packet_has_source(&packet, &lease, &routing) {
                 continue;
             }
+            let packet_len = packet.len() as u64;
             let result = tokio::select! {
                 _ = upload_cancellation.cancelled() => return,
-                result = upload_connection.send(&packet) => result,
+                result = upload_connection.send_bytes(packet) => result,
             };
             if let Err(error) = result {
                 let _ = upload_errors.send(PumpError::Tunnel(error)).await;
@@ -1710,7 +1711,7 @@ async fn run_connection(
             }
             upload_counters
                 .bytes_uploaded
-                .fetch_add(packet.len() as u64, Ordering::Relaxed);
+                .fetch_add(packet_len, Ordering::Relaxed);
             upload_counters
                 .packets_uploaded
                 .fetch_add(1, Ordering::Relaxed);

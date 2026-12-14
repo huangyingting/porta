@@ -12,6 +12,7 @@ import '../widgets/activity_log_view.dart';
 import '../widgets/diagnostics_dialog.dart';
 import '../widgets/profile_card.dart';
 import '../widgets/profile_editor_sheet.dart';
+import '../widgets/security_backup_dialog.dart';
 import '../widgets/status_hero_card.dart';
 import '../widgets/traffic_card.dart';
 
@@ -24,17 +25,42 @@ class HomeScreen extends StatefulWidget {
   State<HomeScreen> createState() => _HomeScreenState();
 }
 
-class _HomeScreenState extends State<HomeScreen> {
+class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   int _tabIndex = 0;
   bool _openingPendingLink = false;
 
   PortaController get _ctrl => widget.controller;
 
+  bool get _isMobilePlatform =>
+      _ctrl.backend.platformName == 'android' ||
+      _ctrl.backend.platformName == 'ios';
+
+  void _hapticImpact() {
+    if (_isMobilePlatform) {
+      HapticFeedback.mediumImpact();
+    }
+  }
+
+  void _hapticSelection() {
+    if (_isMobilePlatform) {
+      HapticFeedback.selectionClick();
+    }
+  }
+
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     _ctrl.addListener(_checkPendingDeepLink);
     WidgetsBinding.instance.addPostFrameCallback((_) => _checkPendingDeepLink());
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.paused ||
+        state == AppLifecycleState.hidden) {
+      _ctrl.lockAppIfEnabled();
+    }
   }
 
   @override
@@ -49,12 +75,13 @@ class _HomeScreenState extends State<HomeScreen> {
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     _ctrl.removeListener(_checkPendingDeepLink);
     super.dispose();
   }
 
   void _checkPendingDeepLink() {
-    if (!mounted || _openingPendingLink) return;
+    if (!mounted || _openingPendingLink || _ctrl.appLocked) return;
     if (_ctrl.pendingProfileUri == null) return;
     final uri = _ctrl.takePendingProfileUri();
     if (uri == null || uri.isEmpty) return;
@@ -97,6 +124,8 @@ class _HomeScreenState extends State<HomeScreen> {
               supportsQrScan: _ctrl.backend.supportsQrScan,
               supportsPerAppSplitTunnel: _ctrl.backend.supportsPerAppSplitTunnel,
               supportsTrustedWifiSsids: _ctrl.backend.supportsTrustedWifiSsids,
+              supportsStrictLeakGuard: _ctrl.backend.supportsStrictLeakGuard,
+              isIOS: _ctrl.backend.platformName == 'ios',
               supportsBrowserFingerprint: _ctrl.backend.supportsBrowserFingerprint,
               supportsLocalProxy: _ctrl.backend.supportsLocalProxy,
               asDialog: true,
@@ -123,6 +152,8 @@ class _HomeScreenState extends State<HomeScreen> {
         supportsQrScan: _ctrl.backend.supportsQrScan,
         supportsPerAppSplitTunnel: _ctrl.backend.supportsPerAppSplitTunnel,
         supportsTrustedWifiSsids: _ctrl.backend.supportsTrustedWifiSsids,
+        supportsStrictLeakGuard: _ctrl.backend.supportsStrictLeakGuard,
+        isIOS: _ctrl.backend.platformName == 'ios',
         supportsBrowserFingerprint: _ctrl.backend.supportsBrowserFingerprint,
         supportsLocalProxy: _ctrl.backend.supportsLocalProxy,
         initialProfileUri: initialProfileUri,
@@ -314,6 +345,17 @@ class _HomeScreenState extends State<HomeScreen> {
                 ),
               ),
               IconButton(
+                tooltip: s.toolsTitle,
+                onPressed: _openSecurityBackup,
+                icon: Icon(
+                  Icons.lock_outline_rounded,
+                  size: 19,
+                  color: _ctrl.appLockEnabled
+                      ? palette.accent
+                      : palette.textSecondary,
+                ),
+              ),
+              IconButton(
                 tooltip: s.addProfile,
                 onPressed: () => _openEditor(),
                 icon: Icon(Icons.add_circle_outline_rounded, color: palette.accent),
@@ -436,7 +478,15 @@ class _HomeScreenState extends State<HomeScreen> {
       builder: (ctx) => DiagnosticsDialog(
         strings: _ctrl.strings,
         onRun: _ctrl.runDiagnostics,
+        onExport: _ctrl.exportRawContent,
       ),
+    );
+  }
+
+  Future<void> _openSecurityBackup() async {
+    await showDialog<void>(
+      context: context,
+      builder: (ctx) => SecurityBackupDialog(controller: _ctrl),
     );
   }
 
@@ -728,6 +778,7 @@ class _HomeScreenState extends State<HomeScreen> {
                   ? null
                   : (_) {
                       if (!selected) {
+                        _hapticSelection();
                         _ctrl.selectProfile(p.id);
                       }
                     },
@@ -749,7 +800,10 @@ class _HomeScreenState extends State<HomeScreen> {
             strings: s,
             sessionDuration: _ctrl.sessionDuration,
             busy: _ctrl.busy,
-            onToggleConnect: _ctrl.togglePrimaryConnection,
+            onToggleConnect: () {
+              _hapticImpact();
+              _ctrl.togglePrimaryConnection();
+            },
             onRestoreNetwork: _ctrl.restoreNetwork,
             onSignInNetwork: _ctrl.signInNetwork,
             onAddProfile: () => _openEditor(),
@@ -1103,6 +1157,154 @@ class _NoticeBanner extends StatelessWidget {
             visualDensity: VisualDensity.compact,
           ),
         ],
+      ),
+    );
+  }
+}
+
+class PortaAppLockGate extends StatefulWidget {
+  const PortaAppLockGate({
+    super.key,
+    required this.controller,
+    required this.palette,
+  });
+
+  final PortaController controller;
+  final PortaPalette palette;
+
+  @override
+  State<PortaAppLockGate> createState() => _PortaAppLockGateState();
+}
+
+class _PortaAppLockGateState extends State<PortaAppLockGate> {
+  final TextEditingController _pinCtrl = TextEditingController();
+  String? _error;
+  bool _verifying = false;
+  bool _promptedBiometrics = false;
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addPostFrameCallback((_) => _maybeTriggerBio());
+  }
+
+  Future<void> _maybeTriggerBio() async {
+    if (_promptedBiometrics || !mounted) return;
+    if (!widget.controller.appLockUseBiometrics) return;
+    _promptedBiometrics = true;
+    final avail = await widget.controller.backend.canAuthenticateBiometrics();
+    if (avail && mounted && widget.controller.appLocked) {
+      await widget.controller.unlockWithBiometrics();
+    }
+  }
+
+  @override
+  void dispose() {
+    _pinCtrl.dispose();
+    super.dispose();
+  }
+
+  Future<void> _submitPin() async {
+    if (_verifying) return;
+    setState(() {
+      _verifying = true;
+      _error = null;
+    });
+    final ok = await widget.controller.unlockWithPinAsync(_pinCtrl.text.trim());
+    if (!mounted) return;
+    setState(() {
+      _verifying = false;
+      if (!ok) {
+        _error = widget.controller.strings.invalidPin;
+      }
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final s = widget.controller.strings;
+    final palette = widget.palette;
+    return Scaffold(
+      body: SafeArea(
+        child: Center(
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 360),
+            child: Padding(
+              padding: const EdgeInsets.all(24),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: <Widget>[
+                  Container(
+                    width: 60,
+                    height: 60,
+                    decoration: BoxDecoration(
+                      color: palette.accentSoft,
+                      borderRadius: BorderRadius.circular(18),
+                      border: Border.all(
+                        color: palette.accent.withValues(alpha: 0.45),
+                      ),
+                    ),
+                    child: Icon(
+                      Icons.lock_rounded,
+                      size: 30,
+                      color: palette.accent,
+                    ),
+                  ),
+                  const SizedBox(height: 16),
+                  Text(
+                    s.unlockPorta,
+                    style: TextStyle(
+                      fontSize: 20,
+                      fontWeight: FontWeight.w700,
+                      color: palette.textPrimary,
+                    ),
+                  ),
+                  const SizedBox(height: 16),
+                  if (widget.controller.appLockUseBiometrics) ...<Widget>[
+                    SizedBox(
+                      width: double.infinity,
+                      child: FilledButton.icon(
+                        onPressed: () =>
+                            widget.controller.unlockWithBiometrics(),
+                        style: FilledButton.styleFrom(
+                          minimumSize: const Size.fromHeight(46),
+                          backgroundColor: palette.accent,
+                          foregroundColor: Colors.white,
+                        ),
+                        icon: const Icon(Icons.fingerprint_rounded, size: 20),
+                        label: Text(s.unlockWithBiometrics),
+                      ),
+                    ),
+                    const SizedBox(height: 14),
+                  ],
+                  if (widget.controller.appLockHasPin) ...<Widget>[
+                    TextField(
+                      controller: _pinCtrl,
+                      obscureText: true,
+                      keyboardType: TextInputType.number,
+                      onSubmitted: (_) => _submitPin(),
+                      decoration: InputDecoration(
+                        labelText: s.enterPinHint,
+                        errorText: _error,
+                      ),
+                    ),
+                    const SizedBox(height: 12),
+                    SizedBox(
+                      width: double.infinity,
+                      child: OutlinedButton(
+                        onPressed: _submitPin,
+                        style: OutlinedButton.styleFrom(
+                          minimumSize: const Size.fromHeight(44),
+                        ),
+                        child: Text(s.unlockPorta),
+                      ),
+                    ),
+                  ],
+                ],
+              ),
+            ),
+          ),
+        ),
       ),
     );
   }

@@ -11,10 +11,12 @@ crate-type = ["cdylib", "rlib"]
 # The bridge only exists on Android; other hosts build an empty library.
 [target.'cfg(target_os = "android")'.dependencies]
 base64.workspace = true
+bytes.workspace = true
+libc.workspace = true
 porta-client-rust.workspace = true
 porta-wire.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["rt-multi-thread"] }
+tokio = { workspace = true, features = ["io-util", "net", "rt-multi-thread", "sync", "time"] }
 tokio-util = { workspace = true, features = ["rt"] }
 url.workspace = true
 jni = { version = "0.22.1", default-features = false }

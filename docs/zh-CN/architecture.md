@@ -36,7 +36,7 @@ flowchart LR
 
 所有传输协议共享同一监听端口（默认 443）与同一套设备签名鉴权状态：
 
-1. **首选：HTTP/3 MASQUE `CONNECT-IP`（RFC 9484）：** 隧道内层 IP 报文直接承载在 QUIC 不可靠数据报（RFC 9221）之上，完全消除 TCP-over-TCP 队头阻塞；连接建立时通过 Capsule 协议动态协商隧道 IPv4/IPv6 地址、路由前缀、内网 DNS 与实时 MTU。
+1. **首选：HTTP/3 MASQUE `CONNECT-IP`（RFC 9484）：** 隧道内层 IP 报文直接承载在 QUIC 不可靠数据报（RFC 9221）之上，完全消除 TCP-over-TCP 队头阻塞；连接建立时通过 Capsule 协议动态协商隧道 IPv4/IPv6 地址、路由前缀、内网 DNS 与实时 MTU；内置 **QUIC 连接热迁移**（`Endpoint::rebind` + GREASE 路径探测，实现 Wi-Fi ↔ 5G 无缝切换）、**自适应省电心跳**（亮屏 `9–15s` / 息屏 Doze & iOS `sleep` 降频至 `45s`）、**iOS 50 MiB 低内存档位**、跨重连 TLS 1.3 会话票据恢复、高 BDP UDP 套接字缓冲调优、Linux 零分配 `BytesMut` TUN 缓冲池与可选多队列 `IFF_MULTI_QUEUE`（`--tun-queues`），以及移动端零拷贝数据面（Android Rust `AsyncFd` 直管 TUN fd、Apple 批量 FFI `porta_send_batch`/`porta_receive_batch`）和增强 Safe-DNS（支持 AdGuard `||domain^`、`@@||放行^` 与内置 `builtin:safe` 过滤清单）。
 2. **高速回退：多通道 HTTP/2 扩展 `CONNECT`：** 当运营商阻断或限速 UDP 时自动切换，客户端并发维护 **4 条独立 TCP/TLS HTTP/2 流**，按五元组哈希分片转发内层 IP 流，既避免单 TCP 流队头阻塞又维持高吞吐。
 3. **穿透救援：RFC 6455 WebSocket（默认 `/v1/ws` 或自定义 `--ws-path`）：** 严格遵循标准 HTTP/1.1 Upgrade 语义，可直接挂载在 Cloudflare、Fastly 等商业 CDN 或常规 Nginx/Caddy 反向代理之后，在极端审查或严格企业代理环境下保持连通。
 4. **运行期 QUIC QoS 静默丢包自愈：** 若客户端成功建立 HTTP/3 隧道但在 45 秒内出现持续单向无回包（典型运营商 UDP 限速/丢弃），自动将该网关标记为 TCP 优先并无感重连至多通道 HTTP/2 保持 10 分钟，避免反复卡顿。
