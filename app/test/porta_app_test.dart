@@ -1226,6 +1226,54 @@ void main() {
 
     controller.dispose();
   });
+
+  testWidgets('Apple ProfileEditorSheet edits and persists trustedWifiSsids when On-Demand is enabled',
+      (WidgetTester tester) async {
+    ProfileDraft? savedDraft;
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: buildPortaTheme(Brightness.dark),
+        home: Scaffold(
+          body: ProfileEditorSheet(
+            strings: const PortaStrings(PortaLocale.en),
+            supportsConnectAtLogin: true,
+            supportsQrScan: true,
+            supportsTrustedWifiSsids: true,
+            supportsBrowserFingerprint: false,
+            onScanQr: () async => null,
+            onSave: (draft) async {
+              savedDraft = draft;
+              return true;
+            },
+            existing: const PortaProfile(
+              id: 'p1',
+              name: 'iPhone Fleet',
+              serverUrl: 'https://sg.porta.example:443',
+              connectAtLogin: true,
+              trustedWifiSsids: <String>['Home-WiFi'],
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    final ssidField = find.widgetWithText(
+      TextFormField,
+      'Trusted Wi-Fi SSIDs (auto-pause On-Demand)',
+    );
+    await tester.ensureVisible(ssidField);
+    expect(ssidField, findsOneWidget);
+    await tester.enterText(ssidField, 'Home-WiFi\nOffice-5G\nHome-WiFi');
+    await tester.pumpAndSettle();
+
+    await tester.ensureVisible(find.widgetWithText(FilledButton, 'Save Profile'));
+    await tester.tap(find.widgetWithText(FilledButton, 'Save Profile'));
+    await tester.pumpAndSettle();
+
+    expect(savedDraft, isNotNull);
+    expect(savedDraft!.trustedWifiSsids, <String>['Home-WiFi', 'Office-5G']);
+  });
 }
 
 class _StaleRefreshBackend extends _FakeBackend {

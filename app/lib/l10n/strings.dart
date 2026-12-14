@@ -161,6 +161,10 @@ class PortaStrings {
   String get copyDiagnostics => t('Copy Report', '复制诊断报告');
   String get diagnosticsCopied =>
       t('Redacted diagnostic report copied.', '已复制脱敏诊断报告。');
+  String get trustedWifiSsidsLabel =>
+      t('Trusted Wi-Fi SSIDs (auto-pause On-Demand)', '受信任 Wi-Fi 名称（自动断开按需连接）');
+  String get trustedWifiSsidsHint =>
+      t('One SSID per line, e.g. Home-WiFi', '每行一个 Wi-Fi 名称，例如 Home-WiFi');
 
   String statusLabel(String raw) {
     if (!isZh) return raw;

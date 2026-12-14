@@ -12,6 +12,7 @@ class ProfileEditorSheet extends StatefulWidget {
     required this.supportsConnectAtLogin,
     required this.supportsQrScan,
     this.supportsPerAppSplitTunnel = false,
+    this.supportsTrustedWifiSsids = false,
     this.supportsBrowserFingerprint = true,
     this.asDialog = false,
     this.initialProfileUri,
@@ -26,6 +27,7 @@ class ProfileEditorSheet extends StatefulWidget {
   final bool supportsConnectAtLogin;
   final bool supportsQrScan;
   final bool supportsPerAppSplitTunnel;
+  final bool supportsTrustedWifiSsids;
   final bool supportsBrowserFingerprint;
   final bool asDialog;
   final String? initialProfileUri;
@@ -50,6 +52,7 @@ class _ProfileEditorSheetState extends State<ProfileEditorSheet> {
   late final TextEditingController _echConfigCtrl;
   late final TextEditingController _excludeRoutesCtrl;
   late final TextEditingController _excludeDomainsCtrl;
+  late final TextEditingController _trustedWifiSsidsCtrl;
 
   String _transport = 'auto';
   String _browser = 'auto';
@@ -109,6 +112,9 @@ class _ProfileEditorSheetState extends State<ProfileEditorSheet> {
     _excludeDomainsCtrl = TextEditingController(
       text: existing?.excludeDomains.join('\n') ?? '',
     );
+    _trustedWifiSsidsCtrl = TextEditingController(
+      text: existing?.trustedWifiSsids.join('\n') ?? '',
+    );
     _transport = normalizeTransport(existing?.transport ?? 'auto');
     _browser = normalizeBrowser(existing?.browser ?? 'auto');
     _evasion = normalizeEvasion(existing?.evasion ?? 'auto');
@@ -125,6 +131,7 @@ class _ProfileEditorSheetState extends State<ProfileEditorSheet> {
         (existing?.echConfig.isNotEmpty ?? false) ||
         (existing?.excludeRoutes.isNotEmpty ?? false) ||
         (existing?.excludeDomains.isNotEmpty ?? false) ||
+        (existing?.trustedWifiSsids.isNotEmpty ?? false) ||
         _appMode != 'all' ||
         _selectedApps.isNotEmpty ||
         _evasion != 'auto' ||
@@ -174,6 +181,7 @@ class _ProfileEditorSheetState extends State<ProfileEditorSheet> {
     _echConfigCtrl.dispose();
     _excludeRoutesCtrl.dispose();
     _excludeDomainsCtrl.dispose();
+    _trustedWifiSsidsCtrl.dispose();
     super.dispose();
   }
 
@@ -317,6 +325,14 @@ class _ProfileEditorSheetState extends State<ProfileEditorSheet> {
       echConfig: echConfig,
       excludeRoutes: excludeRoutes,
       excludeDomains: excludeDomains,
+      trustedWifiSsids: widget.supportsTrustedWifiSsids
+          ? _trustedWifiSsidsCtrl.text
+              .split(RegExp(r'[\r\n,]+'))
+              .map((s) => s.trim())
+              .where((s) => s.isNotEmpty)
+              .toSet()
+              .toList(growable: false)
+          : null,
       appMode: widget.supportsPerAppSplitTunnel ? _appMode : null,
       apps: widget.supportsPerAppSplitTunnel
           ? (_selectedApps.toList()..sort())
@@ -743,6 +759,18 @@ class _ProfileEditorSheetState extends State<ProfileEditorSheet> {
                     activeTrackColor: palette.accent,
                     onChanged: (v) => setState(() => _connectAtLogin = v),
                   ),
+                if (widget.supportsTrustedWifiSsids && _connectAtLogin) ...<Widget>[
+                  const SizedBox(height: 8),
+                  TextFormField(
+                    controller: _trustedWifiSsidsCtrl,
+                    maxLines: 3,
+                    minLines: 2,
+                    decoration: InputDecoration(
+                      labelText: s.trustedWifiSsidsLabel,
+                      hintText: s.trustedWifiSsidsHint,
+                    ),
+                  ),
+                ],
               ],
               if (_saveError != null) ...<Widget>[
                 const SizedBox(height: 12),

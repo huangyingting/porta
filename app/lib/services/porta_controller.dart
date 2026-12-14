@@ -455,6 +455,9 @@ class PortaController extends ChangeNotifier {
         echConfig: profile.echConfig,
         excludeRoutes: profile.excludeRoutes,
         excludeDomains: profile.excludeDomains,
+        trustedWifiSsids: backend.supportsTrustedWifiSsids
+            ? profile.trustedWifiSsids
+            : null,
         appMode: backend.supportsPerAppSplitTunnel ? profile.appMode : null,
         apps: backend.supportsPerAppSplitTunnel ? profile.apps : null,
       ),

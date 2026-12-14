@@ -918,6 +918,20 @@ private final class PortaMacBridge: NSObject, FlutterStreamHandler {
     } else {
       excludeDomains = prevOpts["excludeDomains"] as? [String] ?? []
     }
+    let trustedWifiSsids: [String]
+    if let explicitSsids = args["trustedWifiSsids"] as? [String] {
+      var dedup: [String] = []
+      for item in explicitSsids {
+        let trimmed = item.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty && trimmed.utf8.count <= 32 && !dedup.contains(trimmed) {
+          dedup.append(trimmed)
+        }
+        if dedup.count >= 32 { break }
+      }
+      trustedWifiSsids = dedup
+    } else {
+      trustedWifiSsids = prevOpts["trustedWifiSsids"] as? [String] ?? []
+    }
     let hasBypassRoutes = bypassChina || !excludeRoutes.isEmpty || !excludeDomains.isEmpty
     var options: [String: Any] = [
       "profileID": id,
@@ -946,6 +960,7 @@ private final class PortaMacBridge: NSObject, FlutterStreamHandler {
     if let thumbprint, !thumbprint.isEmpty { options["thumbprint"] = thumbprint }
     if !excludeRoutes.isEmpty { options["excludeRoutes"] = excludeRoutes }
     if !excludeDomains.isEmpty { options["excludeDomains"] = excludeDomains }
+    if !trustedWifiSsids.isEmpty { options["trustedWifiSsids"] = trustedWifiSsids }
 
     proto.providerConfiguration = options
     proto.includeAllNetworks = fullTunnel && !hasBypassRoutes
@@ -962,9 +977,17 @@ private final class PortaMacBridge: NSObject, FlutterStreamHandler {
 
     manager.protocolConfiguration = proto
     manager.localizedDescription = name
-    let rule = NEOnDemandRuleConnect()
-    rule.interfaceTypeMatch = .any
-    manager.onDemandRules = [rule]
+    var onDemandRules: [NEOnDemandRule] = []
+    if !trustedWifiSsids.isEmpty {
+      let disconnectOnTrusted = NEOnDemandRuleDisconnect()
+      disconnectOnTrusted.interfaceTypeMatch = .wiFi
+      disconnectOnTrusted.ssidMatch = trustedWifiSsids
+      onDemandRules.append(disconnectOnTrusted)
+    }
+    let connectRule = NEOnDemandRuleConnect()
+    connectRule.interfaceTypeMatch = .any
+    onDemandRules.append(connectRule)
+    manager.onDemandRules = onDemandRules
     manager.isEnabled = true
     manager.isOnDemandEnabled = connectAtLogin
 
@@ -1291,6 +1314,7 @@ private final class PortaMacBridge: NSObject, FlutterStreamHandler {
         "echConfig": opts["echConfig"] as? String ?? "",
         "excludeRoutes": opts["excludeRoutes"] as? [String] ?? [],
         "excludeDomains": opts["excludeDomains"] as? [String] ?? [],
+        "trustedWifiSsids": opts["trustedWifiSsids"] as? [String] ?? [],
         "selected": id == selectedProfileID,
         "active": isActive,
         "status": statusString(st),

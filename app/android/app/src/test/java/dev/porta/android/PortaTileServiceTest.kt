@@ -33,4 +33,32 @@ class PortaTileServiceTest {
         assertFalse(noProfile.isConnectingOrConnected)
         assertEquals("No profile", noProfile.subtitle)
     }
+
+    @Test
+    fun alwaysOnSelectsValidSelectedProfileOrFallsBackToFirstValid() {
+        val invalid = VpnProfile(
+            id = "bad",
+            name = "Broken",
+            server = "http://insecure.example",
+            token = "",
+            autoConnect = false,
+        )
+        val validA = VpnProfile(
+            id = "a",
+            name = "Tokyo",
+            server = "https://jp.porta.example:443",
+            token = "valid-token-0123456789",
+            autoConnect = true,
+        )
+        val validB = VpnProfile(
+            id = "b",
+            name = "Singapore",
+            server = "https://sg.porta.example:443",
+            token = "valid-token-abcdefghij",
+            autoConnect = false,
+        )
+        assertEquals(validB, selectAlwaysOnProfile(listOf(invalid, validA, validB), "b"))
+        assertEquals(validA, selectAlwaysOnProfile(listOf(invalid, validA, validB), "bad"))
+        assertEquals(null, selectAlwaysOnProfile(listOf(invalid), "bad"))
+    }
 }

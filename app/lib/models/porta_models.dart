@@ -119,6 +119,7 @@ class PortaProfile {
     this.echConfig = '',
     this.excludeRoutes = const <String>[],
     this.excludeDomains = const <String>[],
+    this.trustedWifiSsids = const <String>[],
     this.appMode = 'all',
     this.apps = const <String>[],
     this.selected = false,
@@ -142,6 +143,7 @@ class PortaProfile {
   final String echConfig;
   final List<String> excludeRoutes;
   final List<String> excludeDomains;
+  final List<String> trustedWifiSsids;
   final String appMode;
   final List<String> apps;
   final bool selected;
@@ -166,6 +168,7 @@ class PortaProfile {
       echConfig: _asString(json['echConfig']),
       excludeRoutes: _asStringList(json['excludeRoutes']),
       excludeDomains: _asStringList(json['excludeDomains']),
+      trustedWifiSsids: _asStringList(json['trustedWifiSsids']),
       appMode: normalizeAppMode(_asString(json['appMode'], fallback: 'all')),
       apps: _asStringList(json['apps']),
       selected: _asBool(json['selected']),
@@ -191,6 +194,7 @@ class PortaProfile {
         'echConfig': echConfig,
         'excludeRoutes': excludeRoutes,
         'excludeDomains': excludeDomains,
+        'trustedWifiSsids': trustedWifiSsids,
         'appMode': appMode,
         'apps': apps,
         'selected': selected,
@@ -229,6 +233,7 @@ class ProfileDraft {
     this.echConfig = '',
     this.excludeRoutes,
     this.excludeDomains,
+    this.trustedWifiSsids,
     this.appMode,
     this.apps,
   });
@@ -249,6 +254,7 @@ class ProfileDraft {
   final String echConfig;
   final List<String>? excludeRoutes;
   final List<String>? excludeDomains;
+  final List<String>? trustedWifiSsids;
   final String? appMode;
   final List<String>? apps;
 
@@ -276,6 +282,9 @@ class ProfileDraft {
     }
     if (excludeDomains != null) {
       map['excludeDomains'] = excludeDomains;
+    }
+    if (trustedWifiSsids != null) {
+      map['trustedWifiSsids'] = trustedWifiSsids;
     }
     if (appMode != null) {
       map['appMode'] = appMode;
