@@ -77,6 +77,8 @@ pub struct Config {
     pub gateway_ech_configs: Vec<Option<Vec<u8>>>,
     /// Full-tunnel prefixes bypassed locally (`--exclude-route`, `--bypass-china`).
     pub exclude_routes: Vec<ipnet::IpNet>,
+    /// Full-tunnel domains/wildcards bypassed dynamically via live DNS snooping.
+    pub exclude_domains: Vec<String>,
     /// Install fail-closed WFP protection before attempting the first handshake
     /// (used when reconnecting after a temporary captive-portal sign-in pause).
     pub protect_before_connect: bool,
@@ -996,9 +998,13 @@ pub async fn run(
         };
 
         let session_started = Instant::now();
+        let domain_matcher =
+            crate::domain_router::DomainRuleMatcher::from_domains(&config.exclude_domains);
         let session = run_session(
             Arc::clone(&connection),
             device,
+            &mut network,
+            &domain_matcher,
             &mut packet_rx,
             &mut device_error_rx,
             &cancellation,
@@ -1306,9 +1312,12 @@ async fn refresh_windows_manifest_in_tunnel(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_session(
     connection: Arc<Connection>,
     tun: &Tun,
+    network: &mut Option<NetworkManager>,
+    domain_matcher: &crate::domain_router::DomainRuleMatcher,
     packets: &mut mpsc::Receiver<Vec<u8>>,
     device_errors: &mut mpsc::Receiver<TunError>,
     cancellation: &CancellationToken,
@@ -1317,15 +1326,54 @@ async fn run_session(
 ) -> SessionEnd {
     let mut uploaded_bytes = 0_u64;
     let mut downloaded_bytes = 0_u64;
+    let base_routing = connection.routing.clone();
+    let trusted_dns = connection.lease.dns.map(std::net::IpAddr::V4);
+    let mut dynamic_domains = crate::domain_router::DynamicDomainCache::new();
     let mut progress = tokio::time::interval(Duration::from_secs(1));
     progress.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     progress.tick().await;
     let mut direct = connection.direct_peers();
 
-    loop {
+    // Offload Windows dynamic route/WFP updates to a coalesced background task
+    // so the packet pump never stalls while powershell.exe updates routes.
+    let shared_network = Arc::new(tokio::sync::Mutex::new(network.take()));
+    let (route_tx, mut route_rx) =
+        tokio::sync::watch::channel::<Option<crate::tunnel::Routing>>(None);
+    let route_worker_net = Arc::clone(&shared_network);
+    let route_worker_cancel = cancellation.child_token();
+    let route_worker_cancel_task = route_worker_cancel.clone();
+    let route_worker_conn = Arc::clone(&connection);
+    let route_worker_tun = tun.name().to_owned();
+    let route_worker = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                biased;
+                _ = route_worker_cancel_task.cancelled() => break,
+                changed = route_rx.changed() => {
+                    if changed.is_err() { break; }
+                    let Some(updated_routing) = route_rx.borrow_and_update().clone() else {
+                        continue;
+                    };
+                    let mut guard = route_worker_net.lock().await;
+                    if let Some(manager) = guard.as_mut() {
+                        let _ = manager
+                            .up(
+                                &route_worker_tun,
+                                &route_worker_conn.remote_address,
+                                route_worker_conn.lease,
+                                &updated_routing,
+                            )
+                            .await;
+                    }
+                }
+            }
+        }
+    });
+
+    let end = loop {
         tokio::select! {
-            _ = cancellation.cancelled() => return SessionEnd::Cancelled,
-            _ = drain_migration.cancelled() => return SessionEnd::DrainMigration,
+            _ = cancellation.cancelled() => break SessionEnd::Cancelled,
+            _ = drain_migration.cancelled() => break SessionEnd::DrainMigration,
             changed = async { direct.as_mut().expect("guarded").changed().await }, if direct.is_some() => {
                 match direct.as_mut().filter(|_| changed.is_ok()) {
                     Some(peers) => observer.event(Event::DirectPeers(peers.borrow_and_update().clone())),
@@ -1333,11 +1381,11 @@ async fn run_session(
                 }
             }
             Some(error) = device_errors.recv() => {
-                return SessionEnd::Terminal(Box::new(error));
+                break SessionEnd::Terminal(Box::new(error));
             }
             packet = packets.recv() => {
                 let Some(packet) = packet else {
-                    return SessionEnd::Terminal(Box::new(std::io::Error::new(
+                    break SessionEnd::Terminal(Box::new(std::io::Error::new(
                         std::io::ErrorKind::BrokenPipe,
                         "Wintun packet reader stopped",
                     )));
@@ -1347,21 +1395,38 @@ async fn run_session(
                 }
                 match connection.send(&packet).await {
                     Ok(()) => uploaded_bytes = uploaded_bytes.saturating_add(packet.len() as u64),
-                    Err(error) if error.is_retryable() => return SessionEnd::Retry(error.to_string()),
-                    Err(error) => return SessionEnd::Terminal(Box::new(error)),
+                    Err(error) if error.is_retryable() => break SessionEnd::Retry(error.to_string()),
+                    Err(error) => break SessionEnd::Terminal(Box::new(error)),
                 }
             }
             packet = connection.receive() => {
                 match packet {
                     Ok(packet) => {
+                        if let Some(dns_ip) = trusted_dns
+                            .filter(|_| !domain_matcher.is_empty() && base_routing.is_full_tunnel())
+                        {
+                            if let Some((_domain, ips)) = crate::domain_router::extract_dns_bypass_ips(
+                                &packet,
+                                dns_ip,
+                                domain_matcher,
+                            ) {
+                                let protected = vec![connection.remote_address.ip(), dns_ip];
+                                let now = Instant::now();
+                                let added = dynamic_domains.record(&ips, &protected, now);
+                                if !added.is_empty() {
+                                    let active = dynamic_domains.active_prefixes(now);
+                                    let _ = route_tx.send(Some(base_routing.with_exclusions(&active)));
+                                }
+                            }
+                        }
                         match tun.write_packet(&packet) {
                             Ok(outcome) => downloaded_bytes = downloaded_bytes
                                 .saturating_add(outcome.delivered_bytes(packet.len())),
-                            Err(error) => return SessionEnd::Terminal(Box::new(error)),
+                            Err(error) => break SessionEnd::Terminal(Box::new(error)),
                         }
                     }
-                    Err(error) if error.is_retryable() => return SessionEnd::Retry(error.to_string()),
-                    Err(error) => return SessionEnd::Terminal(Box::new(error)),
+                    Err(error) if error.is_retryable() => break SessionEnd::Retry(error.to_string()),
+                    Err(error) => break SessionEnd::Terminal(Box::new(error)),
                 }
             }
             _ = progress.tick() => observer.event(Event::Progress {
@@ -1370,7 +1435,11 @@ async fn run_session(
                 account: connection.account(),
             }),
         }
-    }
+    };
+    route_worker_cancel.cancel();
+    let _ = route_worker.await;
+    *network = shared_network.lock().await.take();
+    end
 }
 
 fn packet_matches_lease(packet: &[u8], lease: Lease) -> bool {

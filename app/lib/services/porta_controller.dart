@@ -8,6 +8,7 @@ import '../models/porta_models.dart';
 import 'desktop_tray.dart';
 import 'diagnostics.dart';
 import 'gateway_prober.dart';
+import 'notification_service.dart';
 import 'porta_backend.dart';
 import 'update_checker.dart';
 
@@ -49,6 +50,8 @@ class PortaController extends ChangeNotifier {
   String? _dismissedUpdateVersion;
   String? _checkedUpdateOrigin;
   bool _checkingForUpdates = false;
+  final PortaNotificationTracker _noticeTracker = PortaNotificationTracker();
+  PortaNotice? _latestNotice;
   LogFilter _logFilter = LogFilter.all;
   bool _confirmClearArmed = false;
 
@@ -79,6 +82,7 @@ class PortaController extends ChangeNotifier {
               _availableUpdate!.latestVersion != _dismissedUpdateVersion)
           ? _availableUpdate
           : null;
+  PortaNotice? get latestNotice => _latestNotice;
   LogFilter get logFilter => _logFilter;
   bool get confirmClearArmed => _confirmClearArmed;
 
@@ -259,6 +263,13 @@ class PortaController extends ChangeNotifier {
       _trafficHistory.clear();
     }
     _trayBridge?.syncSnapshot(_snapshot);
+    final notices = _noticeTracker.evaluate(_snapshot, strings);
+    if (notices.isNotEmpty) {
+      _latestNotice = notices.last;
+      for (final notice in notices) {
+        _trayBridge?.showNotification(notice.title, notice.body);
+      }
+    }
     final updateOrigin = _resolveUpdateOrigin();
     if (updateOrigin.isNotEmpty &&
         _snapshot.version.isNotEmpty &&
@@ -392,6 +403,12 @@ class PortaController extends ChangeNotifier {
     _notify();
   }
 
+  void dismissNotice() {
+    if (_latestNotice == null) return;
+    _latestNotice = null;
+    _notify();
+  }
+
   String _resolveUpdateOrigin() {
     if (_snapshot.connectedServer.isNotEmpty) {
       return _snapshot.connectedServer;
@@ -508,6 +525,43 @@ class PortaController extends ChangeNotifier {
     } finally {
       await sub.cancel();
     }
+  }
+
+  /// Probes all gateways in [profile] and promotes the reachable exit with the
+  /// lowest measured TCP RTT to primary. Returns the chosen URL, or `null` if
+  /// no gateway responded.
+  Future<String?> selectFastestGateway(PortaProfile profile) async {
+    if (_disposed) return null;
+    final all = <String>[
+      if (profile.serverUrl.isNotEmpty) profile.serverUrl,
+      ...profile.backupServers,
+    ];
+    if (all.isEmpty) return null;
+    _probingGateways = true;
+    _notify();
+    Map<String, GatewayProbeResult> results;
+    try {
+      results = await gatewayProber.probeAll(all);
+      if (_disposed) return null;
+      _gatewayProbes.addAll(results);
+    } finally {
+      _probingGateways = false;
+      _notify();
+    }
+    GatewayProbeResult? best;
+    for (final url in all) {
+      final probe = results[url];
+      if (probe == null || !probe.reachable || probe.latencyMs == null) {
+        continue;
+      }
+      if (best == null || probe.latencyMs! < best.latencyMs!) {
+        best = probe;
+      }
+    }
+    if (best == null) return null;
+    if (best.url == profile.serverUrl) return best.url;
+    final ok = await preferGateway(profile, best.url);
+    return ok ? best.url : null;
   }
 
   /// Promotes [preferredUrl] to primary `serverUrl` within [profile] while

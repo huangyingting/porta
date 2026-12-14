@@ -35,9 +35,22 @@ const LOGIN_TASK_PREFIX: &str = "Porta";
 static LAST_INIT_ERROR: Mutex<Option<String>> = Mutex::new(None);
 
 /// Opaque handle held by the Flutter Windows FFI client.
-pub struct PortaWinHandle {
-    runtime: Runtime,
-    controller: Arc<Controller>,
+///
+/// Automatically attaches to the elevated `PortaClient` Windows Service over
+/// `\\.\pipe\porta-client-control` when running, allowing unprivileged UI
+/// operation; otherwise falls back to in-process Wintun/WFP control for
+/// portable elevated launches.
+pub struct PortaWinHandle(HandleInner);
+
+enum HandleInner {
+    InProcess {
+        runtime: Runtime,
+        controller: Arc<Controller>,
+    },
+    ServicePipe {
+        runtime: Runtime,
+        pipe: crate::service::PipeClient,
+    },
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -209,11 +222,12 @@ struct DesktopState {
     activity: Vec<String>,
 }
 
-struct Controller {
+pub(crate) struct Controller {
     store: Store,
     network_state: PathBuf,
     log: ActivityLog,
     startup_error: Option<String>,
+    running_as_service: bool,
     state: Mutex<DesktopState>,
     log_lock: Mutex<()>,
     events: Mutex<VecDeque<String>>,
@@ -225,6 +239,7 @@ impl Controller {
         network_state: PathBuf,
         log: ActivityLog,
         startup_error: Option<String>,
+        running_as_service: bool,
     ) -> Result<Self, String> {
         let profiles = store.list().map_err(|error| error.to_string())?;
         let selected_id = profiles
@@ -278,6 +293,7 @@ impl Controller {
             network_state,
             log,
             startup_error,
+            running_as_service,
             state: Mutex::new(DesktopState {
                 selected_id,
                 active_id: String::new(),
@@ -333,7 +349,7 @@ impl Controller {
         queue.push_back(encoded);
     }
 
-    fn pop_event(&self) -> Option<String> {
+    pub(crate) fn pop_event(&self) -> Option<String> {
         self.events
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -709,6 +725,11 @@ impl Controller {
 
     /// Keeps this user's per-SID logon task in step with the profiles.
     fn sync_login_task(&self) -> Result<(), String> {
+        if self.running_as_service {
+            // The PortaClient Windows Service auto-starts on boot and connects
+            // any profile marked `connect_at_login` directly without schtasks.
+            return Ok(());
+        }
         use std::os::windows::process::CommandExt as _;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         let enabled = self
@@ -1026,6 +1047,7 @@ impl Controller {
                     gateway_evasions: Vec::new(),
                     gateway_ech_configs: Vec::new(),
                     exclude_routes,
+                    exclude_domains: profile.exclude_domains.clone(),
                     protect_before_connect,
                     fallback_endpoints,
                 },
@@ -1671,7 +1693,7 @@ impl Controller {
         self.publish();
     }
 
-    fn dispatch(self: &Arc<Self>, rt: &tokio::runtime::Handle, request: Value) -> Value {
+    pub(crate) fn dispatch(self: &Arc<Self>, rt: &tokio::runtime::Handle, request: Value) -> Value {
         let command = request
             .get("command")
             .and_then(Value::as_str)
@@ -1769,7 +1791,37 @@ fn set_init_error(error: String) {
     }
 }
 
-fn create_handle() -> Result<PortaWinHandle, String> {
+impl Controller {
+    pub(crate) fn shutdown_gracefully(&self, _runtime: &Runtime) {
+        if let Ok(mut state) = self.state.lock() {
+            state.quitting = true;
+            state.op_generation = state.op_generation.wrapping_add(1);
+            state.sign_in_after_stop = None;
+            if let Some((_, pause)) = state.sign_in.take() {
+                pause.cancel();
+            }
+            if let Some(cancel) = state.cancellation.clone() {
+                cancel.cancel();
+            }
+        }
+        let deadline = Instant::now() + NETWORK_ACTION_TIMEOUT;
+        while Instant::now() < deadline {
+            let busy = self
+                .state
+                .lock()
+                .map(|s| s.running || s.restoring)
+                .unwrap_or(false);
+            if !busy {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+}
+
+pub(crate) fn create_in_process_controller(
+    running_as_service: bool,
+) -> Result<(Runtime, Arc<Controller>), String> {
     let data_directory = paths::roaming_app_data()
         .map_err(|error| error.to_string())?
         .join("Porta");
@@ -1790,11 +1842,35 @@ fn create_handle() -> Result<PortaWinHandle, String> {
         .enable_all()
         .build()
         .map_err(|error| error.to_string())?;
-    let controller = Arc::new(Controller::new(store, network_state, log, startup_error)?);
-    Ok(PortaWinHandle {
+    let controller = Arc::new(Controller::new(
+        store,
+        network_state,
+        log,
+        startup_error,
+        running_as_service,
+    )?);
+    Ok((runtime, controller))
+}
+
+fn create_handle() -> Result<PortaWinHandle, String> {
+    // Prefer the elevated PortaClient Windows Service over Named Pipe when
+    // installed and running so porta.exe can operate without UAC elevation.
+    let pipe_runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|error| error.to_string())?;
+    if let Some(pipe) = crate::service::PipeClient::try_connect(&pipe_runtime) {
+        return Ok(PortaWinHandle(HandleInner::ServicePipe {
+            runtime: pipe_runtime,
+            pipe,
+        }));
+    }
+    drop(pipe_runtime);
+    let (runtime, controller) = create_in_process_controller(false)?;
+    Ok(PortaWinHandle(HandleInner::InProcess {
         runtime,
         controller,
-    })
+    }))
 }
 
 /// Initializes the Windows VPN controller handle. Returns null on error;
@@ -1864,7 +1940,13 @@ pub unsafe extern "C" fn porta_win_call_json(
                 );
             }
         };
-        let response = handle.controller.dispatch(handle.runtime.handle(), request);
+        let response = match &handle.0 {
+            HandleInner::InProcess {
+                runtime,
+                controller,
+            } => controller.dispatch(runtime.handle(), request),
+            HandleInner::ServicePipe { runtime, pipe } => pipe.call_json(runtime, request),
+        };
         into_c_string(response.to_string())
     }))
     .unwrap_or_else(|_| {
@@ -1883,11 +1965,11 @@ pub unsafe extern "C" fn porta_win_poll_event_json(handle: *mut PortaWinHandle) 
             return ptr::null_mut();
         }
         let handle = &*handle;
-        handle
-            .controller
-            .pop_event()
-            .map(into_c_string)
-            .unwrap_or(ptr::null_mut())
+        let next = match &handle.0 {
+            HandleInner::InProcess { controller, .. } => controller.pop_event(),
+            HandleInner::ServicePipe { runtime, pipe } => pipe.pop_event(runtime),
+        };
+        next.map(into_c_string).unwrap_or(ptr::null_mut())
     }))
     .unwrap_or(ptr::null_mut())
 }
@@ -1900,37 +1982,21 @@ pub unsafe extern "C" fn porta_win_poll_event_json(handle: *mut PortaWinHandle) 
 pub unsafe extern "C" fn porta_win_destroy(handle: *mut PortaWinHandle) {
     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         if !handle.is_null() {
-            let handle = Box::from_raw(handle);
-            // Initiate cancellation in case `porta_win_destroy` was called
-            // without a preceding `quit` IPC command.
-            if let Ok(mut state) = handle.controller.state.lock() {
-                state.quitting = true;
-                state.op_generation = state.op_generation.wrapping_add(1);
-                state.sign_in_after_stop = None;
-                if let Some((_, pause)) = state.sign_in.take() {
-                    pause.cancel();
+            match (*Box::from_raw(handle)).0 {
+                HandleInner::InProcess {
+                    runtime,
+                    controller,
+                } => {
+                    controller.shutdown_gracefully(&runtime);
+                    runtime.shutdown_timeout(Duration::from_secs(5));
                 }
-                if let Some(cancel) = state.cancellation.clone() {
-                    cancel.cancel();
+                HandleInner::ServicePipe { runtime, pipe } => {
+                    // Detach from the background Windows Service cleanly without
+                    // tearing down the active tunnel.
+                    drop(pipe);
+                    runtime.shutdown_timeout(Duration::from_secs(1));
                 }
             }
-            // Allow up to NETWORK_ACTION_TIMEOUT so an in-flight network.down()
-            // completes instead of being killed mid-cleanup and leaving WFP
-            // filters behind.
-            let deadline = Instant::now() + NETWORK_ACTION_TIMEOUT;
-            while Instant::now() < deadline {
-                let busy = handle
-                    .controller
-                    .state
-                    .lock()
-                    .map(|s| s.running || s.restoring)
-                    .unwrap_or(false);
-                if !busy {
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(50));
-            }
-            handle.runtime.shutdown_timeout(Duration::from_secs(5));
         }
     }));
 }

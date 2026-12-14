@@ -37,6 +37,8 @@ pub const ENROLL_PATH: &str = "/federation/v1/enroll";
 pub const USAGE_PATH: &str = "/federation/v1/usage";
 /// Path where replicas proxy hardware attestation requests to the primary.
 pub const ATTESTATION_PROXY_PATH: &str = "/federation/v1/attestation";
+/// Path where replicas proxy authenticated self-service device removal to the primary.
+pub const FORGET_DEVICE_PATH: &str = "/federation/v1/forget-device";
 /// Path where keyless edge replicas mirror the primary's pre-signed/encrypted
 /// gateway manifest so every global edge node can serve `/v1/manifest` without
 /// holding ECDSA P-256 private signing keys.
@@ -137,6 +139,19 @@ pub struct FederationAttestationResponse {
     pub status: u16,
     pub headers: BTreeMap<String, String>,
     pub body_base64: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub registry: Option<RegistryFile>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct FederationForgetDeviceRequest {
+    pub client_id: String,
+    pub device_id: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct FederationForgetDeviceResponse {
+    pub outcome: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub registry: Option<RegistryFile>,
 }
@@ -794,6 +809,62 @@ impl FederationClient {
         }
     }
 
+    /// Proxies an authenticated client self-service device removal to the
+    /// primary gateway and immediately mirrors the updated registry locally.
+    pub async fn forget_device(
+        &self,
+        client_id: &str,
+        device_id: &str,
+    ) -> Result<(), RegistryError> {
+        let payload = FederationForgetDeviceRequest {
+            client_id: client_id.to_owned(),
+            device_id: device_id.to_owned(),
+        };
+        let epoch_before = self
+            .inner
+            .apply_epoch
+            .load(std::sync::atomic::Ordering::Acquire);
+        let body = serde_json::to_vec(&payload).map_err(|_| RegistryError::EnrollOnPrimary)?;
+        let (status, bytes) = self
+            .post_json_with_failover(FORGET_DEVICE_PATH, &body, MAX_REGISTRY_BYTES)
+            .await
+            .map_err(|error| {
+                tracing::warn!(%error, "could not reach primary gateway to forget device");
+                RegistryError::EnrollOnPrimary
+            })?;
+        if !(200..300).contains(&status) {
+            return Err(RegistryError::EnrollOnPrimary);
+        }
+        let parsed: FederationForgetDeviceResponse =
+            serde_json::from_slice(&bytes).map_err(|_| RegistryError::EnrollOnPrimary)?;
+        if let Some(file) = parsed.registry {
+            let _sync_guard = self.inner.sync_lock.lock().await;
+            *self.inner.last_registry_sync.lock() = None;
+            if self
+                .inner
+                .apply_epoch
+                .load(std::sync::atomic::Ordering::Acquire)
+                == epoch_before
+            {
+                let current_local = self.local_account_totals();
+                self.inner
+                    .registry
+                    .replace_from_primary_with_usage(file, None, current_local.as_ref())
+                    .await?;
+                self.inner
+                    .apply_epoch
+                    .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            } else {
+                let _ = self.sync_registry_locked(None, false).await;
+            }
+        }
+        match parsed.outcome.as_str() {
+            "forgotten" => Ok(()),
+            "not_found" => Err(RegistryError::NotFound),
+            _ => Err(RegistryError::EnrollOnPrimary),
+        }
+    }
+
     /// Proxies a device hardware attestation request to the primary gateway
     /// and mirrors any updated hardware record before returning.
     pub async fn proxy_attestation(&self, request: &RequestContext) -> Response {
@@ -1238,6 +1309,41 @@ impl FederationHub {
                     Err(_) => ("unavailable", false),
                 };
                 let body = FederationEnrollResponse {
+                    outcome: outcome.to_owned(),
+                    registry: include_registry.then(|| self.registry.export()),
+                };
+                let mut response =
+                    Response::json(200, serde_json::to_vec(&body).unwrap_or_default());
+                response.set_header("Cache-Control", "no-store");
+                response
+            }
+            ("POST", FORGET_DEVICE_PATH) => {
+                let Ok(payload) =
+                    serde_json::from_slice::<FederationForgetDeviceRequest>(&request.body)
+                else {
+                    return Response::text(
+                        400,
+                        "text/plain; charset=utf-8",
+                        b"invalid forget-device request\n".to_vec(),
+                    );
+                };
+                if payload.client_id.trim().is_empty() || payload.device_id.trim().is_empty() {
+                    return Response::text(
+                        400,
+                        "text/plain; charset=utf-8",
+                        b"invalid forget-device request\n".to_vec(),
+                    );
+                }
+                let (outcome, include_registry) = match self
+                    .registry
+                    .forget_device(&payload.client_id, &payload.device_id)
+                    .await
+                {
+                    Ok(()) => ("forgotten", true),
+                    Err(RegistryError::NotFound) => ("not_found", false),
+                    Err(_) => ("unavailable", false),
+                };
+                let body = FederationForgetDeviceResponse {
                     outcome: outcome.to_owned(),
                     registry: include_registry.then(|| self.registry.export()),
                 };
@@ -2041,6 +2147,85 @@ mod tests {
                 )
             ),
             "expected quota-exceeded, got {quota_err:?}"
+        );
+
+        // 4. Replica with --federation-proxy-enrollment proxies self-service device
+        // forget cleanly to the primary and immediately mirrors the updated state.
+        primary_registry
+            .set_limits(&account_id, AccountLimits::default())
+            .await
+            .unwrap();
+        primary_registry.set_quota_blocked(&account_id, false).await;
+        assert_eq!(fed_client.sync().await.unwrap(), 1);
+        let mut replica_portal = Portal::new(
+            WebRegistryAdapter::new(replica_registry.clone(), replica_usage.clone()),
+            "replica-admin-token-0123456789abcdef",
+            "",
+            false,
+        )
+        .unwrap();
+        replica_portal.set_federation_proxy(Some(fed_client.clone()));
+        let sign_in = replica_portal
+            .handle(
+                &RequestContext::new("POST", "/access")
+                    .with_host("replica.example")
+                    .with_header("Origin", "https://replica.example")
+                    .with_body(format!("token={client_token}").into_bytes()),
+            )
+            .await
+            .unwrap();
+        assert_eq!(sign_in.status, 303);
+        let cookie = sign_in
+            .headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("Set-Cookie"))
+            .unwrap()
+            .1
+            .split(';')
+            .next()
+            .unwrap()
+            .to_owned();
+        let acct = replica_portal
+            .handle(
+                &RequestContext::new("GET", "/portal/api/account")
+                    .with_host("replica.example")
+                    .with_header("Cookie", &cookie),
+            )
+            .await
+            .unwrap();
+        assert_eq!(acct.status, 200);
+        let acct_json: serde_json::Value = serde_json::from_slice(&acct.body).unwrap();
+        assert_eq!(acct_json["read_only"], true);
+        assert_eq!(acct_json["can_forget_devices"], true);
+        assert_eq!(acct_json["device_count"], 1);
+
+        let del = replica_portal
+            .handle(
+                &RequestContext::new("DELETE", format!("/portal/api/devices/{}", identity.id))
+                    .with_host("replica.example")
+                    .with_header("Origin", "https://replica.example")
+                    .with_header("Cookie", &cookie),
+            )
+            .await
+            .unwrap();
+        assert_eq!(del.status, 200);
+        assert_eq!(
+            primary_registry
+                .list_with_usage(&primary_usage.snapshot())
+                .into_iter()
+                .find(|c| c.id == account_id)
+                .unwrap()
+                .device_count,
+            0
+        );
+        assert_eq!(
+            replica_registry
+                .list_with_usage(&replica_usage.snapshot())
+                .into_iter()
+                .find(|c| c.id == account_id)
+                .unwrap()
+                .device_count,
+            0
         );
 
         drain.stop();

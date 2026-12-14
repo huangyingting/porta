@@ -15,8 +15,8 @@
 | `/join#invite=...` · `/join/redeem` | `GET` · `POST` | 二维码/访问链接自助引导落地页（仅在浏览器本地处理 URL fragment 后提交换取会话并 303 跳转 `/portal/downloads`）。 |
 | `/portal/downloads` · `/download/<artifact>` | `GET` | 个人下载与单配置页（含二维码、**复制配置**与客户端安装包镜像，含 Windows x64/ARM64；需活跃客户端或管理员会话）。 |
 | `/v1/version` | `GET` | 客户端版本检查接口（返回 `{"version","portal_path"}`，优先报告下载目录 `CLIENT_VERSION`，否则回退服务端版本；启用 `--disable-public-portal` 时隐藏）。 |
-| `/portal/api/account` | `GET` | 终端用户自助账户状态接口（返回当前客户端配额、已用流量、到期时间、限速、设备列表与 `read_only` 标志；配额耗尽或到期但令牌有效的启用账户仍可读，停用或轮换令牌返回 `401`）。 |
-| `/portal/api/devices/{device_id}` | `DELETE` | 终端用户自助移除本人账户下的单个设备（强制同源 CSRF 校验、按账户隔离并记入 `portal.device.forget` 审计日志；只读副本返回 `403`）。 |
+| `/portal/api/account` | `GET` | 终端用户自助账户状态接口（返回当前客户端配额、已用流量、到期时间、限速、设备列表、`read_only` 与 `can_forget_devices` 标志；配额耗尽或到期但令牌有效的启用账户仍可读，停用或轮换令牌返回 `401`）。 |
+| `/portal/api/devices/{device_id}` | `DELETE` | 终端用户自助移除本人账户下的单个设备（强制同源 CSRF 校验、按账户隔离并记入 `portal.device.forget` 审计日志；开启 `--federation-proxy-enrollment` 的边缘副本会自动经 `POST /federation/v1/forget-device` 代理到主网关并立即刷新本地镜像，未开启代理的只读副本返回 `403`）。 |
 | `/auth/oidc/start` · `/auth/oidc/callback` · `/auth/sso/start` | `GET` | OIDC 单点登录授权跳转与回调（管理员及 `--sso-user-domains` 用户）。 |
 | `/portal/admin` · `/admin/sign-in` | `GET` · `POST` | **Porta Control** 管理员控制台单页应用与命名管理员登录（支持 2FA）。 |
 | `/api/*` | `GET` / `POST` / `PUT` / `DELETE` | 管理 API（客户端账户、配额、审批、ACL、子网路由、网关状态、管理员、2FA 与审计导出；公网需管理员会话，回环支持 `PORTA_ADMIN_TOKEN`）。 |

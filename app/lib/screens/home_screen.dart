@@ -3,6 +3,7 @@ import 'package:material_ui/material_ui.dart';
 
 import '../l10n/strings.dart';
 import '../models/porta_models.dart';
+import '../services/notification_service.dart';
 import '../services/porta_controller.dart';
 import '../services/update_checker.dart';
 import '../theme/porta_theme.dart';
@@ -222,6 +223,12 @@ class _HomeScreenState extends State<HomeScreen> {
                         }
                       },
                       onDismiss: _ctrl.dismissUpdate,
+                    ),
+                  if (_ctrl.latestNotice != null)
+                    _NoticeBanner(
+                      notice: _ctrl.latestNotice!,
+                      palette: palette,
+                      onDismiss: _ctrl.dismissNotice,
                     ),
                   Expanded(
                     child: _buildTabContent(snap, palette),
@@ -478,6 +485,7 @@ class _HomeScreenState extends State<HomeScreen> {
                       builder: (context) {
                         final isPrimary = url == latest.serverUrl;
                         final probe = _ctrl.gatewayProbes[url];
+                        final region = inferGatewayRegion(url);
                         final host = url
                             .replaceFirst(RegExp(r'^https?://'), '')
                             .replaceAll(RegExp(r'/$'), '');
@@ -496,17 +504,47 @@ class _HomeScreenState extends State<HomeScreen> {
                         return ListTile(
                           dense: true,
                           contentPadding: EdgeInsets.zero,
-                          title: Text(
-                            host,
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: const TextStyle(
-                              fontSize: 13.5,
-                              fontWeight: FontWeight.w600,
-                            ),
+                          title: Row(
+                            children: <Widget>[
+                              if (region != null) ...<Widget>[
+                                Container(
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 6,
+                                    vertical: 1.5,
+                                  ),
+                                  decoration: BoxDecoration(
+                                    color: palette.surfaceElevated,
+                                    borderRadius: BorderRadius.circular(6),
+                                    border: Border.all(color: palette.border),
+                                  ),
+                                  child: Text(
+                                    region.code,
+                                    style: TextStyle(
+                                      fontSize: 10.5,
+                                      fontWeight: FontWeight.w700,
+                                      color: palette.info,
+                                    ),
+                                  ),
+                                ),
+                                const SizedBox(width: 6),
+                              ],
+                              Expanded(
+                                child: Text(
+                                  host,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: const TextStyle(
+                                    fontSize: 13.5,
+                                    fontWeight: FontWeight.w600,
+                                  ),
+                                ),
+                              ),
+                            ],
                           ),
                           subtitle: Text(
-                            rttText,
+                            region != null
+                                ? '${region.isZhLabel(s.isZh)} · $rttText'
+                                : rttText,
                             style: TextStyle(fontSize: 12, color: rttColor),
                           ),
                           trailing: isPrimary
@@ -546,6 +584,16 @@ class _HomeScreenState extends State<HomeScreen> {
               ),
             ),
             actions: <Widget>[
+              if (gateways.length > 1)
+                TextButton.icon(
+                  onPressed: (_ctrl.probingGateways || _ctrl.busy)
+                      ? null
+                      : () async {
+                          await _ctrl.selectFastestGateway(latest);
+                        },
+                  icon: const Icon(Icons.auto_awesome_rounded, size: 16),
+                  label: Text(s.autoBestExit),
+                ),
               TextButton(
                 onPressed: () => Navigator.of(ctx).pop(),
                 child: Text(s.done),
@@ -632,11 +680,70 @@ class _HomeScreenState extends State<HomeScreen> {
     );
   }
 
+  Widget _buildQuickProfileSwitcher(PortaSnapshot snap, PortaPalette palette) {
+    if (snap.profiles.length < 2) return const SizedBox.shrink();
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 12),
+      child: SizedBox(
+        height: 36,
+        child: ListView.separated(
+          scrollDirection: Axis.horizontal,
+          itemCount: snap.profiles.length,
+          separatorBuilder: (_, _) => const SizedBox(width: 8),
+          itemBuilder: (context, index) {
+            final p = snap.profiles[index];
+            final active = p.active || p.id == snap.activeProfileId;
+            final selected = p.selected || p.id == snap.selectedProfileId;
+            final region = p.serverUrl.isNotEmpty
+                ? inferGatewayRegion(p.serverUrl)
+                : null;
+            final label = region != null ? '${region.code} · ${p.name}' : p.name;
+            return ChoiceChip(
+              label: Text(
+                label,
+                style: TextStyle(
+                  fontSize: 12,
+                  fontWeight: FontWeight.w600,
+                  color: active
+                      ? palette.accent
+                      : selected
+                          ? palette.textPrimary
+                          : palette.textSecondary,
+                ),
+              ),
+              selected: selected || active,
+              selectedColor: active
+                  ? palette.accentSoft
+                  : palette.surfaceElevated,
+              backgroundColor: palette.surface,
+              side: BorderSide(
+                color: active
+                    ? palette.accent.withValues(alpha: 0.6)
+                    : selected
+                        ? palette.borderStrong
+                        : palette.border,
+              ),
+              visualDensity: VisualDensity.compact,
+              onSelected: _ctrl.busy
+                  ? null
+                  : (_) {
+                      if (!selected) {
+                        _ctrl.selectProfile(p.id);
+                      }
+                    },
+            );
+          },
+        ),
+      ),
+    );
+  }
+
   Widget _buildTabContent(PortaSnapshot snap, PortaPalette palette) {
     final s = _ctrl.strings;
     if (_tabIndex == 0) {
       return LayoutBuilder(
         builder: (context, constraints) {
+          final quickSwitcher = _buildQuickProfileSwitcher(snap, palette);
           final statusCard = StatusHeroCard(
             snapshot: snap,
             strings: s,
@@ -662,6 +769,7 @@ class _HomeScreenState extends State<HomeScreen> {
                   flex: 11,
                   child: ListView(
                     children: <Widget>[
+                      quickSwitcher,
                       statusCard,
                       const SizedBox(height: 14),
                       trafficCard,
@@ -691,6 +799,7 @@ class _HomeScreenState extends State<HomeScreen> {
           final columns = PortaLayout.profileGridColumns(constraints.maxWidth);
           return ListView(
             children: <Widget>[
+              quickSwitcher,
               statusCard,
               const SizedBox(height: 14),
               trafficCard,
@@ -922,6 +1031,71 @@ class _UpdateBanner extends StatelessWidget {
           TextButton(
             onPressed: onCopyLink,
             child: Text(strings.copyDownloadLink),
+          ),
+          IconButton(
+            onPressed: onDismiss,
+            icon: Icon(Icons.close_rounded, size: 16, color: palette.textMuted),
+            visualDensity: VisualDensity.compact,
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _NoticeBanner extends StatelessWidget {
+  const _NoticeBanner({
+    required this.notice,
+    required this.palette,
+    required this.onDismiss,
+  });
+
+  final PortaNotice notice;
+  final PortaPalette palette;
+  final VoidCallback onDismiss;
+
+  @override
+  Widget build(BuildContext context) {
+    final color = notice.isWarning ? palette.warning : palette.accent;
+    return Container(
+      margin: const EdgeInsets.only(bottom: 12),
+      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+      decoration: BoxDecoration(
+        color: color.withValues(alpha: 0.12),
+        borderRadius: BorderRadius.circular(14),
+        border: Border.all(color: color.withValues(alpha: 0.45)),
+      ),
+      child: Row(
+        children: <Widget>[
+          Icon(
+            notice.isWarning
+                ? Icons.notifications_active_outlined
+                : Icons.auto_fix_high_rounded,
+            size: 18,
+            color: color,
+          ),
+          const SizedBox(width: 10),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: <Widget>[
+                Text(
+                  notice.title,
+                  style: TextStyle(
+                    fontSize: 12.5,
+                    fontWeight: FontWeight.w700,
+                    color: palette.textPrimary,
+                  ),
+                ),
+                Text(
+                  notice.body,
+                  style: TextStyle(
+                    fontSize: 11.5,
+                    color: palette.textSecondary,
+                  ),
+                ),
+              ],
+            ),
           ),
           IconButton(
             onPressed: onDismiss,

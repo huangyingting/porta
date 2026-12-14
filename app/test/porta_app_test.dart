@@ -9,6 +9,7 @@ import 'package:porta_app/main.dart';
 import 'package:porta_app/models/porta_models.dart';
 import 'package:porta_app/services/diagnostics.dart';
 import 'package:porta_app/services/gateway_prober.dart';
+import 'package:porta_app/services/notification_service.dart';
 import 'package:porta_app/services/porta_backend.dart';
 import 'package:porta_app/services/porta_controller.dart';
 import 'package:porta_app/services/update_checker.dart';
@@ -24,7 +25,7 @@ class _FakeBackend extends PortaBackend {
 
   PortaSnapshot state = const PortaSnapshot(
     platform: 'linux',
-    version: '0.1.81',
+    version: '0.1.82',
     selectedProfileId: 'p1',
     status: 'Disconnected',
     detail: 'Choose a profile to connect securely.',
@@ -1065,11 +1066,11 @@ void main() {
     await tester.pumpWidget(PortaApp(controller: controller));
     await tester.pump(const Duration(milliseconds: 200));
 
-    // Active connected gateway host pill appears in StatusHeroCard.
+    // Active connected gateway host pill (with region badge) appears in StatusHeroCard.
     expect(
       find.descendant(
         of: find.byType(StatusHeroCard),
-        matching: find.text('jp.porta.example:443'),
+        matching: find.text('JP · jp.porta.example:443'),
       ),
       findsOneWidget,
     );
@@ -1082,7 +1083,7 @@ void main() {
     // Open Exits dialog and promote jp.porta.example:443 as primary exit.
     await tester.tap(find.text('Exits'));
     await tester.pump(const Duration(milliseconds: 200));
-    expect(find.text('38 ms'), findsOneWidget);
+    expect(find.textContaining('38 ms'), findsOneWidget);
     await tester.tap(find.text('Prefer'));
     await tester.pump(const Duration(milliseconds: 200));
     expect(backend.state.profiles.first.serverUrl, 'https://jp.porta.example:443');
@@ -1602,6 +1603,99 @@ void main() {
       <String>['https://sg.porta.example:443'],
     );
     controller.dispose();
+  });
+
+  test('inferGatewayRegion detects region badges and selectFastestGateway promotes lowest RTT',
+      () async {
+    expect(inferGatewayRegion('https://porta-sg.i-csu.org')?.code, 'SG');
+    expect(inferGatewayRegion('https://jp1.porta.example:443')?.code, 'JP');
+    expect(inferGatewayRegion('https://porta-hk.i-csu.org')?.zhName, '香港');
+    expect(inferGatewayRegion('https://vpn.example.com'), isNull);
+
+    final backend = _AsyncDisconnectBackend();
+    final controller = PortaController(
+      backend: backend,
+      gatewayProber: GatewayProber(
+        probeEndpoint: (url, _) async => GatewayProbeResult(
+          url: url,
+          host: Uri.parse(url).host,
+          latencyMs: url.contains('jp') ? 22 : 95,
+          reachable: true,
+        ),
+      ),
+    );
+    await controller.start();
+
+    final chosen = await controller.selectFastestGateway(
+      controller.snapshot.profiles.first,
+    );
+    expect(chosen, 'https://jp.porta.example:443');
+    expect(
+      controller.snapshot.profiles.first.serverUrl,
+      'https://jp.porta.example:443',
+    );
+    controller.dispose();
+  });
+
+  test('PortaNotificationTracker deduplicates quota, expiry, fallback & migration notices', () {
+    final tracker = PortaNotificationTracker();
+    const strings = PortaStrings(PortaLocale.en);
+    final soonEpoch = DateTime.now()
+            .toUtc()
+            .add(const Duration(days: 3))
+            .millisecondsSinceEpoch ~/
+        1000;
+
+    final n1 = tracker.evaluate(
+      PortaSnapshot(
+        connected: true,
+        running: true,
+        transport: 'h3',
+        connectedServer: 'https://porta-sg.i-csu.org',
+        quotaBytes: 1000,
+        quotaUsedBytes: 850,
+        accountExpiresAt: soonEpoch,
+      ),
+      strings,
+    );
+    expect(n1.map((e) => e.kind), containsAll(<PortaNoticeKind>[
+      PortaNoticeKind.quotaWarning,
+      PortaNoticeKind.expirySoon,
+    ]));
+
+    // Repeat identical snapshot must not spam duplicate notices.
+    final n2 = tracker.evaluate(
+      PortaSnapshot(
+        connected: true,
+        running: true,
+        transport: 'h3',
+        connectedServer: 'https://porta-sg.i-csu.org',
+        quotaBytes: 1000,
+        quotaUsedBytes: 860,
+        accountExpiresAt: soonEpoch,
+      ),
+      strings,
+    );
+    expect(n2, isEmpty);
+
+    // Automatic UDP->TCP fallback + seamless gateway migration + quota exhaustion.
+    final n3 = tracker.evaluate(
+      PortaSnapshot(
+        connected: true,
+        running: true,
+        transport: 'h2',
+        connectedServer: 'https://porta-jp.i-csu.org',
+        quotaBytes: 1000,
+        quotaUsedBytes: 1000,
+        accountExpiresAt: soonEpoch,
+      ),
+      strings,
+    );
+    expect(n3.map((e) => e.kind), containsAll(<PortaNoticeKind>[
+      PortaNoticeKind.quotaExhausted,
+      PortaNoticeKind.transportFallback,
+      PortaNoticeKind.gatewayMigrated,
+    ]));
   });
 }
 

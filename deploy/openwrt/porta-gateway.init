@@ -1,0 +1,62 @@
+#!/bin/sh /etc/rc.common
+# OpenWrt procd init script for whole-home transparent Porta VPN gateway.
+#
+# Install on OpenWrt (nftables / fw4):
+#   cp deploy/openwrt/porta-gateway.init /etc/init.d/porta-gateway
+#   chmod 0755 /etc/init.d/porta-gateway
+#   install -m 0600 /path/to/profile.uri /etc/porta-profile.uri
+#   /etc/init.d/porta-gateway enable && /etc/init.d/porta-gateway start
+
+START=95
+STOP=15
+USE_PROCD=1
+
+LAN_IF="${PORTA_LAN_IF:-br-lan}"
+WAN_IF="${PORTA_WAN_IF:-wan}"
+TUN_IF="${PORTA_TUN_IF:-porta0}"
+PROFILE_FILE="${PORTA_PROFILE_FILE:-/etc/porta-profile.uri}"
+EXTRA_ARGS="${PORTA_EXTRA_ARGS:---allow-lan}"
+
+apply_nft_rules() {
+    nft -f - <<EOF
+table inet porta_router_gw
+delete table inet porta_router_gw
+table inet porta_router_gw {
+  comment "porta-managed-router-gateway"
+  chain forward {
+    type filter hook forward priority filter - 5; policy accept;
+    iifname "${LAN_IF}" oifname "${WAN_IF}" counter drop
+    iifname "${LAN_IF}" oifname "${TUN_IF}" tcp flags syn tcp option maxseg size set rt mtu
+    iifname "${LAN_IF}" oifname "${TUN_IF}" accept
+    iifname "${TUN_IF}" oifname "${LAN_IF}" ct state established,related accept
+  }
+  chain postrouting {
+    type nat hook postrouting priority srcnat; policy accept;
+    iifname "${LAN_IF}" oifname "${TUN_IF}" masquerade
+  }
+}
+EOF
+}
+
+remove_nft_rules() {
+    nft delete table inet porta_router_gw 2>/dev/null || true
+}
+
+start_service() {
+    [ -r "${PROFILE_FILE}" ] || {
+        logger -t porta-gateway "missing readable profile file ${PROFILE_FILE}"
+        return 1
+    }
+    apply_nft_rules
+    procd_open_instance
+    # shellcheck disable=SC2086
+    procd_set_param command /usr/bin/porta-client --profile-file "${PROFILE_FILE}" --interface "${TUN_IF}" ${EXTRA_ARGS}
+    procd_set_param respawn 3600 5 0
+    procd_set_param stdout 1
+    procd_set_param stderr 1
+    procd_close_instance
+}
+
+stop_service() {
+    remove_nft_rules
+}

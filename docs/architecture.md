@@ -996,46 +996,61 @@ trade-offs:
   a pre-filled confirmation editor with **Advanced options** automatically
   expanded whenever bypass, relay, or evasion rules are present—never
   auto-saving credentials without explicit user approval.
-- **Custom CIDR (`excludeRoutes`) & domain (`excludeDomains`) bypass:**
+- **Custom CIDR (`excludeRoutes`) & dynamic wildcard domain (`excludeDomains`) bypass:**
   Explicit IPv4/IPv6 CIDRs are validated strictly (including RFC 4291 IPv6
   syntax via `Uri.parseIPv6Address`) and subtracted from full-tunnel routes.
-  Domain bypasses are resolved concurrently with a bounded 2-second deadline
-  before tunnel DNS activates into deduplicated `/32` and `/128` host bypass
-  routes (avoiding dead-tunnel-DNS stalls on reconnect). Because matching is
-  IP-based after DNS lookup, destinations sharing CDN anycast IPs with other
-  sites may cause co-hosted sites to bypass as well, and long-lived IP changes
-  refresh on the next connect.
-- **Active-exit visibility, RTT probing & preferred-exit switching:** All five
-  engines report the real connected gateway origin (including `TunnelReport.server`
-  on Apple across manifest failovers). `GatewayProber` measures TCP handshake
-  RTT across up to 64 gateways in concurrent batches of 8 (prioritizing the
-  active/selected profile). Choosing a preferred backup gateway promotes it to
-  primary while keeping all other gateways as backups for failover; on Linux
-  and Windows daemons (which refuse live edits while running), `PortaController`
+  Domain bypasses resolve concurrently with a bounded 2-second deadline before
+  tunnel DNS activates, and on Linux and Windows `domain_router.rs` also snoops
+  live tunnel UDP/53 `A`/`AAAA` replies against exact & `*.suffix` wildcard
+  rules to inject TTL-bounded `/32` and `/128` host bypass routes for arbitrary
+  subdomains without reconnecting (skipping gateway and DNS IPs). Destinations
+  sharing CDN anycast IPs with co-hosted sites may still cause co-hosted sites
+  to bypass.
+- **Region badges, active-exit visibility, Auto-Best & preferred-exit switching:**
+  All five engines report the real connected gateway origin (including
+  `TunnelReport.server` on Apple across manifest failovers) paired with
+  inferred region badges (`SG`, `JP`, `HK`, etc.). `GatewayProber` measures TCP
+  handshake RTT across up to 64 gateways in concurrent batches of 8, and
+  **Auto fastest** (`selectFastestGateway`) probes all exits and promotes the
+  lowest-RTT reachable gateway; on Linux and Windows daemons, `PortaController`
   disconnects, waits for full teardown (`_waitUntilTunnelStopped`), saves, and
   reconnects seamlessly.
 - **Local HTTP `CONNECT` & SOCKS5 proxy (`--local-proxy` / `localProxy`):**
-  Linux and Windows clients optionally start a pure-Rust dual-protocol proxy
-  (HTTP `CONNECT` + RFC 1928 SOCKS5, bounded to 256 concurrent streams, default
-  loopback `127.0.0.1:PORT`, optional `0.0.0.0:PORT` for LAN sharing with
-  `allow_lan`). `LocalProxyGate` refuses dials (`503` / SOCKS5 `0x02`) unless
-  the VPN is `Connected` and immediately cancels all live relayed streams upon
-  disconnect or reconnect so no stream survives outside the tunnel. Handshakes
-  enforce a single total deadline (Slowloris defense), early `CONNECT` payloads
-  crossing the 8 KiB header boundary are preserved intact, and single-lookup
-  validated dialing blocks loopback, link-local, multicast, broadcast,
-  IPv4-mapped IPv6, and host-assigned interface IPs (`getifaddrs` on Unix,
-  adapter bind check on Windows).
-- **Portal self-service, update checks & replica consistency:**
+  Linux, Windows, and **macOS** clients optionally start a local dual-protocol
+  proxy (HTTP `CONNECT` + RFC 1928 SOCKS5, bounded to 256 concurrent streams,
+  default loopback `127.0.0.1:PORT`, optional `0.0.0.0:PORT` for LAN sharing
+  with `allow_lan`). `LocalProxyGate` (and `PortaMacLocalProxy` on macOS)
+  refuses dials (`503` / SOCKS5 `0x02`) unless the VPN is `Connected`,
+  immediately cancels all live relayed streams upon disconnect or reconnect,
+  enforces a single total handshake deadline, preserves early `CONNECT`
+  payloads across 8 KiB, and blocks loopback, link-local, multicast, broadcast,
+  IPv4-mapped IPv6, and host-assigned interface IPs (`getifaddrs` on
+  Unix/macOS, adapter bind check on Windows).
+- **Windows Service Named Pipe daemon, verified updates & router gateway mode:**
+  On Windows, `porta-cli.exe --service` runs the privileged `PortaClient`
+  Windows Service over `\\.\pipe\porta-client-control` (SDDL-hardened to
+  `SYSTEM`/`Administrators`/`INTERACTIVE` with `reject_remote_clients`),
+  allowing `porta.exe` to operate without UAC prompts while keeping portable
+  in-process FFI fallback. `updater.rs` verifies the pinned release signing
+  certificate (`763e9e1d...`), `SHA256SUMS.sig` (RSA/ECDSA), and artifact
+  SHA-256 digests with atomic `.bak` replacement, alongside `.deb`/`.rpm`,
+  Windows Inno Setup (`deploy/windows/porta.iss`), and optional Developer ID
+  notarized macOS DMG packaging. `scripts/router-gateway.sh` and
+  `deploy/openwrt/porta-gateway.init` provide whole-home transparent LAN
+  gateway routing with MSS clamping and fail-closed LAN→WAN kill-switch.
+- **Portal self-service, replica proxying & proactive notifications:**
   `GET /portal/api/account` lets signed-in users inspect their quota, transfer,
-  expiry, and devices—even after hitting a monthly quota or expiry (while
-  disabled or rotated tokens are still revoked with `401`). `DELETE
-  /portal/api/devices/{device_id}` enforces same-origin CSRF protection,
-  per-account ownership, audit logging (`portal.device.forget`), and returns
-  `403` on read-only federated replicas so mutations stay strictly on the
-  primary. `GET /v1/version` prefers staged `CLIENT_VERSION` from the gateway's
-  download catalog, hides when `--disable-public-portal` is enabled, and is
-  queried by clients with HTTP redirects disabled and stale-origin guarding.
+  expiry, `can_forget_devices`, and devices—even after hitting a monthly quota
+  or expiry (while disabled or rotated tokens are still revoked with `401`).
+  `DELETE /portal/api/devices/{device_id}` enforces same-origin CSRF
+  protection, per-account ownership, and audit logging; on federated replicas
+  with `--federation-proxy-enrollment`, it transparently proxies via
+  `POST /federation/v1/forget-device` to the primary and mirrors the updated
+  registry immediately (replicas without proxy-enrollment return `403`).
+  `PortaNotificationTracker` emits deduplicated native alerts and in-app
+  banners for 80%/100% quota, <7-day expiry, automatic UDP→TCP fallback, and
+  seamless exit migrations, paired with an Overview quick profile switcher and
+  iOS `AppIntents` Shortcuts + shared App Group widget snapshots.
 
 ## Captive network sign-in
 

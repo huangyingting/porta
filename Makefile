@@ -199,6 +199,12 @@ build-linux-desktop:
 	install -d bin/porta-desktop
 	cp -a app/build/linux/x64/release/bundle/. bin/porta-desktop/
 
+package-deb: build build-linux-desktop
+	./scripts/package-deb.sh
+
+package-rpm: build build-linux-desktop
+	./scripts/package-rpm.sh
+
 test-service-user:
 	$(CARGO) build --manifest-path $(RUST_MANIFEST) \
 		--package porta-server-rust --package porta-client-rust --locked

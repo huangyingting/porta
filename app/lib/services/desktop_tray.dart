@@ -67,6 +67,16 @@ class DesktopTrayBridge {
         .catchError((_) {});
   }
 
+  void showNotification(String title, String body) {
+    if (!_attached || !_supported) return;
+    _channel
+        .invokeMethod<void>('notify', <String, dynamic>{
+          'title': title,
+          'body': body,
+        })
+        .catchError((_) {});
+  }
+
   void dispose() {
     if (!_attached) return;
     _attached = false;

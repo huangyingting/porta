@@ -3350,6 +3350,46 @@ mkdir porta
         self.assertIn("CDN-Cache-Control", portal_rs)
         self.assertIn("negotiated_registry_response", portal_rs)
 
+    def test_wave2_router_gateway_and_packaging_contracts(self):
+        router_sh = (ROOT / "scripts/router-gateway.sh").read_text()
+        self.assertIn('NFT_TABLE="porta_router_gw"', router_sh)
+        self.assertIn('comment "porta-managed-router-gateway"', router_sh)
+        self.assertIn('iifname "${lan_if}" oifname "${wan_if}" counter drop', router_sh)
+        self.assertIn('tcp flags syn tcp option maxseg size set rt mtu', router_sh)
+
+        help_res = subprocess.run(
+            ["bash", str(ROOT / "scripts/router-gateway.sh"), "--help"],
+            text=True,
+            capture_output=True,
+            timeout=10,
+        )
+        self.assertEqual(help_res.returncode, 0, help_res.stderr)
+        self.assertIn("porta_router_gw", help_res.stdout)
+
+        openwrt_init = (ROOT / "deploy/openwrt/porta-gateway.init").read_text()
+        self.assertIn("table inet porta_router_gw", openwrt_init)
+        self.assertIn("USE_PROCD=1", openwrt_init)
+
+        iss = (ROOT / "deploy/windows/porta.iss").read_text()
+        self.assertIn("install-windows-service.ps1", iss)
+        self.assertIn("Software\\Classes\\porta", iss)
+
+        svc_ps1 = (ROOT / "scripts/install-windows-service.ps1").read_text()
+        self.assertIn("PortaClient", svc_ps1)
+        self.assertIn("--service", svc_ps1)
+
+        spec_dir = self.root / "rpm-spec-check"
+        rpm_res = subprocess.run(
+            ["bash", str(ROOT / "scripts/package-rpm.sh"), "--spec-only", "--output-dir", str(spec_dir)],
+            text=True,
+            capture_output=True,
+            timeout=10,
+        )
+        self.assertEqual(rpm_res.returncode, 0, rpm_res.stderr)
+        spec_text = (spec_dir / "porta-desktop.spec").read_text()
+        self.assertIn("Name:           porta-desktop", spec_text)
+        self.assertIn("/usr/local/bin/porta-client", spec_text)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

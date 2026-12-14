@@ -49,7 +49,8 @@
         const title=document.createElement('div');title.className='dev-name';title.textContent=(d.name||d.id)+(d.active_sessions?' · Online':'');
         const sub=document.createElement('div');sub.className='dev-sub';sub.textContent=d.id+' · ↑ '+fmtBytes(d.bytes_uploaded)+' · ↓ '+fmtBytes(d.bytes_downloaded);
         info.appendChild(title);info.appendChild(sub);row.appendChild(info);
-        if(!acct.read_only){
+        const canForget=acct.can_forget_devices!==undefined?Boolean(acct.can_forget_devices):!acct.read_only;
+        if(canForget){
           const btn=document.createElement('button');btn.type='button';btn.className='dev-forget';btn.textContent='Forget';
           btn.addEventListener('click',async()=>{
             const ok=await askForget(d.name||d.id);

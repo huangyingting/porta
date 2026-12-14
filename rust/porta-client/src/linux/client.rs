@@ -84,6 +84,8 @@ pub struct Config {
     pub gateway_ech_configs: Vec<Option<Vec<u8>>>,
     /// Full-tunnel prefixes bypassed locally (`--exclude-route`, `--bypass-china`).
     pub exclude_routes: Vec<ipnet::IpNet>,
+    /// Full-tunnel domains/wildcards bypassed dynamically via live DNS snooping.
+    pub exclude_domains: Vec<String>,
     /// Keep the device key in the computer's TPM, so that the gateway can
     /// verify it is hardware-protected.
     pub hardware_key: bool,
@@ -1609,9 +1611,13 @@ async fn run_loop(
         };
 
         let started = Instant::now();
+        let domain_matcher = Arc::new(crate::domain_router::DomainRuleMatcher::from_domains(
+            &config.exclude_domains,
+        ));
         let exit = run_connection(
             connection,
             runtime,
+            domain_matcher,
             cancellation,
             &drain_migration,
             observer,
@@ -1653,6 +1659,7 @@ enum SessionExit {
 async fn run_connection(
     connection: Connection,
     runtime: &mut Runtime,
+    domain_matcher: Arc<crate::domain_router::DomainRuleMatcher>,
     cancellation: &CancellationToken,
     drain_migration: &CancellationToken,
     observer: &mut impl FnMut(Event),
@@ -1665,6 +1672,11 @@ async fn run_connection(
     let connection = Arc::new(connection);
     let pumps = cancellation.child_token();
     let (errors_tx, mut errors_rx) = mpsc::channel::<PumpError>(2);
+    let (dns_bypass_tx, mut dns_bypass_rx) =
+        mpsc::channel::<(String, Vec<(std::net::IpAddr, u32)>)>(32);
+    let base_routing = connection.routing.clone();
+    let trusted_dns = connection.lease.dns.map(std::net::IpAddr::V4);
+    let mut dynamic_domains = crate::domain_router::DynamicDomainCache::new();
 
     let upload_connection = connection.clone();
     let upload_cancellation = pumps.clone();
@@ -1708,6 +1720,8 @@ async fn run_connection(
     let download_connection = connection.clone();
     let download_cancellation = pumps.clone();
     let download_errors = errors_tx;
+    let download_matcher = Arc::clone(&domain_matcher);
+    let download_dns_tx = dns_bypass_tx;
     let device = runtime
         .device
         .as_ref()
@@ -1726,6 +1740,13 @@ async fn run_connection(
                     }
                 }
             };
+            if let Some(dns_ip) = trusted_dns.filter(|_| !download_matcher.is_empty()) {
+                if let Some(matched) =
+                    crate::domain_router::extract_dns_bypass_ips(&packet, dns_ip, &download_matcher)
+                {
+                    let _ = download_dns_tx.try_send(matched);
+                }
+            }
             let result = tokio::select! {
                 _ = download_cancellation.cancelled() => return,
                 result = device.write_packet(&packet) => result,
@@ -1773,6 +1794,45 @@ async fn run_connection(
                     Some(PumpError::Device(error)) => RunError::Device(error),
                     None => RunError::Tunnel(ClientError::Closed),
                 });
+            }
+            Some((domain, ips)) = dns_bypass_rx.recv(), if !domain_matcher.is_empty() => {
+                if base_routing.is_full_tunnel() {
+                    let mut protected = vec![connection.remote_address.ip()];
+                    if let Some(dns_ip) = trusted_dns {
+                        protected.push(dns_ip);
+                    }
+                    let now = Instant::now();
+                    let mut candidate_cache = dynamic_domains.clone();
+                    let added = candidate_cache.record(&ips, &protected, now);
+                    if !added.is_empty() {
+                        // Rebuild from base_routing so expired dynamic entries are pruned.
+                        let active_dynamic = candidate_cache.active_prefixes(now);
+                        let updated_routing = base_routing.with_exclusions(&active_dynamic);
+                        if let (Some(network), Some(dev)) = (runtime.network.as_mut(), runtime.device.as_ref()) {
+                            if network
+                                .up(
+                                    dev.name(),
+                                    connection.remote_address,
+                                    connection.lease,
+                                    &updated_routing,
+                                )
+                                .await
+                                .is_ok()
+                            {
+                                dynamic_domains = candidate_cache;
+                                runtime.routing = updated_routing;
+                                observer(runtime.event(
+                                    State::Connected,
+                                    format!(
+                                        "Dynamic bypass for {domain} (+{} route{})",
+                                        added.len(),
+                                        if added.len() == 1 { "" } else { "s" }
+                                    ),
+                                ));
+                            }
+                        }
+                    }
+                }
             }
             _ = progress.tick() => {
                 runtime.account = connection.account();

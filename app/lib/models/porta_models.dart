@@ -428,6 +428,66 @@ class PortaTrafficSample {
   }
 }
 
+class GatewayRegionInfo {
+  const GatewayRegionInfo({
+    required this.code,
+    required this.enName,
+    required this.zhName,
+  });
+
+  final String code;
+  final String enName;
+  final String zhName;
+
+  String isZhLabel(bool isZh) => isZh ? zhName : enName;
+
+  String label({required bool isZh}) => '$code · ${isZh ? zhName : enName}';
+}
+
+/// Infers a friendly region code & label from an explicit manifest region hint
+/// or common gateway hostname tokens (e.g., `porta-sg.example.com` -> `SG`).
+GatewayRegionInfo? inferGatewayRegion(String url, {String? regionHint}) {
+  const catalog = <String, GatewayRegionInfo>{
+    'sg': GatewayRegionInfo(code: 'SG', enName: 'Singapore', zhName: '新加坡'),
+    'singapore': GatewayRegionInfo(code: 'SG', enName: 'Singapore', zhName: '新加坡'),
+    'jp': GatewayRegionInfo(code: 'JP', enName: 'Japan', zhName: '日本'),
+    'tokyo': GatewayRegionInfo(code: 'JP', enName: 'Japan', zhName: '日本'),
+    'osaka': GatewayRegionInfo(code: 'JP', enName: 'Japan', zhName: '日本'),
+    'hk': GatewayRegionInfo(code: 'HK', enName: 'Hong Kong', zhName: '香港'),
+    'hongkong': GatewayRegionInfo(code: 'HK', enName: 'Hong Kong', zhName: '香港'),
+    'tw': GatewayRegionInfo(code: 'TW', enName: 'Taiwan', zhName: '台湾'),
+    'taipei': GatewayRegionInfo(code: 'TW', enName: 'Taiwan', zhName: '台湾'),
+    'kr': GatewayRegionInfo(code: 'KR', enName: 'Korea', zhName: '韩国'),
+    'seoul': GatewayRegionInfo(code: 'KR', enName: 'Korea', zhName: '韩国'),
+    'us': GatewayRegionInfo(code: 'US', enName: 'United States', zhName: '美国'),
+    'uk': GatewayRegionInfo(code: 'UK', enName: 'United Kingdom', zhName: '英国'),
+    'gb': GatewayRegionInfo(code: 'UK', enName: 'United Kingdom', zhName: '英国'),
+    'london': GatewayRegionInfo(code: 'UK', enName: 'United Kingdom', zhName: '英国'),
+    'de': GatewayRegionInfo(code: 'DE', enName: 'Germany', zhName: '德国'),
+    'frankfurt': GatewayRegionInfo(code: 'DE', enName: 'Germany', zhName: '德国'),
+    'nl': GatewayRegionInfo(code: 'NL', enName: 'Netherlands', zhName: '荷兰'),
+    'fr': GatewayRegionInfo(code: 'FR', enName: 'France', zhName: '法国'),
+    'ca': GatewayRegionInfo(code: 'CA', enName: 'Canada', zhName: '加拿大'),
+    'au': GatewayRegionInfo(code: 'AU', enName: 'Australia', zhName: '澳大利亚'),
+    'in': GatewayRegionInfo(code: 'IN', enName: 'India', zhName: '印度'),
+  };
+  final hint = regionHint?.trim().toLowerCase() ?? '';
+  if (hint.isNotEmpty) {
+    final direct = catalog[hint];
+    if (direct != null) return direct;
+    final prefix = hint.split(RegExp(r'[-_\s]')).first;
+    if (catalog[prefix] != null) return catalog[prefix];
+  }
+  final host = (Uri.tryParse(url.trim())?.host ?? url.trim()).toLowerCase();
+  if (host.isEmpty) return null;
+  final firstLabel = host.split('.').first;
+  for (final token in firstLabel.split(RegExp(r'[-_]+'))) {
+    final cleaned = token.replaceFirst(RegExp(r'\d+$'), '');
+    if (catalog[cleaned] != null) return catalog[cleaned];
+  }
+  return null;
+}
+
 class GatewayProbeResult {
   const GatewayProbeResult({
     required this.url,
@@ -447,7 +507,7 @@ class GatewayProbeResult {
 class PortaSnapshot {
   const PortaSnapshot({
     this.platform = 'unknown',
-    this.version = '0.1.81',
+    this.version = '0.1.82',
     this.profiles = const <PortaProfile>[],
     this.selectedProfileId = '',
     this.activeProfileId = '',
@@ -535,7 +595,7 @@ class PortaSnapshot {
         : null;
     return PortaSnapshot(
       platform: _asString(json['platform'], fallback: 'unknown'),
-      version: _asString(json['version'], fallback: '0.1.81'),
+      version: _asString(json['version'], fallback: '0.1.82'),
       profiles: profiles,
       selectedProfileId: _asString(json['selectedProfileId']),
       activeProfileId: _asString(json['activeProfileId']),

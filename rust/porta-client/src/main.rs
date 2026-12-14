@@ -165,6 +165,12 @@ mod linux {
         )]
         exclude_routes: Vec<ipnet::IpNet>,
         #[arg(
+            long = "exclude-domain",
+            value_name = "DOMAIN",
+            help = "Bypass this domain and its subdomains outside a full tunnel via pre-connect & live DNS routing (repeatable)"
+        )]
+        exclude_domains: Vec<String>,
+        #[arg(
             long,
             action = ArgAction::SetTrue,
             help = "Bypass Mainland China domestic ISP/ICP IPv4 and IPv6 supernets outside a full tunnel"
@@ -278,6 +284,12 @@ mod linux {
             help = "Group whose members may control --daemon; root only without it"
         )]
         control_group: Option<String>,
+        #[arg(
+            long,
+            action = ArgAction::SetTrue,
+            help = "Check --server /v1/version for a newer Porta client release and exit"
+        )]
+        check_update: bool,
     }
 
     fn parse_duration(value: &str) -> Result<Duration, String> {
@@ -299,7 +311,53 @@ mod linux {
             signal_cancellation.cancel();
         });
 
-        let result = if arguments.cleanup_network {
+        let result = if arguments.check_update {
+            let origin = arguments
+                .servers
+                .first()
+                .cloned()
+                .or_else(|| {
+                    super::load_profile_uri(arguments.profile_file.as_deref())
+                        .ok()
+                        .flatten()
+                        .map(|p| p.server)
+                        .filter(|s| !s.is_empty())
+                })
+                .ok_or_else(|| {
+                    client::RunError::Invalid(
+                        "--check-update requires --server https://... or --profile-file".to_owned(),
+                    )
+                })?;
+            let tls_cfg = porta_client::tls::config(
+                arguments.ca.as_deref(),
+                arguments.thumbprint.as_deref(),
+                arguments.insecure,
+            )
+            .map_err(|e| client::RunError::Invalid(e.to_string()))?;
+            let info = porta_client::updater::check_gateway_version(
+                &origin,
+                porta_client::VERSION.trim(),
+                tls_cfg,
+            )
+            .await
+            .map_err(|e| client::RunError::Invalid(e.to_string()))?;
+            if info.update_available {
+                println!(
+                    "update available: {} -> {} ({}{})",
+                    porta_client::VERSION.trim(),
+                    info.latest_version,
+                    origin.trim_end_matches('/'),
+                    info.portal_path
+                );
+            } else {
+                println!(
+                    "up to date: {} (gateway advertises {})",
+                    porta_client::VERSION.trim(),
+                    info.latest_version
+                );
+            }
+            Ok(())
+        } else if arguments.cleanup_network {
             client::cleanup_network(arguments.network_state, &cancellation).await
         } else if arguments.daemon {
             porta_client::linux::daemon::run(
@@ -389,6 +447,7 @@ mod linux {
         let mut token = super::token(arguments.token_file.as_deref())?;
         let mut bypass_china = arguments.bypass_china;
         let mut profile_excludes: Vec<String> = Vec::new();
+        let mut profile_exclude_domains: Vec<String> = Vec::new();
         let mut ws_path = arguments
             .ws_path
             .or_else(|| super::env_non_empty("PORTA_WS_PATH"))
@@ -445,6 +504,7 @@ mod linux {
             }
             bypass_china |= p.bypass_china;
             profile_excludes = p.exclude_routes;
+            profile_exclude_domains = p.exclude_domains;
             profile_evasion = p.evasion;
             profile_ech_config = p.ech_config;
         }
@@ -470,6 +530,17 @@ mod linux {
                 .parse()
                 .map_err(|_| format!("invalid profile excluded route CIDR {cidr:?}"))?;
             raw_exclude_nets.push(net);
+        }
+        let mut exclude_domains = Vec::new();
+        for raw in profile_exclude_domains
+            .into_iter()
+            .chain(arguments.exclude_domains)
+        {
+            let norm = porta_wire::profile::normalize_exclude_domain(&raw)
+                .ok_or_else(|| format!("invalid excluded domain {raw:?}"))?;
+            if !exclude_domains.contains(&norm) {
+                exclude_domains.push(norm);
+            }
         }
         let exclude_routes =
             porta_client::tunnel::expand_client_exclude_ipnets(&raw_exclude_nets, bypass_china)?;
@@ -507,6 +578,7 @@ mod linux {
             gateway_evasions: Vec::new(),
             gateway_ech_configs: Vec::new(),
             exclude_routes,
+            exclude_domains,
             hardware_key: arguments.hardware_key,
             tcp_evasion: arguments.tcp_evasion,
             tcp_evasion_queue: arguments.tcp_evasion_queue,
@@ -762,6 +834,12 @@ mod windows {
         )]
         exclude_routes: Vec<ipnet::IpNet>,
         #[arg(
+            long = "exclude-domain",
+            value_name = "DOMAIN",
+            help = "Bypass this domain and its subdomains outside a full tunnel via pre-connect & live DNS routing (repeatable)"
+        )]
+        exclude_domains: Vec<String>,
+        #[arg(
             long,
             action = ArgAction::SetTrue,
             help = "Bypass Mainland China domestic ISP/ICP IPv4 and IPv6 supernets outside a full tunnel"
@@ -859,6 +937,75 @@ mod windows {
         local_proxy: Option<String>,
         #[arg(long, help = "Absolute path to the official wintun.dll")]
         wintun: Option<PathBuf>,
+        #[arg(
+            long,
+            action = ArgAction::SetTrue,
+            help = "Run as the privileged PortaClient Windows Service (SCM + Named Pipe)"
+        )]
+        service: bool,
+        #[arg(
+            long,
+            action = ArgAction::SetTrue,
+            help = "Run the Windows Named Pipe control daemon in the foreground"
+        )]
+        daemon: bool,
+        #[arg(
+            long,
+            action = ArgAction::SetTrue,
+            help = "Check --server /v1/version for a newer Porta client release and exit"
+        )]
+        check_update: bool,
+    }
+
+    pub fn run_service_sync(foreground: bool) -> Result<(), client::RunError> {
+        run_windows_service_dll(foreground)
+    }
+
+    fn run_windows_service_dll(foreground: bool) -> Result<(), client::RunError> {
+        use std::os::windows::ffi::OsStrExt as _;
+        use windows_sys::Win32::Foundation::FreeLibrary;
+        use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+
+        let dll_path = std::env::current_exe()
+            .ok()
+            .and_then(|exe| exe.parent().map(|dir| dir.join("porta_windows.dll")))
+            .unwrap_or_else(|| PathBuf::from("porta_windows.dll"));
+        let wide: Vec<u16> = dll_path
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        // SAFETY: `wide` is NUL-terminated; handle is freed before returning.
+        let module = unsafe { LoadLibraryW(wide.as_ptr()) };
+        if module.is_null() {
+            return Err(client::RunError::Invalid(format!(
+                "could not load {} for Windows service mode",
+                dll_path.display()
+            )));
+        }
+        // SAFETY: `porta_win_run_service` is exported by `porta_windows.dll` with
+        // signature `extern "C" fn(bool) -> i32`.
+        let proc = unsafe { GetProcAddress(module, c"porta_win_run_service".as_ptr().cast()) };
+        let code = match proc {
+            Some(sym) => {
+                let func: extern "C" fn(bool) -> i32 = unsafe { std::mem::transmute(sym) };
+                func(foreground)
+            }
+            None => {
+                unsafe { FreeLibrary(module) };
+                return Err(client::RunError::Invalid(
+                    "porta_windows.dll does not export porta_win_run_service".to_owned(),
+                ));
+            }
+        };
+        unsafe { FreeLibrary(module) };
+        if code == 0 {
+            Ok(())
+        } else {
+            Err(client::RunError::Invalid(format!(
+                "Porta Windows service exited with status {code}"
+            )))
+        }
     }
 
     fn parse_duration(value: &str) -> Result<Duration, String> {
@@ -867,6 +1014,57 @@ mod windows {
 
     pub async fn run() -> Result<(), client::RunError> {
         let arguments = Arguments::parse();
+        if arguments.service || arguments.daemon {
+            return run_windows_service_dll(arguments.daemon);
+        }
+        if arguments.check_update {
+            let origin = arguments
+                .servers
+                .first()
+                .cloned()
+                .or_else(|| {
+                    super::load_profile_uri(arguments.profile_file.as_deref())
+                        .ok()
+                        .flatten()
+                        .map(|p| p.server)
+                        .filter(|s| !s.is_empty())
+                })
+                .ok_or_else(|| {
+                    client::RunError::Invalid(
+                        "--check-update requires --server https://... or --profile-file".to_owned(),
+                    )
+                })?;
+            let ca_path = arguments.ca.map(absolute).transpose()?;
+            let tls_cfg = tls::config(
+                ca_path.as_deref(),
+                arguments.thumbprint.as_deref(),
+                arguments.insecure,
+            )
+            .map_err(|e| client::RunError::Invalid(e.to_string()))?;
+            let info = porta_client::updater::check_gateway_version(
+                &origin,
+                porta_client::VERSION.trim(),
+                tls_cfg,
+            )
+            .await
+            .map_err(|e| client::RunError::Invalid(e.to_string()))?;
+            if info.update_available {
+                println!(
+                    "update available: {} -> {} ({}{})",
+                    porta_client::VERSION.trim(),
+                    info.latest_version,
+                    origin.trim_end_matches('/'),
+                    info.portal_path
+                );
+            } else {
+                println!(
+                    "up to date: {} (gateway advertises {})",
+                    porta_client::VERSION.trim(),
+                    info.latest_version
+                );
+            }
+            return Ok(());
+        }
         let network_state = paths::network_state_path()
             .map_err(|error| client::RunError::Invalid(error.to_string()))?;
         if arguments.cleanup_network {
@@ -892,6 +1090,7 @@ mod windows {
         .map_err(client::RunError::Invalid)?;
         let mut bypass_china = arguments.bypass_china;
         let mut profile_excludes: Vec<String> = Vec::new();
+        let mut profile_exclude_domains: Vec<String> = Vec::new();
         let mut thumbprint = arguments
             .thumbprint
             .or_else(|| super::env_non_empty("PORTA_THUMBPRINT"));
@@ -960,6 +1159,7 @@ mod windows {
             }
             bypass_china |= p.bypass_china;
             profile_excludes = p.exclude_routes;
+            profile_exclude_domains = p.exclude_domains;
             profile_evasion = p.evasion;
             profile_ech_config = p.ech_config;
         }
@@ -1014,6 +1214,18 @@ mod windows {
                 client::RunError::Invalid(format!("invalid profile excluded route CIDR {cidr:?}"))
             })?;
             raw_exclude_nets.push(net);
+        }
+        let mut exclude_domains = Vec::new();
+        for raw in profile_exclude_domains
+            .into_iter()
+            .chain(arguments.exclude_domains)
+        {
+            let norm = porta_wire::profile::normalize_exclude_domain(&raw).ok_or_else(|| {
+                client::RunError::Invalid(format!("invalid excluded domain {raw:?}"))
+            })?;
+            if !exclude_domains.contains(&norm) {
+                exclude_domains.push(norm);
+            }
         }
         let exclude_routes =
             porta_client::tunnel::expand_client_exclude_ipnets(&raw_exclude_nets, bypass_china)
@@ -1079,6 +1291,7 @@ mod windows {
                 gateway_evasions: Vec::new(),
                 gateway_ech_configs: Vec::new(),
                 exclude_routes,
+                exclude_domains,
                 protect_before_connect: false,
                 fallback_endpoints: Vec::new(),
             },
@@ -1671,16 +1884,34 @@ async fn main() {
 }
 
 #[cfg(target_os = "windows")]
-#[tokio::main]
-async fn main() {
-    let mut arguments = std::env::args_os().skip(1);
-    if let (Some(first), None) = (arguments.next(), arguments.next()) {
-        if first == "--version" || first == "-version" {
-            println!("{}", porta_client::VERSION.trim());
-            return;
-        }
+fn main() {
+    let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+    if args.len() == 1 && (args[0] == "--version" || args[0] == "-version") {
+        println!("{}", porta_client::VERSION.trim());
+        return;
     }
-    if let Err(error) = windows::run().await {
+    // Run Windows Service / foreground Named Pipe daemon before creating any
+    // Tokio runtime in porta-client.exe so porta_windows.dll owns its runtime
+    // cleanly without nested block_on panics.
+    if args.iter().any(|a| a == "--service" || a == "--daemon") {
+        let foreground = args.iter().any(|a| a == "--daemon");
+        if let Err(error) = windows::run_service_sync(foreground) {
+            eprintln!("porta-client: {error}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    let runtime = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(error) => {
+            eprintln!("porta-client: failed to initialize async runtime: {error}");
+            std::process::exit(1);
+        }
+    };
+    if let Err(error) = runtime.block_on(windows::run()) {
         if !matches!(error, porta_client::windows::client::RunError::Cancelled) {
             eprintln!("porta-client: {error}");
             std::process::exit(1);

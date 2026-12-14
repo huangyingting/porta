@@ -140,6 +140,7 @@ class PortaStrings {
   String get exitNodesTitle => t('Gateway nodes & latency', '节点延迟与首选出口');
   String get primaryExit => t('Primary', '首选');
   String get useAsPrimary => t('Prefer', '设为首选');
+  String get autoBestExit => t('Auto fastest', '自动选最快');
   String get excludeRoutesLabel =>
       t('Bypass IP/CIDR routes (one per line)', '直连绕过 IP/网段（每行一条）');
   String get excludeRoutesHint =>

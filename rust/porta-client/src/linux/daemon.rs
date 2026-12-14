@@ -1230,6 +1230,7 @@ impl Daemon {
                 gateway_evasions: Vec::new(),
                 gateway_ech_configs: Vec::new(),
                 exclude_routes,
+                exclude_domains: profile.exclude_domains.clone(),
                 hardware_key: self.config.hardware_key,
                 tcp_evasion: profile.tcp_evasion || self.config.tcp_evasion,
                 tcp_evasion_queue: profile

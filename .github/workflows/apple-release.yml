@@ -50,13 +50,50 @@ jobs:
         with:
           shared-key: apple
       - uses: ./.github/actions/setup-flutter
-      - name: Build the Rust tunnel framework and macOS app
+      - name: Build, optionally sign/notarize, and package macOS DMG
+        env:
+          APPLE_DEVELOPER_ID_APP: ${{ secrets.APPLE_DEVELOPER_ID_APP }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          ASC_KEY_P8: ${{ secrets.ASC_KEY_P8 }}
         run: |
           make build-apple
           (cd app && flutter pub get && flutter build macos --release)
           app_path=$(find app/build/macos/Build/Products/Release -maxdepth 1 -name '*.app' | head -n 1)
           test -d "$app_path"
+          if [ -n "${APPLE_DEVELOPER_ID_APP:-}" ]; then
+            # Sign nested binaries/frameworks inside-out preserving entitlements,
+            # then sign the outer .app bundle with Release.entitlements (no --deep).
+            find "$app_path/Contents/Frameworks" "$app_path/Contents/PlugIns" \
+              -maxdepth 3 \( -name '*.dylib' -o -name '*.framework' -o -name '*.appex' \) 2>/dev/null | \
+              while IFS= read -r item; do
+                codesign --force --options runtime --timestamp \
+                  --preserve-metadata=entitlements \
+                  --sign "$APPLE_DEVELOPER_ID_APP" "$item"
+              done
+            codesign --force --options runtime --timestamp \
+              --entitlements app/macos/Runner/Release.entitlements \
+              --sign "$APPLE_DEVELOPER_ID_APP" "$app_path"
+            codesign --verify --deep --strict --verbose=2 "$app_path"
+          else
+            echo "::warning::APPLE_DEVELOPER_ID_APP not configured; DMG is unsigned and direct non-App-Store VPN distribution requires Developer ID signing, notarization, and a System Extension."
+          fi
           hdiutil create -volname "Porta" -srcfolder "$app_path" -ov -format UDZO porta-macos.dmg
+          if [ -n "${APPLE_DEVELOPER_ID_APP:-}" ]; then
+            codesign --force --timestamp --sign "$APPLE_DEVELOPER_ID_APP" porta-macos.dmg
+            if [ -n "${ASC_KEY_ID:-}" ] && [ -n "${ASC_ISSUER_ID:-}" ] && [ -n "${ASC_KEY_P8:-}" ]; then
+              printf '%s' "$ASC_KEY_P8" > /tmp/notary_key.p8
+              chmod 600 /tmp/notary_key.p8
+              xcrun notarytool submit porta-macos.dmg \
+                --key /tmp/notary_key.p8 \
+                --key-id "$ASC_KEY_ID" \
+                --issuer "$ASC_ISSUER_ID" \
+                --wait
+              rm -f /tmp/notary_key.p8
+              xcrun stapler staple porta-macos.dmg
+            fi
+          fi
       - name: Upload macOS DMG artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

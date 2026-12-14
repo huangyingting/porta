@@ -1,6 +1,7 @@
 pub mod captive;
 pub mod device;
 pub mod doh;
+pub mod domain_router;
 pub mod evasion;
 pub mod failover;
 pub mod fingerprint;
@@ -13,6 +14,7 @@ pub mod tcp_evasion;
 pub mod tls;
 pub mod tpm;
 pub mod tunnel;
+pub mod updater;
 #[cfg(target_os = "windows")]
 pub mod windows;
 

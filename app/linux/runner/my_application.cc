@@ -258,6 +258,38 @@ static void tray_method_call_cb(FlMethodChannel* /*channel*/,
     fl_method_call_respond_success(method_call, response, nullptr);
     return;
   }
+  if (g_strcmp0(name, "notify") == 0) {
+    FlValue* args = fl_method_call_get_args(method_call);
+    const gchar* title = "Porta";
+    const gchar* body = "";
+    if (args != nullptr && fl_value_get_type(args) == FL_VALUE_TYPE_MAP) {
+      FlValue* t = fl_value_lookup_string(args, "title");
+      if (t != nullptr && fl_value_get_type(t) == FL_VALUE_TYPE_STRING) {
+        title = fl_value_get_string(t);
+      }
+      FlValue* b = fl_value_lookup_string(args, "body");
+      if (b != nullptr && fl_value_get_type(b) == FL_VALUE_TYPE_STRING) {
+        body = fl_value_get_string(b);
+      }
+    }
+    if (self->dbus != nullptr) {
+      GVariantBuilder actions_builder;
+      g_variant_builder_init(&actions_builder, G_VARIANT_TYPE("as"));
+      GVariantBuilder hints_builder;
+      g_variant_builder_init(&hints_builder, G_VARIANT_TYPE("a{sv}"));
+      g_dbus_connection_call(
+          self->dbus, "org.freedesktop.Notifications",
+          "/org/freedesktop/Notifications", "org.freedesktop.Notifications",
+          "Notify",
+          g_variant_new("(susssasa{sv}i)", "Porta", (guint32)0, "security-high",
+                        title, body, &actions_builder, &hints_builder,
+                        (gint32)5000),
+          nullptr, G_DBUS_CALL_FLAGS_NONE, -1, self->dbus_cancellable, nullptr,
+          nullptr);
+    }
+    fl_method_call_respond_success(method_call, nullptr, nullptr);
+    return;
+  }
   if (g_strcmp0(name, "updateTray") == 0) {
     FlValue* args = fl_method_call_get_args(method_call);
     const gchar* status = "Disconnected";

@@ -275,9 +275,10 @@ class StatusHeroCard extends StatelessWidget {
           .replaceFirst(RegExp(r'^https?://'), '')
           .replaceAll(RegExp(r'/$'), '');
       if (host.isNotEmpty) {
+        final region = inferGatewayRegion(snapshot.connectedServer);
         pills.add(
           _MetaPill(
-            label: host,
+            label: region != null ? '${region.code} · $host' : host,
             color: palette.accent,
             palette: palette,
           ),

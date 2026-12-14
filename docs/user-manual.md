@@ -500,13 +500,25 @@ session:
   limited to … Mbit/s*). Porta highlights this line in amber when fewer than 7
   days remain or when 90% of your monthly allowance is used.
 
-- **Active exit, RTT probing & preferred exit**: The status card shows the
-  exact gateway origin currently carrying your tunnel (including across
-  automatic failovers or manifest-only profiles). Tap **Exits** on a
-  multi-gateway profile to measure live latency (RTT) across your gateways and
-  promote a faster exit to **Primary** while keeping all other gateways as
-  automatic backups. (On Linux and Windows desktops, switching exits while
-  connected automatically disconnects, saves, and reconnects cleanly.)
+- **Active exit, region badges, Auto-fastest & quick profile switcher**: The
+  status card shows the live connected gateway origin with its region badge
+  (e.g., `SG · porta-sg.i-csu.org`). Tap **Exits** on a multi-gateway profile
+  to measure live latency (RTT), tap **Auto fastest** to promote the lowest-RTT
+  reachable exit automatically, or prefer a specific region. When you have two
+  or more profiles, a horizontal quick-switcher strip appears at the top of the
+  Overview tab for one-tap profile switching.
+- **Proactive notices, iOS Shortcuts & whole-home router mode**: Porta surfaces
+  deduplicated system notifications and dismissible banners when monthly quota
+  reaches 80% / 100%, expiry is within 7 days, UDP automatically falls back to
+  HTTP/2 or WebSocket, or a draining gateway migrates you to another exit. On
+  iOS/iPadOS 16+, use the **Shortcuts** app or Siri (*Connect Porta*,
+  *Disconnect Porta*, *Toggle Porta*, *Check Porta status*) to automate VPN
+  rules. On Linux / Raspberry Pi / OpenWrt, use `scripts/router-gateway.sh` or
+  `deploy/openwrt/porta-gateway.init` for whole-home transparent VPN routing;
+  on Windows, install the optional `PortaClient` Windows Service
+  (`scripts/install-windows-service.ps1`) to run `porta.exe` without UAC
+  prompts. Local HTTP/SOCKS5 proxy is now supported on **Linux, Windows, and
+  macOS**.
 - **Adaptive phone, tablet & desktop layout + system trays**: Tablets and wide
   desktop windows automatically switch to a left `NavigationRail`, two-pane
   Overview dashboard, and multi-column Profiles grid. Use the **Android Quick
