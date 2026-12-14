@@ -5,11 +5,14 @@ import 'package:material_ui/material_ui.dart';
 
 import '../l10n/strings.dart';
 import '../models/porta_models.dart';
+import 'desktop_tray.dart';
+import 'gateway_prober.dart';
 import 'porta_backend.dart';
 
 class PortaController extends ChangeNotifier {
   PortaController({
     required this.backend,
+    this.gatewayProber = const GatewayProber(),
     ThemeMode initialThemeMode = ThemeMode.dark,
     PortaLocale initialLocale = PortaLocale.en,
   })  : _themeMode = initialThemeMode,
@@ -18,6 +21,7 @@ class PortaController extends ChangeNotifier {
   static const int maxTrafficSamples = 60;
 
   final PortaBackend backend;
+  final GatewayProber gatewayProber;
   ThemeMode _themeMode;
   PortaLocale _locale;
   PortaSnapshot _snapshot = const PortaSnapshot();
@@ -31,11 +35,17 @@ class PortaController extends ChangeNotifier {
   bool _disposed = false;
   bool _serviceUnavailable = false;
   String? _errorMessage;
+  String? _pendingProfileUri;
+  final Map<String, GatewayProbeResult> _gatewayProbes =
+      <String, GatewayProbeResult>{};
+  bool _probingGateways = false;
   LogFilter _logFilter = LogFilter.all;
   bool _confirmClearArmed = false;
 
   StreamSubscription<PortaSnapshot>? _snapSub;
   StreamSubscription<PortaTrafficSample>? _trafficSub;
+  StreamSubscription<String>? _linkSub;
+  DesktopTrayBridge? _trayBridge;
   Timer? _clockTimer;
   Timer? _clearConfirmTimer;
 
@@ -50,8 +60,28 @@ class PortaController extends ChangeNotifier {
   bool get busy => _busyCount > 0;
   bool get serviceUnavailable => _serviceUnavailable;
   String? get errorMessage => _errorMessage;
+  String? get pendingProfileUri => _pendingProfileUri;
+  Map<String, GatewayProbeResult> get gatewayProbes =>
+      Map<String, GatewayProbeResult>.unmodifiable(_gatewayProbes);
+  bool get probingGateways => _probingGateways;
   LogFilter get logFilter => _logFilter;
   bool get confirmClearArmed => _confirmClearArmed;
+
+  void submitIncomingProfileUri(String raw) {
+    if (_disposed) return;
+    final trimmed = raw.trim();
+    if (ParsedProfileUri.tryParse(trimmed) == null) return;
+    _pendingProfileUri = trimmed;
+    _notify();
+  }
+
+  String? takePendingProfileUri() {
+    final uri = _pendingProfileUri;
+    if (uri != null) {
+      _pendingProfileUri = null;
+    }
+    return uri;
+  }
 
   void _notify() {
     if (!_disposed) {
@@ -102,8 +132,14 @@ class PortaController extends ChangeNotifier {
     }
   }
 
-  Future<void> start({bool connectAtLogin = false}) async {
+  Future<void> start({
+    bool connectAtLogin = false,
+    String? initialProfileUri,
+  }) async {
     if (_disposed) return;
+    if (initialProfileUri != null && initialProfileUri.trim().isNotEmpty) {
+      submitIncomingProfileUri(initialProfileUri);
+    }
     _loading = true;
     _errorMessage = null;
     _notify();
@@ -118,6 +154,15 @@ class PortaController extends ChangeNotifier {
       );
       _trafficSub?.cancel();
       _trafficSub = backend.traffic.listen(_applyTraffic);
+      _linkSub?.cancel();
+      _linkSub = backend.incomingLinks.listen(submitIncomingProfileUri);
+      final launchedLink = await backend.consumeInitialLink();
+      if (launchedLink != null && !_disposed) {
+        submitIncomingProfileUri(launchedLink);
+      }
+      _trayBridge ??= DesktopTrayBridge(
+        onToggleConnection: togglePrimaryConnection,
+      )..attach();
       _initialized = true;
       await refresh();
       if (connectAtLogin && !_disposed) {
@@ -189,6 +234,7 @@ class PortaController extends ChangeNotifier {
     if (resetHistory) {
       _trafficHistory.clear();
     }
+    _trayBridge?.syncSnapshot(_snapshot);
     _notify();
   }
 
@@ -300,6 +346,68 @@ class PortaController extends ChangeNotifier {
     }
   }
 
+  Future<List<InstalledAppInfo>> listInstalledApps() async {
+    if (_disposed) return const <InstalledAppInfo>[];
+    try {
+      return await backend.listInstalledApps();
+    } catch (_) {
+      return const <InstalledAppInfo>[];
+    }
+  }
+
+  Future<void> probeAllGateways() async {
+    if (_disposed || _probingGateways) return;
+    final urls = <String>[];
+    for (final profile in _snapshot.profiles) {
+      if (profile.serverUrl.isNotEmpty) urls.add(profile.serverUrl);
+      urls.addAll(profile.backupServers);
+    }
+    if (urls.isEmpty) return;
+    _probingGateways = true;
+    _notify();
+    try {
+      final results = await gatewayProber.probeAll(urls);
+      if (_disposed) return;
+      _gatewayProbes.addAll(results);
+    } finally {
+      _probingGateways = false;
+      _notify();
+    }
+  }
+
+  /// Promotes [preferredUrl] to primary `serverUrl` within [profile] while
+  /// keeping all other gateways as `backupServers` for automatic failover.
+  Future<bool> preferGateway(PortaProfile profile, String preferredUrl) async {
+    final target = preferredUrl.trim();
+    if (target.isEmpty || target == profile.serverUrl) return true;
+    final all = <String>[
+      if (profile.serverUrl.isNotEmpty) profile.serverUrl,
+      ...profile.backupServers,
+    ];
+    if (!all.contains(target)) return false;
+    final reorderedBackups = all.where((u) => u != target).toList(growable: false);
+    final ok = await saveProfile(
+      ProfileDraft(
+        id: profile.id,
+        name: profile.name,
+        serverUrl: target,
+        backupServers: reorderedBackups,
+        transport: profile.transport,
+        allowLan: profile.allowLan,
+        connectAtLogin: profile.connectAtLogin,
+        bypassChina: profile.bypassChina,
+        relay: profile.relay,
+        browser: profile.browser,
+        evasion: profile.evasion,
+        tlsEch: profile.tlsEch,
+        echConfig: profile.echConfig,
+        appMode: backend.supportsPerAppSplitTunnel ? profile.appMode : null,
+        apps: backend.supportsPerAppSplitTunnel ? profile.apps : null,
+      ),
+    );
+    return ok;
+  }
+
   void setLogFilter(LogFilter filter) {
     if (_logFilter == filter) return;
     _logFilter = filter;
@@ -362,10 +470,13 @@ class PortaController extends ChangeNotifier {
   @override
   void dispose() {
     _disposed = true;
+    _trayBridge?.dispose();
+    _trayBridge = null;
     _clockTimer?.cancel();
     _clearConfirmTimer?.cancel();
     _snapSub?.cancel();
     _trafficSub?.cancel();
+    _linkSub?.cancel();
     backend.dispose();
     super.dispose();
   }

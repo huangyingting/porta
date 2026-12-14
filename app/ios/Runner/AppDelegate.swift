@@ -1,3 +1,4 @@
+import AVFoundation
 import Flutter
 import Foundation
 import NetworkExtension
@@ -7,17 +8,41 @@ import UIKit
 @main
 @objc class AppDelegate: FlutterAppDelegate, FlutterImplicitEngineDelegate {
   private var portaBridge: PortaAppleBridge?
+  private var bufferedLaunchURL: URL?
 
   override func application(
     _ application: UIApplication,
     didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]?
   ) -> Bool {
+    if let url = launchOptions?[.url] as? URL, url.scheme?.lowercased() == "porta" {
+      bufferedLaunchURL = url
+    }
     return super.application(application, didFinishLaunchingWithOptions: launchOptions)
+  }
+
+  override func application(
+    _ app: UIApplication,
+    open url: URL,
+    options: [UIApplication.OpenURLOptionsKey: Any] = [:]
+  ) -> Bool {
+    if url.scheme?.lowercased() == "porta" {
+      if let portaBridge {
+        portaBridge.handleIncomingURL(url)
+      } else {
+        bufferedLaunchURL = url
+      }
+      return true
+    }
+    return super.application(app, open: url, options: options)
   }
 
   func didInitializeImplicitFlutterEngine(_ engineBridge: FlutterImplicitEngineBridge) {
     GeneratedPluginRegistrant.register(with: engineBridge.pluginRegistry)
     let bridge = PortaAppleBridge(platform: "ios")
+    if let url = bufferedLaunchURL {
+      bufferedLaunchURL = nil
+      bridge.handleIncomingURL(url)
+    }
     bridge.register(messenger: engineBridge.applicationRegistrar.messenger())
     self.portaBridge = bridge
   }
@@ -395,6 +420,26 @@ private final class PortaAppleBridge: NSObject, FlutterStreamHandler {
     eventChannel.setStreamHandler(self)
   }
 
+  private var pendingInitialLink: String?
+  private var activeQrResult: FlutterResult?
+
+  func handleIncomingURL(_ url: URL) {
+    let raw = url.absoluteString.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !raw.isEmpty else { return }
+    if let sink = eventSink {
+      let payload: [String: Any] = [
+        "event": "deepLink",
+        "payload": ["uri": raw],
+      ]
+      if let data = try? JSONSerialization.data(withJSONObject: payload),
+         let text = String(data: data, encoding: .utf8) {
+        DispatchQueue.main.async { sink(text) }
+      }
+    } else {
+      pendingInitialLink = raw
+    }
+  }
+
   func onListen(withArguments arguments: Any?, eventSink events: @escaping FlutterEventSink) -> FlutterError? {
     self.eventSink = events
     reloadAndEmit()
@@ -476,10 +521,86 @@ private final class PortaAppleBridge: NSObject, FlutterStreamHandler {
       } catch {
         result(FlutterError(code: "EXPORT_FAILED", message: error.localizedDescription, details: nil))
       }
+    case "consumeInitialLink":
+      let link = pendingInitialLink
+      pendingInitialLink = nil
+      result(link)
     case "scanQrCode":
-      result(nil)
+      presentQrScanner(result: result)
     default:
       result(FlutterMethodNotImplemented)
+    }
+  }
+
+  private func topViewController() -> UIViewController? {
+    let scene = UIApplication.shared.connectedScenes
+      .compactMap { $0 as? UIWindowScene }
+      .first(where: { $0.activationState == .foregroundActive })
+      ?? UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }).first
+    var vc = scene?.windows.first(where: { $0.isKeyWindow })?.rootViewController
+    while let presented = vc?.presentedViewController {
+      vc = presented
+    }
+    return vc
+  }
+
+  private func presentQrScanner(result: @escaping FlutterResult) {
+    DispatchQueue.main.async { [weak self] in
+      guard let self else {
+        result(nil)
+        return
+      }
+      if let prior = self.activeQrResult {
+        prior(nil)
+        self.activeQrResult = nil
+      }
+      guard AVCaptureDevice.default(for: .video) != nil else {
+        result(FlutterError(
+          code: "CAMERA_UNAVAILABLE",
+          message: "No camera is available on this device to scan a QR code.",
+          details: nil
+        ))
+        return
+      }
+      let startPresentation: () -> Void = {
+        guard let presenter = self.topViewController() else {
+          result(nil)
+          return
+        }
+        self.activeQrResult = result
+        let scanner = PortaQrScannerViewController { [weak self] scanned in
+          guard let self else { return }
+          let cb = self.activeQrResult
+          self.activeQrResult = nil
+          cb?(scanned)
+        }
+        scanner.modalPresentationStyle = .fullScreen
+        presenter.present(scanner, animated: true)
+      }
+      switch AVCaptureDevice.authorizationStatus(for: .video) {
+      case .authorized:
+        startPresentation()
+      case .notDetermined:
+        AVCaptureDevice.requestAccess(for: .video) { granted in
+          DispatchQueue.main.async {
+            if granted {
+              startPresentation()
+            } else {
+              result(FlutterError(
+                code: "CAMERA_DENIED",
+                message: "Camera permission is required to scan Porta profile QR codes.",
+                details: nil
+              ))
+            }
+          }
+        }
+      default:
+        result(FlutterError(
+          code: "CAMERA_DENIED",
+          message: "Camera permission is denied. Enable camera access for Porta in iOS Settings.",
+          details: nil
+        ))
+      }
     }
   }
 
@@ -1152,7 +1273,7 @@ private final class PortaAppleBridge: NSObject, FlutterStreamHandler {
     let disconnecting = activeStatus == .disconnecting
     let hasError = !connected && !running && !disconnecting && (!lastDisconnectDetail.isEmpty || !lastAccountDenial.isEmpty)
     let tone = connected ? "connected" : (hasError ? "danger" : (running || disconnecting ? "working" : "offline"))
-    let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.1.75"
+    let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.1.76"
     let connectedAt = (connected ? activeConnectedDate : nil).map { isoFormatter.string(from: $0) } ?? ""
     let reportInfo = connected ? latestReportInfo : nil
     let accountInfo = reportInfo?["account"] as? [String: Any]
@@ -1182,6 +1303,12 @@ private final class PortaAppleBridge: NSObject, FlutterStreamHandler {
       "transport": (reportInfo?["transport"] as? String) ?? "",
       "mtu": (reportInfo?["mtu"] as? Int) ?? 0,
       "connectedAt": connectedAt,
+      "connectedServer": connected
+        ? ((reportInfo?["server"] as? String)
+            ?? (managers[activeID]?.protocolConfiguration as? NETunnelProviderProtocol)?.providerConfiguration?["serverOrigin"] as? String
+            ?? (managers[activeID]?.protocolConfiguration as? NETunnelProviderProtocol)?.serverAddress
+            ?? "")
+        : "",
       "bytesUploaded": connected ? latestBytesUploaded : 0,
       "bytesDownloaded": connected ? latestBytesDownloaded : 0,
       "uploadRate": connected ? latestUploadRate : 0,
@@ -1213,6 +1340,129 @@ private final class PortaAppleBridge: NSObject, FlutterStreamHandler {
     case .reasserting: return "Reconnecting"
     case .disconnecting: return "Disconnecting"
     default: return "Disconnected"
+    }
+  }
+}
+
+private final class PortaQrScannerViewController: UIViewController, AVCaptureMetadataOutputObjectsDelegate {
+  private let completion: (String?) -> Void
+  private let captureSession = AVCaptureSession()
+  private var previewLayer: AVCaptureVideoPreviewLayer?
+  private var finished = false
+
+  init(completion: @escaping (String?) -> Void) {
+    self.completion = completion
+    super.init(nibName: nil, bundle: nil)
+  }
+
+  required init?(coder: NSCoder) {
+    return nil
+  }
+
+  override func viewDidLoad() {
+    super.viewDidLoad()
+    view.backgroundColor = .black
+
+    guard let videoDevice = AVCaptureDevice.default(for: .video),
+          let input = try? AVCaptureDeviceInput(device: videoDevice),
+          captureSession.canAddInput(input)
+    else {
+      finish(with: nil)
+      return
+    }
+    captureSession.addInput(input)
+
+    let output = AVCaptureMetadataOutput()
+    guard captureSession.canAddOutput(output) else {
+      finish(with: nil)
+      return
+    }
+    captureSession.addOutput(output)
+    output.setMetadataObjectsDelegate(self, queue: DispatchQueue.main)
+    if output.availableMetadataObjectTypes.contains(.qr) {
+      output.metadataObjectTypes = [.qr]
+    }
+
+    let preview = AVCaptureVideoPreviewLayer(session: captureSession)
+    preview.frame = view.layer.bounds
+    preview.videoGravity = .resizeAspectFill
+    view.layer.addSublayer(preview)
+    previewLayer = preview
+
+    let cancelButton = UIButton(type: .system)
+    cancelButton.setTitle("Cancel", for: .normal)
+    cancelButton.setTitleColor(.white, for: .normal)
+    cancelButton.titleLabel?.font = UIFont.systemFont(ofSize: 16, weight: .semibold)
+    cancelButton.backgroundColor = UIColor.black.withAlphaComponent(0.6)
+    cancelButton.layer.cornerRadius = 18
+    cancelButton.contentEdgeInsets = UIEdgeInsets(top: 8, left: 18, bottom: 8, right: 18)
+    cancelButton.translatesAutoresizingMaskIntoConstraints = false
+    cancelButton.addTarget(self, action: #selector(handleCancel), for: .touchUpInside)
+    view.addSubview(cancelButton)
+
+    let hintLabel = UILabel()
+    hintLabel.text = "Point the camera at a Porta profile QR code"
+    hintLabel.textColor = .white
+    hintLabel.font = UIFont.systemFont(ofSize: 14, weight: .medium)
+    hintLabel.textAlignment = .center
+    hintLabel.numberOfLines = 2
+    hintLabel.backgroundColor = UIColor.black.withAlphaComponent(0.55)
+    hintLabel.layer.cornerRadius = 12
+    hintLabel.clipsToBounds = true
+    hintLabel.translatesAutoresizingMaskIntoConstraints = false
+    view.addSubview(hintLabel)
+
+    NSLayoutConstraint.activate([
+      cancelButton.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 16),
+      cancelButton.trailingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.trailingAnchor, constant: -16),
+      hintLabel.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor, constant: -28),
+      hintLabel.leadingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.leadingAnchor, constant: 24),
+      hintLabel.trailingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.trailingAnchor, constant: -24),
+      hintLabel.heightAnchor.constraint(greaterThanOrEqualToConstant: 40),
+    ])
+
+    DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+      self?.captureSession.startRunning()
+    }
+  }
+
+  override func viewDidLayoutSubviews() {
+    super.viewDidLayoutSubviews()
+    previewLayer?.frame = view.layer.bounds
+  }
+
+  override func viewWillDisappear(_ animated: Bool) {
+    super.viewWillDisappear(animated)
+    if captureSession.isRunning {
+      captureSession.stopRunning()
+    }
+  }
+
+  func metadataOutput(
+    _ output: AVCaptureMetadataOutput,
+    didOutput metadataObjects: [AVMetadataObject],
+    from connection: AVCaptureConnection
+  ) {
+    guard !finished,
+          let readable = metadataObjects.first as? AVMetadataMachineReadableCodeObject,
+          let payload = readable.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines),
+          !payload.isEmpty
+    else { return }
+    finish(with: payload)
+  }
+
+  @objc private func handleCancel() {
+    finish(with: nil)
+  }
+
+  private func finish(with payload: String?) {
+    guard !finished else { return }
+    finished = true
+    if captureSession.isRunning {
+      captureSession.stopRunning()
+    }
+    dismiss(animated: true) { [completion] in
+      completion(payload)
     }
   }
 }

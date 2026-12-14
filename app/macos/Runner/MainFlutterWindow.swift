@@ -4,7 +4,7 @@ import Foundation
 import NetworkExtension
 import Security
 
-class MainFlutterWindow: NSWindow {
+class MainFlutterWindow: NSWindow, NSWindowDelegate {
   private var portaBridge: PortaMacBridge?
 
   override func awakeFromNib() {
@@ -13,14 +13,27 @@ class MainFlutterWindow: NSWindow {
     self.contentViewController = flutterViewController
     self.setFrame(windowFrame, display: true)
     self.title = "Porta"
+    self.delegate = self
 
     RegisterGeneratedPlugins(registry: flutterViewController)
 
     let bridge = PortaMacBridge()
+    bridge.attachWindow(self)
     bridge.register(messenger: flutterViewController.engine.binaryMessenger)
     self.portaBridge = bridge
 
     super.awakeFromNib()
+  }
+
+  func windowShouldClose(_ sender: NSWindow) -> Bool {
+    // Keep Porta alive in the macOS menu bar when closing the main window;
+    // Cmd+Q or "Quit Porta" in the menu bar terminates the application.
+    self.orderOut(nil)
+    return false
+  }
+
+  func handleIncomingURL(_ url: URL) {
+    portaBridge?.handleIncomingURL(url)
   }
 }
 
@@ -334,6 +347,11 @@ private final class PortaMacBridge: NSObject, FlutterStreamHandler {
   private var lastAccountDenial: String = ""
   private var reportTimer: Timer?
   private var observer: NSObjectProtocol?
+  private weak var mainWindow: NSWindow?
+  private var statusItem: NSStatusItem?
+  private var statusMenuItem: NSMenuItem?
+  private var toggleMenuItem: NSMenuItem?
+  private var pendingInitialLink: String?
   private let logTimeFormatter: DateFormatter = {
     let f = DateFormatter()
     f.locale = Locale(identifier: "en_US_POSIX")
@@ -383,6 +401,126 @@ private final class PortaMacBridge: NSObject, FlutterStreamHandler {
   deinit {
     reportTimer?.invalidate()
     if let observer { NotificationCenter.default.removeObserver(observer) }
+    if let statusItem {
+      NSStatusBar.system.removeStatusItem(statusItem)
+    }
+  }
+
+  func attachWindow(_ window: NSWindow) {
+    self.mainWindow = window
+    setupStatusBarItem()
+  }
+
+  func handleIncomingURL(_ url: URL) {
+    let raw = url.absoluteString.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !raw.isEmpty else { return }
+    if let sink = eventSink {
+      let payload: [String: Any] = [
+        "event": "deepLink",
+        "payload": ["uri": raw],
+      ]
+      if let data = try? JSONSerialization.data(withJSONObject: payload),
+         let text = String(data: data, encoding: .utf8) {
+        DispatchQueue.main.async { sink(text) }
+      }
+    } else {
+      pendingInitialLink = raw
+    }
+  }
+
+  private func setupStatusBarItem() {
+    guard statusItem == nil else { return }
+    let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+    if let button = item.button {
+      if #available(macOS 11.0, *) {
+        button.image = NSImage(systemSymbolName: "shield", accessibilityDescription: "Porta")
+        button.image?.isTemplate = true
+      } else {
+        button.title = "Porta"
+      }
+      button.toolTip = "Porta — Disconnected"
+    }
+    let menu = NSMenu()
+    let header = NSMenuItem(title: "Porta · Disconnected", action: nil, keyEquivalent: "")
+    header.isEnabled = false
+    menu.addItem(header)
+    menu.addItem(NSMenuItem.separator())
+
+    let toggle = NSMenuItem(title: "Connect", action: #selector(handleMenuToggle(_:)), keyEquivalent: "")
+    toggle.target = self
+    menu.addItem(toggle)
+
+    let show = NSMenuItem(title: "Show Porta", action: #selector(handleMenuShow(_:)), keyEquivalent: "")
+    show.target = self
+    menu.addItem(show)
+
+    menu.addItem(NSMenuItem.separator())
+    let quit = NSMenuItem(title: "Quit Porta", action: #selector(handleMenuQuit(_:)), keyEquivalent: "q")
+    quit.target = self
+    menu.addItem(quit)
+
+    item.menu = menu
+    self.statusItem = item
+    self.statusMenuItem = header
+    self.toggleMenuItem = toggle
+  }
+
+  private func updateStatusBarItem() {
+    DispatchQueue.main.async { [weak self] in
+      guard let self, let item = self.statusItem else { return }
+      let activeManager = self.managers.values.first(where: {
+        [.connecting, .connected, .reasserting].contains($0.connection.status)
+      })
+      let connected = activeManager?.connection.status == .connected
+      let running = activeManager != nil
+      let statusText = connected ? "Connected" : (running ? "Connecting" : "Disconnected")
+      let profileName = activeManager?.localizedDescription
+        ?? self.managers[self.selectedProfileID]?.localizedDescription
+        ?? ""
+
+      if let button = item.button, #available(macOS 11.0, *) {
+        let symbol = connected ? "shield.fill" : (running ? "shield.lefthalf.filled" : "shield")
+        button.image = NSImage(systemSymbolName: symbol, accessibilityDescription: "Porta \(statusText)")
+        button.image?.isTemplate = true
+        button.toolTip = profileName.isEmpty ? "Porta — \(statusText)" : "Porta — \(statusText) (\(profileName))"
+      }
+      self.statusMenuItem?.title = profileName.isEmpty
+        ? "Porta · \(statusText)"
+        : "Porta · \(statusText) (\(profileName))"
+      self.toggleMenuItem?.title = running ? "Disconnect" : "Connect"
+      self.toggleMenuItem?.isEnabled = running || !self.managers.isEmpty
+    }
+  }
+
+  @objc private func handleMenuToggle(_ sender: Any?) {
+    let activeManagers = managers.values.filter {
+      [.connecting, .connected, .reasserting].contains($0.connection.status)
+    }
+    if !activeManagers.isEmpty {
+      connectGeneration &+= 1
+      for manager in activeManagers {
+        manager.connection.stopVPNTunnel()
+      }
+      emitSnapshot()
+      return
+    }
+    let targetID = selectedProfileID.isEmpty ? managers.keys.sorted().first : selectedProfileID
+    guard let targetID, !targetID.isEmpty else {
+      handleMenuShow(sender)
+      return
+    }
+    connect(id: targetID) { [weak self] _ in
+      self?.emitSnapshot()
+    }
+  }
+
+  @objc private func handleMenuShow(_ sender: Any?) {
+    mainWindow?.makeKeyAndOrderFront(nil)
+    NSApp.activate(ignoringOtherApps: true)
+  }
+
+  @objc private func handleMenuQuit(_ sender: Any?) {
+    NSApp.terminate(nil)
   }
 
   func register(messenger: FlutterBinaryMessenger) {
@@ -477,6 +615,10 @@ private final class PortaMacBridge: NSObject, FlutterStreamHandler {
       } catch {
         result(FlutterError(code: "EXPORT_FAILED", message: error.localizedDescription, details: nil))
       }
+    case "consumeInitialLink":
+      let link = pendingInitialLink
+      pendingInitialLink = nil
+      result(link)
     default:
       result(FlutterMethodNotImplemented)
     }
@@ -1081,6 +1223,7 @@ private final class PortaMacBridge: NSObject, FlutterStreamHandler {
   }
 
   private func sendSnapshotNow() {
+    updateStatusBarItem()
     guard let sink = eventSink else { return }
     let payload: [String: Any] = [
       "event": "snapshot",
@@ -1144,7 +1287,7 @@ private final class PortaMacBridge: NSObject, FlutterStreamHandler {
     let disconnecting = activeStatus == .disconnecting
     let hasError = !connected && !running && !disconnecting && (!lastDisconnectDetail.isEmpty || !lastAccountDenial.isEmpty)
     let tone = connected ? "connected" : (hasError ? "danger" : (running || disconnecting ? "working" : "offline"))
-    let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.1.75"
+    let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.1.76"
     let connectedAt = (connected ? activeConnectedDate : nil).map { isoFormatter.string(from: $0) } ?? ""
     let reportInfo = connected ? latestReportInfo : nil
     let accountInfo = reportInfo?["account"] as? [String: Any]
@@ -1174,6 +1317,12 @@ private final class PortaMacBridge: NSObject, FlutterStreamHandler {
       "transport": (reportInfo?["transport"] as? String) ?? "",
       "mtu": (reportInfo?["mtu"] as? Int) ?? 0,
       "connectedAt": connectedAt,
+      "connectedServer": connected
+        ? ((reportInfo?["server"] as? String)
+            ?? (managers[activeID]?.protocolConfiguration as? NETunnelProviderProtocol)?.providerConfiguration?["serverOrigin"] as? String
+            ?? (managers[activeID]?.protocolConfiguration as? NETunnelProviderProtocol)?.serverAddress
+            ?? "")
+        : "",
       "bytesUploaded": connected ? latestBytesUploaded : 0,
       "bytesDownloaded": connected ? latestBytesDownloaded : 0,
       "uploadRate": connected ? latestUploadRate : 0,

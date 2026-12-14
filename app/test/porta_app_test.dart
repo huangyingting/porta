@@ -6,6 +6,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:porta_app/l10n/strings.dart';
 import 'package:porta_app/main.dart';
 import 'package:porta_app/models/porta_models.dart';
+import 'package:porta_app/services/gateway_prober.dart';
 import 'package:porta_app/services/porta_backend.dart';
 import 'package:porta_app/services/porta_controller.dart';
 import 'package:porta_app/theme/porta_theme.dart';
@@ -20,7 +21,7 @@ class _FakeBackend extends PortaBackend {
 
   PortaSnapshot state = const PortaSnapshot(
     platform: 'linux',
-    version: '0.1.75',
+    version: '0.1.76',
     selectedProfileId: 'p1',
     status: 'Disconnected',
     detail: 'Choose a profile to connect securely.',
@@ -910,6 +911,178 @@ void main() {
     );
     await tester.pump(const Duration(milliseconds: 200));
     expect(find.textContaining('Connected over HTTP/3'), findsOneWidget);
+
+    controller.dispose();
+  });
+
+  testWidgets('Incoming porta:// deep link opens pre-filled ProfileEditorSheet without auto-saving',
+      (WidgetTester tester) async {
+    tester.view.physicalSize = const Size(768, 1024);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(() {
+      tester.view.resetPhysicalSize();
+      tester.view.resetDevicePixelRatio();
+    });
+
+    final backend = _FakeBackend();
+    final controller = PortaController(backend: backend);
+    await tester.pumpWidget(
+      PortaApp(
+        controller: controller,
+        initialProfileUri:
+            'porta://profile?v=1&name=DeepLinkNode&server=https://dl.porta.example:443&token=secret-link-token&bypass_china=1',
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    expect(find.byType(ProfileEditorSheet), findsOneWidget);
+    expect(find.text('DeepLinkNode'), findsOneWidget);
+    expect(find.text('https://dl.porta.example:443'), findsOneWidget);
+    // Visible quick-link field must show a redacted porta:// URI, and the token must stay obscured.
+    expect(find.textContaining('porta://profile?v=1'), findsOneWidget);
+    final tokenFields = tester.widgetList<EditableText>(
+      find.textContaining('secret-link-token'),
+    );
+    expect(tokenFields, hasLength(1));
+    expect(tokenFields.single.obscureText, isTrue);
+    expect(backend.state.profiles.any((p) => p.name == 'DeepLinkNode'), isFalse);
+
+    controller.dispose();
+  });
+
+  testWidgets('Android per-app split tunneling picker filters apps and saves appMode/apps',
+      (WidgetTester tester) async {
+    ProfileDraft? savedDraft;
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: buildPortaTheme(Brightness.dark),
+        home: Scaffold(
+          body: ProfileEditorSheet(
+            strings: const PortaStrings(PortaLocale.en),
+            supportsConnectAtLogin: false,
+            supportsQrScan: true,
+            supportsPerAppSplitTunnel: true,
+            supportsBrowserFingerprint: false,
+            onScanQr: () async => null,
+            onListInstalledApps: () async => const <InstalledAppInfo>[
+              InstalledAppInfo(packageName: 'com.tencent.mm', label: 'WeChat'),
+              InstalledAppInfo(packageName: 'com.android.chrome', label: 'Chrome'),
+            ],
+            onSave: (draft) async {
+              savedDraft = draft;
+              return true;
+            },
+            existing: const PortaProfile(
+              id: 'p1',
+              name: 'Tokyo',
+              serverUrl: 'https://jp.porta.example:443',
+              appMode: 'except',
+              apps: <String>[],
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    // Open searchable app picker, filter for WeChat, check it, confirm, and save.
+    await tester.ensureVisible(find.text('Choose apps'));
+    await tester.tap(find.text('Choose apps'));
+    await tester.pumpAndSettle();
+
+    expect(find.text('WeChat'), findsOneWidget);
+    expect(find.text('Chrome'), findsOneWidget);
+
+    await tester.enterText(find.byType(TextField).last, 'wechat');
+    await tester.pumpAndSettle();
+    expect(find.text('WeChat'), findsOneWidget);
+    expect(find.text('Chrome'), findsNothing);
+
+    await tester.tap(find.text('WeChat'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Done (1)'));
+    await tester.pumpAndSettle();
+
+    await tester.ensureVisible(find.widgetWithText(FilledButton, 'Save Profile'));
+    await tester.tap(find.widgetWithText(FilledButton, 'Save Profile'));
+    await tester.pumpAndSettle();
+
+    expect(savedDraft, isNotNull);
+    expect(savedDraft!.appMode, 'except');
+    expect(savedDraft!.apps, <String>['com.tencent.mm']);
+  });
+
+  testWidgets('StatusHeroCard shows active exit and gateway prober displays RTT & reorders preferred exit',
+      (WidgetTester tester) async {
+    tester.view.physicalSize = const Size(1280, 800);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(() {
+      tester.view.resetPhysicalSize();
+      tester.view.resetDevicePixelRatio();
+    });
+
+    final backend = _FakeBackend();
+    backend.state = const PortaSnapshot(
+      platform: 'linux',
+      selectedProfileId: 'p1',
+      activeProfileId: 'p1',
+      status: 'Connected',
+      detail: 'HTTP/3 MASQUE active',
+      tone: PortaTone.connected,
+      connected: true,
+      running: true,
+      connectedServer: 'https://jp.porta.example:443',
+      profiles: <PortaProfile>[
+        PortaProfile(
+          id: 'p1',
+          name: 'Asia Fleet',
+          serverUrl: 'https://sg.porta.example:443',
+          backupServers: <String>['https://jp.porta.example:443'],
+          selected: true,
+          active: true,
+        ),
+      ],
+    );
+    final controller = PortaController(
+      backend: backend,
+      gatewayProber: GatewayProber(
+        probeEndpoint: (url, _) async => GatewayProbeResult(
+          url: url,
+          host: Uri.parse(url).host,
+          latencyMs: url.contains('jp.') ? 38 : 112,
+          reachable: true,
+        ),
+      ),
+    );
+
+    await tester.pumpWidget(PortaApp(controller: controller));
+    await tester.pump(const Duration(milliseconds: 200));
+
+    // Active connected gateway host pill appears in StatusHeroCard.
+    expect(
+      find.descendant(
+        of: find.byType(StatusHeroCard),
+        matching: find.text('jp.porta.example:443'),
+      ),
+      findsOneWidget,
+    );
+
+    // Run latency probe via Ping button and verify RTT pill on ProfileCard.
+    await tester.tap(find.text('Ping'));
+    await tester.pump(const Duration(milliseconds: 200));
+    expect(find.text('112 ms'), findsOneWidget);
+
+    // Open Exits dialog and promote jp.porta.example:443 as primary exit.
+    await tester.tap(find.text('Exits'));
+    await tester.pump(const Duration(milliseconds: 200));
+    expect(find.text('38 ms'), findsOneWidget);
+    await tester.tap(find.text('Prefer'));
+    await tester.pump(const Duration(milliseconds: 200));
+    expect(backend.state.profiles.first.serverUrl, 'https://jp.porta.example:443');
+    expect(
+      backend.state.profiles.first.backupServers,
+      <String>['https://sg.porta.example:443'],
+    );
 
     controller.dispose();
   });

@@ -25,12 +25,21 @@ abstract class PortaBackend {
   /// True when the native platform supports connect-at-login scheduling.
   bool get supportsConnectAtLogin => false;
 
+  /// True when the native platform supports per-app split tunneling (Android).
+  bool get supportsPerAppSplitTunnel => false;
+
   /// True when the native platform applies per-profile browser fingerprint selection.
   bool get supportsBrowserFingerprint =>
       platformName == 'linux' || platformName == 'windows';
 
   Stream<PortaSnapshot> get snapshots;
   Stream<PortaTrafficSample> get traffic;
+
+  /// Stream of incoming `porta://profile?...` URIs delivered by OS deep links.
+  Stream<String> get incomingLinks => const Stream<String>.empty();
+
+  /// Returns and clears any `porta://profile?...` URI that launched the app.
+  Future<String?> consumeInitialLink() async => null;
 
   Future<void> initialize();
   Future<PortaSnapshot> fetchSnapshot();
@@ -44,6 +53,8 @@ abstract class PortaBackend {
   Future<PortaSnapshot> clearActivity();
   Future<String> exportActivityLog(String content);
   Future<String?> scanQrCode() async => null;
+  Future<List<InstalledAppInfo>> listInstalledApps() async =>
+      const <InstalledAppInfo>[];
   Future<PortaSnapshot?> connectAtLogin() async => null;
 
   void dispose();

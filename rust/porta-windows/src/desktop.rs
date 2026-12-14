@@ -122,6 +122,7 @@ struct DesktopSnapshot {
     transport: String,
     mtu: u16,
     connected_at: String,
+    connected_server: String,
     bytes_uploaded: u64,
     bytes_downloaded: u64,
     upload_rate: u64,
@@ -176,6 +177,7 @@ struct DesktopState {
     transport: String,
     mtu: u16,
     connected_at: String,
+    connected_server: String,
     bytes_uploaded: u64,
     bytes_downloaded: u64,
     upload_rate: u64,
@@ -283,6 +285,7 @@ impl Controller {
                 transport: String::new(),
                 mtu: 0,
                 connected_at: String::new(),
+                connected_server: String::new(),
                 bytes_uploaded: 0,
                 bytes_downloaded: 0,
                 upload_rate: 0,
@@ -1002,6 +1005,7 @@ impl Controller {
                     state.status = "Connecting".to_owned();
                     state.detail = format!("Secure endpoint {remote_address}");
                     state.tone = "warning".to_owned();
+                    state.connected_server = gateway.clone();
                     add_activity(
                         &mut state,
                         &format!("Connection attempt {attempt} to {gateway} ({remote_address})"),
@@ -1974,6 +1978,11 @@ fn snapshot_from(state: &DesktopState, profiles: Vec<Profile>) -> DesktopSnapsho
         transport: state.transport.clone(),
         mtu: state.mtu,
         connected_at: state.connected_at.clone(),
+        connected_server: if state.connected {
+            state.connected_server.clone()
+        } else {
+            String::new()
+        },
         bytes_uploaded: state.bytes_uploaded,
         bytes_downloaded: state.bytes_downloaded,
         upload_rate: state.upload_rate,
@@ -2039,6 +2048,7 @@ fn reset_connection(state: &mut DesktopState) {
     state.transport.clear();
     state.mtu = 0;
     state.connected_at.clear();
+    state.connected_server.clear();
     state.bytes_uploaded = 0;
     state.bytes_downloaded = 0;
     state.upload_rate = 0;

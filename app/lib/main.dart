@@ -9,14 +9,33 @@ import 'theme/porta_theme.dart';
 
 void main(List<String> args) {
   WidgetsFlutterBinding.ensureInitialized();
-  runApp(PortaApp(connectAtLogin: args.contains('--connect-at-login')));
+  String? initialProfileUri;
+  for (final arg in args) {
+    final trimmed = arg.trim();
+    if (trimmed.toLowerCase().startsWith('porta://')) {
+      initialProfileUri = trimmed;
+      break;
+    }
+  }
+  runApp(
+    PortaApp(
+      connectAtLogin: args.contains('--connect-at-login'),
+      initialProfileUri: initialProfileUri,
+    ),
+  );
 }
 
 class PortaApp extends StatefulWidget {
-  const PortaApp({super.key, this.controller, this.connectAtLogin = false});
+  const PortaApp({
+    super.key,
+    this.controller,
+    this.connectAtLogin = false,
+    this.initialProfileUri,
+  });
 
   final PortaController? controller;
   final bool connectAtLogin;
+  final String? initialProfileUri;
 
   @override
   State<PortaApp> createState() => _PortaAppState();
@@ -33,7 +52,10 @@ class _PortaAppState extends State<PortaApp> with WidgetsBindingObserver {
     _ownsController = widget.controller == null;
     _controller =
         widget.controller ?? PortaController(backend: createPlatformBackend());
-    _controller.start(connectAtLogin: widget.connectAtLogin);
+    _controller.start(
+      connectAtLogin: widget.connectAtLogin,
+      initialProfileUri: widget.initialProfileUri,
+    );
   }
 
   @override

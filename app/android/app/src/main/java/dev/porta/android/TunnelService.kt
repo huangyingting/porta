@@ -695,6 +695,7 @@ class TunnelService : VpnService() {
                     }
                     connected = true
                     connectedServerUrl = server
+                    currentConnectedServer = server
                     if (deviceIdentity.attestation.isNotEmpty() && !attested(server, deviceIdentity.id)) {
                         when (
                             val att = attestDevice(
@@ -1381,6 +1382,7 @@ class TunnelService : VpnService() {
         preferredNetwork.set(null)
         currentProfileId = null
         currentProfileName = null
+        currentConnectedServer = ""
         currentSessionId = NO_SESSION
         currentSnapshot = TrafficSnapshot(
             totalDownloadedBytes = downloadedBytes.get(),
@@ -1421,6 +1423,7 @@ class TunnelService : VpnService() {
         worker = null
         currentProfileId = null
         currentProfileName = null
+        currentConnectedServer = ""
         currentSessionId = NO_SESSION
         currentSnapshot = TrafficSnapshot(
             totalDownloadedBytes = downloadedBytes.get(),
@@ -1485,6 +1488,7 @@ class TunnelService : VpnService() {
                 .putExtra(EXTRA_SESSION_ID, currentSessionId),
             STATUS_PERMISSION,
         )
+        PortaTileService.requestRefresh(this)
     }
 
     private fun startStats(runGeneration: Long) {
@@ -1703,6 +1707,7 @@ class TunnelService : VpnService() {
         @Volatile private var currentStatus = "Disconnected"
         @Volatile private var currentProfileId: String? = null
         @Volatile private var currentProfileName: String? = null
+        @Volatile private var currentConnectedServer = ""
         @Volatile private var currentAllowLan = false
         @Volatile private var currentAppMode = AppMode.ALL
         @Volatile private var currentApps = emptyList<String>()
@@ -1740,6 +1745,7 @@ class TunnelService : VpnService() {
 
         fun currentStatus(): String = currentStatus
         fun currentProfileId(): String? = currentProfileId
+        fun currentConnectedServer(): String = currentConnectedServer
         internal fun currentSessionId(): Long = currentSessionId
         internal fun currentTrafficSnapshot(): TrafficSnapshot = currentSnapshot
     }

@@ -23,4 +23,6 @@
     <string name="notification_connected">Secure tunnel connected</string>
     <string name="notification_connected_transport">Connected over %1$s</string>
     <string name="notification_permission_revoked">VPN permission revoked</string>
+    <string name="tile_connected">Connected</string>
+    <string name="tile_no_profile">Add profile</string>
 </resources>

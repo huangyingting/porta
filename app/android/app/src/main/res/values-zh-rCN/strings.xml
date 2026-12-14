@@ -23,4 +23,6 @@
     <string name="notification_connected">安全隧道已连接</string>
     <string name="notification_connected_transport">已通过 %1$s 连接</string>
     <string name="notification_permission_revoked">VPN 权限已撤销</string>
+    <string name="tile_connected">已连接</string>
+    <string name="tile_no_profile">添加配置</string>
 </resources>

@@ -25,6 +25,37 @@ enum PortaTone {
 
 enum LogFilter { all, errors, routing }
 
+String normalizeAppMode(String raw) {
+  switch (raw.trim().toLowerCase()) {
+    case 'only':
+      return 'only';
+    case 'except':
+    case 'exclude':
+      return 'except';
+    default:
+      return 'all';
+  }
+}
+
+class InstalledAppInfo {
+  const InstalledAppInfo({
+    required this.packageName,
+    required this.label,
+  });
+
+  final String packageName;
+  final String label;
+
+  factory InstalledAppInfo.fromJson(Map<String, dynamic> json) {
+    final pkg = _asString(json['packageName']);
+    final lbl = _asString(json['label']);
+    return InstalledAppInfo(
+      packageName: pkg,
+      label: lbl.isNotEmpty ? lbl : pkg,
+    );
+  }
+}
+
 class PortaProfile {
   const PortaProfile({
     required this.id,
@@ -41,6 +72,8 @@ class PortaProfile {
     this.evasion = 'auto',
     this.tlsEch = 'auto',
     this.echConfig = '',
+    this.appMode = 'all',
+    this.apps = const <String>[],
     this.selected = false,
     this.active = false,
     this.status = '',
@@ -60,6 +93,8 @@ class PortaProfile {
   final String evasion;
   final String tlsEch;
   final String echConfig;
+  final String appMode;
+  final List<String> apps;
   final bool selected;
   final bool active;
   final String status;
@@ -80,6 +115,8 @@ class PortaProfile {
       evasion: normalizeEvasion(_asString(json['evasion'], fallback: 'auto')),
       tlsEch: normalizeTlsEch(_asString(json['tlsEch'], fallback: 'auto')),
       echConfig: _asString(json['echConfig']),
+      appMode: normalizeAppMode(_asString(json['appMode'], fallback: 'all')),
+      apps: _asStringList(json['apps']),
       selected: _asBool(json['selected']),
       active: _asBool(json['active']),
       status: _asString(json['status']),
@@ -101,6 +138,8 @@ class PortaProfile {
         'evasion': evasion,
         'tlsEch': tlsEch,
         'echConfig': echConfig,
+        'appMode': appMode,
+        'apps': apps,
         'selected': selected,
         'active': active,
         'status': status,
@@ -135,6 +174,8 @@ class ProfileDraft {
     this.evasion = 'auto',
     this.tlsEch = 'auto',
     this.echConfig = '',
+    this.appMode,
+    this.apps,
   });
 
   final String id;
@@ -151,6 +192,8 @@ class ProfileDraft {
   final String evasion;
   final String tlsEch;
   final String echConfig;
+  final String? appMode;
+  final List<String>? apps;
 
   Map<String, dynamic> toJson() {
     final map = <String, dynamic>{
@@ -170,6 +213,12 @@ class ProfileDraft {
     };
     if (bypassChina != null) {
       map['bypassChina'] = bypassChina;
+    }
+    if (appMode != null) {
+      map['appMode'] = appMode;
+    }
+    if (apps != null) {
+      map['apps'] = apps;
     }
     return map;
   }
@@ -248,10 +297,26 @@ class PortaTrafficSample {
   }
 }
 
+class GatewayProbeResult {
+  const GatewayProbeResult({
+    required this.url,
+    required this.host,
+    this.latencyMs,
+    required this.reachable,
+    this.error,
+  });
+
+  final String url;
+  final String host;
+  final int? latencyMs;
+  final bool reachable;
+  final String? error;
+}
+
 class PortaSnapshot {
   const PortaSnapshot({
     this.platform = 'unknown',
-    this.version = '0.1.75',
+    this.version = '0.1.76',
     this.profiles = const <PortaProfile>[],
     this.selectedProfileId = '',
     this.activeProfileId = '',
@@ -268,6 +333,7 @@ class PortaSnapshot {
     this.transport = '',
     this.mtu = 0,
     this.connectedAt = '',
+    this.connectedServer = '',
     this.bytesUploaded = 0,
     this.bytesDownloaded = 0,
     this.uploadRate = 0,
@@ -304,6 +370,7 @@ class PortaSnapshot {
   final String transport;
   final int mtu;
   final String connectedAt;
+  final String connectedServer;
   final int bytesUploaded;
   final int bytesDownloaded;
   final int uploadRate;
@@ -337,7 +404,7 @@ class PortaSnapshot {
         : null;
     return PortaSnapshot(
       platform: _asString(json['platform'], fallback: 'unknown'),
-      version: _asString(json['version'], fallback: '0.1.75'),
+      version: _asString(json['version'], fallback: '0.1.76'),
       profiles: profiles,
       selectedProfileId: _asString(json['selectedProfileId']),
       activeProfileId: _asString(json['activeProfileId']),
@@ -354,6 +421,7 @@ class PortaSnapshot {
       transport: _asString(json['transport']),
       mtu: _asInt(json['mtu']),
       connectedAt: _asString(json['connectedAt']),
+      connectedServer: _asString(json['connectedServer']),
       bytesUploaded: _asInt(json['bytesUploaded']),
       bytesDownloaded: _asInt(json['bytesDownloaded']),
       uploadRate: _asInt(json['uploadRate']),
@@ -395,6 +463,7 @@ class PortaSnapshot {
       transport: transport,
       mtu: mtu,
       connectedAt: connectedAt,
+      connectedServer: connectedServer,
       bytesUploaded: sample.bytesUploaded,
       bytesDownloaded: sample.bytesDownloaded,
       uploadRate: sample.uploadRate,

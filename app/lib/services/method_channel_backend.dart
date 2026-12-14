@@ -15,6 +15,7 @@ class MethodChannelBackend extends PortaBackend {
 
   final _snapshotController = StreamController<PortaSnapshot>.broadcast();
   final _trafficController = StreamController<PortaTrafficSample>.broadcast();
+  final _linkController = StreamController<String>.broadcast();
   StreamSubscription<dynamic>? _eventSub;
   bool _disposed = false;
 
@@ -27,7 +28,10 @@ class MethodChannelBackend extends PortaBackend {
   }
 
   @override
-  bool get supportsQrScan => Platform.isAndroid;
+  bool get supportsQrScan => Platform.isAndroid || Platform.isIOS;
+
+  @override
+  bool get supportsPerAppSplitTunnel => Platform.isAndroid;
 
   @override
   bool get supportsConnectAtLogin => Platform.isMacOS || Platform.isIOS;
@@ -37,6 +41,22 @@ class MethodChannelBackend extends PortaBackend {
 
   @override
   Stream<PortaTrafficSample> get traffic => _trafficController.stream;
+
+  @override
+  Stream<String> get incomingLinks => _linkController.stream;
+
+  @override
+  Future<String?> consumeInitialLink() async {
+    try {
+      final uri = await _methodChannel.invokeMethod<String>('consumeInitialLink');
+      final trimmed = uri?.trim();
+      return (trimmed != null && trimmed.isNotEmpty) ? trimmed : null;
+    } on PlatformException {
+      return null;
+    } on MissingPluginException {
+      return null;
+    }
+  }
 
   @override
   Future<void> initialize() async {
@@ -61,6 +81,11 @@ class MethodChannelBackend extends PortaBackend {
               _snapshotController.add(PortaSnapshot.fromJson(payloadMap));
             } else if (kind == 'traffic') {
               _trafficController.add(PortaTrafficSample.fromJson(payloadMap));
+            } else if (kind == 'deepLink') {
+              final uri = (payloadMap['uri'] ?? '').toString().trim();
+              if (uri.isNotEmpty) {
+                _linkController.add(uri);
+              }
             }
           } else if (map.containsKey('profiles')) {
             _snapshotController.add(PortaSnapshot.fromJson(map));
@@ -180,10 +205,37 @@ class MethodChannelBackend extends PortaBackend {
   }
 
   @override
+  Future<List<InstalledAppInfo>> listInstalledApps() async {
+    if (!supportsPerAppSplitTunnel) return const <InstalledAppInfo>[];
+    try {
+      final raw = await _methodChannel.invokeMethod<dynamic>('listInstalledApps');
+      if (raw == null) return const <InstalledAppInfo>[];
+      final List<dynamic> list;
+      if (raw is String) {
+        list = jsonDecode(raw) as List<dynamic>;
+      } else if (raw is List) {
+        list = raw;
+      } else {
+        return const <InstalledAppInfo>[];
+      }
+      return list
+          .whereType<Map<dynamic, dynamic>>()
+          .map((item) => InstalledAppInfo.fromJson(Map<String, dynamic>.from(item)))
+          .where((item) => item.packageName.isNotEmpty)
+          .toList(growable: false);
+    } on PlatformException {
+      return const <InstalledAppInfo>[];
+    } on MissingPluginException {
+      return const <InstalledAppInfo>[];
+    }
+  }
+
+  @override
   void dispose() {
     _disposed = true;
     _eventSub?.cancel();
     _snapshotController.close();
     _trafficController.close();
+    _linkController.close();
   }
 }

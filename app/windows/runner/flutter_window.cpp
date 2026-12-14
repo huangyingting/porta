@@ -1,13 +1,77 @@
 #include "flutter_window.h"
 
+#include <flutter/standard_method_codec.h>
+
 #include <optional>
+#include <string>
 
 #include "flutter/generated_plugin_registrant.h"
+#include "resource.h"
+#include "utils.h"
+
+namespace {
+constexpr UINT kTrayCallbackMessage = WM_APP + 101;
+constexpr UINT kTrayIconId = 1;
+constexpr UINT_PTR kMenuShowId = 2001;
+constexpr UINT_PTR kMenuToggleId = 2002;
+constexpr UINT_PTR kMenuHideId = 2003;
+constexpr UINT_PTR kMenuQuitId = 2004;
+
+std::wstring Utf8ToWide(const std::string& value) {
+  if (value.empty()) {
+    return L"";
+  }
+  int len = MultiByteToWideChar(CP_UTF8, 0, value.c_str(),
+                                static_cast<int>(value.size()), nullptr, 0);
+  if (len <= 0) {
+    return L"";
+  }
+  std::wstring wide(static_cast<size_t>(len), L'\0');
+  MultiByteToWideChar(CP_UTF8, 0, value.c_str(),
+                      static_cast<int>(value.size()), wide.data(), len);
+  return wide;
+}
+
+void RegisterPortaUrlProtocol() {
+  wchar_t exe_path[MAX_PATH] = {};
+  DWORD path_len = GetModuleFileNameW(nullptr, exe_path, MAX_PATH);
+  if (path_len == 0 || path_len >= MAX_PATH) {
+    return;
+  }
+  HKEY base_key = nullptr;
+  if (RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\Classes\\porta", 0,
+                      nullptr, 0, KEY_WRITE, nullptr, &base_key,
+                      nullptr) != ERROR_SUCCESS) {
+    return;
+  }
+  const wchar_t* desc = L"URL:Porta Profile";
+  RegSetValueExW(base_key, nullptr, 0, REG_SZ,
+                 reinterpret_cast<const BYTE*>(desc),
+                 static_cast<DWORD>((wcslen(desc) + 1) * sizeof(wchar_t)));
+  const wchar_t* empty = L"";
+  RegSetValueExW(base_key, L"URL Protocol", 0, REG_SZ,
+                 reinterpret_cast<const BYTE*>(empty), sizeof(wchar_t));
+
+  HKEY cmd_key = nullptr;
+  if (RegCreateKeyExW(base_key, L"shell\\open\\command", 0, nullptr, 0,
+                      KEY_WRITE, nullptr, &cmd_key, nullptr) == ERROR_SUCCESS) {
+    std::wstring command = L"\"";
+    command += exe_path;
+    command += L"\" \"%1\"";
+    RegSetValueExW(
+        cmd_key, nullptr, 0, REG_SZ,
+        reinterpret_cast<const BYTE*>(command.c_str()),
+        static_cast<DWORD>((command.size() + 1) * sizeof(wchar_t)));
+    RegCloseKey(cmd_key);
+  }
+  RegCloseKey(base_key);
+}
+}  // namespace
 
 FlutterWindow::FlutterWindow(const flutter::DartProject& project)
     : project_(project) {}
 
-FlutterWindow::~FlutterWindow() {}
+FlutterWindow::~FlutterWindow() { RemoveSystemTray(); }
 
 bool FlutterWindow::OnCreate() {
   if (!Win32Window::OnCreate()) {
@@ -27,6 +91,49 @@ bool FlutterWindow::OnCreate() {
   RegisterPlugins(flutter_controller_->engine());
   SetChildContent(flutter_controller_->view()->GetNativeWindow());
 
+  tray_channel_ =
+      std::make_unique<flutter::MethodChannel<flutter::EncodableValue>>(
+          flutter_controller_->engine()->messenger(), "dev.porta/desktop_tray",
+          &flutter::StandardMethodCodec::GetInstance());
+  tray_channel_->SetMethodCallHandler(
+      [this](const flutter::MethodCall<flutter::EncodableValue>& call,
+             std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>>
+                 result) {
+        if (call.method_name() == "updateTray") {
+          std::string status = "Disconnected";
+          std::string profile;
+          bool running = false;
+          if (const auto* args =
+                  std::get_if<flutter::EncodableMap>(call.arguments())) {
+            if (auto it = args->find(flutter::EncodableValue("status"));
+                it != args->end()) {
+              if (const auto* s = std::get_if<std::string>(&it->second)) {
+                status = *s;
+              }
+            }
+            if (auto it = args->find(flutter::EncodableValue("profile"));
+                it != args->end()) {
+              if (const auto* s = std::get_if<std::string>(&it->second)) {
+                profile = *s;
+              }
+            }
+            if (auto it = args->find(flutter::EncodableValue("running"));
+                it != args->end()) {
+              if (const auto* b = std::get_if<bool>(&it->second)) {
+                running = *b;
+              }
+            }
+          }
+          UpdateTrayTooltip(status, running, profile);
+          result->Success();
+          return;
+        }
+        result->NotImplemented();
+      });
+
+  InitSystemTray();
+  RegisterPortaUrlProtocol();
+
   flutter_controller_->engine()->SetNextFrameCallback([&]() {
     this->Show();
   });
@@ -40,11 +147,79 @@ bool FlutterWindow::OnCreate() {
 }
 
 void FlutterWindow::OnDestroy() {
+  RemoveSystemTray();
+  tray_channel_.reset();
   if (flutter_controller_) {
     flutter_controller_ = nullptr;
   }
 
   Win32Window::OnDestroy();
+}
+
+void FlutterWindow::InitSystemTray() {
+  if (tray_icon_added_ || !GetHandle()) {
+    return;
+  }
+  ZeroMemory(&tray_icon_, sizeof(tray_icon_));
+  tray_icon_.cbSize = sizeof(NOTIFYICONDATAW);
+  tray_icon_.hWnd = GetHandle();
+  tray_icon_.uID = kTrayIconId;
+  tray_icon_.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
+  tray_icon_.uCallbackMessage = kTrayCallbackMessage;
+  tray_icon_.hIcon =
+      LoadIcon(GetModuleHandle(nullptr), MAKEINTRESOURCE(IDI_APP_ICON));
+  wcsncpy_s(tray_icon_.szTip, L"Porta — Disconnected", _TRUNCATE);
+  tray_icon_added_ = Shell_NotifyIconW(NIM_ADD, &tray_icon_) == TRUE;
+}
+
+void FlutterWindow::RemoveSystemTray() {
+  if (!tray_icon_added_) {
+    return;
+  }
+  Shell_NotifyIconW(NIM_DELETE, &tray_icon_);
+  tray_icon_added_ = false;
+}
+
+void FlutterWindow::UpdateTrayTooltip(const std::string& status, bool running,
+                                      const std::string& profile) {
+  tray_running_ = running;
+  std::wstring wide_status = Utf8ToWide(status);
+  if (wide_status.empty()) {
+    wide_status = L"Disconnected";
+  }
+  tray_status_ = wide_status;
+  std::wstring tip = L"Porta — " + wide_status;
+  if (!profile.empty()) {
+    tip += L" (" + Utf8ToWide(profile) + L")";
+  }
+  if (tray_icon_added_) {
+    wcsncpy_s(tray_icon_.szTip, tip.c_str(), _TRUNCATE);
+    Shell_NotifyIconW(NIM_MODIFY, &tray_icon_);
+  }
+}
+
+void FlutterWindow::ShowTrayContextMenu() {
+  HMENU menu = CreatePopupMenu();
+  if (!menu) {
+    return;
+  }
+  std::wstring header = L"Porta · " + tray_status_;
+  AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, header.c_str());
+  AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+  AppendMenuW(menu, MF_STRING, kMenuToggleId,
+              tray_running_ ? L"Disconnect" : L"Connect");
+  AppendMenuW(menu, MF_STRING, kMenuShowId, L"Show Porta");
+  AppendMenuW(menu, MF_STRING, kMenuHideId, L"Hide to Tray");
+  AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+  AppendMenuW(menu, MF_STRING, kMenuQuitId, L"Quit Porta");
+
+  POINT cursor{};
+  GetCursorPos(&cursor);
+  SetForegroundWindow(GetHandle());
+  TrackPopupMenu(menu, TPM_RIGHTBUTTON | TPM_BOTTOMALIGN | TPM_LEFTALIGN,
+                 cursor.x, cursor.y, 0, GetHandle(), nullptr);
+  PostMessage(GetHandle(), WM_NULL, 0, 0);
+  DestroyMenu(menu);
 }
 
 LRESULT
@@ -64,6 +239,35 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
   switch (message) {
     case WM_FONTCHANGE:
       flutter_controller_->engine()->ReloadSystemFonts();
+      break;
+    case kTrayCallbackMessage:
+      if (lparam == WM_LBUTTONUP || lparam == WM_LBUTTONDBLCLK) {
+        ShowWindow(hwnd, SW_SHOW);
+        ShowWindow(hwnd, SW_RESTORE);
+        SetForegroundWindow(hwnd);
+      } else if (lparam == WM_RBUTTONUP || lparam == WM_CONTEXTMENU) {
+        ShowTrayContextMenu();
+      }
+      return 0;
+    case WM_COMMAND:
+      switch (LOWORD(wparam)) {
+        case kMenuShowId:
+          ShowWindow(hwnd, SW_SHOW);
+          ShowWindow(hwnd, SW_RESTORE);
+          SetForegroundWindow(hwnd);
+          return 0;
+        case kMenuHideId:
+          ShowWindow(hwnd, SW_HIDE);
+          return 0;
+        case kMenuToggleId:
+          if (tray_channel_) {
+            tray_channel_->InvokeMethod("toggleConnection", nullptr);
+          }
+          return 0;
+        case kMenuQuitId:
+          DestroyWindow(hwnd);
+          return 0;
+      }
       break;
   }
 
