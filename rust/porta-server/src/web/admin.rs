@@ -224,6 +224,9 @@ pub trait ClientRegistry: Send + Sync {
     fn portal_client_token_matches(&self, client_id: &str, token_hash: &str) -> bool {
         self.portal_client_active(client_id, token_hash)
     }
+    fn is_read_only(&self) -> bool {
+        false
+    }
     fn set_client_limits<'a>(
         &'a self,
         _id: &'a str,
@@ -1066,7 +1069,7 @@ pub fn set_admin_security_headers(response: &mut Response) {
     response.set_header("X-Frame-Options", "DENY");
 }
 
-fn path_unescape(value: &str) -> Option<String> {
+pub(crate) fn path_unescape(value: &str) -> Option<String> {
     let mut output = Vec::with_capacity(value.len());
     let bytes = value.as_bytes();
     let mut index = 0;

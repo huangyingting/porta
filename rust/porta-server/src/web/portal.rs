@@ -1179,6 +1179,12 @@ impl Portal {
             "/portal/logout" if request.method == "POST" => Some(self.sign_out(request)),
             "/portal/admin" => Some(self.serve_admin_page(request, now).await),
             "/portal/downloads" => Some(self.serve_downloads_page(request, now)),
+            "/portal/api/account" if request.is_get_or_head() => {
+                Some(self.serve_portal_account(request, now))
+            }
+            path if path.starts_with("/portal/api/devices/") && request.method == "DELETE" => {
+                Some(self.forget_portal_device(request, now).await)
+            }
             path if path.starts_with("/api/") => self.serve_admin_api(request, now).await,
             path if path.starts_with(CLIENT_DOWNLOAD_PREFIX) => {
                 Some(self.serve_download(request, now))
@@ -1197,6 +1203,121 @@ impl Portal {
         response.set_header("Cache-Control", "no-store");
         response.set_header("X-Content-Type-Options", "nosniff");
         response.without_body_for_head(request)
+    }
+
+    fn serve_portal_account(&self, request: &RequestContext, now: u64) -> Response {
+        let Some(session) = self
+            .session(request, now)
+            .filter(|s| s.role == PortalRole::Client)
+        else {
+            return Response::json(401, br#"{"error":"sign in required"}"#.to_vec());
+        };
+        let clients = match self.registry.list_clients() {
+            Ok(list) => list,
+            Err(_) => {
+                return Response::json(503, br#"{"error":"account state unavailable"}"#.to_vec());
+            }
+        };
+        let Some(client) = clients.into_iter().find(|c| c.id == session.client_id) else {
+            return Response::json(404, br#"{"error":"account not found"}"#.to_vec());
+        };
+        let body = serde_json::to_vec(&serde_json::json!({
+            "id": client.id,
+            "name": client.name,
+            "status": client.status,
+            "enabled": client.enabled,
+            "max_devices": client.max_devices,
+            "device_count": client.device_count,
+            "active_sessions": client.active_sessions,
+            "bytes_uploaded": client.bytes_uploaded,
+            "bytes_downloaded": client.bytes_downloaded,
+            "expires_at": client.expires_at,
+            "monthly_quota_bytes": client.monthly_quota_bytes,
+            "quota_used_bytes": client.quota_used_bytes,
+            "rate_limit_kbps": client.rate_limit_kbps,
+            "read_only": self.registry.is_read_only(),
+            "devices": client.devices,
+        }))
+        .unwrap_or_else(|_| b"{}".to_vec());
+        let mut response = Response::json(200, body);
+        response.set_header("Cache-Control", "private, no-store");
+        response.set_header("X-Content-Type-Options", "nosniff");
+        response.without_body_for_head(request)
+    }
+
+    async fn forget_portal_device(&self, request: &RequestContext, now: u64) -> Response {
+        if !same_origin_portal_request_with_proxies(request, &self.trusted_proxies) {
+            return Response::json(403, br#"{"error":"cross-site request rejected"}"#.to_vec());
+        }
+        let Some(session) = self
+            .session(request, now)
+            .filter(|s| s.role == PortalRole::Client)
+        else {
+            return Response::json(401, br#"{"error":"sign in required"}"#.to_vec());
+        };
+        if self.registry.is_read_only() {
+            return Response::json(
+                403,
+                br#"{"error":"devices must be managed on the primary gateway"}"#.to_vec(),
+            );
+        }
+        let raw_id = request
+            .path
+            .strip_prefix("/portal/api/devices/")
+            .unwrap_or_default();
+        if raw_id.is_empty() || raw_id.contains('/') {
+            return Response::json(400, br#"{"error":"invalid device id"}"#.to_vec());
+        }
+        let Some(device_id) =
+            super::admin::path_unescape(raw_id).filter(|id| !id.is_empty() && !id.contains('/'))
+        else {
+            return Response::json(400, br#"{"error":"invalid device id"}"#.to_vec());
+        };
+        let owns_device = self
+            .registry
+            .list_clients()
+            .ok()
+            .and_then(|list| list.into_iter().find(|c| c.id == session.client_id))
+            .is_some_and(|c| c.devices.iter().any(|d| d.id == device_id));
+        if !owns_device {
+            return Response::json(404, br#"{"error":"device not found"}"#.to_vec());
+        }
+        match self
+            .registry
+            .forget_device(&session.client_id, &device_id)
+            .await
+        {
+            Ok(()) => {
+                self.record(
+                    AuditEvent::new(
+                        crate::ops::audit::Actor {
+                            kind: "client",
+                            id: session.client_id.clone(),
+                            name: session.client_name.clone(),
+                        },
+                        "portal.device.forget",
+                        &device_id,
+                    )
+                    .address(request.client_ip.or(request.peer_ip)),
+                );
+                let mut resp = Response::json(
+                    200,
+                    serde_json::to_vec(&serde_json::json!({ "forgotten": device_id }))
+                        .unwrap_or_else(|_| b"{}".to_vec()),
+                );
+                resp.set_header("Cache-Control", "private, no-store");
+                resp
+            }
+            Err(RegistryError::NotFound) => {
+                Response::json(404, br#"{"error":"device not found"}"#.to_vec())
+            }
+            Err(RegistryError::Invalid(msg)) => Response::json(
+                403,
+                serde_json::to_vec(&serde_json::json!({ "error": msg }))
+                    .unwrap_or_else(|_| b"{}".to_vec()),
+            ),
+            Err(_) => Response::json(503, br#"{"error":"could not remove device"}"#.to_vec()),
+        }
     }
 
     fn sign_in(&self, request: &RequestContext, now: u64) -> Response {
@@ -2728,6 +2849,13 @@ const DOWNLOAD_CATALOG: &[(&str, &str, &str, &str, bool)] = &[
         "x86-64",
         "Desktop app, command line client, and Wintun runtime",
         true,
+    ),
+    (
+        "porta-client-windows-arm64.zip",
+        "Windows",
+        "ARM64",
+        "Command line client, FFI library, and ARM64 Wintun runtime",
+        false,
     ),
     (
         "porta-android-arm64-v8a.apk",
@@ -4941,5 +5069,176 @@ mod tests {
             .handle(&RequestContext::new("GET", "/v1/version").with_host("gw.example"))
             .await
             .is_none());
+    }
+
+    #[tokio::test]
+    async fn portal_self_service_account_and_device_forget_enforces_isolation_and_csrf() {
+        use crate::integration::WebRegistryAdapter;
+        use crate::state::registry::ClientRegistry as StateRegistry;
+        use crate::state::usage::Store as UsageStore;
+        use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        use base64::Engine as _;
+        use p256::ecdsa::signature::hazmat::PrehashSigner as _;
+        use p256::ecdsa::{Signature, SigningKey};
+        use p256::elliptic_curve::Generate as _;
+        use p256::pkcs8::EncodePublicKey as _;
+        use sha2::{Digest as _, Sha256};
+
+        let dir = tempfile::tempdir().unwrap();
+        let token_a = "user-a-token-0123456789abcdef0123";
+        let state = Arc::new(
+            StateRegistry::open(dir.path().join("clients.json"), token_a)
+                .await
+                .unwrap(),
+        );
+        let (summary_b, token_b) = state.create("User B", 3).await.unwrap();
+        let usage = Arc::new(UsageStore::in_memory());
+
+        let enroll_device = |token: String, name: &'static str, nonce_byte: u8| {
+            let state = state.clone();
+            async move {
+                let key = SigningKey::generate();
+                let pub_der = key
+                    .verifying_key()
+                    .to_public_key_der()
+                    .unwrap()
+                    .as_bytes()
+                    .to_vec();
+                let device_id = crate::wire::device_auth::device_id_from_encoded(&pub_der).unwrap();
+                let mut proof = crate::wire::device_auth::Proof {
+                    device_id: device_id.clone(),
+                    name: name.into(),
+                    public_key: URL_SAFE_NO_PAD.encode(&pub_der),
+                    timestamp: time::OffsetDateTime::now_utc().unix_timestamp().to_string(),
+                    nonce: URL_SAFE_NO_PAD.encode([nonce_byte; 16]),
+                    signature: String::new(),
+                };
+                let digest = Sha256::digest(crate::wire::device_auth::signature_payload(
+                    &proof,
+                    &token,
+                    "POST",
+                    "/v1/tunnel",
+                ));
+                let sig: Signature = key.sign_prehash(&digest).unwrap();
+                proof.signature = URL_SAFE_NO_PAD.encode(sig.to_der().as_bytes());
+                let sess = state
+                    .authenticate_device_session(&token, &proof, "POST", "/v1/tunnel")
+                    .await
+                    .unwrap();
+                drop(sess);
+                device_id
+            }
+        };
+
+        let dev_a = enroll_device(token_a.to_owned(), "Phone-A", 1).await;
+        let dev_b = enroll_device(token_b.clone(), "Phone-B", 2).await;
+        assert_ne!(dev_a, dev_b);
+        let _ = summary_b;
+
+        let audit_path = dir.path().join("audit.log");
+        let audit = Arc::new(crate::ops::audit::AuditLog::open(&audit_path).unwrap());
+        let mut portal = Portal::new(
+            WebRegistryAdapter::new(state.clone(), usage),
+            "admin-token-0123456789abcdef",
+            "",
+            false,
+        )
+        .unwrap();
+        portal.audit = Some(audit);
+
+        // 1. Unauthenticated /portal/api/account is rejected with 401.
+        let unauth = portal
+            .handle(&RequestContext::new("GET", "/portal/api/account").with_host("gw.example"))
+            .await
+            .unwrap();
+        assert_eq!(unauth.status, 401);
+
+        // 2. Sign in as User A.
+        let sign_in = portal
+            .handle(
+                &RequestContext::new("POST", "/access")
+                    .with_host("gw.example")
+                    .with_header("Origin", "https://gw.example")
+                    .with_body(format!("token={token_a}").into_bytes()),
+            )
+            .await
+            .unwrap();
+        assert_eq!(sign_in.status, 303);
+        let cookie_a = sign_in
+            .header("Set-Cookie")
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_owned();
+
+        // 3. GET /portal/api/account returns ONLY User A's account and devices.
+        let acct_resp = portal
+            .handle(
+                &RequestContext::new("GET", "/portal/api/account")
+                    .with_host("gw.example")
+                    .with_header("Cookie", &cookie_a),
+            )
+            .await
+            .unwrap();
+        assert_eq!(acct_resp.status, 200);
+        let acct_json: serde_json::Value = serde_json::from_slice(&acct_resp.body).unwrap();
+        assert_eq!(acct_json["device_count"], 1);
+        assert_eq!(acct_json["devices"].as_array().unwrap().len(), 1);
+        assert_eq!(acct_json["devices"][0]["id"], dev_a);
+        assert_eq!(acct_json["read_only"], false);
+
+        // 4. Cross-site DELETE is rejected with 403 CSRF guard.
+        let csrf_resp = portal
+            .handle(
+                &RequestContext::new("DELETE", format!("/portal/api/devices/{dev_a}"))
+                    .with_host("gw.example")
+                    .with_header("Origin", "https://evil.example")
+                    .with_header("Cookie", &cookie_a),
+            )
+            .await
+            .unwrap();
+        assert_eq!(csrf_resp.status, 403);
+
+        // 5. User A cannot forget User B's device (404 isolation).
+        let cross_acct = portal
+            .handle(
+                &RequestContext::new("DELETE", format!("/portal/api/devices/{dev_b}"))
+                    .with_host("gw.example")
+                    .with_header("Origin", "https://gw.example")
+                    .with_header("Cookie", &cookie_a),
+            )
+            .await
+            .unwrap();
+        assert_eq!(cross_acct.status, 404);
+
+        // 6. User A can forget User A's own device (200), removing it and recording an audit event.
+        let del_ok = portal
+            .handle(
+                &RequestContext::new("DELETE", format!("/portal/api/devices/{dev_a}"))
+                    .with_host("gw.example")
+                    .with_header("Origin", "https://gw.example")
+                    .with_header("Cookie", &cookie_a),
+            )
+            .await
+            .unwrap();
+        assert_eq!(del_ok.status, 200);
+
+        let after_resp = portal
+            .handle(
+                &RequestContext::new("GET", "/portal/api/account")
+                    .with_host("gw.example")
+                    .with_header("Cookie", &cookie_a),
+            )
+            .await
+            .unwrap();
+        let after_json: serde_json::Value = serde_json::from_slice(&after_resp.body).unwrap();
+        assert_eq!(after_json["device_count"], 0);
+        assert!(after_json["devices"].as_array().unwrap().is_empty());
+
+        let audit_text = std::fs::read_to_string(&audit_path).unwrap();
+        assert!(audit_text.contains("portal.device.forget"));
+        assert!(audit_text.contains(&dev_a));
+        state.close().await.unwrap();
     }
 }
