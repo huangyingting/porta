@@ -70,5 +70,27 @@ class PortaTileServiceTest {
         assertEquals(validB, selectAlwaysOnProfile(listOf(invalid, validA, validB), "b"))
         assertEquals(validA, selectAlwaysOnProfile(listOf(invalid, validA, validB), "bad"))
         assertEquals(null, selectAlwaysOnProfile(listOf(invalid), "bad"))
+
+        // Sticky restart restores the previously active profile even if another
+        // profile was subsequently selected in the UI.
+        assertEquals(
+            validA,
+            selectRestartProfile(
+                profiles = listOf(invalid, validA, validB),
+                lastActiveId = "a",
+                selectedId = "b",
+                isStickyRestart = true,
+            ),
+        )
+        // Always-On explicit start follows the currently selected profile.
+        assertEquals(
+            validB,
+            selectRestartProfile(
+                profiles = listOf(invalid, validA, validB),
+                lastActiveId = "a",
+                selectedId = "b",
+                isStickyRestart = false,
+            ),
+        )
     }
 }

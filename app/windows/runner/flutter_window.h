@@ -46,6 +46,8 @@ class FlutterWindow : public Win32Window {
   UINT taskbar_created_msg_ = 0;
   bool tray_icon_added_ = false;
   bool tray_running_ = false;
+  bool tray_dart_ready_ = false;
+  std::string pending_deep_link_;
   std::wstring tray_status_ = L"Disconnected";
   std::wstring tray_tip_ = L"Porta — Disconnected";
 };

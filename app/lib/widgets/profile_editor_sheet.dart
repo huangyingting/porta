@@ -155,6 +155,7 @@ class _ProfileEditorSheetState extends State<ProfileEditorSheet> {
         parsed.echConfig.isNotEmpty ||
         parsed.excludeRoutes.isNotEmpty ||
         parsed.excludeDomains.isNotEmpty ||
+        parsed.allowLan ||
         parsed.bypassChina ||
         (parsed.evasion.isNotEmpty && normalizeEvasion(parsed.evasion) != 'auto') ||
         (parsed.tlsEch.isNotEmpty && normalizeTlsEch(parsed.tlsEch) != 'auto');
@@ -173,6 +174,7 @@ class _ProfileEditorSheetState extends State<ProfileEditorSheet> {
     _backupsCtrl.text = parsed.backupServers.join('\n');
     _relayCtrl.text = parsed.relay;
     _transport = normalizeTransport(parsed.transport);
+    _allowLan = parsed.allowLan;
     _bypassChina = parsed.bypassChina;
     _evasion = parsed.evasion.isEmpty ? 'auto' : normalizeEvasion(parsed.evasion);
     _tlsEch = parsed.tlsEch.isEmpty ? 'auto' : normalizeTlsEch(parsed.tlsEch);
@@ -229,6 +231,7 @@ class _ProfileEditorSheetState extends State<ProfileEditorSheet> {
       _backupsCtrl.text = parsed.backupServers.join('\n');
       _relayCtrl.text = parsed.relay;
       _transport = normalizeTransport(parsed.transport);
+      _allowLan = parsed.allowLan;
       _bypassChina = parsed.bypassChina;
       _evasion = parsed.evasion.isEmpty ? 'auto' : normalizeEvasion(parsed.evasion);
       _tlsEch = parsed.tlsEch.isEmpty ? 'auto' : normalizeTlsEch(parsed.tlsEch);
@@ -354,7 +357,7 @@ class _ProfileEditorSheetState extends State<ProfileEditorSheet> {
           isRawPastedPortaUri && excludeDomains.isEmpty ? null : excludeDomains,
       trustedWifiSsids: widget.supportsTrustedWifiSsids
           ? _trustedWifiSsidsCtrl.text
-              .split(RegExp(r'[\r\n,]+'))
+              .split(RegExp(r'[\r\n]+'))
               .map((s) => s.trim())
               .where((s) => s.isNotEmpty)
               .toSet()

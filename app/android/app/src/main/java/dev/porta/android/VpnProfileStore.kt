@@ -172,6 +172,17 @@ internal class VpnProfileStore(private val context: Context) {
     }
     fun selectedProfileId(): String? = repository.selectedProfileId()
     fun select(profileId: String?) { write { repository.select(profileId) } }
+    fun lastActiveProfileId(): String? =
+        preferences.getString(KEY_LAST_ACTIVE_PROFILE, null)?.takeIf { it.isNotEmpty() }
+    fun setLastActiveProfileId(profileId: String?) {
+        val editor = preferences.edit()
+        if (profileId.isNullOrBlank()) {
+            editor.remove(KEY_LAST_ACTIVE_PROFILE)
+        } else {
+            editor.putString(KEY_LAST_ACTIVE_PROFILE, profileId)
+        }
+        editor.apply()
+    }
 
     private fun write(action: () -> Boolean): Boolean {
         return try {
@@ -358,6 +369,7 @@ internal class VpnProfileStore(private val context: Context) {
         private const val TRANSFORMATION = "AES/GCM/NoPadding"
         private const val KEY_PROFILES = "profiles"
         private const val KEY_SELECTED_PROFILE = "selected_profile"
+        private const val KEY_LAST_ACTIVE_PROFILE = "last_active_profile"
         private const val KEY_KEY_ALIAS = "key_alias"
         private const val KEY_ARCHIVE_PREFIX = "recovery_archive:"
         private const val KEY_ID = "id"

@@ -529,9 +529,11 @@ class _HomeScreenState extends State<HomeScreen> {
                                   ),
                                 )
                               : TextButton(
-                                  onPressed: () async {
-                                    await _ctrl.preferGateway(latest, url);
-                                  },
+                                  onPressed: _ctrl.busy
+                                      ? null
+                                      : () async {
+                                          await _ctrl.preferGateway(latest, url);
+                                        },
                                   child: Text(s.useAsPrimary),
                                 ),
                         );

@@ -84,10 +84,31 @@ bool isValidExcludeCidr(String raw) {
   final prefix = int.tryParse(trimmed.substring(slash + 1));
   if (prefix == null || prefix <= 0) return false;
   if (addr.contains(':')) {
-    return prefix <= 128 &&
-        RegExp(r'^[0-9a-fA-F:]+$').hasMatch(addr) &&
-        addr != '::' &&
-        addr != '::1';
+    if (prefix > 128) return false;
+    final List<int> bytes;
+    try {
+      bytes = Uri.parseIPv6Address(addr);
+    } on FormatException {
+      return false;
+    }
+    if (bytes.length != 16) return false;
+    final isZero = bytes.every((b) => b == 0);
+    final isLoopback =
+        bytes.sublist(0, 15).every((b) => b == 0) && bytes[15] == 1;
+    final isMulticast = bytes[0] == 0xff;
+    final isLinkLocal = bytes[0] == 0xfe && (bytes[1] & 0xc0) == 0x80;
+    if (isZero || isLoopback || isMulticast || isLinkLocal) return false;
+    final isV4Mapped = bytes.sublist(0, 10).every((b) => b == 0) &&
+        bytes[10] == 0xff &&
+        bytes[11] == 0xff;
+    if (isV4Mapped) {
+      final b0 = bytes[12];
+      final b1 = bytes[13];
+      if (b0 == 0 || b0 == 127 || b0 >= 224 || (b0 == 169 && b1 == 254)) {
+        return false;
+      }
+    }
+    return true;
   }
   final parts = addr.split('.');
   if (parts.length != 4 || prefix > 32) return false;
@@ -97,7 +118,12 @@ bool isValidExcludeCidr(String raw) {
     if (v == null || v < 0 || v > 255) return false;
     octets.add(v);
   }
-  if (octets[0] == 0 || octets[0] == 127 || octets[0] >= 224) return false;
+  if (octets[0] == 0 ||
+      octets[0] == 127 ||
+      octets[0] >= 224 ||
+      (octets[0] == 169 && octets[1] == 254)) {
+    return false;
+  }
   return true;
 }
 
@@ -421,7 +447,7 @@ class GatewayProbeResult {
 class PortaSnapshot {
   const PortaSnapshot({
     this.platform = 'unknown',
-    this.version = '0.1.79',
+    this.version = '0.1.80',
     this.profiles = const <PortaProfile>[],
     this.selectedProfileId = '',
     this.activeProfileId = '',
@@ -509,7 +535,7 @@ class PortaSnapshot {
         : null;
     return PortaSnapshot(
       platform: _asString(json['platform'], fallback: 'unknown'),
-      version: _asString(json['version'], fallback: '0.1.79'),
+      version: _asString(json['version'], fallback: '0.1.80'),
       profiles: profiles,
       selectedProfileId: _asString(json['selectedProfileId']),
       activeProfileId: _asString(json['activeProfileId']),
@@ -705,6 +731,7 @@ class ParsedProfileUri {
     this.token = '',
     this.transport = 'auto',
     this.relay = '',
+    this.allowLan = false,
     this.bypassChina = false,
     this.excludeRoutes = const <String>[],
     this.excludeDomains = const <String>[],
@@ -720,6 +747,7 @@ class ParsedProfileUri {
   final String token;
   final String transport;
   final String relay;
+  final bool allowLan;
   final bool bypassChina;
   final List<String> excludeRoutes;
   final List<String> excludeDomains;
@@ -822,6 +850,9 @@ class ParsedProfileUri {
       (v) => !v.contains('='),
       orElse: () => '',
     );
+    final allowLanRaw = firstOf(<String>['allow_lan', 'allowLan']).toLowerCase();
+    final allowLan =
+        allowLanRaw == '1' || allowLanRaw == 'true' || allowLanRaw == 'yes';
     final bypassRaw = firstOf(<String>['bypass_china', 'bypassChina']).toLowerCase();
     final bypassChina = bypassRaw == '1' || bypassRaw == 'true' || bypassRaw == 'yes';
     final evasionRaw = firstOf(<String>['evasion']);
@@ -867,6 +898,7 @@ class ParsedProfileUri {
       token: token,
       transport: normalizeTransport(transport),
       relay: relay,
+      allowLan: allowLan,
       bypassChina: bypassChina,
       excludeRoutes: excludeRoutes,
       excludeDomains: excludeDomains,

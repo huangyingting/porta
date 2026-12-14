@@ -83,6 +83,7 @@ class TunnelService : VpnService() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         latestStartId = startId
         if (intent?.action == ACTION_STOP) {
+            VpnProfileStore(this).setLastActiveProfileId(null)
             stopTunnel("Disconnected")
             return START_NOT_STICKY
         }
@@ -90,13 +91,22 @@ class TunnelService : VpnService() {
             intent?.action == ACTION_START -> intent
             intent == null || intent.action == SERVICE_INTERFACE -> {
                 val store = VpnProfileStore(this)
-                val alwaysOn = selectAlwaysOnProfile(store.profiles(), store.selectedProfileId())
-                if (alwaysOn == null) {
+                val isStickyRestart = intent == null
+                val restartProfile = selectRestartProfile(
+                    profiles = store.profiles(),
+                    lastActiveId = store.lastActiveProfileId(),
+                    selectedId = store.selectedProfileId(),
+                    isStickyRestart = isStickyRestart,
+                )
+                if (restartProfile == null) {
                     logEvent("Always-On VPN start skipped: no saved profile configured")
                     return START_NOT_STICKY
                 }
-                logEvent("Always-On VPN starting saved profile ${alwaysOn.name}")
-                startIntent(this, alwaysOn)
+                logEvent(
+                    if (isStickyRestart) "Resuming VPN profile ${restartProfile.name} after service restart"
+                    else "Always-On VPN starting saved profile ${restartProfile.name}",
+                )
+                startIntent(this, restartProfile)
             }
             else -> return START_NOT_STICKY
         }
@@ -137,6 +147,9 @@ class TunnelService : VpnService() {
         }
         val endpointLabel = server.ifEmpty { manifestUrls.firstOrNull().orEmpty() }
         currentProfileId = profileId.ifBlank { endpointLabel }
+        if (profileId.isNotBlank()) {
+            VpnProfileStore(this).setLastActiveProfileId(profileId)
+        }
         currentProfileName = profileLabel.ifBlank {
             if (server.isNotEmpty()) profileName(server) else "Porta"
         }
@@ -211,6 +224,7 @@ class TunnelService : VpnService() {
     }
 
     override fun onRevoke() {
+        VpnProfileStore(this).setLastActiveProfileId(null)
         stopTunnel("VPN permission revoked")
         super.onRevoke()
     }
@@ -635,6 +649,8 @@ class TunnelService : VpnService() {
                 }
             }
 
+            val effectiveExcludeRoutes =
+                buildEffectiveExcludeRoutes(network, runGeneration, attemptActive)
             val candidateQueue = ArrayDeque(endpoints)
             val attemptedEndpoints = HashSet<String>()
             while (candidateQueue.isNotEmpty()) {
@@ -650,7 +666,6 @@ class TunnelService : VpnService() {
                 val candidateEchConfig = candidate.echConfig.ifEmpty { currentEchConfig }
                 val candidateEvasion = candidate.evasion.ifEmpty { currentEvasion }
                 val candidateDohUrls = candidate.dohUrls.ifEmpty { currentDohUrls }
-                val effectiveExcludeRoutes = buildEffectiveExcludeRoutes(network)
                 try {
                     if (!isRunActive(runGeneration)) throw InterruptedException("Tunnel stopped")
                     if (!attemptActive.get()) {
@@ -1461,22 +1476,61 @@ class TunnelService : VpnService() {
         stopSelfResult(effectiveStartId)
     }
 
-    private fun buildEffectiveExcludeRoutes(network: Network): List<String> {
+    private fun buildEffectiveExcludeRoutes(
+        network: Network,
+        runGeneration: Long,
+        attemptActive: AtomicBoolean,
+    ): List<String> {
         val out = LinkedHashSet<String>(currentExcludeRoutes)
-        for (domain in currentExcludeDomains) {
-            val resolved = runCatching { network.getAllByName(domain) }.getOrNull() ?: continue
-            for (addr in resolved) {
-                if (addr.isAnyLocalAddress || addr.isLoopbackAddress || addr.isMulticastAddress || addr.isLinkLocalAddress) {
-                    continue
-                }
-                val host = addr.hostAddress?.substringBefore('%') ?: continue
-                val prefix = if (host.contains(':')) "$host/128" else "$host/32"
-                if (isExcludedPrefix(prefix)) {
-                    out.add(prefix)
+        val domains = currentExcludeDomains.take(64)
+        if (domains.isEmpty() || !isRunActive(runGeneration) || !attemptActive.get()) {
+            return out.toList()
+        }
+        val latch = java.util.concurrent.CountDownLatch(domains.size)
+        val pool = java.util.concurrent.Executors.newFixedThreadPool(domains.size.coerceAtMost(8))
+        val resolvedLock = Any()
+        try {
+            for (domain in domains) {
+                pool.execute {
+                    try {
+                        if (!isRunActive(runGeneration) || !attemptActive.get()) return@execute
+                        val resolved = runCatching { network.getAllByName(domain) }.getOrNull() ?: return@execute
+                        val prefixes = mutableListOf<String>()
+                        for (addr in resolved) {
+                            if (addr.isAnyLocalAddress || addr.isLoopbackAddress || addr.isMulticastAddress || addr.isLinkLocalAddress) {
+                                continue
+                            }
+                            val host = addr.hostAddress?.substringBefore('%') ?: continue
+                            val prefix = if (host.contains(':')) "$host/128" else "$host/32"
+                            if (isExcludedPrefix(prefix)) {
+                                prefixes.add(prefix)
+                            }
+                        }
+                        if (prefixes.isNotEmpty()) {
+                            synchronized(resolvedLock) { out.addAll(prefixes) }
+                        }
+                    } finally {
+                        latch.countDown()
+                    }
                 }
             }
+            val deadlineNanos = System.nanoTime() + TimeUnit.SECONDS.toNanos(2)
+            while (latch.count > 0 && isRunActive(runGeneration) && attemptActive.get()) {
+                val remainingMs = TimeUnit.NANOSECONDS.toMillis(deadlineNanos - System.nanoTime())
+                if (remainingMs <= 0L) break
+                try {
+                    if (latch.await(remainingMs.coerceAtMost(50L), TimeUnit.MILLISECONDS)) {
+                        break
+                    }
+                } catch (_: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                    break
+                }
+            }
+        } finally {
+            pool.shutdownNow()
         }
-        return out.toList()
+        return synchronized(resolvedLock) { out.toList() }
     }
 
     private fun closeVpn() {
@@ -1858,6 +1912,20 @@ internal fun selectAlwaysOnProfile(
     val valid = profiles.filter { it.hasEndpointOrManifest() && isValidToken(it.token) }
     if (valid.isEmpty()) return null
     return valid.firstOrNull { it.id == selectedId } ?: valid.first()
+}
+
+internal fun selectRestartProfile(
+    profiles: List<VpnProfile>,
+    lastActiveId: String?,
+    selectedId: String?,
+    isStickyRestart: Boolean,
+): VpnProfile? {
+    val valid = profiles.filter { it.hasEndpointOrManifest() && isValidToken(it.token) }
+    if (valid.isEmpty()) return null
+    if (isStickyRestart && !lastActiveId.isNullOrBlank()) {
+        valid.firstOrNull { it.id == lastActiveId }?.let { return it }
+    }
+    return selectAlwaysOnProfile(valid, selectedId)
 }
 
 internal fun gatewayHost(server: String): String? = try {

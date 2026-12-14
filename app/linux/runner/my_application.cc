@@ -24,6 +24,10 @@ static constexpr char kSniIntrospectionXml[] =
     "      <arg name='x' type='i' direction='in'/>"
     "      <arg name='y' type='i' direction='in'/>"
     "    </method>"
+    "    <method name='ContextMenu'>"
+    "      <arg name='x' type='i' direction='in'/>"
+    "      <arg name='y' type='i' direction='in'/>"
+    "    </method>"
     "    <signal name='NewTitle'/>"
     "    <signal name='NewIcon'/>"
     "    <signal name='NewStatus'>"
@@ -43,17 +47,83 @@ struct _MyApplication {
   guint sni_watcher_id;
   gchar* tray_title;
   gboolean tray_connected;
+  gboolean tray_running;
+  GtkWidget* tray_menu;
   gchar* initial_deep_link;
 };
 
 G_DEFINE_TYPE(MyApplication, my_application, GTK_TYPE_APPLICATION)
+
+static void tray_menu_show_cb(GtkMenuItem* /*item*/, gpointer user_data) {
+  MyApplication* self = MY_APPLICATION(user_data);
+  if (self->main_window != nullptr) {
+    gtk_widget_show(GTK_WIDGET(self->main_window));
+    gtk_window_present(self->main_window);
+  }
+}
+
+static void tray_menu_toggle_cb(GtkMenuItem* /*item*/, gpointer user_data) {
+  MyApplication* self = MY_APPLICATION(user_data);
+  if (self->tray_channel != nullptr) {
+    fl_method_channel_invoke_method(self->tray_channel, "toggleConnection",
+                                    nullptr, nullptr, nullptr, nullptr);
+  }
+}
+
+static void tray_menu_quit_cb(GtkMenuItem* /*item*/, gpointer user_data) {
+  MyApplication* self = MY_APPLICATION(user_data);
+  if (self->main_window != nullptr) {
+    gtk_window_close(self->main_window);
+  } else {
+    g_application_quit(G_APPLICATION(self));
+  }
+}
+
+static void show_sni_context_menu(MyApplication* self, gint x, gint y) {
+  if (self->tray_menu != nullptr) {
+    gtk_widget_destroy(self->tray_menu);
+    self->tray_menu = nullptr;
+  }
+  GtkWidget* menu = gtk_menu_new();
+  GtkWidget* toggle_item = gtk_menu_item_new_with_label(
+      self->tray_running ? "Disconnect" : "Connect");
+  g_signal_connect(toggle_item, "activate", G_CALLBACK(tray_menu_toggle_cb),
+                   self);
+  gtk_menu_shell_append(GTK_MENU_SHELL(menu), toggle_item);
+
+  GtkWidget* show_item = gtk_menu_item_new_with_label("Show Porta");
+  g_signal_connect(show_item, "activate", G_CALLBACK(tray_menu_show_cb), self);
+  gtk_menu_shell_append(GTK_MENU_SHELL(menu), show_item);
+
+  gtk_menu_shell_append(GTK_MENU_SHELL(menu), gtk_separator_menu_item_new());
+
+  GtkWidget* quit_item = gtk_menu_item_new_with_label("Quit Porta");
+  g_signal_connect(quit_item, "activate", G_CALLBACK(tray_menu_quit_cb), self);
+  gtk_menu_shell_append(GTK_MENU_SHELL(menu), quit_item);
+
+  gtk_widget_show_all(menu);
+  self->tray_menu = menu;
+
+  // D-Bus ContextMenu callbacks have no active GDK trigger event, so pass an
+  // explicit GdkWindow and (x, y) rectangle to gtk_menu_popup_at_rect.
+  GdkWindow* anchor = gdk_get_default_root_window();
+  if (anchor == nullptr && self->main_window != nullptr) {
+    anchor = gtk_widget_get_window(GTK_WIDGET(self->main_window));
+  }
+  if (anchor != nullptr) {
+    GdkRectangle rect = {x, y, 1, 1};
+    gtk_menu_popup_at_rect(GTK_MENU(menu), anchor, &rect,
+                           GDK_GRAVITY_NORTH_WEST, GDK_GRAVITY_NORTH_WEST,
+                           nullptr);
+  }
+}
 
 static void sni_handle_method_call(GDBusConnection* /*connection*/,
                                    const gchar* /*sender*/,
                                    const gchar* /*object_path*/,
                                    const gchar* /*interface_name*/,
                                    const gchar* method_name,
-                                   GVariant* /*parameters*/,
+                                   GVariant* parameters,
                                    GDBusMethodInvocation* invocation,
                                    gpointer user_data) {
   MyApplication* self = MY_APPLICATION(user_data);
@@ -68,6 +138,15 @@ static void sni_handle_method_call(GDBusConnection* /*connection*/,
       fl_method_channel_invoke_method(self->tray_channel, "toggleConnection",
                                       nullptr, nullptr, nullptr, nullptr);
     }
+    g_dbus_method_invocation_return_value(invocation, nullptr);
+  } else if (g_strcmp0(method_name, "ContextMenu") == 0) {
+    gint x = 0;
+    gint y = 0;
+    if (parameters != nullptr &&
+        g_variant_is_of_type(parameters, G_VARIANT_TYPE("(ii)"))) {
+      g_variant_get(parameters, "(ii)", &x, &y);
+    }
+    show_sni_context_menu(self, x, y);
     g_dbus_method_invocation_return_value(invocation, nullptr);
   } else {
     g_dbus_method_invocation_return_error(
@@ -184,6 +263,7 @@ static void tray_method_call_cb(FlMethodChannel* /*channel*/,
     const gchar* status = "Disconnected";
     const gchar* profile = "";
     gboolean connected = FALSE;
+    gboolean running = FALSE;
     if (args != nullptr && fl_value_get_type(args) == FL_VALUE_TYPE_MAP) {
       FlValue* s = fl_value_lookup_string(args, "status");
       if (s != nullptr && fl_value_get_type(s) == FL_VALUE_TYPE_STRING) {
@@ -197,6 +277,10 @@ static void tray_method_call_cb(FlMethodChannel* /*channel*/,
       if (c != nullptr && fl_value_get_type(c) == FL_VALUE_TYPE_BOOL) {
         connected = fl_value_get_bool(c);
       }
+      FlValue* r = fl_value_lookup_string(args, "running");
+      if (r != nullptr && fl_value_get_type(r) == FL_VALUE_TYPE_BOOL) {
+        running = fl_value_get_bool(r);
+      }
     }
     g_free(self->tray_title);
     if (profile != nullptr && std::strlen(profile) > 0) {
@@ -205,6 +289,7 @@ static void tray_method_call_cb(FlMethodChannel* /*channel*/,
       self->tray_title = g_strdup_printf("Porta — %s", status);
     }
     self->tray_connected = connected;
+    self->tray_running = running || connected;
     if (self->dbus != nullptr && self->sni_registration_id != 0) {
       g_dbus_connection_emit_signal(
           self->dbus, nullptr, "/StatusNotifierItem",
@@ -307,6 +392,10 @@ static void my_application_shutdown(GApplication* application) {
   if (self->dbus != nullptr && self->sni_registration_id != 0) {
     g_dbus_connection_unregister_object(self->dbus, self->sni_registration_id);
     self->sni_registration_id = 0;
+  }
+  if (self->tray_menu != nullptr) {
+    gtk_widget_destroy(self->tray_menu);
+    self->tray_menu = nullptr;
   }
   g_clear_object(&self->dbus);
   g_clear_object(&self->tray_channel);

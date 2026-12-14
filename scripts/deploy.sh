@@ -1734,7 +1734,9 @@ PY
   ) || die "release metadata does not contain a valid version"
   # Packages added in later releases are served when the release has them.
   mapfile -t optional_client_assets < <(python3 - \
-    "$release_download_directory/release.json" porta-desktop-linux-amd64.tar.gz <<'PY'
+    "$release_download_directory/release.json" \
+    porta-desktop-linux-amd64.tar.gz \
+    porta-client-windows-arm64.zip <<'PY'
 import json
 import sys
 

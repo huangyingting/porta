@@ -24,7 +24,7 @@ class _FakeBackend extends PortaBackend {
 
   PortaSnapshot state = const PortaSnapshot(
     platform: 'linux',
-    version: '0.1.79',
+    version: '0.1.80',
     selectedProfileId: 'p1',
     status: 'Disconnected',
     detail: 'Choose a profile to connect securely.',
@@ -155,6 +155,7 @@ class _FakeBackend extends PortaBackend {
               id: p.id,
               name: p.name,
               serverUrl: p.serverUrl,
+              backupServers: p.backupServers,
               manifestSources: p.manifestSources,
               bypassChina: p.bypassChina,
               transport: p.transport,
@@ -1442,6 +1443,244 @@ void main() {
 
     controller.dispose();
   });
+
+  test('isValidExcludeCidr strictly validates IPv6 syntax and rejects non-routable aliases', () {
+    expect(isValidExcludeCidr('2001:db8::/32'), isTrue);
+    expect(isValidExcludeCidr('2001::1::2/64'), isFalse);
+    expect(isValidExcludeCidr('fe80::1/64'), isFalse);
+    expect(isValidExcludeCidr('ff02::1/128'), isFalse);
+    expect(isValidExcludeCidr('::ffff:127.0.0.1/128'), isFalse);
+    expect(isValidExcludeCidr('169.254.169.254/32'), isFalse);
+  });
+
+  testWidgets('ProfileEditorSheet preserves comma in trusted Wi-Fi SSID and allow_lan deep-link flag',
+      (WidgetTester tester) async {
+    ProfileDraft? savedSsid;
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: buildPortaTheme(Brightness.dark),
+        home: Scaffold(
+          body: ProfileEditorSheet(
+            key: const ValueKey<String>('ssid-comma'),
+            strings: const PortaStrings(PortaLocale.en),
+            supportsConnectAtLogin: true,
+            supportsQrScan: false,
+            supportsTrustedWifiSsids: true,
+            onScanQr: () async => null,
+            onSave: (draft) async {
+              savedSsid = draft;
+              return true;
+            },
+            existing: const PortaProfile(
+              id: 'p1',
+              name: 'Mac Fleet',
+              serverUrl: 'https://sg.porta.example:443',
+              connectAtLogin: true,
+              trustedWifiSsids: <String>['Home-WiFi'],
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    final ssidField = find.widgetWithText(
+      TextFormField,
+      'Trusted Wi-Fi SSIDs (auto-pause On-Demand)',
+    );
+    await tester.ensureVisible(ssidField);
+    await tester.enterText(ssidField, 'Office,Guest\nHome-WiFi');
+    await tester.pumpAndSettle();
+    await tester.ensureVisible(find.widgetWithText(FilledButton, 'Save Profile'));
+    await tester.tap(find.widgetWithText(FilledButton, 'Save Profile'));
+    await tester.pumpAndSettle();
+
+    expect(savedSsid?.trustedWifiSsids, <String>['Office,Guest', 'Home-WiFi']);
+
+    ProfileDraft? savedAllowLan;
+    await tester.pumpWidget(
+      MaterialApp(
+        key: const ValueKey<String>('allow-lan-app'),
+        theme: buildPortaTheme(Brightness.dark),
+        home: Scaffold(
+          body: ProfileEditorSheet(
+            key: const ValueKey<String>('allow-lan-link'),
+            strings: const PortaStrings(PortaLocale.en),
+            supportsConnectAtLogin: false,
+            supportsQrScan: false,
+            initialProfileUri:
+                'porta://profile?v=1&name=Home&server=https://gw.example.com&token=tok123&allow_lan=1',
+            onScanQr: () async => null,
+            onSave: (draft) async {
+              savedAllowLan = draft;
+              return true;
+            },
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    await tester.ensureVisible(find.widgetWithText(FilledButton, 'Save Profile'));
+    await tester.tap(find.widgetWithText(FilledButton, 'Save Profile'));
+    await tester.pumpAndSettle();
+
+    expect(savedAllowLan?.allowLan, isTrue);
+    expect(savedAllowLan?.serverUrl, contains('allow_lan=1'));
+  });
+
+  test('PortaController ignores stale in-flight update response after origin switches', () async {
+    final firstCompleter = Completer<String?>();
+    final backend = _FakeBackend();
+    backend.state = const PortaSnapshot(
+      platform: 'linux',
+      version: '1.0.0',
+      selectedProfileId: 'p1',
+      profiles: <PortaProfile>[
+        PortaProfile(
+          id: 'p1',
+          name: 'Old',
+          serverUrl: 'https://old.porta.example',
+          selected: true,
+        ),
+      ],
+    );
+    final controller = PortaController(
+      backend: backend,
+      updateChecker: UpdateChecker(
+        fetchVersion: (uri, _) async {
+          if (uri.host == 'old.porta.example') {
+            return firstCompleter.future;
+          }
+          return '1.0.0';
+        },
+      ),
+    );
+    await controller.start();
+
+    // Switch to a newer/different gateway while old.porta.example is still in flight.
+    backend._snapCtrl.add(
+      const PortaSnapshot(
+        platform: 'linux',
+        version: '1.0.0',
+        selectedProfileId: 'p2',
+        profiles: <PortaProfile>[
+          PortaProfile(
+            id: 'p2',
+            name: 'New',
+            serverUrl: 'https://new.porta.example',
+            selected: true,
+          ),
+        ],
+      ),
+    );
+    firstCompleter.complete('9.9.9');
+    await Future<void>.delayed(const Duration(milliseconds: 30));
+
+    expect(controller.availableUpdate, isNull);
+    controller.dispose();
+  });
+
+  test('PortaController.preferGateway waits for async desktop disconnect before saving and reconnecting',
+      () async {
+    final backend = _AsyncDisconnectBackend();
+    final controller = PortaController(backend: backend);
+    await controller.start();
+
+    final ok = await controller.preferGateway(
+      controller.snapshot.profiles.first,
+      'https://jp.porta.example:443',
+    );
+    expect(ok, isTrue);
+    expect(backend.savedWhileBusy, isFalse);
+    expect(controller.snapshot.connected, isTrue);
+    expect(
+      controller.snapshot.profiles.first.serverUrl,
+      'https://jp.porta.example:443',
+    );
+    expect(
+      controller.snapshot.profiles.first.backupServers,
+      <String>['https://sg.porta.example:443'],
+    );
+    controller.dispose();
+  });
+}
+
+class _AsyncDisconnectBackend extends _FakeBackend {
+  bool savedWhileBusy = false;
+
+  _AsyncDisconnectBackend() {
+    state = const PortaSnapshot(
+      platform: 'linux',
+      version: '1.0.0',
+      selectedProfileId: 'p1',
+      activeProfileId: 'p1',
+      status: 'Connected',
+      connected: true,
+      running: true,
+      connectedServer: 'https://sg.porta.example:443',
+      profiles: <PortaProfile>[
+        PortaProfile(
+          id: 'p1',
+          name: 'Fleet',
+          serverUrl: 'https://sg.porta.example:443',
+          backupServers: <String>['https://jp.porta.example:443'],
+          selected: true,
+          active: true,
+        ),
+      ],
+    );
+  }
+
+  @override
+  Future<PortaSnapshot> disconnect() async {
+    // Match real Linux/Windows desktop daemons: return immediately with
+    // running=true & disconnecting=true, then finish teardown asynchronously.
+    state = PortaSnapshot(
+      platform: state.platform,
+      version: state.version,
+      profiles: state.profiles,
+      selectedProfileId: state.selectedProfileId,
+      activeProfileId: state.activeProfileId,
+      status: 'Disconnecting',
+      running: true,
+      disconnecting: true,
+    );
+    _snapCtrl.add(state);
+    unawaited(
+      Future<void>.delayed(const Duration(milliseconds: 40), () {
+        state = PortaSnapshot(
+          platform: state.platform,
+          version: state.version,
+          profiles: state.profiles
+              .map(
+                (p) => PortaProfile(
+                  id: p.id,
+                  name: p.name,
+                  serverUrl: p.serverUrl,
+                  backupServers: p.backupServers,
+                  selected: p.selected,
+                ),
+              )
+              .toList(),
+          selectedProfileId: state.selectedProfileId,
+          status: 'Disconnected',
+        );
+        _snapCtrl.add(state);
+      }),
+    );
+    return state;
+  }
+
+  @override
+  Future<PortaSnapshot> saveProfile(ProfileDraft draft) async {
+    if (state.running || state.disconnecting || state.restoring) {
+      savedWhileBusy = true;
+      throw const PortaBackendException(
+        'profiles cannot be changed while Porta is busy',
+      );
+    }
+    return super.saveProfile(draft);
+  }
 }
 
 class _StaleRefreshBackend extends _FakeBackend {

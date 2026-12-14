@@ -404,23 +404,33 @@ class PortaController extends ChangeNotifier {
 
   Future<UpdateInfo?> checkForUpdates() async {
     if (_disposed || _checkingForUpdates) return null;
-    final origin = _resolveUpdateOrigin();
-    if (origin.isEmpty || _snapshot.version.isEmpty) return null;
+    final requestedOrigin = _resolveUpdateOrigin();
+    if (requestedOrigin.isEmpty || _snapshot.version.isEmpty) return null;
     _checkingForUpdates = true;
+    var needsRecheck = false;
     try {
       final info = await updateChecker.check(
-        gatewayOrigin: origin,
+        gatewayOrigin: requestedOrigin,
         currentVersion: _snapshot.version,
       );
       if (_disposed) return null;
-      _checkedUpdateOrigin = origin;
-      if (info != null) {
+      final currentOrigin = _resolveUpdateOrigin();
+      if (currentOrigin != requestedOrigin) {
+        needsRecheck =
+            currentOrigin.isNotEmpty && _checkedUpdateOrigin != currentOrigin;
+        return null;
+      }
+      _checkedUpdateOrigin = requestedOrigin;
+      if (_availableUpdate != info) {
         _availableUpdate = info;
         _notify();
       }
       return info;
     } finally {
       _checkingForUpdates = false;
+      if (needsRecheck && !_disposed) {
+        unawaited(checkForUpdates());
+      }
     }
   }
 
@@ -457,8 +467,53 @@ class PortaController extends ChangeNotifier {
     }
   }
 
+  Future<bool> _waitUntilTunnelStopped({
+    Duration timeout = const Duration(seconds: 8),
+  }) async {
+    bool isStopped(PortaSnapshot snap) =>
+        !snap.running && !snap.disconnecting && !snap.restoring;
+    if (isStopped(_snapshot)) return true;
+    final completer = Completer<bool>();
+    StreamSubscription<PortaSnapshot>? sub;
+    sub = backend.snapshots.listen((snap) {
+      if (isStopped(snap) && !completer.isCompleted) {
+        completer.complete(true);
+      }
+    });
+    final deadline = DateTime.now().add(timeout);
+    try {
+      while (!_disposed && !completer.isCompleted) {
+        if (isStopped(_snapshot)) return true;
+        final remaining = deadline.difference(DateTime.now());
+        if (remaining <= Duration.zero) return false;
+        final waitStep = remaining < const Duration(milliseconds: 120)
+            ? remaining
+            : const Duration(milliseconds: 120);
+        final done = await completer.future.timeout(
+          waitStep,
+          onTimeout: () => false,
+        );
+        if (done) return true;
+        if (_disposed) return false;
+        try {
+          final polled = await backend.fetchSnapshot();
+          if (_disposed) return false;
+          if (isStopped(polled)) {
+            _applySnapshot(polled);
+            return true;
+          }
+        } catch (_) {}
+      }
+      return isStopped(_snapshot);
+    } finally {
+      await sub.cancel();
+    }
+  }
+
   /// Promotes [preferredUrl] to primary `serverUrl` within [profile] while
   /// keeping all other gateways as `backupServers` for automatic failover.
+  /// On Linux/Windows desktops where active profiles cannot be edited live,
+  /// disconnects, waits for full teardown, saves, and reconnects seamlessly.
   Future<bool> preferGateway(PortaProfile profile, String preferredUrl) async {
     final target = preferredUrl.trim();
     if (target.isEmpty || target == profile.serverUrl) return true;
@@ -468,32 +523,58 @@ class PortaController extends ChangeNotifier {
     ];
     if (!all.contains(target)) return false;
     final reorderedBackups = all.where((u) => u != target).toList(growable: false);
-    final ok = await saveProfile(
-      ProfileDraft(
-        id: profile.id,
-        name: profile.name,
-        serverUrl: target,
-        backupServers: reorderedBackups,
-        transport: profile.transport,
-        allowLan: profile.allowLan,
-        connectAtLogin: profile.connectAtLogin,
-        bypassChina: profile.bypassChina,
-        relay: profile.relay,
-        browser: profile.browser,
-        evasion: profile.evasion,
-        tlsEch: profile.tlsEch,
-        echConfig: profile.echConfig,
-        excludeRoutes: profile.excludeRoutes,
-        excludeDomains: profile.excludeDomains,
-        trustedWifiSsids: backend.supportsTrustedWifiSsids
-            ? profile.trustedWifiSsids
-            : null,
-        localProxy: backend.supportsLocalProxy ? profile.localProxy : null,
-        appMode: backend.supportsPerAppSplitTunnel ? profile.appMode : null,
-        apps: backend.supportsPerAppSplitTunnel ? profile.apps : null,
-      ),
-    );
-    return ok;
+    final wasActiveDesktop = profile.active &&
+        (_snapshot.running || _snapshot.connected) &&
+        (_snapshot.platform == 'linux' || _snapshot.platform == 'windows');
+    _busyCount++;
+    _notify();
+    try {
+      if (wasActiveDesktop) {
+        await disconnect();
+        if (_disposed) return false;
+        final stopped = await _waitUntilTunnelStopped();
+        if (!stopped || _disposed) {
+          _errorMessage = strings.t(
+            'Timed out waiting for the active tunnel to stop before switching exits.',
+            '等待当前隧道断开超时，无法切换首选节点。',
+          );
+          _notify();
+          return false;
+        }
+      }
+      final ok = await saveProfile(
+        ProfileDraft(
+          id: profile.id,
+          name: profile.name,
+          serverUrl: target,
+          backupServers: reorderedBackups,
+          transport: profile.transport,
+          allowLan: profile.allowLan,
+          connectAtLogin: profile.connectAtLogin,
+          bypassChina: profile.bypassChina,
+          relay: profile.relay,
+          browser: profile.browser,
+          evasion: profile.evasion,
+          tlsEch: profile.tlsEch,
+          echConfig: profile.echConfig,
+          excludeRoutes: profile.excludeRoutes,
+          excludeDomains: profile.excludeDomains,
+          trustedWifiSsids: backend.supportsTrustedWifiSsids
+              ? profile.trustedWifiSsids
+              : null,
+          localProxy: backend.supportsLocalProxy ? profile.localProxy : null,
+          appMode: backend.supportsPerAppSplitTunnel ? profile.appMode : null,
+          apps: backend.supportsPerAppSplitTunnel ? profile.apps : null,
+        ),
+      );
+      if (wasActiveDesktop && ok && !_disposed) {
+        await connectProfile(profile.id);
+      }
+      return ok;
+    } finally {
+      _busyCount = (_busyCount - 1).clamp(0, 1 << 20);
+      _notify();
+    }
   }
 
   void setLogFilter(LogFilter filter) {

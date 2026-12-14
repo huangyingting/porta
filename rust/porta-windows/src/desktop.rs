@@ -939,45 +939,57 @@ impl Controller {
                         .map_err(|error| (error.to_string(), None))?,
                 )
             };
-            let proxy_active = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let proxy_gate = porta_client::local_proxy::LocalProxyGate::new(false);
             let local_proxy = if profile.local_proxy.trim().is_empty() {
                 None
             } else {
                 match porta_client::local_proxy::parse_bind_addr(&profile.local_proxy) {
-                    Ok(addr) => match porta_client::local_proxy::LocalProxy::start(
-                        addr,
-                        Arc::clone(&proxy_active),
-                        cancellation.clone(),
-                    )
-                    .await
-                    {
-                        Ok(proxy) => {
+                    Ok(addr) => {
+                        if !addr.ip().is_loopback() && !profile.allow_lan {
                             if let Ok(mut state) = self.lock_state() {
                                 let _ = add_activity(
                                     &mut state,
                                     &format!(
-                                        "Local HTTP/SOCKS5 proxy listening on {} (active while connected)",
-                                        proxy.local_addr()
+                                        "Warning: local proxy {addr} binds a non-loopback address while Allow LAN is disabled; enable Allow LAN so LAN devices can reach it."
                                     ),
                                 );
                             }
-                            Some(proxy)
                         }
-                        Err(err) => {
-                            if let Ok(mut state) = self.lock_state() {
-                                let _ = add_activity(
-                                    &mut state,
-                                    &format!("Local proxy failed to bind {addr}: {err}"),
-                                );
+                        match porta_client::local_proxy::LocalProxy::start(
+                            addr,
+                            proxy_gate.clone(),
+                            cancellation.clone(),
+                        )
+                        .await
+                        {
+                            Ok(proxy) => {
+                                if let Ok(mut state) = self.lock_state() {
+                                    let _ = add_activity(
+                                        &mut state,
+                                        &format!(
+                                            "Local HTTP/SOCKS5 proxy listening on {} (active while connected)",
+                                            proxy.local_addr()
+                                        ),
+                                    );
+                                }
+                                Some(proxy)
                             }
-                            None
+                            Err(err) => {
+                                if let Ok(mut state) = self.lock_state() {
+                                    let _ = add_activity(
+                                        &mut state,
+                                        &format!("Local proxy failed to bind {addr}: {err}"),
+                                    );
+                                }
+                                None
+                            }
                         }
-                    },
+                    }
                     Err(_) => None,
                 }
             };
             let observer_controller = Arc::clone(&self);
-            let proxy_gate = Arc::clone(&proxy_active);
+            let event_gate = proxy_gate.clone();
             let client_outcome = client::run(
                 client::Config {
                     servers,
@@ -1023,11 +1035,11 @@ impl Controller {
                     let connected = observer_controller
                         .lock_state()
                         .is_ok_and(|state| state.connected);
-                    proxy_gate.store(connected, std::sync::atomic::Ordering::Release);
+                    event_gate.set_active(connected);
                 }),
             )
             .await;
-            proxy_active.store(false, std::sync::atomic::Ordering::Release);
+            proxy_gate.set_active(false);
             if let Some(proxy) = local_proxy {
                 proxy.shutdown().await;
             }
