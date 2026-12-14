@@ -2,13 +2,17 @@
 #define RUNNER_FLUTTER_WINDOW_H_
 
 #include <flutter/dart_project.h>
+#include <flutter/encodable_value.h>
 #include <flutter/flutter_view_controller.h>
+#include <flutter/method_channel.h>
+#include <shellapi.h>
 
 #include <memory>
+#include <string>
 
 #include "win32_window.h"
 
-// A window that does nothing but host a Flutter view.
+// A window that hosts the Flutter view and a native Windows system tray icon.
 class FlutterWindow : public Win32Window {
  public:
   // Creates a new FlutterWindow hosting a Flutter view running |project|.
@@ -23,11 +27,25 @@ class FlutterWindow : public Win32Window {
                          LPARAM const lparam) noexcept override;
 
  private:
+  void InitSystemTray();
+  void RemoveSystemTray();
+  void ShowTrayContextMenu();
+  void UpdateTrayTooltip(const std::string& status, bool running,
+                         const std::string& profile);
+
   // The project to run.
   flutter::DartProject project_;
 
   // The Flutter instance hosted by this window.
   std::unique_ptr<flutter::FlutterViewController> flutter_controller_;
+
+  // Platform channel synchronizing tray tooltip/actions with Flutter.
+  std::unique_ptr<flutter::MethodChannel<flutter::EncodableValue>> tray_channel_;
+
+  NOTIFYICONDATAW tray_icon_{};
+  bool tray_icon_added_ = false;
+  bool tray_running_ = false;
+  std::wstring tray_status_ = L"Disconnected";
 };
 
 #endif  // RUNNER_FLUTTER_WINDOW_H_

@@ -1485,6 +1485,7 @@ class TunnelService : VpnService() {
                 .putExtra(EXTRA_SESSION_ID, currentSessionId),
             STATUS_PERMISSION,
         )
+        PortaTileService.requestRefresh(this)
     }
 
     private fun startStats(runGeneration: Long) {

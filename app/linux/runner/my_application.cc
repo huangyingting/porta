@@ -1,15 +1,185 @@
 #include "my_application.h"
 
 #include <flutter_linux/flutter_linux.h>
+#include <gio/gio.h>
+
+#include <cstring>
 
 #include "flutter/generated_plugin_registrant.h"
+
+static constexpr char kSniIntrospectionXml[] =
+    "<node>"
+    "  <interface name='org.kde.StatusNotifierItem'>"
+    "    <property name='Category' type='s' access='read'/>"
+    "    <property name='Id' type='s' access='read'/>"
+    "    <property name='Title' type='s' access='read'/>"
+    "    <property name='Status' type='s' access='read'/>"
+    "    <property name='IconName' type='s' access='read'/>"
+    "    <property name='ItemIsMenu' type='b' access='read'/>"
+    "    <method name='Activate'>"
+    "      <arg name='x' type='i' direction='in'/>"
+    "      <arg name='y' type='i' direction='in'/>"
+    "    </method>"
+    "    <method name='SecondaryActivate'>"
+    "      <arg name='x' type='i' direction='in'/>"
+    "      <arg name='y' type='i' direction='in'/>"
+    "    </method>"
+    "    <signal name='NewTitle'/>"
+    "    <signal name='NewIcon'/>"
+    "    <signal name='NewStatus'>"
+    "      <arg name='status' type='s'/>"
+    "    </signal>"
+    "  </interface>"
+    "</node>";
 
 struct _MyApplication {
   GtkApplication parent_instance;
   char** dart_entrypoint_arguments;
+  GtkWindow* main_window;
+  FlMethodChannel* tray_channel;
+  GDBusConnection* dbus;
+  guint sni_registration_id;
+  gchar* tray_title;
+  gboolean tray_connected;
 };
 
 G_DEFINE_TYPE(MyApplication, my_application, GTK_TYPE_APPLICATION)
+
+static void sni_handle_method_call(GDBusConnection* /*connection*/,
+                                   const gchar* /*sender*/,
+                                   const gchar* /*object_path*/,
+                                   const gchar* /*interface_name*/,
+                                   const gchar* method_name,
+                                   GVariant* /*parameters*/,
+                                   GDBusMethodInvocation* invocation,
+                                   gpointer user_data) {
+  MyApplication* self = MY_APPLICATION(user_data);
+  if (g_strcmp0(method_name, "Activate") == 0) {
+    if (self->main_window != nullptr) {
+      gtk_widget_show(GTK_WIDGET(self->main_window));
+      gtk_window_present(self->main_window);
+    }
+    g_dbus_method_invocation_return_value(invocation, nullptr);
+  } else if (g_strcmp0(method_name, "SecondaryActivate") == 0) {
+    if (self->tray_channel != nullptr) {
+      fl_method_channel_invoke_method(self->tray_channel, "toggleConnection",
+                                      nullptr, nullptr, nullptr, nullptr);
+    }
+    g_dbus_method_invocation_return_value(invocation, nullptr);
+  } else {
+    g_dbus_method_invocation_return_error(
+        invocation, G_DBUS_ERROR, G_DBUS_ERROR_UNKNOWN_METHOD,
+        "Unknown method %s", method_name);
+  }
+}
+
+static GVariant* sni_handle_get_property(GDBusConnection* /*connection*/,
+                                         const gchar* /*sender*/,
+                                         const gchar* /*object_path*/,
+                                         const gchar* /*interface_name*/,
+                                         const gchar* property_name,
+                                         GError** /*error*/,
+                                         gpointer user_data) {
+  MyApplication* self = MY_APPLICATION(user_data);
+  if (g_strcmp0(property_name, "Category") == 0) {
+    return g_variant_new_string("ApplicationStatus");
+  }
+  if (g_strcmp0(property_name, "Id") == 0) {
+    return g_variant_new_string("dev.porta.Porta");
+  }
+  if (g_strcmp0(property_name, "Title") == 0) {
+    return g_variant_new_string(self->tray_title ? self->tray_title : "Porta");
+  }
+  if (g_strcmp0(property_name, "Status") == 0) {
+    return g_variant_new_string("Active");
+  }
+  if (g_strcmp0(property_name, "IconName") == 0) {
+    return g_variant_new_string(self->tray_connected ? "security-high"
+                                                     : "security-low");
+  }
+  if (g_strcmp0(property_name, "ItemIsMenu") == 0) {
+    return g_variant_new_boolean(FALSE);
+  }
+  return nullptr;
+}
+
+static const GDBusInterfaceVTable kSniVTable = {
+    sni_handle_method_call,
+    sni_handle_get_property,
+    nullptr,
+    {nullptr},
+};
+
+static void register_sni_on_bus(GObject* /*source*/, GAsyncResult* res,
+                                gpointer user_data) {
+  MyApplication* self = MY_APPLICATION(user_data);
+  g_autoptr(GError) error = nullptr;
+  GDBusConnection* bus = g_bus_get_finish(res, &error);
+  if (bus == nullptr) {
+    return;
+  }
+  self->dbus = bus;
+  g_autoptr(GDBusNodeInfo) node_info =
+      g_dbus_node_info_new_for_xml(kSniIntrospectionXml, &error);
+  if (node_info == nullptr) {
+    return;
+  }
+  self->sni_registration_id = g_dbus_connection_register_object(
+      self->dbus, "/StatusNotifierItem", node_info->interfaces[0], &kSniVTable,
+      self, nullptr, &error);
+  if (self->sni_registration_id == 0) {
+    return;
+  }
+  g_dbus_connection_call(
+      self->dbus, "org.kde.StatusNotifierWatcher", "/StatusNotifierWatcher",
+      "org.kde.StatusNotifierWatcher", "RegisterStatusNotifierItem",
+      g_variant_new("(s)", "/StatusNotifierItem"), nullptr,
+      G_DBUS_CALL_FLAGS_NONE, -1, nullptr, nullptr, nullptr);
+}
+
+static void tray_method_call_cb(FlMethodChannel* /*channel*/,
+                                FlMethodCall* method_call,
+                                gpointer user_data) {
+  MyApplication* self = MY_APPLICATION(user_data);
+  if (g_strcmp0(fl_method_call_get_name(method_call), "updateTray") == 0) {
+    FlValue* args = fl_method_call_get_args(method_call);
+    const gchar* status = "Disconnected";
+    const gchar* profile = "";
+    gboolean connected = FALSE;
+    if (args != nullptr && fl_value_get_type(args) == FL_VALUE_TYPE_MAP) {
+      FlValue* s = fl_value_lookup_string(args, "status");
+      if (s != nullptr && fl_value_get_type(s) == FL_VALUE_TYPE_STRING) {
+        status = fl_value_get_string(s);
+      }
+      FlValue* p = fl_value_lookup_string(args, "profile");
+      if (p != nullptr && fl_value_get_type(p) == FL_VALUE_TYPE_STRING) {
+        profile = fl_value_get_string(p);
+      }
+      FlValue* c = fl_value_lookup_string(args, "connected");
+      if (c != nullptr && fl_value_get_type(c) == FL_VALUE_TYPE_BOOL) {
+        connected = fl_value_get_bool(c);
+      }
+    }
+    g_free(self->tray_title);
+    if (profile != nullptr && std::strlen(profile) > 0) {
+      self->tray_title = g_strdup_printf("Porta — %s (%s)", status, profile);
+    } else {
+      self->tray_title = g_strdup_printf("Porta — %s", status);
+    }
+    self->tray_connected = connected;
+    if (self->dbus != nullptr && self->sni_registration_id != 0) {
+      g_dbus_connection_emit_signal(
+          self->dbus, nullptr, "/StatusNotifierItem",
+          "org.kde.StatusNotifierItem", "NewTitle", nullptr, nullptr);
+      g_dbus_connection_emit_signal(
+          self->dbus, nullptr, "/StatusNotifierItem",
+          "org.kde.StatusNotifierItem", "NewIcon", nullptr, nullptr);
+    }
+    fl_method_call_respond_success(method_call, nullptr, nullptr);
+    return;
+  }
+  fl_method_call_respond_not_implemented(method_call, nullptr);
+}
 
 // Called when first Flutter frame received.
 static void first_frame_cb(MyApplication* self, FlView* view) {
@@ -22,6 +192,7 @@ static void my_application_activate(GApplication* application) {
 
   GtkWindow* window =
       GTK_WINDOW(gtk_application_window_new(GTK_APPLICATION(application)));
+  self->main_window = window;
   gtk_window_set_default_size(window, 500, 780);
 
   gtk_window_set_title(window, "Porta");
@@ -44,6 +215,14 @@ static void my_application_activate(GApplication* application) {
   gtk_widget_realize(GTK_WIDGET(view));
 
   fl_register_plugins(FL_PLUGIN_REGISTRY(view));
+
+  g_autoptr(FlStandardMethodCodec) codec = fl_standard_method_codec_new();
+  self->tray_channel = fl_method_channel_new(
+      fl_engine_get_binary_messenger(fl_view_get_engine(view)),
+      "dev.porta/desktop_tray", FL_METHOD_CODEC(codec));
+  fl_method_channel_set_method_call_handler(
+      self->tray_channel, tray_method_call_cb, self, nullptr);
+  g_bus_get(G_BUS_TYPE_SESSION, nullptr, register_sni_on_bus, self);
 
   gtk_widget_grab_focus(GTK_WIDGET(view));
 }
@@ -71,19 +250,19 @@ static gboolean my_application_local_command_line(GApplication* application,
 
 // Implements GApplication::startup.
 static void my_application_startup(GApplication* application) {
-  // MyApplication* self = MY_APPLICATION(object);
-
-  // Perform any actions required at application startup.
-
   G_APPLICATION_CLASS(my_application_parent_class)->startup(application);
 }
 
 // Implements GApplication::shutdown.
 static void my_application_shutdown(GApplication* application) {
-  // MyApplication* self = MY_APPLICATION(object);
-
-  // Perform any actions required at application shutdown.
-
+  MyApplication* self = MY_APPLICATION(application);
+  if (self->dbus != nullptr && self->sni_registration_id != 0) {
+    g_dbus_connection_unregister_object(self->dbus, self->sni_registration_id);
+    self->sni_registration_id = 0;
+  }
+  g_clear_object(&self->dbus);
+  g_clear_object(&self->tray_channel);
+  self->main_window = nullptr;
   G_APPLICATION_CLASS(my_application_parent_class)->shutdown(application);
 }
 
@@ -91,6 +270,7 @@ static void my_application_shutdown(GApplication* application) {
 static void my_application_dispose(GObject* object) {
   MyApplication* self = MY_APPLICATION(object);
   g_clear_pointer(&self->dart_entrypoint_arguments, g_strfreev);
+  g_clear_pointer(&self->tray_title, g_free);
   G_OBJECT_CLASS(my_application_parent_class)->dispose(object);
 }
 

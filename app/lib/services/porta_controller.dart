@@ -5,6 +5,7 @@ import 'package:material_ui/material_ui.dart';
 
 import '../l10n/strings.dart';
 import '../models/porta_models.dart';
+import 'desktop_tray.dart';
 import 'porta_backend.dart';
 
 class PortaController extends ChangeNotifier {
@@ -36,6 +37,7 @@ class PortaController extends ChangeNotifier {
 
   StreamSubscription<PortaSnapshot>? _snapSub;
   StreamSubscription<PortaTrafficSample>? _trafficSub;
+  DesktopTrayBridge? _trayBridge;
   Timer? _clockTimer;
   Timer? _clearConfirmTimer;
 
@@ -118,6 +120,9 @@ class PortaController extends ChangeNotifier {
       );
       _trafficSub?.cancel();
       _trafficSub = backend.traffic.listen(_applyTraffic);
+      _trayBridge ??= DesktopTrayBridge(
+        onToggleConnection: togglePrimaryConnection,
+      )..attach();
       _initialized = true;
       await refresh();
       if (connectAtLogin && !_disposed) {
@@ -189,6 +194,7 @@ class PortaController extends ChangeNotifier {
     if (resetHistory) {
       _trafficHistory.clear();
     }
+    _trayBridge?.syncSnapshot(_snapshot);
     _notify();
   }
 
@@ -362,6 +368,8 @@ class PortaController extends ChangeNotifier {
   @override
   void dispose() {
     _disposed = true;
+    _trayBridge?.dispose();
+    _trayBridge = null;
     _clockTimer?.cancel();
     _clearConfirmTimer?.cancel();
     _snapSub?.cancel();
