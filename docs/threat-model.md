@@ -191,14 +191,61 @@ conceal the tunnel from network inspection.
     and preserve sandbox safety; on Linux, privileged kernel-level TCP packet
     splitting, out-of-order segments, and bad-checksum decoy injection remain
     strictly opt-in via NFQUEUE (`--tcp-evasion`).
-- Mainland China direct bypass (`--bypass-china` / `bypass_china=1`) and custom
-  excluded prefixes (`--exclude-route` / `exclude=`) intentionally route matching
-  destination CIDRs directly over the local ISP interface outside the VPN tunnel
-  to reduce latency and cloud egress cost. Traffic to those excluded IPs is
-  visible to the local network just like **Allow local network**, whereas DNS
-  queries continue to travel fail-closed inside the encrypted tunnel (and with
-  `--dns-china-upstream`, only a privacy-truncated `/24` IPv4 or `/56` IPv6
-  EDNS Client Subnet prefix is shared with the configured domestic resolver).
+- Mainland China direct bypass (`--bypass-china` / `bypass_china=1`), custom
+  excluded prefixes (`--exclude-route` / `exclude=`), and custom excluded
+  domains (`exclude_domain=` / `exclude_domains=` / `excludeDomains`)
+  intentionally route matching destinations directly over the local ISP
+  interface outside the VPN tunnel to reduce latency and cloud egress cost.
+  Traffic to those excluded IPs is visible to the local network just like
+  **Allow local network**, whereas DNS queries continue to travel fail-closed
+  inside the encrypted tunnel (and with `--dns-china-upstream`, only a
+  privacy-truncated `/24` IPv4 or `/56` IPv6 EDNS Client Subnet prefix is
+  shared with the configured domestic resolver). Because domain exclusions are
+  resolved via DNS to `/32` and `/128` host bypass routes at connect time,
+  domains hosted behind shared CDN anycast IPs may also cause unrelated sites
+  sharing the same IP to bypass the tunnel, and DNS rotations take effect on
+  the next connection.
+- Optional local HTTP `CONNECT` / SOCKS5 proxy listeners (`--local-proxy` /
+  `localProxy` on Linux and Windows) enforce explicit defense-in-depth
+  boundaries:
+  - By default a bare port binds loopback (`127.0.0.1:PORT`) only. Binding a
+    non-loopback address (such as `0.0.0.0:1080` for LAN sharing with game
+    consoles or Apple TV) exposes an unauthenticated proxy to the attached LAN
+    and requires enabling **Allow local network** (`allow_lan`); do not bind
+    non-loopback addresses on untrusted or public Wi-Fi networks.
+  - `LocalProxyGate` refuses new proxy requests (`503` / SOCKS5 `0x02`) while
+    disconnected or reconnecting and immediately cancels all live relayed
+    streams when the tunnel drops. Proxy sockets follow host OS routing, so
+    excluded routes (`--bypass-china`, custom CIDRs/domains) or
+    `--manual-network` without routes will follow those OS routes rather than
+    forcing traffic into the tunnel.
+  - Single-lookup validated dialing blocks loopback (`127.0.0.0/8`, `::1`,
+    `::ffff:127.0.0.0/104`), link-local (`169.254.0.0/16`, `fe80::/10`),
+    unspecified, multicast, broadcast, and host-assigned interface IPs
+    (`getifaddrs` on Unix, adapter bind check on Windows) to prevent LAN-to-host
+    SSRF and DNS rebinding, and a single total handshake deadline bounds
+    Slowloris slot exhaustion (256 concurrent streams max).
+- `porta://profile` deep links embed an account access token (and optional
+  `manifest_secret`). All five graphical apps open a confirmation editor
+  (auto-expanding **Advanced options** when bypass/relay/evasion flags are
+  present) and redact tokens in visible inputs rather than auto-saving. Linux
+  scrubs `porta://` arguments from `argv` in `main.cc` before entering GLib so
+  tokens do not persist in `/proc/<pid>/cmdline`, and Windows zeros buffered
+  `WM_COPYDATA` URIs with `SecureZeroMemory`; however, launching a `porta://`
+  URL from a browser on Windows still passes the URI through OS process
+  creation, where local process-creation auditing (if enabled) can record it.
+- Browser Portal self-service (`GET /portal/api/account` and
+  `DELETE /portal/api/devices/{device_id}`) strictly isolates each client
+  session to its own `client_id`, enforces same-origin CSRF checks on `DELETE`,
+  records `portal.device.forget` audit events, and refuses mutations (`403`) on
+  read-only federated replicas. Quota-exhausted or expired accounts with a
+  valid enabled token may still read `/portal/api/account` so users can inspect
+  why their tunnel stopped, while disabled or rotated tokens are immediately
+  revoked (`401`). Under the default `open` enrollment policy, forgetting an
+  active device revokes its current session immediately, but if that device
+  still holds the account token and auto-reconnects, it can re-enroll a new
+  slot unless the administrator rotates the token or switches enrollment to
+  `approval` or `closed`.
 - Keyless federated replicas mirror account token hashes, public device keys,
   and pre-signed manifests (`mirrored-manifest.json`) without holding the
   manifest ECDSA signing private key or admin credentials. With

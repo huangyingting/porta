@@ -48,8 +48,8 @@ flowchart LR
 
 - **高韧性多传输隧道：** 自动按 HTTP/3 MASQUE → 多通道 HTTP/2 → WebSocket 救援切换；内置 Chrome、Edge、Firefox 真实抓包级 TLS/QUIC/H2/H3 握手指纹；自动 MTU 探测、内层 TCP MSS 钳制与认证 HTTPS 正向代理。
 - **单配置全球负载均衡与抗审查：** 支持 ECDSA P-256 签名及 AES-256-GCM 加密网关清单（`https://` R2/CDN、`dns:` DoH TXT 分片、`inline:` 冷启动种子与隧道内 Gossip 刷新）、抗污染多 ASN DoH + Happy Eyeballs v2 + NAT64 合成、主动探测伪装反代（`--camouflage-upstream`）、TLS SNI 伪装 + 证书指纹锁定、可选 RFC 兼容 DPI 规避（`--evasion off|auto|aggressive`，含微步距 TCP/TLS `ClientHello` 记录分片、SNI 变体、RFC 7685 填充、RFC 9849 TLS ECH 与 DoH `HTTPS` 记录发现、QUIC 诱饵 `CRYPTO` 帧及实时规避遥测），以及中国大陆直连分流（`--bypass-china`）。
-- **五大平台统一客户端：** `app/` 提供跨平台共享 Flutter UI，底层直连原生隧道引擎（Windows `porta_windows.dll` Wintun/WFP、Linux `porta-client --daemon` Unix Socket、Android `VpnService`/JNI、iOS & macOS `PortaKit`/`NEPacketTunnelProvider`）；默认 Fail-closed 防泄漏保护、公共 Wi-Fi 认证暂停，原生支持英文与简体中文。
-- **集群治理与低成本运维：** 每设备独立 ECDSA P-256 密钥、TPM 2.0 与 Android Key Attestation 硬件证明、OIDC 单点登录、多角色 RBAC + 2FA + 审计日志、无密钥多区域联邦副本、多跳级联中继、节点连接数/月流量/出口带宽护栏、零停机 `SIGHUP` 热升级、自动备份与 Prometheus 告警。
+- **五大平台统一客户端（手机、平板与桌面）：** `app/` 提供自适应 Material 3 跨平台共享 Flutter UI，底层直连原生隧道引擎（Windows x64 桌面与 ARM64 CLI/FFI `porta_windows.dll` Wintun/WFP、Linux `porta-client --daemon` Unix Socket、Android `VpnService`/JNI、iOS/iPadOS & macOS `PortaKit`/`NEPacketTunnelProvider`）；内置系统托盘（macOS 菜单栏、Windows 托盘、Linux SNI 托盘）、Android 快捷设置磁贴与 Always-On VPN、Apple 受信任 Wi-Fi 自动暂停、全平台 `porta://` 深度链接、Android & iOS 原生相机扫码、自定义网段/域名直连与 Android 分应用分流、实时出口延迟探测与首选节点切换、可选本地 HTTP `CONNECT`/SOCKS5 代理与局域网共享、一键网络诊断、客户端更新提醒、Fail-closed 防泄漏保护、公共 Wi-Fi 认证暂停，以及中英双语界面。
+- **集群治理、用户自助与低成本运维：** 每设备独立 ECDSA P-256 密钥、TPM 2.0 与 Android Key Attestation 硬件证明、OIDC 单点登录、多角色 RBAC + 2FA + 审计日志、浏览器下载门户配额与设备自助管理、无密钥多区域联邦副本、多跳级联中继、节点连接数/月流量/出口带宽护栏、零停机 `SIGHUP` 热升级、自动备份与 Prometheus 告警。
 
 ## 快速开始
 
@@ -124,8 +124,8 @@ unset PORTA_UPSTREAM_TOKEN
 
 ### 3. 连接客户端
 
-1. **门户下载与图形客户端（Windows、Linux、Android、iOS、macOS）：**
-   浏览器打开 `https://vpn.example.com`（或自定义端口），输入客户端令牌或通过组织 SSO 登录，下载对应安装包后点击**复制配置**（Android 可直接扫配置二维码），一步导入即可连接。图文步骤请参见[用户手册](docs/zh-CN/user-manual.md)。
+1. **下载门户与图形客户端（Windows、Linux、Android、iOS、macOS）：**
+   浏览器打开 `https://vpn.example.com`（或自定义端口），输入客户端令牌或通过组织 SSO 登录，可自助查看月流量配额与设备列表、下载对应安装包（含 Windows x64 / ARM64），再通过 `porta://profile` 深度链接、**复制配置**，或在 Android / iOS 上直接扫配置二维码一步导入。图文步骤请参见[用户手册](docs/zh-CN/user-manual.md)。
 2. **Linux 命令行客户端：**
    ```bash
    chmod +x porta-client-linux-amd64

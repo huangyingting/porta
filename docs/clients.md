@@ -23,7 +23,8 @@ Available packages:
 
 - `porta-client-linux-amd64`
 - `porta-client-linux-arm64`
-- `porta-client-windows-amd64.zip`
+- `porta-client-windows-amd64.zip` (desktop app, CLI, FFI library, and amd64 Wintun)
+- `porta-client-windows-arm64.zip` (Windows ARM64 CLI, FFI library, and arm64 Wintun)
 - `porta-desktop-linux-amd64.tar.gz` (the Linux desktop app and its service)
 - `porta-android-arm64-v8a.apk`
 - `porta-android-armeabi-v7a.apk`
@@ -791,22 +792,50 @@ Rust `porta-apple` C-ABI static library (`Porta.xcframework`):
   device's ECDSA P-256 `d-...` identity (Secure Enclave where available) live
   in the App Group Keychain shared only between the app and its
   `NEPacketTunnelProvider` extension.
-- **Full `porta://profile?...` onboarding:** Use **Paste setup** (after **Copy
-  setup** on the Downloads page) or open a `porta://profile?...` link directly
-  to import single-profile global discovery (`manifests`, `manifest_key`,
-  `manifest_secret`, `doh`, `sni`, `thumbprint`, `ws_path`, `bypass_china`,
-  `exclude_routes`, `relays`, and `browser`). Editing an existing profile
-  preserves all saved manifest and censorship-resistance fields.
-- **Fail-closed protection:** Full tunnels enable `includeAllNetworks` and add
-  an IPv6 blackhole shield when connected to IPv4-only gateways; split tunnels
-  automatically clear `includeAllNetworks` so non-tunnelled traffic stays on
-  the local network.
+- **Full `porta://profile?...` & native QR onboarding:** Scan a profile QR
+  code with the built-in iOS/iPadOS camera scanner (`AVCaptureSession`), open a
+  `porta://profile?...` deep link directly (`SceneDelegate` on iOS,
+  `application(_:open:)` on macOS), or use **Paste setup** to import
+  single-profile global discovery (`manifests`, `manifest_key`,
+  `manifest_secret`, `doh`, `sni`, `thumbprint`, `ws_path`, `allow_lan`,
+  `bypass_china`, `exclude`, `exclude_domain` / `exclude_domains`, `relays`,
+  and `browser`). Editing an existing profile preserves all saved manifest and
+  censorship-resistance fields.
+- **Trusted Wi-Fi SSIDs, active-exit status & macOS menu bar:** Configure
+  **Trusted Wi-Fi SSIDs** (one per line) to auto-pause Apple VPN On-Demand via
+  `NEOnDemandRuleDisconnect`; `TunnelReport.server` reports the live connected
+  gateway origin across failovers; macOS adds an `NSStatusItem` menu bar icon
+  with hide-on-close.
+- **Fail-closed protection:** Full tunnels enable `includeAllNetworks` when no
+  bypass routes are configured and add an IPv6 blackhole shield when connected
+  to IPv4-only gateways; split tunnels or profiles with bypass routes switch to
+  `enforceRoutes` so excluded prefixes keep using the local network.
 - **Distribution:** CI validates `Porta.xcframework`, Swift tests, and unsigned
   Flutter iOS/macOS builds on every push, and the **Apple release** workflow
   archives, signs, and uploads both apps to App Store Connect / TestFlight
   (see [`apple/README.md`](../apple/README.md#releasing)). Apple does not
   expose device-key hardware attestation to servers, so accounts requiring
   hardware-protected devices refuse Apple clients.
+
+## Local HTTP CONNECT / SOCKS5 proxy (Linux & Windows)
+
+Linux (`porta-client` CLI and `porta-client --daemon`) and Windows
+(`porta-cli.exe` and `porta.exe`) include an optional pure-Rust local
+**HTTP `CONNECT` + SOCKS5 (RFC 1928)** listener (`--local-proxy` or the
+**Local HTTP/SOCKS5 proxy** profile field):
+
+- Accepts `127.0.0.1:PORT`, `[::1]:PORT`, a bare non-zero port (bound to
+  `127.0.0.1:PORT`), or a LAN address such as `0.0.0.0:1080` for trusted LAN
+  sharing (enable **Allow local network** / `--allow-lan` when binding
+  non-loopback addresses).
+- Gated by `LocalProxyGate`: refuses new dials (`503` / SOCKS5 `0x02`) while
+  disconnected or reconnecting and cancels all active relayed streams
+  immediately upon tunnel drop.
+- Enforces a single total handshake deadline (Slowloris defense), caps
+  concurrency at 256 streams, preserves early `CONNECT` payloads across the
+  8 KiB header boundary, and blocks loopback, link-local, multicast, broadcast,
+  IPv4-mapped IPv6, and host-assigned interface IPs (`getifaddrs` on Unix,
+  adapter bind check on Windows) to prevent LAN-to-host SSRF.
 
 ## Forward proxy clients
 

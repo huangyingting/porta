@@ -51,15 +51,17 @@ Porta 通过加密隧道将您的电脑、手机或平板连接到组织内部�
 
 下载页提供对应平台的安装包、您的账户状态与限额（有效期、月流量配额、限速），以及配置区域：
 
-- **配置二维码**：供 Android 客户端内直接扫码导入；
-- **复制配置（Copy setup）**：复制完整的 `porta://profile?...` 配置链接，可直接粘贴到 **Windows、Linux、Android、iPhone/iPad 与 Mac** 的 Porta 客户端；
+- **配置二维码**：供 **Android 与 iPhone/iPad** 客户端内置相机直接扫码导入；
+- **一键深度链接与复制配置（Copy setup）**：直接点击 `porta://profile?...` 链接或复制后粘贴到 **Windows、Linux、Android、iPhone/iPad 与 Mac** 的 Porta 客户端（均会弹出确认表单，绝不静默保存）；
+- **自助配额与设备管理**：实时查看本月已用/总流量配额、到期时间、限速与已注册设备列表（即使配额用尽或到期，已登录会话仍可查看状态以确认断连原因），在主网关下载页可通过自定义确认弹窗自助**忘记（移除）**闲置旧设备释放槽位（边缘只读副本仅展示状态，需在主网关执行移除）；
 - **服务器地址与令牌**：如需手动填写，可展开查看并复制。
 
 ![Porta 下载页展示各平台安装包与配置导入方式](../images/portal-downloads.png)
 
 | 设备 | 推荐安装包 |
 | --- | --- |
-| Windows 10 / 11（64 位） | `porta-client-windows-amd64.zip`（含桌面端 `porta.exe` 与命令行 `porta-cli.exe`） |
+| Windows 10 / 11（x64 桌面与命令行） | `porta-client-windows-amd64.zip`（含桌面端 `porta.exe` 与命令行 `porta-cli.exe`） |
+| Windows 11（ARM64 设备命令行 / FFI） | `porta-client-windows-arm64.zip`（含 `porta-cli.exe`、`porta_windows.dll` 与 ARM64 `wintun.dll`） |
 | 主流 Android 手机和平板 | `porta-android-arm64-v8a.apk` |
 | 较老的 32 位 Android 设备 | `porta-android-armeabi-v7a.apk` |
 | Android 模拟器 / x86-64 Chromebook | `porta-android-x86_64.apk` |
@@ -152,10 +154,11 @@ unset PORTA_TOKEN
 
 Porta 通过 Apple 原生 `NEPacketTunnelProvider`（`PortaKit`）在 Wi-Fi 与 5G/LTE（含纯 IPv6 蜂窝网）上稳定运行。
 
-1. 打开 **Porta** 点击右上角 **+**（或直接点击打开 `porta://profile?...` 链接）：
-   - **粘贴配置（推荐）**：在 Safari 打开下载页点击**复制配置**，回到 Porta 点击**粘贴配置**；
+1. 打开 **Porta** 点击右上角 **+**（或直接点击打开 `porta://profile?...` 深度链接）：
+   - **扫描二维码**：直接使用 iPhone/iPad 内置原生相机扫描下载页上的配置二维码；
+   - **粘贴配置**：在 Safari 打开下载页点击**复制配置**，回到 Porta 点击**粘贴配置**；
    - **手动输入**：填写配置名称、网关地址和访问令牌。
-2. 若导入的是清单驱动配置，网关栏会自动显示**由清单托管（可选）**并展示 **Fleet Auto** / **China Direct** 标签。按需勾选**允许局域网**或**自动连接（VPN On-Demand）**后保存。
+2. 若导入的是清单驱动配置，网关栏会自动显示**由清单托管（可选）**并展示 **Fleet Auto** / **China Direct** 标签。按需勾选**允许局域网**、**自动连接（VPN On-Demand）**及**受信任 Wi-Fi 名称（每行一个）**后保存。
 3. 点击**连接**或开启开关，首次使用按系统提示通过面容 ID / 触控 ID / 密码允许添加 VPN 配置。
 
 <p>
@@ -174,6 +177,15 @@ Porta 原生支持 Apple 芯片与 Intel Mac，底层同样基于系统 `NEPacke
 3. 因为隧道运行在系统网络扩展中，关闭或最小化窗口后连接仍会保持活跃；配置同时会出现在**系统设置 → VPN** 中。
 
 <img src="../images/macos-connected.png" alt="macOS 已连接界面" width="640">
+
+### 本地 HTTP `CONNECT` / SOCKS5 代理与局域网共享（Linux 与 Windows）
+
+如需让特定命令行工具（`git`、`curl`）或可信家庭局域网设备（游戏主机、Apple TV 等）经由当前已连接的 Porta 隧道上网，可启用可选本地双协议代理：
+
+- **桌面端：** 在配置编辑页展开**高级选项**，于**本地 HTTP/SOCKS5 代理**填写 `127.0.0.1:1080`（或仅填端口号 `1080`，默认仅本机回环可达），或在可信家庭局域网中填写 `0.0.0.0:1080` 并同时勾选**允许局域网**。
+- **命令行：** 为 `porta-client` / `porta-cli.exe` 传入 `--local-proxy 127.0.0.1:1080`（局域网共享：`--local-proxy 0.0.0.0:1080 --allow-lan`）。
+
+本地代理仅在隧道处于**已连接**状态时放行流量，断线或重连会立即终止所有存量代理流，并拦截回环、链路本地与本机各网卡 IP 防止 SSRF；请勿在公共 Wi-Fi 上监听 `0.0.0.0`。
 
 ### 免安装 VPN 的浏览器与应用代理
 
@@ -197,13 +209,20 @@ Porta 原生支持 Apple 芯片与 Intel Mac，底层同样基于系统 `NEPacke
 | **备用网关（Backup gateways）** | 全平台 | 同一账户下的备用网关列表，故障时自动探测切换。 |
 | **中继地址（Relay address）** | 全平台 | 管理员提供的 `IP:端口` 或 `[IPv6]:端口` 清洁入口，在直连受阻时使用。 |
 | **允许局域网（Allow local network）** | 全平台 | 保持打印机、NAS、AirPlay/Chromecast 等本地局域网设备直连可达，同时外网与所有 DNS 仍经隧道加密。 |
+| **直连绕过 IP/网段（Bypass IP/CIDR routes）** | 全平台 | 全隧道下直连本地网络的自定义 IPv4/IPv6 CIDR（每行一条，保存时严格校验 IPv4/IPv6 语法）。 |
+| **直连绕过域名（Bypass domains）** | 全平台 | 建连时解析为 `/32`、`/128` 主机直连路由的域名列表（每行一个；注意同享 CDN IP 的站点也会直连）。 |
+| **本地 HTTP/SOCKS5 代理** | Windows / Linux | 可选本地代理地址（如 `127.0.0.1:1080` 或局域网共享 `0.0.0.0:1080`），随隧道连接自动启用。 |
 | **自动连接（Connect automatically）** | Windows / Linux / macOS / iOS | 开机/登录自动连接，或启用 Apple VPN On-Demand（同一时间仅一个配置开启）。 |
-| **重启后自动重连** | Android | 手机/平板重启后自动恢复该配置连接。 |
+| **受信任 Wi-Fi 名称（Trusted Wi-Fi SSIDs）** | iOS / iPadOS / macOS | 每行填写一个 Wi-Fi 名称（保留 SSID 内逗号），连入列出的受信任 Wi-Fi 时自动暂停 Apple 按需连接。 |
+| **重启后自动重连 / Always-On VPN** | Android | 手机/平板重启后自动恢复连接；系统设置支持 Android **始终开启的 VPN**，系统异常重启时优先恢复此前活跃配置。 |
 | **应用筛选（Apps）** | Android | 选择全部应用走隧道、仅选定应用走隧道，或选定应用绕过隧道（例如本地银行/政务 App）。 |
 
 ## 4. 读懂连接界面
 
 - **传输协议标签：** `H3`（HTTP/3 MASQUE，UDP/QUIC 低延迟无队头阻塞）、`H2`（4 通道并行 HTTP/2，UDP 被阻断时自动启用）、`WS`（兼容 CDN 的 WebSocket 救援，严格防火墙或 CDN 场景下自动启用）。
+- **实时出口节点、延迟探测与首选切换：** 状态卡直接显示当前承载隧道的实际网关；在多节点配置中点击**出口节点**可并发探测各节点延迟（RTT）并将最快节点设为**首选**（其余节点保留为自动容灾备用；Linux/Windows 桌面端在已连接状态切换时会自动断开、停稳保存并重连）。
+- **自适应平板/桌面布局与系统托盘：** 平板与宽屏桌面自动切换为左侧导航栏、双栏总览与多列配置卡片；可通过 **Android 快捷设置磁贴**、**macOS 菜单栏**、**Windows 托盘**或 **Linux SNI 托盘（含右键菜单）**一键切换连接。
+- **一键网络诊断与更新提醒：** 点击顶栏诊断图标运行**网络诊断**（配置、网关可达性与 DNS 检测）并一键复制**脱敏报告**；当自有网关 `/v1/version` 发布新版客户端时，顶部会展示可关闭的更新提醒条（绝不请求第三方更新服务器）。
 - **节点发现与分流：** 启用全球清单时显示**自动发现网关**；启用中国大陆直连时显示**国内直连**；存在点对点直连同伴时显示直连设备数量。
 - **账户限额：** 展示到期日、本月已用流量或限速；剩余不足 7 天或配额超过 90% 时高亮提醒。
 - **实时流量图：** 动态绘制下载与上传速率、分配的 IPv4/IPv6 地址、连接时长与会话总流量。

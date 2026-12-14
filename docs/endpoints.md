@@ -16,6 +16,23 @@
 - `/portal/admin` and public `/api/*` require an administrator session.
 - `/portal/downloads` and `/download/*` require an administrator or active
   client session.
+- `GET /v1/version` returns `{"version":"<semver>","portal_path":"/portal/downloads"}`
+  with `Cache-Control: no-store` so graphical apps can check the user's own
+  gateway for newer client releases without contacting third-party servers. It
+  advertises the staged download catalog's `CLIENT_VERSION` when present
+  (falling back to the server binary version) and is hidden when
+  `--disable-public-portal` is enabled.
+- `GET /portal/api/account` (client session) returns JSON account summary,
+  monthly quota/usage, expiry, rate limit, `read_only` flag (true on federated
+  replicas), and enrolled `devices` for the signed-in client account only.
+  Enabled accounts with a matching token may still read `/portal/api/account`
+  when quota-exhausted or expired so users can inspect why the tunnel stopped;
+  disabled or rotated tokens receive `401` and revoke the session.
+- `DELETE /portal/api/devices/{device_id}` (active client session, same-origin
+  CSRF check) forgets one device belonging to the signed-in account, disconnects
+  its live sessions, and records a `portal.device.forget` audit event. Returns
+  `404` for devices owned by other accounts and `403` on read-only federated
+  replicas (devices must be managed on the primary gateway).
 
 ## Tunnel and proxy routes
 
@@ -205,21 +222,29 @@ censorship-resilience fields are supported across all five client platforms:
   (default `/v1/ws`);
 - `bypass_china`: `1`/`true` to route domestic Mainland China supernets directly
   outside full tunnels while keeping DNS inside the tunnel;
+- `allow_lan`: `1`/`true` to keep attached local networks reachable outside a
+  full tunnel;
 - `exclude` (repeatable): non-default routable IPv4/IPv6 CIDRs kept on the local
-  ISP interface in full-tunnel mode.
+  ISP interface in full-tunnel mode;
+- `exclude_domain` / `exclude_domains` (repeatable or comma-separated, up to 64
+  entries): DNS hostnames resolved concurrently at connect time into `/32` and
+  `/128` host bypass routes outside full tunnels (note: destinations behind
+  shared CDN anycast IPs may also cause co-hosted sites to bypass).
 
 Unknown fields, other versions, malformed encoding, and non-HTTPS server
 origins are rejected. The server cannot contain credentials, a query, a
 fragment, or a path other than `/`. Explicit ports must be between 1 and 65535.
-Limits are 4096 bytes for the whole URI, 512 bytes for each server/URL, and
-512 printable ASCII characters for the token. Leading/trailing whitespace and
-control characters are rejected.
+Limits are 4096 bytes for the whole URI (12288 bytes when carrying an `inline:`
+manifest seed), 512 bytes for each server/URL, and 512 printable ASCII
+characters for the token. Leading/trailing whitespace and control characters
+are rejected.
 
-This URI is consumed by Porta's in-app scanner or explicit **Paste setup**
-action; it is not an HTTP
-endpoint or an exported Android deep link. Import always requires reviewing
-and saving a new profile, and does not import a device ID or auto-connect/TLS
-override settings.
+This URI is consumed by Porta's native camera QR scanner (Android & iOS),
+registered `porta://` OS deep links across all five platforms, or explicit
+**Paste setup** / `--profile-file`; it is not an HTTP endpoint. Every graphical
+import opens a pre-filled confirmation sheet/dialog (auto-expanding **Advanced
+options** when bypass, relay, or evasion fields are present) and never
+auto-saves or imports a device ID or TLS trust override without confirmation.
 
 Android reads `Settings.Global.DEVICE_NAME` independently of profile storage,
 QR/paste payloads, and Intent extras, falling back to `Build.MODEL`, then
@@ -360,7 +385,7 @@ clients treat as a signal to try another gateway.
 ## Gateway status
 
 `GET /api/gateway` returns the server version and, on a cascade relay, the
-next hop: `{"version":"0.1.40","upstream":{"url":"https://exit.example.com","interface":"porta-up0","connected":true,"address":"10.66.0.2","transport":"h3"}}`.
+next hop (for example `{"version":"0.1.80","upstream":{"url":"https://exit.example.com","interface":"porta-up0","connected":true,"address":"10.66.0.2","transport":"h3"}}`).
 While disconnected, `connected` is `false` and `error` holds the last failure.
 A split-tunnel gateway adds `routes` and `dns_domains`, a full-tunnel gateway
 with domestic bypass prefixes adds `exclude_routes`, a dual-stack gateway

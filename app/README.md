@@ -20,11 +20,11 @@ flowchart LR
 
 | Platform | Dart Backend | Native Host & Tunnel Engine | Secret / Profile Storage | Setup Import |
 | --- | --- | --- | --- | --- |
-| **Linux** | `app/lib/services/linux_backend.dart` | Unix socket (`/run/porta-client/control.sock`) → `porta-client --daemon` | Root-only `/var/lib/porta-client/profiles.json` | Paste `porta://profile`, manual |
-| **Windows** | `app/lib/services/windows_backend.dart` | `dart:ffi` → `porta_windows.dll` (`rust/porta-windows`, Wintun + WFP) | Windows DPAPI + TPM 2.0 (`%ProgramData%\Porta\`) | Paste `porta://profile`, manual |
-| **Android** | `app/lib/services/method_channel_backend.dart` | `MethodChannel`/`EventChannel` (`dev.porta/tunnel`, `dev.porta/events`) → `MainActivity.kt` + `TunnelService` + `libporta_android.so` | Android Keystore (`porta-device-auth-v2`) | Camera QR scan, Paste `porta://profile`, manual |
-| **iOS** | `app/lib/services/method_channel_backend.dart` | `MethodChannel`/`EventChannel` → `AppDelegate.swift` → `NETunnelProviderManager` + `PortaKit` | Shared App Group Keychain (`dev.porta.token`, `dev.porta.manifest-secret`) | Paste `porta://profile`, URL open, manual |
-| **macOS** | `app/lib/services/method_channel_backend.dart` | `MethodChannel`/`EventChannel` → `MainFlutterWindow.swift` → `NETunnelProviderManager` + `PortaKit` | Shared App Group Keychain (`dev.porta.token`, `dev.porta.manifest-secret`) | Paste `porta://profile`, URL open, manual |
+| **Linux** | `app/lib/services/linux_backend.dart` | Unix socket (`/run/porta-client/control.sock`) → `porta-client --daemon` + GIO D-Bus SNI tray | Root-only `/var/lib/porta-client/profiles.json` | `porta://` deep link (`argv` scrubbed), Paste `porta://profile`, manual |
+| **Windows** | `app/lib/services/windows_backend.dart` | `dart:ffi` → `porta_windows.dll` (`rust/porta-windows`, Wintun + WFP) + Win32 tray | Windows DPAPI + TPM 2.0 (`%ProgramData%\Porta\`) | `porta://` deep link (`WM_COPYDATA`), Paste `porta://profile`, manual |
+| **Android** | `app/lib/services/method_channel_backend.dart` | `MethodChannel`/`EventChannel` (`dev.porta/tunnel`, `dev.porta/events`) → `MainActivity.kt` + `TunnelService` + `PortaTileService` + `libporta_android.so` | Android Keystore (`porta-device-auth-v2`) | Camera QR scan, `porta://` deep link, Paste `porta://profile`, manual |
+| **iOS** | `app/lib/services/method_channel_backend.dart` | `MethodChannel`/`EventChannel` → `AppDelegate.swift` / `SceneDelegate.swift` → `NETunnelProviderManager` + `PortaKit` | Shared App Group Keychain (`dev.porta.token`, `dev.porta.manifest-secret`) | Native camera QR scan, `porta://` deep link, Paste `porta://profile`, manual |
+| **macOS** | `app/lib/services/method_channel_backend.dart` | `MethodChannel`/`EventChannel` → `MainFlutterWindow.swift` (`NSStatusItem` tray) → `NETunnelProviderManager` + `PortaKit` | Shared App Group Keychain (`dev.porta.token`, `dev.porta.manifest-secret`) | `porta://` deep link, Paste `porta://profile`, manual |
 
 ## Runtime Invariants & Safety
 
@@ -35,35 +35,62 @@ flowchart LR
   (extended at `>=1080px`), centered `Dialog` profile editor, two-pane Overview
   dashboard (`StatusHeroCard` + `TrafficCard` alongside Profiles), 2–3 column
   responsive Profiles grid, and a single-row Activity toolbar.
-- **Controller lifecycle (`app/lib/state/porta_controller.dart`):** Tracks
+- **Controller lifecycle (`app/lib/services/porta_controller.dart`):** Tracks
   concurrent operations with a reference-counted busy counter so overlapping
-  actions never prematurely clear busy state, and guards asynchronous updates
-  and `notifyListeners()` against post-`dispose` emissions.
+  actions never prematurely clear busy state, guards asynchronous updates and
+  `notifyListeners()` against post-`dispose` emissions, guards
+  `checkForUpdates()` against stale in-flight gateway origins, and orchestrates
+  async disconnect → wait-for-stopped → save → reconnect during desktop
+  `preferGateway()` switches.
+- **Services (`app/lib/services/`):**
+  - `desktop_tray.dart`: syncs Windows/Linux native trays and receives tray
+    toggle actions plus scrubbed desktop deep links (`consumeInitialLink` /
+    `deepLink`).
+  - `gateway_prober.dart`: probes up to 64 HTTPS gateway origins in concurrent
+    batches of 8 (prioritizing the active/selected profile) for the Exits
+    picker and diagnostics.
+  - `update_checker.dart`: queries the user's own gateway `GET /v1/version`
+    with redirects disabled (`followRedirects = false`) and compares semver.
+  - `diagnostics.dart`: runs one-tap profile, gateway reachability, and DNS
+    checks and exports secret-redacted diagnostic reports.
 - **Profile editor (`app/lib/widgets/profile_editor_sheet.dart`):** Parses and
-  previews `porta://profile?...` links (including manifest/fleet and China
-  direct flags), normalizes transport/browser values to prevent dropdown
-  crashes on unknown values, validates edits before closing, and surfaces save
-  failures inline inside the modal sheet.
-- **Windows FFI safety (`rust/porta-windows/src/desktop.rs`, `windows_backend.dart`):**
+  previews `porta://profile?...` links (including manifest/fleet, `allow_lan`,
+  `bypass_china`, `exclude`, and `exclude_domain` / `exclude_domains` flags),
+  auto-expands **Advanced options** whenever imported bypass/relay/evasion
+  settings are present, redacts secrets in visible fields, validates IPv4/IPv6
+  CIDRs strictly (`Uri.parseIPv6Address`), splits Apple Trusted Wi-Fi SSIDs on
+  newlines only (preserving commas), normalizes dropdown values, and surfaces
+  save failures inline inside the modal sheet/dialog.
+- **Windows FFI & runner safety (`rust/porta-windows/src/desktop.rs`, `app/windows/runner/`):**
   Every `extern "C"` entry point is wrapped in `std::panic::catch_unwind` to
   prevent UB across the FFI boundary. `porta_win_destroy` triggers graceful
-  disconnect/cleanup and bounds runtime teardown with `shutdown_timeout`. FFI
-  symbol loading retries cleanly if initial lookup fails.
-- **Linux daemon bridge (`linux_backend.dart`):** Emits traffic chart samples
-  only while connected or when bytes transfer (preventing flatline zero-traffic
-  samples while disconnected) and wraps log-export I/O failures into structured
-  UI errors.
-- **Mobile & Apple bridges (`MainActivity.kt`, `AppDelegate.swift`, `MainFlutterWindow.swift`):**
-  - Camera QR scanning (`supportsQrScan`) is enabled on Android only; Paste
-    setup works identically on all 5 platforms.
-  - Android completes or cleans up pending `MethodChannel.Result` callbacks on
-    duplicate VPN/QR requests and `onDestroy`, normalizes URI transport values,
-    validates tokens, and serializes `EventChannel` emissions on the main thread.
-  - iOS and macOS parse full `porta://profile?...` URIs (never leaking tokens
-    into `serverAddress` / `serverOrigin`), store optional `manifest_secret`
-    values in Keychain (`manifestSecretReference`), preserve fleet/censorship
-    fields across edits, report `connectedAt` in ISO-8601 format, and stop any
-    other active Porta tunnel before activating a different profile.
+  disconnect/cleanup and bounds runtime teardown with `shutdown_timeout`. The
+  Win32 runner allows `TaskbarCreated` and the tray callback through UIPI for
+  elevated `porta.exe`, uses `WM_CLOSE` on tray Quit so Flutter runs clean
+  teardown, and forwards single-instance `porta://` links via `WM_COPYDATA`
+  with startup buffering and `SecureZeroMemory` cleanup.
+- **Linux daemon & runner bridge (`linux_backend.dart`, `app/linux/runner/`):**
+  Emits traffic chart samples only while connected or when bytes transfer,
+  scrubs `porta://` credentials from process `argv` in `main.cc` before
+  delivering them over `consumeInitialLink`, watches
+  `org.kde.StatusNotifierWatcher` with a `GCancellable`, and serves a GTK SNI
+  `ContextMenu` via `gtk_menu_popup_at_rect`.
+- **Mobile & Apple bridges (`MainActivity.kt`, `AppDelegate.swift`, `SceneDelegate.swift`, `MainFlutterWindow.swift`):**
+  - Native camera QR scanning (`supportsQrScan`) is enabled on both Android
+    and iOS/iPadOS (`PortaQrScannerViewController` with serialized
+    `AVCaptureSession` start/stop); Paste setup and `porta://` deep links work
+    across all 5 platforms without ever auto-saving.
+  - Android provides `PortaTileService` (Quick Settings Tile), Always-On VPN
+    with `lastActiveProfileId` persistence for `START_STICKY` restarts, per-app
+    split tunneling (`listInstalledApps`), and bounded concurrent DNS domain
+    bypass resolution.
+  - iOS and macOS parse full `porta://profile?...` URIs (including
+    `exclude_domain`/`exclude_domains`), forward `UIScene` deep links in
+    `SceneDelegate`, store secrets in Keychain (`dev.porta.token`,
+    `dev.porta.manifest-secret`), support Trusted Wi-Fi SSIDs
+    (`NEOnDemandRuleDisconnect`), report live active gateway origins via
+    `TunnelReport.server`, and stop any other active Porta tunnel before
+    activating a different profile.
 
 ## Directory Layout
 
@@ -71,17 +98,17 @@ flowchart LR
 app/
 ├── lib/
 │   ├── l10n/         English & Simplified Chinese strings
-│   ├── models/       Profile, Snapshot, LogEntry, AccountLimits models
-│   ├── services/     PortaBackend interface + Linux, Windows, MethodChannel implementations
-│   ├── state/        PortaController (ChangeNotifier)
-│   ├── theme/        Material 3 Dark/Light design tokens
-│   └── widgets/      Status card, Profile cards, ProfileEditorSheet, TrafficChart, Activity view
+│   ├── models/       Profile, Snapshot, Diagnostics, AccountLimits, URI parser models
+│   ├── screens/      Adaptive HomeScreen (phone / tablet / desktop NavigationRail)
+│   ├── services/     PortaController, PortaBackend + Linux/Windows/MethodChannel, Tray, Prober, UpdateChecker, Diagnostics
+│   ├── theme/        Material 3 Dark/Light design tokens & responsive layout breakpoints
+│   └── widgets/      StatusHeroCard, ProfileCard, ProfileEditorSheet, TrafficCard, ActivityView, DiagnosticsDialog
 ├── test/             Widget, controller, and backend regression tests
-├── android/          Android runner, TunnelService, Keystore, QR scanner, Gradle build
-├── ios/              iOS runner & AppDelegate MethodChannel/EventChannel bridge
-├── macos/            macOS runner & MainFlutterWindow MethodChannel/EventChannel bridge
-├── linux/            Linux GTK 3 runner
-└── windows/          Windows Win32 runner
+├── android/          Android runner, TunnelService, PortaTileService, Keystore, QR scanner, Gradle build
+├── ios/              iOS runner, SceneDelegate & AppDelegate bridge + native QR scanner
+├── macos/            macOS runner, NSStatusItem tray & MainFlutterWindow bridge
+├── linux/            Linux GTK 3 runner (argv scrubbing + GIO D-Bus SNI tray)
+└── windows/          Windows Win32 runner (UIPI-aware tray + WM_COPYDATA single-instance deep links)
 ```
 
 ## Build & Test

@@ -35,7 +35,10 @@ Porta 无法替代基础主机与账户卫生，以下环节需由运维与用�
 
 - **通信端点与时序：** 客户端出口 IP、所连接网关或中继/CDN 的 IP 与端口、连接建立/断开时间以及报文到达时间与包长统计。
 - **TLS 握手明文元信息与可选 DPI 规避权衡：** 若未使用 CDN、ECH 或自选 SNI，TLS ClientHello 中的 SNI 与证书链主体可见（可通过 `--camouflage-upstream`、自定义 `--tls-sni` + `--thumbprint`、RFC 9849 `--tls-ech auto|require`、CDN WebSocket 救援及可选 `--evasion auto|aggressive` 降低特征暴露或绕过 SNI DPI）。需注意默认 `off` 可完整保留与 Chrome/Edge/Firefox 一致的 JA4 与 QUIC 握手特征，而启用非默认分片、填充、省略 SNI 或 QUIC 诱饵 `CRYPTO` 帧会在有状态流量分类器眼中偏离标准浏览器帧形态；因此推荐优先使用 `auto` 仅对被阻断节点按需升级，并在启用 `--tls-sni-mode omit` 与服务端 `--allow-any-sni` 时始终配合客户端证书指纹锁定（`thumbprint=`）；若希望严格防御 ECH 降级剥离，请使用 `--tls-ech require` 而非允许回退的 `auto`。
-- **DNS 与分流直连流量：** 若启用 `--bypass-china`、企业分流或 `--allow-lan`，绕过隧道直连本地网卡的流量按正常明文/HTTPS 访问目标站，不经 Porta 加密封装（但所有 DNS 查询仍优先走隧道或 DoH 保护）。
+- **DNS 与分流直连流量：** 若启用 `--bypass-china`、企业分流、自定义 CIDR/域名绕过（`exclude` / `exclude_domain`）或 `--allow-lan`，绕过隧道直连本地网卡的流量按正常明文/HTTPS 访问目标站，不经 Porta 加密封装（但所有 DNS 查询仍优先走隧道或 DoH 保护）。域名绕过在建连前经 DNS 解析为主机 `/32` 与 `/128` 路由，因此托管在共享 CDN Anycast IP 后的域名可能导致同 IP 其它站点一并直连，DNS 变更将在下次重连时生效。
+- **本地 HTTP `CONNECT` / SOCKS5 代理安全边界：** Linux/Windows 可选本地代理默认绑定 `127.0.0.1:PORT`。若显式监听 `0.0.0.0:PORT` 共享给局域网设备，须同时开启**允许局域网**且仅限可信内网使用，切勿在公共 Wi-Fi 开启非回环监听。`LocalProxyGate` 在非连接态拒绝代理请求并在断线/重连时立刻终止全部存量代理连接；单次解析出站校验拦截回环、链路本地、组播、广播、IPv4 映射 IPv6 及本机各网卡 IP（防范局域网到本机 SSRF 与 DNS 重绑定），并以统一握手总超时限制慢速连接占满槽位。需注意代理套接字遵循宿主路由表，已配置直连绕过网段或 `--manual-network` 的目标会沿宿主直连路由发出。
+- **`porta://` 深度链接与凭据暴露面：** 所有图形客户端导入 `porta://` 链接时一律弹出确认表单（含绕过/中继/规避参数时自动展开高级选项）并对界面明文打码，绝不静默保存。Linux 入口在 `main.cc` 就地清零进程 `argv` 防止 `/proc/<pid>/cmdline` 残留令牌，Windows 使用 `SecureZeroMemory` 清零缓冲；但在 Windows 上由浏览器拉起协议进程时，系统进程创建审计日志仍可能记录原始启动命令行。
+- **下载门户自助管理与副本边界：** `GET /portal/api/account` 与 `DELETE /portal/api/devices/{id}` 严格按当前会话 `client_id` 隔离、`DELETE` 校验同源 CSRF 并记入审计日志，在只读边缘副本上拒绝写操作（`403`）。配额耗尽或到期账户仍可查看自身状态以定位断连原因，而停用或令牌轮换会立即吊销会话（`401`）。在默认 `open` 注册策略下，自助移除仍在线且开启自动重连的设备后，若其仍持有账户令牌可能重新注册，彻底清退需配合轮换令牌或启用 `approval` / `closed` 审批策略。
 
 ## 明确的非目标与运行边界
 

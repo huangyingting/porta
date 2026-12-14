@@ -953,6 +953,90 @@ Recovery journals allow crash restart without physical DNS, while background
 in-tunnel manifest refreshes keep regional endpoint caches fresh across IP
 rotations.
 
+## Client design & operational considerations
+
+Recent desktop and mobile ergonomics follow explicit security and reliability
+trade-offs:
+
+- **Adaptive phone, tablet & desktop UI:** The unified Flutter app classifies
+  viewports into Material 3 `compact` (`<720px`), `medium` (`720–1079px`), and
+  `expanded` (`>=1080px`) classes. Compact phones keep a bottom `NavigationBar`
+  and modal sheet editor; tablets and desktop windows switch to a
+  `NavigationRail`, two-pane Overview dashboard, multi-column Profiles grid,
+  and centered `Dialog` profile editor.
+- **Native system trays, Quick Settings Tile & automatic connect:**
+  - **macOS** exposes an `NSStatusItem` menu bar icon and hides to the menu bar
+    on window close.
+  - **Windows** exposes a Win32 `Shell_NotifyIconW` tray icon, explicitly
+    allows `TaskbarCreated` and the tray callback through UIPI
+    (`ChangeWindowMessageFilterEx`) so unelevated Explorer interacts reliably
+    with elevated `porta.exe`, falls back to `NIM_MODIFY` on DPI broadcasts,
+    and triggers tray Quit via `WM_CLOSE` so Flutter runs graceful WFP/route
+    teardown.
+  - **Linux** registers a GIO D-Bus `org.kde.StatusNotifierItem` watched via
+    `org.kde.StatusNotifierWatcher` (surviving panel restarts, cancelled via
+    `GCancellable` on shutdown) and renders a GTK `ContextMenu` anchored via
+    `gtk_menu_popup_at_rect`.
+  - **Android** provides `PortaTileService` (treating connected, connecting,
+    and retrying sessions as active so one tap stops the tunnel) and Always-On
+    VPN (`SUPPORTS_ALWAYS_ON=true`), persisting `lastActiveProfileId`
+    separately from `selectedProfileId` so `START_STICKY` restarts after OS
+    process death resume the previously active profile rather than a newly
+    browsed profile.
+  - **Apple (iOS/iPadOS/macOS)** pairs VPN On-Demand with **Trusted Wi-Fi
+    SSIDs** (`NEOnDemandRuleDisconnect` with `ssidMatch`, split strictly on
+    newlines so valid commas in SSIDs are preserved).
+- **`porta://` deep links & native QR onboarding:** All five platforms register
+  the `porta://` URI scheme (including iOS `SceneDelegate` cold/warm URL
+  forwarding, Windows single-instance `WM_COPYDATA` forwarding with startup
+  buffering and `SecureZeroMemory`, and Linux in-place `argv` scrubbing in
+  `main.cc` before handing off over `consumeInitialLink`). Both Android and iOS
+  embed native camera QR scanners (`PortaQrScannerViewController` serializes
+  `AVCaptureSession` start/stop on a dedicated queue). Every imported URI opens
+  a pre-filled confirmation editor with **Advanced options** automatically
+  expanded whenever bypass, relay, or evasion rules are present—never
+  auto-saving credentials without explicit user approval.
+- **Custom CIDR (`excludeRoutes`) & domain (`excludeDomains`) bypass:**
+  Explicit IPv4/IPv6 CIDRs are validated strictly (including RFC 4291 IPv6
+  syntax via `Uri.parseIPv6Address`) and subtracted from full-tunnel routes.
+  Domain bypasses are resolved concurrently with a bounded 2-second deadline
+  before tunnel DNS activates into deduplicated `/32` and `/128` host bypass
+  routes (avoiding dead-tunnel-DNS stalls on reconnect). Because matching is
+  IP-based after DNS lookup, destinations sharing CDN anycast IPs with other
+  sites may cause co-hosted sites to bypass as well, and long-lived IP changes
+  refresh on the next connect.
+- **Active-exit visibility, RTT probing & preferred-exit switching:** All five
+  engines report the real connected gateway origin (including `TunnelReport.server`
+  on Apple across manifest failovers). `GatewayProber` measures TCP handshake
+  RTT across up to 64 gateways in concurrent batches of 8 (prioritizing the
+  active/selected profile). Choosing a preferred backup gateway promotes it to
+  primary while keeping all other gateways as backups for failover; on Linux
+  and Windows daemons (which refuse live edits while running), `PortaController`
+  disconnects, waits for full teardown (`_waitUntilTunnelStopped`), saves, and
+  reconnects seamlessly.
+- **Local HTTP `CONNECT` & SOCKS5 proxy (`--local-proxy` / `localProxy`):**
+  Linux and Windows clients optionally start a pure-Rust dual-protocol proxy
+  (HTTP `CONNECT` + RFC 1928 SOCKS5, bounded to 256 concurrent streams, default
+  loopback `127.0.0.1:PORT`, optional `0.0.0.0:PORT` for LAN sharing with
+  `allow_lan`). `LocalProxyGate` refuses dials (`503` / SOCKS5 `0x02`) unless
+  the VPN is `Connected` and immediately cancels all live relayed streams upon
+  disconnect or reconnect so no stream survives outside the tunnel. Handshakes
+  enforce a single total deadline (Slowloris defense), early `CONNECT` payloads
+  crossing the 8 KiB header boundary are preserved intact, and single-lookup
+  validated dialing blocks loopback, link-local, multicast, broadcast,
+  IPv4-mapped IPv6, and host-assigned interface IPs (`getifaddrs` on Unix,
+  adapter bind check on Windows).
+- **Portal self-service, update checks & replica consistency:**
+  `GET /portal/api/account` lets signed-in users inspect their quota, transfer,
+  expiry, and devices—even after hitting a monthly quota or expiry (while
+  disabled or rotated tokens are still revoked with `401`). `DELETE
+  /portal/api/devices/{device_id}` enforces same-origin CSRF protection,
+  per-account ownership, audit logging (`portal.device.forget`), and returns
+  `403` on read-only federated replicas so mutations stay strictly on the
+  primary. `GET /v1/version` prefers staged `CLIENT_VERSION` from the gateway's
+  download catalog, hides when `--disable-public-portal` is enabled, and is
+  queried by clients with HTTP redirects disabled and stale-origin guarding.
+
 ## Captive network sign-in
 
 Captive networks hold every connection until the user signs in on a web

@@ -522,9 +522,10 @@ a unit test next to the parser.
 
 ## Version policy
 
-The application version is stored in `VERSION` and currently
-starts at `0.1.0`. The server, command-line clients, Windows desktop client,
-Android application, native Rust libraries, release metadata, and download portal all
+The application version is stored in `VERSION` (the `0.1.x` series began at
+`0.1.0` and advances by one patch per promoted release). The server,
+command-line clients, Windows desktop and ARM64 packages, Android application,
+Apple apps, native Rust libraries, release metadata, and download portal all
 use this application version.
 
 During the current development series, each promoted change uses the next patch
@@ -572,9 +573,9 @@ toolchain versions and caching consistent across CI and release jobs:
 
 | Workflow | File | Purpose |
 | --- | --- | --- |
-| **CI** | `.github/workflows/ci.yml` | Runs `flutter` (`analyze` + `test`), `rust` (unit, clippy, fmt, automation, Linux namespace suites), `dependencies` (`cargo-deny`), `fuzz`, `windows` (WFP tests + `porta_windows.dll` + Flutter Windows ZIP), `masque-interop`, `android` (Rust JNI + Flutter debug APKs + unit tests), and `apple` (`Porta.xcframework` + Swift tests + unsigned Flutter iOS/macOS builds), aggregated by **Rust PR required** / **Rust CI required**. |
-| **Release** | `.github/workflows/release.yml` | Triggered only by successful push CI on `main` (`workflow_run`); builds, signs, and publishes all Linux, Windows, Android, and deployment artifacts to a GitHub release. |
-| **Apple release** | `.github/workflows/apple-release.yml` | Manual workflow on `main` that builds `Porta.xcframework`, archives and signs the Flutter iOS and macOS apps, and uploads them to App Store Connect / TestFlight. |
+| **CI** | `.github/workflows/ci.yml` | Runs `flutter` (`analyze` + `test`), `rust` (unit, clippy, fmt, automation, Linux namespace suites), `dependencies` (`cargo-deny`), `fuzz`, `windows` (WFP tests + `porta_windows.dll` + Flutter Windows x64 ZIP + Windows ARM64 CLI/FFI ZIP), `masque-interop`, `opengfw`, `android` (Rust JNI + Flutter debug APKs + unit tests), and `apple` (`Porta.xcframework` + Swift tests + unsigned Flutter iOS/macOS builds), aggregated by **Rust PR required** / **Rust CI required**. |
+| **Release** | `.github/workflows/release.yml` | Triggered only by successful push CI on `main` (`workflow_run`); builds, signs, and publishes all 16 Linux, Windows (x64 & ARM64), Android, and deployment artifacts to a GitHub release. |
+| **Apple release** | `.github/workflows/apple-release.yml` | Manual workflow on `main` that builds `Porta.xcframework`, archives and signs the Flutter iOS and macOS apps, uploads them to App Store Connect / TestFlight, and supports an optional macOS DMG packaging job (note: direct distribution outside the Mac App Store requires Developer ID signing, notarization, and a System Extension). |
 | **Live diagnostics** | `.github/workflows/live.yml` | Daily and post-`main`-push credential-free TLS probes (Windows + Android emulator) and credentialed Linux full-tunnel E2E test (`vpn-e2e-linux`). |
 
 **CI** builds and tests branch pushes, PRs targeting `main`, and manual runs.
@@ -605,7 +606,7 @@ The release workflow publishes:
 
 - Linux AMD64 and ARM64 servers, CLI clients, and key generators;
 - the Linux AMD64 unified Flutter desktop tarball (`porta-desktop-linux-amd64.tar.gz`);
-- the Windows unified Flutter desktop and CLI ZIP (`porta-client-windows-amd64.zip`);
+- the Windows x64 unified Flutter desktop and CLI ZIP (`porta-client-windows-amd64.zip`) and Windows ARM64 CLI/FFI ZIP (`porta-client-windows-arm64.zip`, both packaged via `scripts/package-windows.ps1` with SHA-256-verified Wintun caching and retry);
 - per-architecture Android APKs (`arm64-v8a`, `armeabi-v7a`, `x86_64`);
 - the deployment bundle (`porta-deploy.tar.gz`);
 - `SHA256SUMS`, `SHA256SUMS.sig`, and `release-signing-cert.der`.

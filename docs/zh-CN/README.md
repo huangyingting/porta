@@ -75,12 +75,12 @@ flowchart TB
 
 | 平台 | 界面层 | 原生桥接与隧道引擎 | 密钥与配置存储 | 配置导入方式 | 硬件密钥证明 |
 | --- | --- | --- | --- | --- | --- |
-| **Linux 桌面** | Flutter（`app/`） | Unix Socket（`/run/porta-client/control.sock`）→ `porta-client --daemon` | 仅 root 可读 `/var/lib/porta-client/profiles.json` + `/var/lib/porta/client-identity.json`（或 TPM） | 粘贴 `porta://profile` 或手动填写 | TPM 2.0（`--hardware-key`） |
-| **Linux CLI** | 终端（`porta-client`） | 原生 Rust（`tun`、`nftables`、`systemd-resolved`） | `--token-file` / `PORTA_TOKEN` + `0600` 身份文件（或 TPM） | `--profile-file` 或命令行参数 | TPM 2.0（`--hardware-key`） |
-| **Windows** | Flutter（`app/`）+ `porta-cli.exe` | `dart:ffi`（`catch_unwind`）→ `porta_windows.dll`（Wintun + WFP） | Windows DPAPI + TPM 2.0（`%ProgramData%\Porta\`） | 粘贴 `porta://profile` 或手动填写 | TPM 2.0（TBS） |
-| **Android** | Flutter（`app/android/`） | `MethodChannel`/`EventChannel` → `MainActivity` + `TunnelService` + `libporta_android.so` | Android Keystore（`porta-device-auth-v2`，优先 StrongBox） | 相机扫二维码、粘贴 `porta://profile` 或手动填写 | TEE / StrongBox Key Attestation |
-| **iOS & iPadOS** | Flutter（`app/ios/`） | `MethodChannel`/`EventChannel` → `AppDelegate` → `NETunnelProviderManager` + `PortaKit` | 共享 App Group Keychain（支持时使用安全隔区） | 粘贴 `porta://profile`、系统打开链接或手动填写 | Apple 平台暂不提供服务端远程证明 |
-| **macOS** | Flutter（`app/macos/`） | `MethodChannel`/`EventChannel` → `MainFlutterWindow` → `NETunnelProviderManager` + `PortaKit` | 共享 App Group Keychain（支持时使用安全隔区） | 粘贴 `porta://profile`、系统打开链接或手动填写 | Apple 平台暂不提供服务端远程证明 |
+| **Linux 桌面** | Flutter（`app/`，自适应布局 + SNI 托盘） | Unix Socket（`/run/porta-client/control.sock`）→ `porta-client --daemon` | 仅 root 可读 `/var/lib/porta-client/profiles.json` + `/var/lib/porta/client-identity.json`（或 TPM） | `porta://` 深度链接（`argv` 擦除）、粘贴 `porta://profile` 或手动填写 | TPM 2.0（`--hardware-key`） |
+| **Linux CLI** | 终端（`porta-client`，可选 `--local-proxy`） | 原生 Rust（`tun`、`nftables`、`systemd-resolved`） | `--token-file` / `PORTA_TOKEN` + `0600` 身份文件（或 TPM） | `--profile-file` 或命令行参数 | TPM 2.0（`--hardware-key`） |
+| **Windows（x64 与 ARM64）** | Flutter（`app/`，x64 + Win32 托盘）+ `porta-cli.exe`（x64 / ARM64） | `dart:ffi`（`catch_unwind`）→ `porta_windows.dll`（Wintun + WFP） | Windows DPAPI + TPM 2.0（`%ProgramData%\Porta\`） | `porta://` 深度链接（`WM_COPYDATA`）、粘贴 `porta://profile` 或手动填写 | TPM 2.0（TBS） |
+| **Android** | Flutter（`app/android/`，手机/平板 + 快捷磁贴 + Always-On） | `MethodChannel`/`EventChannel` → `MainActivity` + `TunnelService` + `libporta_android.so` | Android Keystore（`porta-device-auth-v2`，优先 StrongBox） | 相机扫二维码、`porta://` 深度链接、粘贴 `porta://profile` 或手动填写 | TEE / StrongBox Key Attestation |
+| **iOS & iPadOS** | Flutter（`app/ios/`，手机/平板 + 受信任 Wi-Fi） | `MethodChannel`/`EventChannel` → `AppDelegate` / `SceneDelegate` → `NETunnelProviderManager` + `PortaKit` | 共享 App Group Keychain（支持时使用安全隔区） | 原生相机扫二维码、`porta://` 深度链接、粘贴 `porta://profile` 或手动填写 | Apple 平台暂不提供服务端远程证明 |
+| **macOS** | Flutter（`app/macos/`，菜单栏托盘 + 受信任 Wi-Fi） | `MethodChannel`/`EventChannel` → `MainFlutterWindow` → `NETunnelProviderManager` + `PortaKit` | 共享 App Group Keychain（支持时使用安全隔区） | `porta://` 深度链接、粘贴 `porta://profile` 或手动填写 | Apple 平台暂不提供服务端远程证明 |
 
 ## 仓库目录结构
 

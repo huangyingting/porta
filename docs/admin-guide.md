@@ -70,10 +70,17 @@ message rather than a group channel:
 - The **access link** and **access QR** open the person's Downloads page
   without a token. They stay valid until you rotate the token, or disable or
   delete the client. They work only on this gateway's address, and stop
-  working if the admin token changes.
+  working if the admin token changes. For an existing enabled client whose
+  token is stored in the gateway's encrypted token vault and has not been
+  cleared, you can also reopen its **access link** and **access QR** directly
+  from the client row without rotating the token.
 - **Copy token** gives you the token itself, for setting up a desktop or
-  command-line client by hand. It cannot be shown again after you close the
-  dialog. If it's lost, use **Rotate** to issue a new one.
+  command-line client by hand. If you rotate a client, Porta shows the new
+  token and access link/QR immediately.
+- Destructive and sensitive actions across **Porta Control** and the client
+  Downloads portal (such as deleting a client, rotating a token, revoking a
+  device, or forgetting a device) always confirm through styled in-page custom
+  `<dialog>` modals rather than browser-native `alert()`/`confirm()` popups.
 
 If the gateway lets users **sign in with their organisation** (see
 [single sign-on for users](deployment.md#letting-users-sign-in-with-single-sign-on)),
@@ -122,7 +129,10 @@ Choose **Edit** on a client's row to change it.
 | **Network access** | **Allowed destinations** and **Blocked destinations** restrict what the client can reach, and a **Group** lets clients reach each other's devices. See [access policy](deployment.md#client-to-client-traffic-and-access-policy). Saving a change reconnects the client's devices. |
 
 Leave a limit empty for none. Users see their limits in the apps and on
-their Downloads page, with a clear message when access is refused.
+their Downloads page (including self-service quota/usage visibility even after
+reaching a monthly quota or expiry, plus self-service **Forget** for their own
+devices on the primary gateway; federated regional replicas show devices
+read-only), with a clear message when access is refused.
 
 **Disconnect now** ends the client's current sessions without changing
 anything else. Apps that reconnect automatically may come straight back.

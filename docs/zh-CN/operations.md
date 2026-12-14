@@ -88,15 +88,17 @@ sudo porta-backup restore /var/backups/porta/porta-20261124T030000Z.tar.gz
 # 升级至最新正式发布版
 sudo --preserve-env=GH_TOKEN ./scripts/deploy.sh
 
-# 或升级至指定版本（例如 v0.1.50）
-sudo --preserve-env=GH_TOKEN ./scripts/deploy.sh --release v0.1.50
+# 或升级至指定版本（示例标签 v0.1.80）
+sudo --preserve-env=GH_TOKEN ./scripts/deploy.sh --release v0.1.80
 ```
 
 升级流程会自动：
 
 1. 调用 `porta-backup` 将当前配置与状态完整备份至 `/var/backups/porta/`；
-2. 下载并校验新版本发布包签名与客户端门户镜像；
+2. 下载并校验新版本发布包签名与全平台客户端门户镜像（含 `porta-client-windows-arm64.zip` 与驱动 `/v1/version` 更新提醒的 `CLIENT_VERSION`）；
 3. 替换二进制并重启验证，等待 `/readyz` 返回就绪后确认升级成功。
+
+> 在主从联邦集群中，请始终先升级主网关再依次升级边缘副本；账户/设备写操作（含用户自助移除设备）仅在主网关允许，边缘副本保持只读镜像。
 
 如果仅更新外部 `--cert` / `--key` TLS 证书文件，无需重启服务，网关会自动检测文件变更并在约 1 秒内无感热重载。
 

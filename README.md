@@ -64,15 +64,23 @@ flowchart LR
   fragmentation, SNI modes, RFC 7685 padding, RFC 9849 TLS ECH with DoH `HTTPS`
   RR discovery, QUIC decoy `CRYPTO` frames, and live evasion telemetry), and
   Mainland China direct bypass (`--bypass-china`).
-- **Unified clients across 5 platforms:** shared Flutter UI in `app/` wired to
-  native engines (Wintun/WFP on Windows, `porta-client --daemon` on Linux,
-  `VpnService`/JNI on Android, `PortaKit`/`NEPacketTunnelProvider` on iOS &
-  macOS), fail-closed leak protection, captive Wi-Fi sign-in pause, and full
-  English / Simplified Chinese localization.
-- **Fleet governance & operations:** per-device ECDSA P-256 keys, TPM 2.0 &
-  Android Key Attestation, OIDC SSO, RBAC + 2FA + audit log, keyless federated
-  replicas, multi-hop cascade relays, egress/bandwidth cost guardrails,
-  zero-downtime `SIGHUP` upgrades, backups, and Prometheus alerts.
+- **Unified clients across 5 platforms (phones, tablets & desktops):** shared
+  adaptive Material 3 Flutter UI in `app/` wired to native engines (Wintun/WFP
+  on Windows x64 + ARM64 CLI/FFI, `porta-client --daemon` on Linux,
+  `VpnService`/JNI on Android, `PortaKit`/`NEPacketTunnelProvider` on iOS,
+  iPadOS & macOS) with system trays (macOS menu bar, Windows tray, Linux SNI
+  tray), Android Quick Settings Tile & Always-On VPN, Apple Trusted Wi-Fi
+  SSIDs, `porta://` deep links, native camera QR scanning (Android & iOS),
+  custom CIDR/domain bypass & Android per-app split tunneling, active-exit RTT
+  probing & preferred-exit switching, optional local HTTP `CONNECT`/SOCKS5
+  proxy & LAN sharing, one-tap Network Diagnostics, in-app update notices,
+  fail-closed leak protection, captive Wi-Fi sign-in pause, and full English /
+  Simplified Chinese localization.
+- **Fleet governance, self-service & operations:** per-device ECDSA P-256 keys,
+  TPM 2.0 & Android Key Attestation, OIDC SSO, RBAC + 2FA + audit log, browser
+  portal self-service quota & device management, keyless federated replicas,
+  multi-hop cascade relays, egress/bandwidth cost guardrails, zero-downtime
+  `SIGHUP` upgrades, backups, and Prometheus alerts.
 
 ## Quick Start
 
@@ -151,9 +159,11 @@ unset PORTA_UPSTREAM_TOKEN
 
 1. **Browser Portal & Graphical Apps (Windows, Linux, Android, iOS, macOS):**
    Open `https://vpn.example.com` (or your custom port), sign in with your
-   client token or organisation SSO, download the matching installer, and click
-   **Copy setup** (or scan the profile QR on Android) to import your profile in
-   one step. See the [User manual](docs/user-manual.md) for screenshots.
+   client token or organisation SSO, view your quota and devices, download the
+   matching package (including Windows x64/ARM64), and open a `porta://profile`
+   deep link, click **Copy setup**, or scan the profile QR on Android / iOS to
+   import your profile in one step. See the [User manual](docs/user-manual.md)
+   for screenshots.
 2. **Linux CLI:**
    ```bash
    chmod +x porta-client-linux-amd64

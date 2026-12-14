@@ -73,13 +73,22 @@ set up keep working without changes.
 ### The Downloads page
 
 The Downloads page provides installers for your platform, displays your
-account's status and limits under **Your access** (such as expiry date,
-monthly data allowance, or speed limit), and gives you everything needed to
-set up Porta under **Set up your profile**:
+account's status, monthly quota/transfer usage, expiry, speed limit, and
+enrolled devices under **Your access**, and gives you everything needed to set
+up Porta under **Set up your profile**:
 
-- a **profile QR code** to scan from the Android app;
-- **Copy setup**, which copies a complete `porta://profile?...` setup link you
-  can paste into **Porta on Windows, Linux, Android, iPhone/iPad, or Mac**;
+- a **profile QR code** to scan directly from the **Android** or **iOS /
+  iPadOS** app's built-in camera scanner;
+- one-tap **`porta://profile?...` deep links** and **Copy setup**, which copy
+  or open a complete setup link in **Porta on Windows, Linux, Android,
+  iPhone/iPad, or Mac** (always opening a confirmation dialog before saving);
+- **self-service quota & device management**: view your live monthly data
+  usage, expiry date, and enrolled devices (even if your monthly quota is
+  exhausted or your account expired, an existing session can still view why the
+  tunnel stopped), and click **Forget** (confirmed via an in-page custom
+  dialog) to remove an old unused device slot on the primary gateway. On
+  read-only federated regional replicas, your devices are visible read-only and
+  forgetting must be done on the primary portal;
 - the **Server** address and your **Token** (under **Reveal token** and **Copy
   token**) if you prefer typing fields manually.
 
@@ -92,7 +101,8 @@ device:
 
 | Device | Package |
 | --- | --- |
-| Windows PC (10 / 11, 64-bit) | **Windows**, `porta-client-windows-amd64.zip` (includes desktop app `porta.exe` and CLI `porta-cli.exe`) |
+| Windows PC (10 / 11, x64) | **Windows (x64)**, `porta-client-windows-amd64.zip` (includes desktop app `porta.exe` and CLI `porta-cli.exe`) |
+| Windows 11 ARM64 device | **Windows (ARM64)**, `porta-client-windows-arm64.zip` (includes `porta-cli.exe`, `porta_windows.dll`, and ARM64 `wintun.dll`) |
 | Most Android phones and tablets | **Android ARM64**, `porta-android-arm64-v8a.apk` |
 | Older 32-bit Android devices | **Android ARMv7**, `porta-android-armeabi-v7a.apk` |
 | Android emulators and x86-64 Chromebooks | **Android x86-64**, `porta-android-x86_64.apk` |
@@ -373,6 +383,27 @@ Good to know on Mac:
 - Click **Log** in the toolbar to search, inspect, or copy tunnel diagnostics
   for your administrator.
 
+### Local HTTP `CONNECT` / SOCKS5 proxy & LAN sharing (Linux & Windows)
+
+When you want specific CLI tools (`git`, `curl`, package managers) or devices
+on your trusted home LAN (game consoles, Apple TV, smart TVs) to route through
+your active Porta VPN tunnel, configure a **Local HTTP/SOCKS5 proxy** on Linux
+or Windows:
+
+- **Desktop app:** Open a profile's **Advanced options** and set **Local
+  HTTP/SOCKS5 proxy** to `127.0.0.1:1080` (or a bare port like `1080` for
+  loopback-only access) or `0.0.0.0:1080` (with **Allow local network** enabled
+  for trusted LAN devices).
+- **CLI:** Pass `--local-proxy 127.0.0.1:1080` (or `--local-proxy 0.0.0.0:1080
+  --allow-lan`) to `porta-client` / `porta-cli.exe`.
+
+The listener speaks both HTTP `CONNECT` and SOCKS5 (RFC 1928) on the same port.
+For leak safety, it refuses connections (`503` / SOCKS5 `0x02`) whenever the
+tunnel is not **Connected**, immediately drops active proxy streams on
+disconnect/reconnect, and blocks loopback, link-local, and host-assigned local
+interface IPs to prevent LAN-to-host SSRF. Do not bind `0.0.0.0` on public or
+untrusted Wi-Fi.
+
 ### Browser and app proxy without VPN
 
 If you are on a locked-down work computer, remote desktop, or container where
@@ -410,8 +441,12 @@ regional routing automatically.
 | **Backup gateways** | All | Additional gateways sharing your account (one per line or comma-separated). Porta probes reachable gateways and fails over automatically. |
 | **Relay address** | All | Optional `IP:port` (or `[IPv6]:port`) clean entry address given by your administrator when networks block direct access to the gateway hostname. Leave **Backup gateways** empty if entering a single manual relay. |
 | **Allow local network** | All | Keeps local printers, NAS file shares, AirPlay/Chromecast, and LAN devices reachable directly while internet traffic and all DNS queries still use the encrypted tunnel. |
+| **Bypass IP/CIDR routes** | All | Explicit IPv4/IPv6 prefixes (one per line, e.g. `198.51.100.0/24` or `2001:db8::/32`) routed directly outside a full tunnel. Strictly validated at save time. |
+| **Bypass domains** | All | Hostnames (one per line, e.g. `corp.example.com`) resolved at connect time into `/32` and `/128` direct bypass routes outside a full tunnel. Note: sites sharing the same CDN anycast IP as a bypassed domain may also bypass. |
+| **Local HTTP/SOCKS5 proxy** | Windows, Linux | Optional local `IP:port` or bare port (e.g. `127.0.0.1:1080`, or `0.0.0.0:1080` with **Allow local network** for trusted LAN sharing) forwarding through the active VPN tunnel. |
 | **Connect automatically** | Windows, Linux, macOS, iOS | Starts this profile automatically at Windows sign-in, at Linux boot, or via Apple VPN On-Demand on Mac, iPhone, and iPad. Only one profile enables this at a time. |
-| **Reconnect after device restart** | Android | Reconnects this profile automatically when the phone or tablet boots. |
+| **Trusted Wi-Fi SSIDs** | iOS, iPadOS, macOS | One Wi-Fi network name per line (commas inside an SSID are preserved). Automatically pauses Apple VPN On-Demand when connected to listed trusted Wi-Fi networks. |
+| **Reconnect after device restart** | Android | Reconnects this profile automatically when the phone or tablet boots. Android **Always-On VPN** is also supported in system VPN settings, and OS sticky restarts resume the previously active profile. |
 | **Apps** | Android | Selects whether all apps, only chosen apps, or all apps except chosen ones use the tunnel. |
 
 ### Choosing which apps use the tunnel (Android)
@@ -464,6 +499,26 @@ session:
   data usage (*88.0 GB of 500.0 GB used this month*), or speed cap (*Speed
   limited to … Mbit/s*). Porta highlights this line in amber when fewer than 7
   days remain or when 90% of your monthly allowance is used.
+
+- **Active exit, RTT probing & preferred exit**: The status card shows the
+  exact gateway origin currently carrying your tunnel (including across
+  automatic failovers or manifest-only profiles). Tap **Exits** on a
+  multi-gateway profile to measure live latency (RTT) across your gateways and
+  promote a faster exit to **Primary** while keeping all other gateways as
+  automatic backups. (On Linux and Windows desktops, switching exits while
+  connected automatically disconnects, saves, and reconnects cleanly.)
+- **Adaptive phone, tablet & desktop layout + system trays**: Tablets and wide
+  desktop windows automatically switch to a left `NavigationRail`, two-pane
+  Overview dashboard, and multi-column Profiles grid. Use the **Android Quick
+  Settings Tile** or the **macOS menu bar / Windows tray / Linux SNI tray**
+  (with right-click menu) to check status and toggle the tunnel without
+  reopening the full window.
+- **One-tap Network Diagnostics & Update Banner**: Tap the shield/health icon
+  in the top bar to run **Network Diagnostics** (profile config, gateway TCP
+  reachability, and DNS resolution) and copy a **secret-redacted** report for
+  support. When your gateway publishes a newer client version on `/v1/version`,
+  Porta shows a dismissible **Update available** banner with a link back to
+  your own Portal Downloads page—never contacting third-party update servers.
 
 **Real-time traffic** plots live download (green) and upload (blue) rates,
 alongside your assigned IPv4/IPv6 tunnel addresses, connected duration, and
