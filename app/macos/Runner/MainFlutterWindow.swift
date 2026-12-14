@@ -475,7 +475,7 @@ private final class PortaMacBridge: NSObject, FlutterStreamHandler {
       let running = activeManager != nil
       let statusText = connected ? "Connected" : (running ? "Connecting" : "Disconnected")
       let profileName = activeManager?.localizedDescription
-        ?? self.selectedProfileID.flatMap { self.managers[$0]?.localizedDescription }
+        ?? self.managers[self.selectedProfileID]?.localizedDescription
         ?? ""
 
       if let button = item.button, #available(macOS 11.0, *) {
@@ -504,8 +504,8 @@ private final class PortaMacBridge: NSObject, FlutterStreamHandler {
       emitSnapshot()
       return
     }
-    let targetID = selectedProfileID ?? managers.keys.sorted().first
-    guard let targetID else {
+    let targetID = selectedProfileID.isEmpty ? managers.keys.sorted().first : selectedProfileID
+    guard let targetID, !targetID.isEmpty else {
       handleMenuShow(sender)
       return
     }
