@@ -1019,18 +1019,11 @@ impl Controller {
                 },
                 cancellation,
                 Arc::new(move |event| {
-                    match &event {
-                        Event::Connected(_) | Event::Progress { .. } => {
-                            proxy_gate.store(true, std::sync::atomic::Ordering::Release);
-                        }
-                        Event::Reconnecting { .. }
-                        | Event::Connecting { .. }
-                        | Event::ConfiguringNetwork => {
-                            proxy_gate.store(false, std::sync::atomic::Ordering::Release);
-                        }
-                        _ => {}
-                    }
                     observer_controller.handle_connection_event(event);
+                    let connected = observer_controller
+                        .lock_state()
+                        .is_ok_and(|state| state.connected);
+                    proxy_gate.store(connected, std::sync::atomic::Ordering::Release);
                 }),
             )
             .await;
