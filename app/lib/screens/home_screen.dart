@@ -22,10 +22,57 @@ class HomeScreen extends StatefulWidget {
 
 class _HomeScreenState extends State<HomeScreen> {
   int _tabIndex = 0;
+  bool _openingPendingLink = false;
 
   PortaController get _ctrl => widget.controller;
 
-  Future<void> _openEditor({PortaProfile? existing}) async {
+  @override
+  void initState() {
+    super.initState();
+    _ctrl.addListener(_checkPendingDeepLink);
+    WidgetsBinding.instance.addPostFrameCallback((_) => _checkPendingDeepLink());
+  }
+
+  @override
+  void didUpdateWidget(covariant HomeScreen oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.controller != widget.controller) {
+      oldWidget.controller.removeListener(_checkPendingDeepLink);
+      widget.controller.addListener(_checkPendingDeepLink);
+      WidgetsBinding.instance.addPostFrameCallback((_) => _checkPendingDeepLink());
+    }
+  }
+
+  @override
+  void dispose() {
+    _ctrl.removeListener(_checkPendingDeepLink);
+    super.dispose();
+  }
+
+  void _checkPendingDeepLink() {
+    if (!mounted || _openingPendingLink) return;
+    if (_ctrl.pendingProfileUri == null) return;
+    final uri = _ctrl.takePendingProfileUri();
+    if (uri == null || uri.isEmpty) return;
+    _openingPendingLink = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) async {
+      try {
+        if (mounted) {
+          await _openEditor(initialProfileUri: uri);
+        }
+      } finally {
+        _openingPendingLink = false;
+        if (mounted && _ctrl.pendingProfileUri != null) {
+          _checkPendingDeepLink();
+        }
+      }
+    });
+  }
+
+  Future<void> _openEditor({
+    PortaProfile? existing,
+    String? initialProfileUri,
+  }) async {
     final screenWidth = MediaQuery.sizeOf(context).width;
     if (PortaLayout.useDialogEditor(screenWidth)) {
       await showDialog<bool>(
@@ -46,6 +93,7 @@ class _HomeScreenState extends State<HomeScreen> {
               supportsQrScan: _ctrl.backend.supportsQrScan,
               supportsBrowserFingerprint: _ctrl.backend.supportsBrowserFingerprint,
               asDialog: true,
+              initialProfileUri: initialProfileUri,
               onScanQr: _ctrl.scanQrCode,
               onSave: _ctrl.saveProfile,
               getError: () => _ctrl.errorMessage,
@@ -66,6 +114,7 @@ class _HomeScreenState extends State<HomeScreen> {
         supportsConnectAtLogin: _ctrl.backend.supportsConnectAtLogin,
         supportsQrScan: _ctrl.backend.supportsQrScan,
         supportsBrowserFingerprint: _ctrl.backend.supportsBrowserFingerprint,
+        initialProfileUri: initialProfileUri,
         onScanQr: _ctrl.scanQrCode,
         onSave: _ctrl.saveProfile,
         getError: () => _ctrl.errorMessage,

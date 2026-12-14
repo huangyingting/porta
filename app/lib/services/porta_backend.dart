@@ -32,6 +32,12 @@ abstract class PortaBackend {
   Stream<PortaSnapshot> get snapshots;
   Stream<PortaTrafficSample> get traffic;
 
+  /// Stream of incoming `porta://profile?...` URIs delivered by OS deep links.
+  Stream<String> get incomingLinks => const Stream<String>.empty();
+
+  /// Returns and clears any `porta://profile?...` URI that launched the app.
+  Future<String?> consumeInitialLink() async => null;
+
   Future<void> initialize();
   Future<PortaSnapshot> fetchSnapshot();
   Future<PortaSnapshot> selectProfile(String id);

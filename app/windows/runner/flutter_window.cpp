@@ -31,6 +31,41 @@ std::wstring Utf8ToWide(const std::string& value) {
                       static_cast<int>(value.size()), wide.data(), len);
   return wide;
 }
+
+void RegisterPortaUrlProtocol() {
+  wchar_t exe_path[MAX_PATH] = {};
+  DWORD path_len = GetModuleFileNameW(nullptr, exe_path, MAX_PATH);
+  if (path_len == 0 || path_len >= MAX_PATH) {
+    return;
+  }
+  HKEY base_key = nullptr;
+  if (RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\Classes\\porta", 0,
+                      nullptr, 0, KEY_WRITE, nullptr, &base_key,
+                      nullptr) != ERROR_SUCCESS) {
+    return;
+  }
+  const wchar_t* desc = L"URL:Porta Profile";
+  RegSetValueExW(base_key, nullptr, 0, REG_SZ,
+                 reinterpret_cast<const BYTE*>(desc),
+                 static_cast<DWORD>((wcslen(desc) + 1) * sizeof(wchar_t)));
+  const wchar_t* empty = L"";
+  RegSetValueExW(base_key, L"URL Protocol", 0, REG_SZ,
+                 reinterpret_cast<const BYTE*>(empty), sizeof(wchar_t));
+
+  HKEY cmd_key = nullptr;
+  if (RegCreateKeyExW(base_key, L"shell\\open\\command", 0, nullptr, 0,
+                      KEY_WRITE, nullptr, &cmd_key, nullptr) == ERROR_SUCCESS) {
+    std::wstring command = L"\"";
+    command += exe_path;
+    command += L"\" \"%1\"";
+    RegSetValueExW(
+        cmd_key, nullptr, 0, REG_SZ,
+        reinterpret_cast<const BYTE*>(command.c_str()),
+        static_cast<DWORD>((command.size() + 1) * sizeof(wchar_t)));
+    RegCloseKey(cmd_key);
+  }
+  RegCloseKey(base_key);
+}
 }  // namespace
 
 FlutterWindow::FlutterWindow(const flutter::DartProject& project)
@@ -97,6 +132,7 @@ bool FlutterWindow::OnCreate() {
       });
 
   InitSystemTray();
+  RegisterPortaUrlProtocol();
 
   flutter_controller_->engine()->SetNextFrameCallback([&]() {
     this->Show();

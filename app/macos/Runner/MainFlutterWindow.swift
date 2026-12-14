@@ -31,6 +31,10 @@ class MainFlutterWindow: NSWindow, NSWindowDelegate {
     self.orderOut(nil)
     return false
   }
+
+  func handleIncomingURL(_ url: URL) {
+    portaBridge?.handleIncomingURL(url)
+  }
 }
 
 private enum PortaMacKeychain {
@@ -347,6 +351,7 @@ private final class PortaMacBridge: NSObject, FlutterStreamHandler {
   private var statusItem: NSStatusItem?
   private var statusMenuItem: NSMenuItem?
   private var toggleMenuItem: NSMenuItem?
+  private var pendingInitialLink: String?
   private let logTimeFormatter: DateFormatter = {
     let f = DateFormatter()
     f.locale = Locale(identifier: "en_US_POSIX")
@@ -404,6 +409,23 @@ private final class PortaMacBridge: NSObject, FlutterStreamHandler {
   func attachWindow(_ window: NSWindow) {
     self.mainWindow = window
     setupStatusBarItem()
+  }
+
+  func handleIncomingURL(_ url: URL) {
+    let raw = url.absoluteString.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !raw.isEmpty else { return }
+    if let sink = eventSink {
+      let payload: [String: Any] = [
+        "event": "deepLink",
+        "payload": ["uri": raw],
+      ]
+      if let data = try? JSONSerialization.data(withJSONObject: payload),
+         let text = String(data: data, encoding: .utf8) {
+        DispatchQueue.main.async { sink(text) }
+      }
+    } else {
+      pendingInitialLink = raw
+    }
   }
 
   private func setupStatusBarItem() {
@@ -593,6 +615,10 @@ private final class PortaMacBridge: NSObject, FlutterStreamHandler {
       } catch {
         result(FlutterError(code: "EXPORT_FAILED", message: error.localizedDescription, details: nil))
       }
+    case "consumeInitialLink":
+      let link = pendingInitialLink
+      pendingInitialLink = nil
+      result(link)
     default:
       result(FlutterMethodNotImplemented)
     }

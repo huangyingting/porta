@@ -29,6 +29,7 @@ class MainActivity : FlutterActivity() {
     private var pendingVpnProfile: VpnProfile? = null
     private var pendingVpnResult: MethodChannel.Result? = null
     private var pendingQrResult: MethodChannel.Result? = null
+    private var pendingInitialLink: String? = null
 
     private val tunnelReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
@@ -50,6 +51,26 @@ class MainActivity : FlutterActivity() {
         super.onCreate(savedInstanceState)
         store = VpnProfileStore(this)
         logStore = ClientLogStore(this)
+        captureIncomingLink(intent)
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        captureIncomingLink(intent)
+    }
+
+    private fun captureIncomingLink(intent: Intent?) {
+        if (intent?.action != Intent.ACTION_VIEW) return
+        val data = intent.data ?: return
+        if (!data.scheme.equals("porta", ignoreCase = true)) return
+        val uri = data.toString().trim()
+        if (uri.isEmpty()) return
+        if (eventSink != null) {
+            emitEvent("deepLink", JSONObject().put("uri", uri))
+        } else {
+            pendingInitialLink = uri
+        }
     }
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
@@ -142,6 +163,11 @@ class MainActivity : FlutterActivity() {
         try {
             when (call.method) {
                 "snapshot" -> result.success(snapshotJson().toString())
+                "consumeInitialLink" -> {
+                    val link = pendingInitialLink
+                    pendingInitialLink = null
+                    result.success(link)
+                }
                 "selectProfile" -> {
                     val id = call.argument<String>("id").orEmpty()
                     if (id.isNotEmpty()) store.select(id)

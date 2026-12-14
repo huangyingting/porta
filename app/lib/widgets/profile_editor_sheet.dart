@@ -13,6 +13,7 @@ class ProfileEditorSheet extends StatefulWidget {
     required this.supportsQrScan,
     this.supportsBrowserFingerprint = true,
     this.asDialog = false,
+    this.initialProfileUri,
     required this.onScanQr,
     required this.onSave,
     this.getError,
@@ -24,6 +25,7 @@ class ProfileEditorSheet extends StatefulWidget {
   final bool supportsQrScan;
   final bool supportsBrowserFingerprint;
   final bool asDialog;
+  final String? initialProfileUri;
   final Future<String?> Function() onScanQr;
   final Future<bool> Function(ProfileDraft draft) onSave;
   final String? Function()? getError;
@@ -107,6 +109,34 @@ class _ProfileEditorSheetState extends State<ProfileEditorSheet> {
         _tlsEch != 'auto' ||
         _bypassChina ||
         _allowLan;
+    final initialUri = widget.initialProfileUri?.trim();
+    if (existing == null && initialUri != null && initialUri.isNotEmpty) {
+      _applyProfileUriInitial(initialUri);
+    }
+  }
+
+  void _applyProfileUriInitial(String raw) {
+    final parsed = ParsedProfileUri.tryParse(raw);
+    if (parsed == null) return;
+    if (parsed.name.isNotEmpty) _nameCtrl.text = parsed.name;
+    _importedProfileUri = raw;
+    _quickUriCtrl.text = _redactProfileUri(raw);
+    _serverCtrl.text = parsed.serverUrl.isNotEmpty
+        ? parsed.serverUrl
+        : (parsed.manifestSources.isNotEmpty ? parsed.manifestSources.first : '');
+    _tokenCtrl.text = parsed.token;
+    _backupsCtrl.text = parsed.backupServers.join('\n');
+    _relayCtrl.text = parsed.relay;
+    _transport = normalizeTransport(parsed.transport);
+    _bypassChina = parsed.bypassChina;
+    _evasion = parsed.evasion.isEmpty ? 'auto' : normalizeEvasion(parsed.evasion);
+    _tlsEch = parsed.tlsEch.isEmpty ? 'auto' : normalizeTlsEch(parsed.tlsEch);
+    _echConfigCtrl.text = parsed.echConfig;
+    _quickUriSynced = true;
+    _quickFeedback = widget.strings.t(
+      'Profile link parsed — tap Save Profile to finish.',
+      '已解析配置链接，点击“保存配置”完成导入。',
+    );
   }
 
   @override

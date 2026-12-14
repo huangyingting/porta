@@ -32,11 +32,13 @@ class PortaController extends ChangeNotifier {
   bool _disposed = false;
   bool _serviceUnavailable = false;
   String? _errorMessage;
+  String? _pendingProfileUri;
   LogFilter _logFilter = LogFilter.all;
   bool _confirmClearArmed = false;
 
   StreamSubscription<PortaSnapshot>? _snapSub;
   StreamSubscription<PortaTrafficSample>? _trafficSub;
+  StreamSubscription<String>? _linkSub;
   DesktopTrayBridge? _trayBridge;
   Timer? _clockTimer;
   Timer? _clearConfirmTimer;
@@ -52,8 +54,25 @@ class PortaController extends ChangeNotifier {
   bool get busy => _busyCount > 0;
   bool get serviceUnavailable => _serviceUnavailable;
   String? get errorMessage => _errorMessage;
+  String? get pendingProfileUri => _pendingProfileUri;
   LogFilter get logFilter => _logFilter;
   bool get confirmClearArmed => _confirmClearArmed;
+
+  void submitIncomingProfileUri(String raw) {
+    if (_disposed) return;
+    final trimmed = raw.trim();
+    if (ParsedProfileUri.tryParse(trimmed) == null) return;
+    _pendingProfileUri = trimmed;
+    _notify();
+  }
+
+  String? takePendingProfileUri() {
+    final uri = _pendingProfileUri;
+    if (uri != null) {
+      _pendingProfileUri = null;
+    }
+    return uri;
+  }
 
   void _notify() {
     if (!_disposed) {
@@ -104,8 +123,14 @@ class PortaController extends ChangeNotifier {
     }
   }
 
-  Future<void> start({bool connectAtLogin = false}) async {
+  Future<void> start({
+    bool connectAtLogin = false,
+    String? initialProfileUri,
+  }) async {
     if (_disposed) return;
+    if (initialProfileUri != null && initialProfileUri.trim().isNotEmpty) {
+      submitIncomingProfileUri(initialProfileUri);
+    }
     _loading = true;
     _errorMessage = null;
     _notify();
@@ -120,6 +145,12 @@ class PortaController extends ChangeNotifier {
       );
       _trafficSub?.cancel();
       _trafficSub = backend.traffic.listen(_applyTraffic);
+      _linkSub?.cancel();
+      _linkSub = backend.incomingLinks.listen(submitIncomingProfileUri);
+      final launchedLink = await backend.consumeInitialLink();
+      if (launchedLink != null && !_disposed) {
+        submitIncomingProfileUri(launchedLink);
+      }
       _trayBridge ??= DesktopTrayBridge(
         onToggleConnection: togglePrimaryConnection,
       )..attach();
@@ -374,6 +405,7 @@ class PortaController extends ChangeNotifier {
     _clearConfirmTimer?.cancel();
     _snapSub?.cancel();
     _trafficSub?.cancel();
+    _linkSub?.cancel();
     backend.dispose();
     super.dispose();
   }

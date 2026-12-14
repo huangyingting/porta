@@ -913,6 +913,41 @@ void main() {
 
     controller.dispose();
   });
+
+  testWidgets('Incoming porta:// deep link opens pre-filled ProfileEditorSheet without auto-saving',
+      (WidgetTester tester) async {
+    tester.view.physicalSize = const Size(768, 1024);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(() {
+      tester.view.resetPhysicalSize();
+      tester.view.resetDevicePixelRatio();
+    });
+
+    final backend = _FakeBackend();
+    final controller = PortaController(backend: backend);
+    await tester.pumpWidget(
+      PortaApp(
+        controller: controller,
+        initialProfileUri:
+            'porta://profile?v=1&name=DeepLinkNode&server=https://dl.porta.example:443&token=secret-link-token&bypass_china=1',
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    expect(find.byType(ProfileEditorSheet), findsOneWidget);
+    expect(find.text('DeepLinkNode'), findsOneWidget);
+    expect(find.text('https://dl.porta.example:443'), findsOneWidget);
+    // Visible quick-link field must show a redacted porta:// URI, and the token must stay obscured.
+    expect(find.textContaining('porta://profile?v=1'), findsOneWidget);
+    final tokenFields = tester.widgetList<EditableText>(
+      find.textContaining('secret-link-token'),
+    );
+    expect(tokenFields, hasLength(1));
+    expect(tokenFields.single.obscureText, isTrue);
+    expect(backend.state.profiles.any((p) => p.name == 'DeepLinkNode'), isFalse);
+
+    controller.dispose();
+  });
 }
 
 class _StaleRefreshBackend extends _FakeBackend {
