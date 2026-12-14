@@ -119,6 +119,19 @@ async fn handle_client(mut client: TcpStream, cancel: CancellationToken) -> io::
     }
 }
 
+async fn finish_error_reply(client: &mut TcpStream, reply: &[u8]) {
+    let _ = client.write_all(reply).await;
+    let _ = client.flush().await;
+    let _ = client.shutdown().await;
+    // Drain any unread request bytes briefly so Windows Winsock closes with a
+    // clean FIN instead of sending a TCP RST that discards the error reply.
+    let mut discard = [0_u8; 512];
+    let _ = tokio::time::timeout(Duration::from_millis(100), async {
+        while matches!(client.read(&mut discard).await, Ok(n) if n > 0) {}
+    })
+    .await;
+}
+
 async fn handle_socks5(mut client: TcpStream, cancel: CancellationToken) -> io::Result<()> {
     let mut nmethods_buf = [0_u8; 1];
     tokio::time::timeout(HANDSHAKE_TIMEOUT, client.read_exact(&mut nmethods_buf))
@@ -130,7 +143,7 @@ async fn handle_socks5(mut client: TcpStream, cancel: CancellationToken) -> io::
         .await
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "socks5 methods timeout"))??;
     if !methods.contains(&0x00) {
-        let _ = client.write_all(&[0x05, 0xFF]).await;
+        finish_error_reply(&mut client, &[0x05, 0xFF]).await;
         return Ok(());
     }
     client.write_all(&[0x05, 0x00]).await?;
@@ -143,9 +156,7 @@ async fn handle_socks5(mut client: TcpStream, cancel: CancellationToken) -> io::
         return Ok(());
     }
     if hdr[1] != 0x01 {
-        let _ = client
-            .write_all(&[0x05, 0x07, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
-            .await;
+        finish_error_reply(&mut client, &[0x05, 0x07, 0x00, 0x01, 0, 0, 0, 0, 0, 0]).await;
         return Ok(());
     }
 
@@ -158,9 +169,7 @@ async fn handle_socks5(mut client: TcpStream, cancel: CancellationToken) -> io::
             let ip = Ipv4Addr::new(buf[0], buf[1], buf[2], buf[3]);
             let port = u16::from_be_bytes([buf[4], buf[5]]);
             if port == 0 {
-                let _ = client
-                    .write_all(&[0x05, 0x04, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
-                    .await;
+                finish_error_reply(&mut client, &[0x05, 0x04, 0x00, 0x01, 0, 0, 0, 0, 0, 0]).await;
                 return Ok(());
             }
             SocketAddr::new(IpAddr::V4(ip), port).to_string()
@@ -174,9 +183,7 @@ async fn handle_socks5(mut client: TcpStream, cancel: CancellationToken) -> io::
                 })??;
             let len = usize::from(len_buf[0]);
             if len == 0 {
-                let _ = client
-                    .write_all(&[0x05, 0x04, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
-                    .await;
+                finish_error_reply(&mut client, &[0x05, 0x04, 0x00, 0x01, 0, 0, 0, 0, 0, 0]).await;
                 return Ok(());
             }
             let mut buf = vec![0_u8; len + 2];
@@ -186,17 +193,14 @@ async fn handle_socks5(mut client: TcpStream, cancel: CancellationToken) -> io::
             let host = match std::str::from_utf8(&buf[..len]) {
                 Ok(h) if !h.is_empty() && !h.chars().any(char::is_control) => h,
                 _ => {
-                    let _ = client
-                        .write_all(&[0x05, 0x04, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+                    finish_error_reply(&mut client, &[0x05, 0x04, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
                         .await;
                     return Ok(());
                 }
             };
             let port = u16::from_be_bytes([buf[len], buf[len + 1]]);
             if port == 0 {
-                let _ = client
-                    .write_all(&[0x05, 0x04, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
-                    .await;
+                finish_error_reply(&mut client, &[0x05, 0x04, 0x00, 0x01, 0, 0, 0, 0, 0, 0]).await;
                 return Ok(());
             }
             format!("{host}:{port}")
@@ -211,17 +215,13 @@ async fn handle_socks5(mut client: TcpStream, cancel: CancellationToken) -> io::
             let ip = Ipv6Addr::from(octets);
             let port = u16::from_be_bytes([buf[16], buf[17]]);
             if port == 0 {
-                let _ = client
-                    .write_all(&[0x05, 0x04, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
-                    .await;
+                finish_error_reply(&mut client, &[0x05, 0x04, 0x00, 0x01, 0, 0, 0, 0, 0, 0]).await;
                 return Ok(());
             }
             SocketAddr::new(IpAddr::V6(ip), port).to_string()
         }
         _ => {
-            let _ = client
-                .write_all(&[0x05, 0x08, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
-                .await;
+            finish_error_reply(&mut client, &[0x05, 0x08, 0x00, 0x01, 0, 0, 0, 0, 0, 0]).await;
             return Ok(());
         }
     };
@@ -229,9 +229,7 @@ async fn handle_socks5(mut client: TcpStream, cancel: CancellationToken) -> io::
     let upstream = match tokio::time::timeout(DIAL_TIMEOUT, TcpStream::connect(&target)).await {
         Ok(Ok(stream)) => stream,
         _ => {
-            let _ = client
-                .write_all(&[0x05, 0x05, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
-                .await;
+            finish_error_reply(&mut client, &[0x05, 0x05, 0x00, 0x01, 0, 0, 0, 0, 0, 0]).await;
             return Ok(());
         }
     };
@@ -289,17 +287,19 @@ async fn handle_http_connect(
     let authority = parts.next().unwrap_or_default();
     let version = parts.next().unwrap_or_default();
     if method != "CONNECT" {
-        let _ = client
-            .write_all(
-                b"HTTP/1.1 405 Method Not Allowed\r\nAllow: CONNECT\r\nConnection: close\r\n\r\n",
-            )
-            .await;
+        finish_error_reply(
+            &mut client,
+            b"HTTP/1.1 405 Method Not Allowed\r\nAllow: CONNECT\r\nConnection: close\r\n\r\n",
+        )
+        .await;
         return Ok(());
     }
     if !(version == "HTTP/1.1" || version == "HTTP/1.0") || !valid_connect_authority(authority) {
-        let _ = client
-            .write_all(b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n")
-            .await;
+        finish_error_reply(
+            &mut client,
+            b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n",
+        )
+        .await;
         return Ok(());
     }
 
@@ -307,9 +307,11 @@ async fn handle_http_connect(
     {
         Ok(Ok(stream)) => stream,
         _ => {
-            let _ = client
-                .write_all(b"HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n")
-                .await;
+            finish_error_reply(
+                &mut client,
+                b"HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n",
+            )
+            .await;
             return Ok(());
         }
     };
