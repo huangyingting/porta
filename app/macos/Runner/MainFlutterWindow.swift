@@ -1488,29 +1488,29 @@ private final class PortaMacLocalProxy {
 
   static func start(bindSpec: String) -> PortaMacLocalProxy? {
     guard let parsed = parseBindSpec(bindSpec) else { return nil }
-    let params = NWParameters.tcp
+    let params = Network.NWParameters.tcp
     params.allowLocalEndpointReuse = true
     if let host = parsed.host {
-      params.requiredLocalEndpoint = NWEndpoint.hostPort(
-        host: NWEndpoint.Host(host),
+      params.requiredLocalEndpoint = Network.NWEndpoint.hostPort(
+        host: Network.NWEndpoint.Host(host),
         port: parsed.port
       )
     }
-    guard let listener = try? NWListener(using: params, on: parsed.port) else {
+    guard let listener = try? Network.NWListener(using: params, on: parsed.port) else {
       return nil
     }
     let instance = PortaMacLocalProxy(listener: listener)
-    listener.newConnectionHandler = { [weak instance] conn in
+    listener.newConnectionHandler = { [weak instance] (conn: Network.NWConnection) in
       instance?.accept(conn)
     }
     listener.start(queue: instance.queue)
     return instance
   }
 
-  private static func parseBindSpec(_ raw: String) -> (host: String?, port: NWEndpoint.Port)? {
+  private static func parseBindSpec(_ raw: String) -> (host: String?, port: Network.NWEndpoint.Port)? {
     let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !trimmed.isEmpty else { return nil }
-    if let bare = UInt16(trimmed), bare > 0, let port = NWEndpoint.Port(rawValue: bare) {
+    if let bare = UInt16(trimmed), bare > 0, let port = Network.NWEndpoint.Port(rawValue: bare) {
       return ("127.0.0.1", port)
     }
     guard let colon = trimmed.lastIndex(of: ":") else { return nil }
@@ -1520,7 +1520,7 @@ private final class PortaMacLocalProxy {
       host = String(host.dropFirst().dropLast())
     }
     guard let portNum = UInt16(portStr), portNum > 0,
-          let port = NWEndpoint.Port(rawValue: portNum), !host.isEmpty
+          let port = Network.NWEndpoint.Port(rawValue: portNum), !host.isEmpty
     else { return nil }
     if host == "0.0.0.0" || host == "::" {
       return (nil, port)
@@ -1775,7 +1775,7 @@ private final class PortaMacLocalProxy {
           return
         }
       }
-      guard let targetIP = resolved.first?.1, let nwPort = NWEndpoint.Port(rawValue: port) else {
+      guard let targetIP = resolved.first?.1, let nwPort = Network.NWEndpoint.Port(rawValue: port) else {
         self.queue.async { self.dropPair(key) }
         return
       }
@@ -1787,7 +1787,11 @@ private final class PortaMacLocalProxy {
           self.dropPair(key)
           return
         }
-        let upstream = NWConnection(host: NWEndpoint.Host(targetIP), port: nwPort, using: .tcp)
+        let upstream = Network.NWConnection(
+          host: Network.NWEndpoint.Host(targetIP),
+          port: nwPort,
+          using: .tcp
+        )
         self.lock.lock()
         guard self.activeConnections[key] != nil else {
           self.lock.unlock()
