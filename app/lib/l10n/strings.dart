@@ -133,6 +133,13 @@ class PortaStrings {
   String get done => t('Done', '完成');
   String appsSelectedCount(int n) =>
       t('$n app${n == 1 ? '' : 's'} selected', '已选 $n 个应用');
+  String get testLatency => t('Ping', '测速');
+  String get testingLatency => t('Pinging...', '测速中...');
+  String get unreachable => t('Offline', '不可达');
+  String get exitNodes => t('Exits', '节点');
+  String get exitNodesTitle => t('Gateway nodes & latency', '节点延迟与首选出口');
+  String get primaryExit => t('Primary', '首选');
+  String get useAsPrimary => t('Prefer', '设为首选');
 
   String statusLabel(String raw) {
     if (!isZh) return raw;

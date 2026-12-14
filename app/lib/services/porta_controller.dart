@@ -6,11 +6,13 @@ import 'package:material_ui/material_ui.dart';
 import '../l10n/strings.dart';
 import '../models/porta_models.dart';
 import 'desktop_tray.dart';
+import 'gateway_prober.dart';
 import 'porta_backend.dart';
 
 class PortaController extends ChangeNotifier {
   PortaController({
     required this.backend,
+    this.gatewayProber = const GatewayProber(),
     ThemeMode initialThemeMode = ThemeMode.dark,
     PortaLocale initialLocale = PortaLocale.en,
   })  : _themeMode = initialThemeMode,
@@ -19,6 +21,7 @@ class PortaController extends ChangeNotifier {
   static const int maxTrafficSamples = 60;
 
   final PortaBackend backend;
+  final GatewayProber gatewayProber;
   ThemeMode _themeMode;
   PortaLocale _locale;
   PortaSnapshot _snapshot = const PortaSnapshot();
@@ -33,6 +36,9 @@ class PortaController extends ChangeNotifier {
   bool _serviceUnavailable = false;
   String? _errorMessage;
   String? _pendingProfileUri;
+  final Map<String, GatewayProbeResult> _gatewayProbes =
+      <String, GatewayProbeResult>{};
+  bool _probingGateways = false;
   LogFilter _logFilter = LogFilter.all;
   bool _confirmClearArmed = false;
 
@@ -55,6 +61,9 @@ class PortaController extends ChangeNotifier {
   bool get serviceUnavailable => _serviceUnavailable;
   String? get errorMessage => _errorMessage;
   String? get pendingProfileUri => _pendingProfileUri;
+  Map<String, GatewayProbeResult> get gatewayProbes =>
+      Map<String, GatewayProbeResult>.unmodifiable(_gatewayProbes);
+  bool get probingGateways => _probingGateways;
   LogFilter get logFilter => _logFilter;
   bool get confirmClearArmed => _confirmClearArmed;
 
@@ -344,6 +353,59 @@ class PortaController extends ChangeNotifier {
     } catch (_) {
       return const <InstalledAppInfo>[];
     }
+  }
+
+  Future<void> probeAllGateways() async {
+    if (_disposed || _probingGateways) return;
+    final urls = <String>[];
+    for (final profile in _snapshot.profiles) {
+      if (profile.serverUrl.isNotEmpty) urls.add(profile.serverUrl);
+      urls.addAll(profile.backupServers);
+    }
+    if (urls.isEmpty) return;
+    _probingGateways = true;
+    _notify();
+    try {
+      final results = await gatewayProber.probeAll(urls);
+      if (_disposed) return;
+      _gatewayProbes.addAll(results);
+    } finally {
+      _probingGateways = false;
+      _notify();
+    }
+  }
+
+  /// Promotes [preferredUrl] to primary `serverUrl` within [profile] while
+  /// keeping all other gateways as `backupServers` for automatic failover.
+  Future<bool> preferGateway(PortaProfile profile, String preferredUrl) async {
+    final target = preferredUrl.trim();
+    if (target.isEmpty || target == profile.serverUrl) return true;
+    final all = <String>[
+      if (profile.serverUrl.isNotEmpty) profile.serverUrl,
+      ...profile.backupServers,
+    ];
+    if (!all.contains(target)) return false;
+    final reorderedBackups = all.where((u) => u != target).toList(growable: false);
+    final ok = await saveProfile(
+      ProfileDraft(
+        id: profile.id,
+        name: profile.name,
+        serverUrl: target,
+        backupServers: reorderedBackups,
+        transport: profile.transport,
+        allowLan: profile.allowLan,
+        connectAtLogin: profile.connectAtLogin,
+        bypassChina: profile.bypassChina,
+        relay: profile.relay,
+        browser: profile.browser,
+        evasion: profile.evasion,
+        tlsEch: profile.tlsEch,
+        echConfig: profile.echConfig,
+        appMode: backend.supportsPerAppSplitTunnel ? profile.appMode : null,
+        apps: backend.supportsPerAppSplitTunnel ? profile.apps : null,
+      ),
+    );
+    return ok;
   }
 
   void setLogFilter(LogFilter filter) {

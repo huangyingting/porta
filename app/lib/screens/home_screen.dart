@@ -371,15 +371,139 @@ class _HomeScreenState extends State<HomeScreen> {
   }
 
   Widget _buildProfileCard(PortaProfile profile, PortaSnapshot snap) {
+    final probe = profile.serverUrl.isNotEmpty
+        ? _ctrl.gatewayProbes[profile.serverUrl]
+        : null;
     return ProfileCard(
       profile: profile,
       strings: _ctrl.strings,
       isConnected: snap.connected,
       activeStatusLabel: snap.status,
+      probeResult: probe,
+      onManageExits: profile.backupServers.isNotEmpty
+          ? () => _openGatewayPicker(profile)
+          : null,
       onSelect: () => _ctrl.selectProfile(profile.id),
       onConnect: () => _ctrl.connectProfile(profile.id),
       onEdit: () => _openEditor(existing: profile),
       onDelete: () => _confirmDelete(profile),
+    );
+  }
+
+  Future<void> _openGatewayPicker(PortaProfile profile) async {
+    final s = _ctrl.strings;
+    if (_ctrl.gatewayProbes.isEmpty && !_ctrl.probingGateways) {
+      _ctrl.probeAllGateways();
+    }
+    await showDialog<void>(
+      context: context,
+      builder: (ctx) => AnimatedBuilder(
+        animation: _ctrl,
+        builder: (ctx, _) {
+          final palette = PortaPalette.of(ctx);
+          final latest = _ctrl.snapshot.profiles
+                  .where((p) => p.id == profile.id)
+                  .firstOrNull ??
+              profile;
+          final gateways = <String>[
+            if (latest.serverUrl.isNotEmpty) latest.serverUrl,
+            ...latest.backupServers,
+          ];
+          return AlertDialog(
+            title: Row(
+              children: <Widget>[
+                Expanded(child: Text(s.exitNodesTitle)),
+                TextButton.icon(
+                  onPressed: _ctrl.probingGateways ? null : _ctrl.probeAllGateways,
+                  icon: const Icon(Icons.speed_rounded, size: 16),
+                  label: Text(
+                    _ctrl.probingGateways ? s.testingLatency : s.testLatency,
+                  ),
+                ),
+              ],
+            ),
+            content: SizedBox(
+              width: 440,
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: <Widget>[
+                  for (final url in gateways) ...<Widget>[
+                    Builder(
+                      builder: (context) {
+                        final isPrimary = url == latest.serverUrl;
+                        final probe = _ctrl.gatewayProbes[url];
+                        final host = url
+                            .replaceFirst(RegExp(r'^https?://'), '')
+                            .replaceAll(RegExp(r'/$'), '');
+                        final rttText = probe == null
+                            ? '—'
+                            : probe.reachable && probe.latencyMs != null
+                                ? '${probe.latencyMs} ms'
+                                : s.unreachable;
+                        final rttColor = probe == null
+                            ? palette.textMuted
+                            : !probe.reachable
+                                ? palette.danger
+                                : (probe.latencyMs ?? 999) < 100
+                                    ? palette.accent
+                                    : palette.warning;
+                        return ListTile(
+                          dense: true,
+                          contentPadding: EdgeInsets.zero,
+                          title: Text(
+                            host,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(
+                              fontSize: 13.5,
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                          subtitle: Text(
+                            rttText,
+                            style: TextStyle(fontSize: 12, color: rttColor),
+                          ),
+                          trailing: isPrimary
+                              ? Container(
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 8,
+                                    vertical: 3,
+                                  ),
+                                  decoration: BoxDecoration(
+                                    color: palette.accentSoft,
+                                    borderRadius: BorderRadius.circular(999),
+                                  ),
+                                  child: Text(
+                                    s.primaryExit,
+                                    style: TextStyle(
+                                      fontSize: 11.5,
+                                      fontWeight: FontWeight.w600,
+                                      color: palette.accent,
+                                    ),
+                                  ),
+                                )
+                              : TextButton(
+                                  onPressed: () async {
+                                    await _ctrl.preferGateway(latest, url);
+                                  },
+                                  child: Text(s.useAsPrimary),
+                                ),
+                        );
+                      },
+                    ),
+                  ],
+                ],
+              ),
+            ),
+            actions: <Widget>[
+              TextButton(
+                onPressed: () => Navigator.of(ctx).pop(),
+                child: Text(s.done),
+              ),
+            ],
+          );
+        },
+      ),
     );
   }
 
@@ -444,6 +568,11 @@ class _HomeScreenState extends State<HomeScreen> {
           ),
         ),
         const Spacer(),
+        TextButton.icon(
+          onPressed: _ctrl.probingGateways ? null : _ctrl.probeAllGateways,
+          icon: const Icon(Icons.speed_rounded, size: 16),
+          label: Text(_ctrl.probingGateways ? s.testingLatency : s.testLatency),
+        ),
         TextButton.icon(
           onPressed: () => _openEditor(),
           icon: const Icon(Icons.add_rounded, size: 16),

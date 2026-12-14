@@ -1317,6 +1317,12 @@ private final class PortaMacBridge: NSObject, FlutterStreamHandler {
       "transport": (reportInfo?["transport"] as? String) ?? "",
       "mtu": (reportInfo?["mtu"] as? Int) ?? 0,
       "connectedAt": connectedAt,
+      "connectedServer": connected
+        ? ((reportInfo?["server"] as? String)
+            ?? (managers[activeID]?.protocolConfiguration as? NETunnelProviderProtocol)?.providerConfiguration?["serverOrigin"] as? String
+            ?? (managers[activeID]?.protocolConfiguration as? NETunnelProviderProtocol)?.serverAddress
+            ?? "")
+        : "",
       "bytesUploaded": connected ? latestBytesUploaded : 0,
       "bytesDownloaded": connected ? latestBytesDownloaded : 0,
       "uploadRate": connected ? latestUploadRate : 0,

@@ -247,6 +247,7 @@ pub struct Snapshot {
     transport: String,
     mtu: u16,
     connected_at: String,
+    connected_server: String,
     bytes_uploaded: u64,
     bytes_downloaded: u64,
     upload_rate: u64,
@@ -292,6 +293,7 @@ struct Status {
     transport: String,
     mtu: u16,
     connected_at: String,
+    connected_server: String,
     bytes_uploaded: u64,
     bytes_downloaded: u64,
     upload_rate: u64,
@@ -513,6 +515,11 @@ impl Daemon {
             transport: status.transport.clone(),
             mtu: status.mtu,
             connected_at: status.connected_at.clone(),
+            connected_server: if status.connected {
+                status.connected_server.clone()
+            } else {
+                String::new()
+            },
             bytes_uploaded: status.bytes_uploaded,
             bytes_downloaded: status.bytes_downloaded,
             upload_rate: status.upload_rate,
@@ -1153,6 +1160,9 @@ impl Daemon {
                 status.connected = true;
                 status.sign_in_suggested = false;
                 status.status = "Connected".to_owned();
+                if !event.connected_server.is_empty() {
+                    status.connected_server = event.connected_server;
+                }
                 if let Some(lease) = event.lease {
                     status.detail = match event.transport {
                         Transport::Http3 => {
@@ -1482,6 +1492,7 @@ fn reset_connection(status: &mut Status) {
     status.transport.clear();
     status.mtu = 0;
     status.connected_at.clear();
+    status.connected_server.clear();
     status.bytes_uploaded = 0;
     status.bytes_downloaded = 0;
     status.upload_rate = 0;

@@ -645,6 +645,7 @@ class MainActivity : FlutterActivity() {
             .put("transport", details?.transport.orEmpty())
             .put("mtu", details?.mtu ?: 0)
             .put("connectedAt", "")
+            .put("connectedServer", if (connected) TunnelService.currentConnectedServer() else "")
             .put("bytesUploaded", traffic.totalUploadedBytes)
             .put("bytesDownloaded", traffic.totalDownloadedBytes)
             .put("uploadRate", traffic.uploadBytesPerSecond)

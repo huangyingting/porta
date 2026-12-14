@@ -6,6 +6,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:porta_app/l10n/strings.dart';
 import 'package:porta_app/main.dart';
 import 'package:porta_app/models/porta_models.dart';
+import 'package:porta_app/services/gateway_prober.dart';
 import 'package:porta_app/services/porta_backend.dart';
 import 'package:porta_app/services/porta_controller.dart';
 import 'package:porta_app/theme/porta_theme.dart';
@@ -1009,6 +1010,81 @@ void main() {
     expect(savedDraft, isNotNull);
     expect(savedDraft!.appMode, 'except');
     expect(savedDraft!.apps, <String>['com.tencent.mm']);
+  });
+
+  testWidgets('StatusHeroCard shows active exit and gateway prober displays RTT & reorders preferred exit',
+      (WidgetTester tester) async {
+    tester.view.physicalSize = const Size(1280, 800);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(() {
+      tester.view.resetPhysicalSize();
+      tester.view.resetDevicePixelRatio();
+    });
+
+    final backend = _FakeBackend();
+    backend.state = const PortaSnapshot(
+      platform: 'linux',
+      selectedProfileId: 'p1',
+      activeProfileId: 'p1',
+      status: 'Connected',
+      detail: 'HTTP/3 MASQUE active',
+      tone: PortaTone.connected,
+      connected: true,
+      running: true,
+      connectedServer: 'https://jp.porta.example:443',
+      profiles: <PortaProfile>[
+        PortaProfile(
+          id: 'p1',
+          name: 'Asia Fleet',
+          serverUrl: 'https://sg.porta.example:443',
+          backupServers: <String>['https://jp.porta.example:443'],
+          selected: true,
+          active: true,
+        ),
+      ],
+    );
+    final controller = PortaController(
+      backend: backend,
+      gatewayProber: GatewayProber(
+        probeEndpoint: (url, _) async => GatewayProbeResult(
+          url: url,
+          host: Uri.parse(url).host,
+          latencyMs: url.contains('jp.') ? 38 : 112,
+          reachable: true,
+        ),
+      ),
+    );
+
+    await tester.pumpWidget(PortaApp(controller: controller));
+    await tester.pump(const Duration(milliseconds: 200));
+
+    // Active connected gateway host pill appears in StatusHeroCard.
+    expect(
+      find.descendant(
+        of: find.byType(StatusHeroCard),
+        matching: find.text('jp.porta.example:443'),
+      ),
+      findsOneWidget,
+    );
+
+    // Run latency probe via Ping button and verify RTT pill on ProfileCard.
+    await tester.tap(find.text('Ping'));
+    await tester.pump(const Duration(milliseconds: 200));
+    expect(find.text('112 ms'), findsOneWidget);
+
+    // Open Exits dialog and promote jp.porta.example:443 as primary exit.
+    await tester.tap(find.text('Exits'));
+    await tester.pump(const Duration(milliseconds: 200));
+    expect(find.text('38 ms'), findsOneWidget);
+    await tester.tap(find.text('Prefer'));
+    await tester.pump(const Duration(milliseconds: 200));
+    expect(backend.state.profiles.first.serverUrl, 'https://jp.porta.example:443');
+    expect(
+      backend.state.profiles.first.backupServers,
+      <String>['https://sg.porta.example:443'],
+    );
+
+    controller.dispose();
   });
 }
 

@@ -270,6 +270,20 @@ class StatusHeroCard extends StatelessWidget {
         ),
       );
     }
+    if (snapshot.connected && snapshot.connectedServer.isNotEmpty) {
+      final host = snapshot.connectedServer
+          .replaceFirst(RegExp(r'^https?://'), '')
+          .replaceAll(RegExp(r'/$'), '');
+      if (host.isNotEmpty) {
+        pills.add(
+          _MetaPill(
+            label: host,
+            color: palette.accent,
+            palette: palette,
+          ),
+        );
+      }
+    }
     if (snapshot.mtu > 0) {
       pills.add(
         _MetaPill(

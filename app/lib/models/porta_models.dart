@@ -297,6 +297,22 @@ class PortaTrafficSample {
   }
 }
 
+class GatewayProbeResult {
+  const GatewayProbeResult({
+    required this.url,
+    required this.host,
+    this.latencyMs,
+    required this.reachable,
+    this.error,
+  });
+
+  final String url;
+  final String host;
+  final int? latencyMs;
+  final bool reachable;
+  final String? error;
+}
+
 class PortaSnapshot {
   const PortaSnapshot({
     this.platform = 'unknown',
@@ -317,6 +333,7 @@ class PortaSnapshot {
     this.transport = '',
     this.mtu = 0,
     this.connectedAt = '',
+    this.connectedServer = '',
     this.bytesUploaded = 0,
     this.bytesDownloaded = 0,
     this.uploadRate = 0,
@@ -353,6 +370,7 @@ class PortaSnapshot {
   final String transport;
   final int mtu;
   final String connectedAt;
+  final String connectedServer;
   final int bytesUploaded;
   final int bytesDownloaded;
   final int uploadRate;
@@ -403,6 +421,7 @@ class PortaSnapshot {
       transport: _asString(json['transport']),
       mtu: _asInt(json['mtu']),
       connectedAt: _asString(json['connectedAt']),
+      connectedServer: _asString(json['connectedServer']),
       bytesUploaded: _asInt(json['bytesUploaded']),
       bytesDownloaded: _asInt(json['bytesDownloaded']),
       uploadRate: _asInt(json['uploadRate']),
@@ -444,6 +463,7 @@ class PortaSnapshot {
       transport: transport,
       mtu: mtu,
       connectedAt: connectedAt,
+      connectedServer: connectedServer,
       bytesUploaded: sample.bytesUploaded,
       bytesDownloaded: sample.bytesDownloaded,
       uploadRate: sample.uploadRate,

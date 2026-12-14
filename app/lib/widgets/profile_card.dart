@@ -12,6 +12,8 @@ class ProfileCard extends StatelessWidget {
     required this.strings,
     this.isConnected = true,
     this.activeStatusLabel,
+    this.probeResult,
+    this.onManageExits,
     required this.onSelect,
     required this.onConnect,
     required this.onEdit,
@@ -22,6 +24,8 @@ class ProfileCard extends StatelessWidget {
   final PortaStrings strings;
   final bool isConnected;
   final String? activeStatusLabel;
+  final GatewayProbeResult? probeResult;
+  final VoidCallback? onManageExits;
   final VoidCallback onSelect;
   final VoidCallback onConnect;
   final VoidCallback onEdit;
@@ -157,10 +161,36 @@ class ProfileCard extends StatelessWidget {
                           ),
                         if (profile.connectAtLogin)
                           _Tag(label: 'AUTO', color: palette.accent, palette: palette),
+                        if (probeResult != null)
+                          _Tag(
+                            label: probeResult!.reachable && probeResult!.latencyMs != null
+                                ? '${probeResult!.latencyMs} ms'
+                                : strings.unreachable,
+                            color: !probeResult!.reachable
+                                ? palette.danger
+                                : (probeResult!.latencyMs ?? 999) < 100
+                                    ? palette.accent
+                                    : palette.warning,
+                            palette: palette,
+                          ),
                       ],
                     ),
                   ),
                   const SizedBox(width: 8),
+                  if (profile.backupServers.isNotEmpty && onManageExits != null)
+                    TextButton(
+                      onPressed: onManageExits,
+                      style: TextButton.styleFrom(
+                        foregroundColor: palette.info,
+                        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
+                        minimumSize: Size.zero,
+                        tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                      ),
+                      child: Text(
+                        strings.exitNodes,
+                        style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w600),
+                      ),
+                    ),
                   if (!profile.active)
                     TextButton(
                       onPressed: onConnect,

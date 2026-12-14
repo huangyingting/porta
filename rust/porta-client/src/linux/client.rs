@@ -124,6 +124,8 @@ pub struct Event {
     pub transport: Transport,
     pub delivery_mode: DeliveryMode,
     pub connected_at: Option<SystemTime>,
+    /// Active gateway URL once connected (empty before connection).
+    pub connected_server: String,
     /// Routes and DNS domains of the current tunnel.
     pub routing: crate::tunnel::Routing,
     /// Devices the tunnel currently reaches directly.
@@ -180,6 +182,7 @@ struct EventDetails {
     transport: Transport,
     delivery_mode: DeliveryMode,
     connected_at: Option<SystemTime>,
+    connected_server: String,
     routing: crate::tunnel::Routing,
     direct_peers: Vec<crate::tunnel::DirectPeer>,
 }
@@ -194,6 +197,7 @@ impl Counters {
             transport: details.transport,
             delivery_mode: details.delivery_mode,
             connected_at: details.connected_at,
+            connected_server: details.connected_server,
             routing: details.routing,
             direct_peers: details.direct_peers,
             bytes_uploaded: self.bytes_uploaded.load(Ordering::Relaxed),
@@ -274,6 +278,7 @@ struct Runtime {
     transport: Transport,
     delivery_mode: DeliveryMode,
     connected_at: Option<SystemTime>,
+    connected_server: String,
     routing: crate::tunnel::Routing,
     direct_peers: Vec<crate::tunnel::DirectPeer>,
     counters: Arc<Counters>,
@@ -297,6 +302,7 @@ impl Runtime {
             transport,
             delivery_mode: DeliveryMode::Unknown,
             connected_at: None,
+            connected_server: String::new(),
             routing: crate::tunnel::Routing::default(),
             direct_peers: Vec::new(),
             counters: Arc::new(Counters::default()),
@@ -346,6 +352,7 @@ impl Runtime {
                 transport: self.transport,
                 delivery_mode: self.delivery_mode,
                 connected_at: self.connected_at,
+                connected_server: self.connected_server.clone(),
                 routing: self.routing.clone(),
                 direct_peers: self.direct_peers.clone(),
             },
@@ -577,6 +584,7 @@ pub async fn run(
                     transport: config.transport,
                     delivery_mode: DeliveryMode::Unknown,
                     connected_at: None,
+                    connected_server: String::new(),
                     bytes_uploaded: 0,
                     bytes_downloaded: 0,
                     packets_uploaded: 0,
@@ -662,6 +670,7 @@ pub async fn run(
         transport: config.transport,
         delivery_mode: DeliveryMode::Unknown,
         connected_at: None,
+        connected_server: String::new(),
         bytes_uploaded: 0,
         bytes_downloaded: 0,
         packets_uploaded: 0,
@@ -677,6 +686,7 @@ pub async fn run(
         transport: config.transport,
         delivery_mode: DeliveryMode::Unknown,
         connected_at: None,
+        connected_server: String::new(),
         bytes_uploaded: 0,
         bytes_downloaded: 0,
         packets_uploaded: 0,
@@ -1497,6 +1507,7 @@ async fn run_loop(
                     transport: connection.transport,
                     delivery_mode: connection.delivery_mode,
                     connected_at: runtime.connected_at,
+                    connected_server: gateways[gateway].as_str().trim_end_matches('/').to_owned(),
                     routing: connection.routing.clone(),
                     direct_peers: Vec::new(),
                 },
@@ -1524,8 +1535,9 @@ async fn run_loop(
         runtime.direct_peers.clear();
         runtime.ensure_reader(cancellation);
         runtime.connected_at.get_or_insert_with(SystemTime::now);
-        observer(runtime.event(State::Connected, "Connected"));
         let active_gateway = gateways[gateway].clone();
+        runtime.connected_server = active_gateway.as_str().trim_end_matches('/').to_owned();
+        observer(runtime.event(State::Connected, "Connected"));
         if let Some(key) = identity
             .tpm_key()
             .filter(|_| !attested.load(Ordering::Acquire) && !opportunistic_attest_attempted)
