@@ -1332,6 +1332,7 @@ async fn run_session(
     let mut progress = tokio::time::interval(Duration::from_secs(1));
     progress.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     progress.tick().await;
+    let mut sleep_watch = crate::sleep_watch::SleepWakeDetector::default();
     let mut direct = connection.direct_peers();
 
     // Offload Windows dynamic route/WFP updates to a coalesced background task
@@ -1429,11 +1430,24 @@ async fn run_session(
                     Err(error) => break SessionEnd::Terminal(Box::new(error)),
                 }
             }
-            _ = progress.tick() => observer.event(Event::Progress {
-                uploaded_bytes,
-                downloaded_bytes,
-                account: connection.account(),
-            }),
+            _ = progress.tick() => {
+                if let Some(gap) = sleep_watch.poll_wake_gap() {
+                    crate::notify_network_change();
+                    let migrated = connection.transport == Transport::Http3
+                        && connection.migrate_network(None).await.is_ok();
+                    if !migrated {
+                        break SessionEnd::Retry(format!(
+                            "system resumed after {}s sleep; refreshing tunnel",
+                            gap.as_secs()
+                        ));
+                    }
+                }
+                observer.event(Event::Progress {
+                    uploaded_bytes,
+                    downloaded_bytes,
+                    account: connection.account(),
+                });
+            }
         }
     };
     route_worker_cancel.cancel();

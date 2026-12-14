@@ -213,6 +213,23 @@ class WindowsFfiBackend extends PortaBackend {
       _callSnapshot(<String, dynamic>{'command': 'clear_activity'});
 
   @override
+  Future<List<Map<String, dynamic>>?> exportBackupProfiles() async {
+    try {
+      final res = _invokeRaw(
+        <String, dynamic>{'command': 'export_backup_profiles'},
+      );
+      final list = res['profiles'];
+      if (list is! List) return null;
+      return list
+          .whereType<Map<dynamic, dynamic>>()
+          .map((e) => Map<String, dynamic>.from(e))
+          .toList(growable: false);
+    } catch (_) {
+      return null;
+    }
+  }
+
+  @override
   Future<String> exportActivityLog(String content) async {
     final res = _invokeRaw(<String, dynamic>{'command': 'save_activity_log'});
     return (res['path'] as String?) ?? '';

@@ -1610,6 +1610,42 @@ impl Controller {
         self.snapshot()
     }
 
+    fn export_backup_profiles(&self) -> Result<Vec<Value>, String> {
+        let profiles = self.store.list().map_err(|error| error.to_string())?;
+        let mut out = Vec::with_capacity(profiles.len());
+        for p in profiles {
+            let token = self.store.token(&p.id).unwrap_or_default();
+            out.push(json!({
+                "id": p.id,
+                "name": p.name,
+                "serverUrl": p.server_url,
+                "token": token.as_str(),
+                "backupServers": p.backup_servers,
+                "manifestSources": p.manifest_sources,
+                "manifestKey": p.manifest_key,
+                "manifestSecret": p.manifest_secret,
+                "dohUrls": p.doh_urls,
+                "wsPath": p.ws_path,
+                "tlsSni": p.tls_sni,
+                "thumbprint": p.thumbprint,
+                "relays": p.relays,
+                "bypassChina": p.bypass_china,
+                "transport": p.transport.as_str(),
+                "allowLan": p.allow_lan,
+                "connectAtLogin": p.connect_at_login,
+                "relay": p.relay,
+                "browser": if p.browser.is_empty() { "auto" } else { &p.browser },
+                "evasion": p.evasion.preset_label(),
+                "tlsEch": p.evasion.tls_ech.as_str(),
+                "echConfig": p.ech_config,
+                "excludeRoutes": p.exclude_routes,
+                "excludeDomains": p.exclude_domains,
+                "localProxy": p.local_proxy,
+            }));
+        }
+        Ok(out)
+    }
+
     fn save_activity_log(&self) -> Result<String, String> {
         let activity = self.lock_state()?.activity.clone();
         if activity.is_empty() {
@@ -1763,6 +1799,10 @@ impl Controller {
             },
             "save_activity_log" => match self.save_activity_log() {
                 Ok(path) => json!({"path": path}),
+                Err(error) => json!({"error": error}),
+            },
+            "export_backup_profiles" => match self.export_backup_profiles() {
+                Ok(profiles) => json!({"profiles": profiles}),
                 Err(error) => json!({"error": error}),
             },
             "connect_at_login" => match self.connect_at_login(rt) {

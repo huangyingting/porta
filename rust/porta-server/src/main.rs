@@ -196,6 +196,7 @@ async fn run() -> Result<Stop> {
         let exits = config.exit_names();
         let ipv6_pool = config.ipv6_pool.map(|prefix| prefix.to_string());
         let usage_for_status = usage.clone();
+        let metrics_for_status = metrics.clone();
         let max_monthly_bytes = config.max_monthly_bytes;
         let provider: GatewayStatusProvider = Arc::new(move || {
             let (period, bytes) = usage_for_status.monthly_transfer();
@@ -207,6 +208,9 @@ async fn run() -> Result<Stop> {
                 client_to_client,
                 peer_to_peer,
                 dns_resolver,
+                dns_blocklist_domains: dns_resolver
+                    .then(|| metrics_for_status.dns_blocklist_domains()),
+                dns_blocked_total: dns_resolver.then(|| metrics_for_status.dns_blocked_total()),
                 exits: exits.clone(),
                 federation: match &federation {
                     Some(status) => Some(FederationInfo {

@@ -198,12 +198,15 @@ enum Request {
     /// Lift protection for a while so the user can sign in to the network.
     SignInNetwork,
     ClearActivity,
+    ExportBackupProfiles,
 }
 
 #[derive(Debug, Serialize)]
 struct Response {
     #[serde(skip_serializing_if = "Option::is_none")]
     snapshot: Option<Snapshot>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    profiles: Option<Vec<serde_json::Value>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     error: Option<String>,
 }
@@ -413,18 +416,36 @@ impl Daemon {
                 _ => return,
             }
             let response = match serde_json::from_str::<Request>(line.trim()) {
+                Ok(Request::ExportBackupProfiles) => {
+                    if self.lock_status().shutting_down {
+                        Response {
+                            snapshot: None,
+                            profiles: None,
+                            error: Some("Porta daemon is shutting down".to_owned()),
+                        }
+                    } else {
+                        Response {
+                            snapshot: None,
+                            profiles: Some(self.export_backup_profiles()),
+                            error: None,
+                        }
+                    }
+                }
                 Ok(request) => match self.handle(request) {
                     Ok(snapshot) => Response {
                         snapshot: Some(snapshot),
+                        profiles: None,
                         error: None,
                     },
                     Err(error) => Response {
                         snapshot: None,
+                        profiles: None,
                         error: Some(error),
                     },
                 },
                 Err(error) => Response {
                     snapshot: None,
+                    profiles: None,
                     error: Some(format!("invalid request: {error}")),
                 },
             };
@@ -451,8 +472,46 @@ impl Daemon {
             Request::RestoreNetwork => self.restore_network()?,
             Request::SignInNetwork => self.sign_in_network()?,
             Request::ClearActivity => self.lock_status().activity.clear(),
+            Request::ExportBackupProfiles => {}
         }
         Ok(self.snapshot())
+    }
+
+    fn export_backup_profiles(&self) -> Vec<serde_json::Value> {
+        let store = self.lock_store();
+        store
+            .profiles
+            .iter()
+            .map(|p| {
+                serde_json::json!({
+                    "id": p.id,
+                    "name": p.name,
+                    "serverUrl": p.server_url,
+                    "token": p.token,
+                    "backupServers": p.backup_servers,
+                    "manifestSources": p.manifest_sources,
+                    "manifestKey": p.manifest_key,
+                    "manifestSecret": p.manifest_secret,
+                    "dohUrls": p.doh_urls,
+                    "wsPath": p.ws_path,
+                    "tlsSni": p.tls_sni,
+                    "thumbprint": p.thumbprint,
+                    "relays": p.relays,
+                    "bypassChina": p.bypass_china,
+                    "transport": p.transport,
+                    "allowLan": p.allow_lan,
+                    "connectAtLogin": p.connect_at_login,
+                    "relay": p.relay,
+                    "browser": if p.browser.is_empty() { "auto" } else { &p.browser },
+                    "evasion": p.evasion.preset_label(),
+                    "tlsEch": p.evasion.tls_ech.as_str(),
+                    "echConfig": p.ech_config,
+                    "excludeRoutes": p.exclude_routes,
+                    "excludeDomains": p.exclude_domains,
+                    "localProxy": p.local_proxy,
+                })
+            })
+            .collect()
     }
 
     fn lock_status(&self) -> std::sync::MutexGuard<'_, Status> {

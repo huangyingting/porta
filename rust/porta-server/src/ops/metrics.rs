@@ -100,6 +100,17 @@ impl Metrics {
         self.dns_blocklist_domains.store(count, Ordering::Relaxed);
     }
 
+    pub fn dns_blocklist_domains(&self) -> u64 {
+        self.dns_blocklist_domains.load(Ordering::Relaxed)
+    }
+
+    pub fn dns_blocked_total(&self) -> u64 {
+        DNS_OUTCOMES
+            .iter()
+            .position(|known| *known == "blocked")
+            .map_or(0, |idx| self.dns_answers[idx].load(Ordering::Relaxed))
+    }
+
     pub fn set_upstream_configured(&self, configured: bool) {
         self.upstream_configured
             .store(i64::from(configured), Ordering::Relaxed);

@@ -10,6 +10,7 @@ pub mod identity;
 pub mod linux;
 pub mod local_proxy;
 pub mod manifest;
+pub mod sleep_watch;
 pub mod tcp_evasion;
 pub mod tls;
 pub mod tpm;

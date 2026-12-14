@@ -86,10 +86,7 @@ class LinuxSocketBackend extends PortaBackend {
     }
   }
 
-  Future<PortaSnapshot> _request(
-    Map<String, dynamic> payload, {
-    bool publish = true,
-  }) async {
+  Future<Map<String, dynamic>> _requestRaw(Map<String, dynamic> payload) async {
     Socket? socket;
     try {
       final address = InternetAddress(_socketPath, type: InternetAddressType.unix);
@@ -115,15 +112,7 @@ class LinuxSocketBackend extends PortaBackend {
       if (err is String && err.isNotEmpty) {
         throw PortaBackendException(err);
       }
-      final snapRaw = decoded['snapshot'];
-      if (snapRaw is! Map) {
-        throw const PortaBackendException('Daemon response missing snapshot.');
-      }
-      final snap = PortaSnapshot.fromJson(Map<String, dynamic>.from(snapRaw));
-      if (publish && !_disposed) {
-        _snapshotController.add(snap);
-      }
-      return snap;
+      return decoded;
     } on SocketException catch (e) {
       throw PortaBackendException(
         'Cannot reach Porta service ($_socketPath): ${e.message}',
@@ -144,6 +133,22 @@ class LinuxSocketBackend extends PortaBackend {
         socket?.destroy();
       } catch (_) {}
     }
+  }
+
+  Future<PortaSnapshot> _request(
+    Map<String, dynamic> payload, {
+    bool publish = true,
+  }) async {
+    final decoded = await _requestRaw(payload);
+    final snapRaw = decoded['snapshot'];
+    if (snapRaw is! Map) {
+      throw const PortaBackendException('Daemon response missing snapshot.');
+    }
+    final snap = PortaSnapshot.fromJson(Map<String, dynamic>.from(snapRaw));
+    if (publish && !_disposed) {
+      _snapshotController.add(snap);
+    }
+    return snap;
   }
 
   @override
@@ -182,6 +187,23 @@ class LinuxSocketBackend extends PortaBackend {
   @override
   Future<PortaSnapshot> clearActivity() =>
       _request(<String, dynamic>{'command': 'clear_activity'});
+
+  @override
+  Future<List<Map<String, dynamic>>?> exportBackupProfiles() async {
+    try {
+      final res = await _requestRaw(
+        <String, dynamic>{'command': 'export_backup_profiles'},
+      );
+      final list = res['profiles'];
+      if (list is! List) return null;
+      return list
+          .whereType<Map<dynamic, dynamic>>()
+          .map((e) => Map<String, dynamic>.from(e))
+          .toList(growable: false);
+    } catch (_) {
+      return null;
+    }
+  }
 
   @override
   Future<String> exportActivityLog(String content) async {
