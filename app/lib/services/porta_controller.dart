@@ -337,6 +337,15 @@ class PortaController extends ChangeNotifier {
     }
   }
 
+  Future<List<InstalledAppInfo>> listInstalledApps() async {
+    if (_disposed) return const <InstalledAppInfo>[];
+    try {
+      return await backend.listInstalledApps();
+    } catch (_) {
+      return const <InstalledAppInfo>[];
+    }
+  }
+
   void setLogFilter(LogFilter filter) {
     if (_logFilter == filter) return;
     _logFilter = filter;

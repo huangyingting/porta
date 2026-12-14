@@ -293,6 +293,9 @@ class MainActivity : FlutterActivity() {
                     @Suppress("DEPRECATION")
                     startActivityForResult(Intent(this, QrScannerActivity::class.java), REQUEST_QR_SCAN)
                 }
+                "listInstalledApps" -> {
+                    result.success(installedLaunchableAppsJson().toString())
+                }
                 else -> result.notImplemented()
             }
         } catch (error: Exception) {
@@ -312,6 +315,13 @@ class MainActivity : FlutterActivity() {
         val autoConnect = call.argument<Boolean>("connectAtLogin") ?: false
         val bypassChinaArg = call.argument<Boolean>("bypassChina")
         val rawRelay = call.argument<String>("relay")?.trim().orEmpty()
+        val appModeArg = call.argument<String>("appMode")
+        val appsArg = call.argument<List<String>>("apps")
+        val normalizedApps = appsArg
+            ?.map(String::trim)
+            ?.filter { isPackageName(it) && it != packageName }
+            ?.distinct()
+            ?.take(MAX_PROFILE_APPS)
         val evasionArg = call.argument<String>("evasion")
         val tlsEchArg = call.argument<String>("tlsEch")
         val echConfigArg = call.argument<String>("echConfig")
@@ -376,6 +386,8 @@ class MainActivity : FlutterActivity() {
                 },
                 transport = if (normalizedTransport == "auto") imported.transport else normalizedTransport,
                 relay = rawRelay.ifEmpty { imported.relay },
+                appMode = if (appModeArg != null) AppMode.fromCode(appModeArg) else (existing?.appMode ?: imported.appMode),
+                apps = normalizedApps ?: (existing?.apps ?: imported.apps),
                 evasion = mergedEvasion,
                 tlsEch = mergedTlsEch,
                 echConfig = mergedEchConfig,
@@ -451,8 +463,8 @@ class MainActivity : FlutterActivity() {
             autoConnect = autoConnect,
             backupServers = filteredBackups,
             allowLan = allowLan,
-            appMode = existing?.appMode ?: AppMode.ALL,
-            apps = existing?.apps.orEmpty(),
+            appMode = if (appModeArg != null) AppMode.fromCode(appModeArg) else (existing?.appMode ?: AppMode.ALL),
+            apps = normalizedApps ?: existing?.apps.orEmpty(),
             relay = rawRelay,
             transport = normalizeProfileTransport(rawTransport),
             relays = prunedRelays,
@@ -475,6 +487,31 @@ class MainActivity : FlutterActivity() {
             "A single relay address cannot be combined with backup servers; use per-gateway origin=IP:PORT relays."
         }
         return profile
+    }
+
+    private fun installedLaunchableAppsJson(): JSONArray {
+        val pm = packageManager
+        val launchIntent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+        @Suppress("DEPRECATION")
+        val resolved = pm.queryIntentActivities(launchIntent, 0)
+        val seen = LinkedHashMap<String, String>()
+        for (info in resolved) {
+            val pkg = info.activityInfo?.packageName?.trim().orEmpty()
+            if (pkg.isEmpty() || pkg == packageName || !isPackageName(pkg)) continue
+            if (seen.containsKey(pkg)) continue
+            val label = runCatching { info.loadLabel(pm)?.toString()?.trim().orEmpty() }
+                .getOrDefault("")
+            seen[pkg] = label.ifEmpty { pkg }
+        }
+        val sorted = seen.entries.sortedWith(
+            compareBy<Map.Entry<String, String>> { it.value.lowercase(Locale.ROOT) }
+                .thenBy { it.key },
+        )
+        val out = JSONArray()
+        for ((pkg, label) in sorted) {
+            out.put(JSONObject().put("packageName", pkg).put("label", label))
+        }
+        return out
     }
 
     private fun startForegroundTunnel(profile: VpnProfile) {
@@ -547,6 +584,8 @@ class MainActivity : FlutterActivity() {
                     )
                     .put("tlsEch", p.tlsEch.ifEmpty { "off" })
                     .put("echConfig", p.echConfig)
+                    .put("appMode", p.appMode.code)
+                    .put("apps", JSONArray(p.apps))
                     .put("browser", "auto")
                     .put("selected", p.id == selectedId)
                     .put("active", isActive)

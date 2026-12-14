@@ -147,6 +147,14 @@ class ProfileCard extends StatelessWidget {
                           ),
                         if (profile.allowLan)
                           _Tag(label: 'LAN', color: palette.textMuted, palette: palette),
+                        if (profile.appMode != 'all' && profile.apps.isNotEmpty)
+                          _Tag(
+                            label: profile.appMode == 'only'
+                                ? 'APPS(${profile.apps.length})'
+                                : 'BYPASS(${profile.apps.length})',
+                            color: palette.info,
+                            palette: palette,
+                          ),
                         if (profile.connectAtLogin)
                           _Tag(label: 'AUTO', color: palette.accent, palette: palette),
                       ],

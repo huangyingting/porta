@@ -123,6 +123,16 @@ class PortaStrings {
   String get retry => t('Retry', '重试');
   String get themeTooltip => t('Toggle light / dark theme', '切换浅色/深色主题');
   String get langTooltip => t('Switch language (EN / 中文)', '切换语言 (EN / 中文)');
+  String get appSplitTitle => t('Per-app split tunneling', '分应用代理');
+  String get appModeAll => t('All apps', '所有应用');
+  String get appModeOnly => t('Only selected apps', '仅所选应用走代理');
+  String get appModeExcept => t('Bypass selected apps', '绕过所选应用');
+  String get selectApps => t('Choose apps', '选择应用');
+  String get searchAppsHint => t('Search apps or package name...', '搜索应用或包名...');
+  String get noAppsMatch => t('No matching apps found.', '未找到匹配的应用。');
+  String get done => t('Done', '完成');
+  String appsSelectedCount(int n) =>
+      t('$n app${n == 1 ? '' : 's'} selected', '已选 $n 个应用');
 
   String statusLabel(String raw) {
     if (!isZh) return raw;

@@ -948,6 +948,68 @@ void main() {
 
     controller.dispose();
   });
+
+  testWidgets('Android per-app split tunneling picker filters apps and saves appMode/apps',
+      (WidgetTester tester) async {
+    ProfileDraft? savedDraft;
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: buildPortaTheme(Brightness.dark),
+        home: Scaffold(
+          body: ProfileEditorSheet(
+            strings: const PortaStrings(PortaLocale.en),
+            supportsConnectAtLogin: false,
+            supportsQrScan: true,
+            supportsPerAppSplitTunnel: true,
+            supportsBrowserFingerprint: false,
+            onScanQr: () async => null,
+            onListInstalledApps: () async => const <InstalledAppInfo>[
+              InstalledAppInfo(packageName: 'com.tencent.mm', label: 'WeChat'),
+              InstalledAppInfo(packageName: 'com.android.chrome', label: 'Chrome'),
+            ],
+            onSave: (draft) async {
+              savedDraft = draft;
+              return true;
+            },
+            existing: const PortaProfile(
+              id: 'p1',
+              name: 'Tokyo',
+              serverUrl: 'https://jp.porta.example:443',
+              appMode: 'except',
+              apps: <String>[],
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    // Open searchable app picker, filter for WeChat, check it, confirm, and save.
+    await tester.ensureVisible(find.text('Choose apps'));
+    await tester.tap(find.text('Choose apps'));
+    await tester.pumpAndSettle();
+
+    expect(find.text('WeChat'), findsOneWidget);
+    expect(find.text('Chrome'), findsOneWidget);
+
+    await tester.enterText(find.byType(TextField).last, 'wechat');
+    await tester.pumpAndSettle();
+    expect(find.text('WeChat'), findsOneWidget);
+    expect(find.text('Chrome'), findsNothing);
+
+    await tester.tap(find.text('WeChat'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Done (1)'));
+    await tester.pumpAndSettle();
+
+    await tester.ensureVisible(find.widgetWithText(FilledButton, 'Save Profile'));
+    await tester.tap(find.widgetWithText(FilledButton, 'Save Profile'));
+    await tester.pumpAndSettle();
+
+    expect(savedDraft, isNotNull);
+    expect(savedDraft!.appMode, 'except');
+    expect(savedDraft!.apps, <String>['com.tencent.mm']);
+  });
 }
 
 class _StaleRefreshBackend extends _FakeBackend {

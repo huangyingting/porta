@@ -25,6 +25,37 @@ enum PortaTone {
 
 enum LogFilter { all, errors, routing }
 
+String normalizeAppMode(String raw) {
+  switch (raw.trim().toLowerCase()) {
+    case 'only':
+      return 'only';
+    case 'except':
+    case 'exclude':
+      return 'except';
+    default:
+      return 'all';
+  }
+}
+
+class InstalledAppInfo {
+  const InstalledAppInfo({
+    required this.packageName,
+    required this.label,
+  });
+
+  final String packageName;
+  final String label;
+
+  factory InstalledAppInfo.fromJson(Map<String, dynamic> json) {
+    final pkg = _asString(json['packageName']);
+    final lbl = _asString(json['label']);
+    return InstalledAppInfo(
+      packageName: pkg,
+      label: lbl.isNotEmpty ? lbl : pkg,
+    );
+  }
+}
+
 class PortaProfile {
   const PortaProfile({
     required this.id,
@@ -41,6 +72,8 @@ class PortaProfile {
     this.evasion = 'auto',
     this.tlsEch = 'auto',
     this.echConfig = '',
+    this.appMode = 'all',
+    this.apps = const <String>[],
     this.selected = false,
     this.active = false,
     this.status = '',
@@ -60,6 +93,8 @@ class PortaProfile {
   final String evasion;
   final String tlsEch;
   final String echConfig;
+  final String appMode;
+  final List<String> apps;
   final bool selected;
   final bool active;
   final String status;
@@ -80,6 +115,8 @@ class PortaProfile {
       evasion: normalizeEvasion(_asString(json['evasion'], fallback: 'auto')),
       tlsEch: normalizeTlsEch(_asString(json['tlsEch'], fallback: 'auto')),
       echConfig: _asString(json['echConfig']),
+      appMode: normalizeAppMode(_asString(json['appMode'], fallback: 'all')),
+      apps: _asStringList(json['apps']),
       selected: _asBool(json['selected']),
       active: _asBool(json['active']),
       status: _asString(json['status']),
@@ -101,6 +138,8 @@ class PortaProfile {
         'evasion': evasion,
         'tlsEch': tlsEch,
         'echConfig': echConfig,
+        'appMode': appMode,
+        'apps': apps,
         'selected': selected,
         'active': active,
         'status': status,
@@ -135,6 +174,8 @@ class ProfileDraft {
     this.evasion = 'auto',
     this.tlsEch = 'auto',
     this.echConfig = '',
+    this.appMode,
+    this.apps,
   });
 
   final String id;
@@ -151,6 +192,8 @@ class ProfileDraft {
   final String evasion;
   final String tlsEch;
   final String echConfig;
+  final String? appMode;
+  final List<String>? apps;
 
   Map<String, dynamic> toJson() {
     final map = <String, dynamic>{
@@ -170,6 +213,12 @@ class ProfileDraft {
     };
     if (bypassChina != null) {
       map['bypassChina'] = bypassChina;
+    }
+    if (appMode != null) {
+      map['appMode'] = appMode;
+    }
+    if (apps != null) {
+      map['apps'] = apps;
     }
     return map;
   }

@@ -11,10 +11,12 @@ class ProfileEditorSheet extends StatefulWidget {
     required this.strings,
     required this.supportsConnectAtLogin,
     required this.supportsQrScan,
+    this.supportsPerAppSplitTunnel = false,
     this.supportsBrowserFingerprint = true,
     this.asDialog = false,
     this.initialProfileUri,
     required this.onScanQr,
+    this.onListInstalledApps,
     required this.onSave,
     this.getError,
     this.existing,
@@ -23,10 +25,12 @@ class ProfileEditorSheet extends StatefulWidget {
   final PortaStrings strings;
   final bool supportsConnectAtLogin;
   final bool supportsQrScan;
+  final bool supportsPerAppSplitTunnel;
   final bool supportsBrowserFingerprint;
   final bool asDialog;
   final String? initialProfileUri;
   final Future<String?> Function() onScanQr;
+  final Future<List<InstalledAppInfo>> Function()? onListInstalledApps;
   final Future<bool> Function(ProfileDraft draft) onSave;
   final String? Function()? getError;
   final PortaProfile? existing;
@@ -49,6 +53,8 @@ class _ProfileEditorSheetState extends State<ProfileEditorSheet> {
   String _browser = 'auto';
   String _evasion = 'auto';
   String _tlsEch = 'auto';
+  String _appMode = 'all';
+  final Set<String> _selectedApps = <String>{};
   bool _allowLan = false;
   bool _bypassChina = false;
   bool _connectAtLogin = false;
@@ -99,12 +105,18 @@ class _ProfileEditorSheetState extends State<ProfileEditorSheet> {
     _browser = normalizeBrowser(existing?.browser ?? 'auto');
     _evasion = normalizeEvasion(existing?.evasion ?? 'auto');
     _tlsEch = normalizeTlsEch(existing?.tlsEch ?? 'auto');
+    _appMode = normalizeAppMode(existing?.appMode ?? 'all');
+    if (existing != null) {
+      _selectedApps.addAll(existing.apps);
+    }
     _allowLan = existing?.allowLan ?? false;
     _bypassChina = existing?.bypassChina ?? false;
     _connectAtLogin = existing?.connectAtLogin ?? false;
     _showAdvanced = (existing?.backupServers.isNotEmpty ?? false) ||
         (existing?.relay.isNotEmpty ?? false) ||
         (existing?.echConfig.isNotEmpty ?? false) ||
+        _appMode != 'all' ||
+        _selectedApps.isNotEmpty ||
         _evasion != 'auto' ||
         _tlsEch != 'auto' ||
         _bypassChina ||
@@ -202,6 +214,29 @@ class _ProfileEditorSheetState extends State<ProfileEditorSheet> {
     _applyProfileUri(scanned.trim());
   }
 
+  Future<void> _openAppPicker() async {
+    final loader = widget.onListInstalledApps;
+    final installed = loader != null
+        ? await loader()
+        : const <InstalledAppInfo>[];
+    if (!mounted) return;
+    final picked = await showDialog<Set<String>>(
+      context: context,
+      builder: (ctx) => _AppPickerDialog(
+        strings: widget.strings,
+        installedApps: installed,
+        initialSelected: _selectedApps,
+      ),
+    );
+    if (picked != null && mounted) {
+      setState(() {
+        _selectedApps
+          ..clear()
+          ..addAll(picked);
+      });
+    }
+  }
+
   Future<void> _submit() async {
     if (!(_formKey.currentState?.validate() ?? false)) return;
     setState(() {
@@ -252,6 +287,10 @@ class _ProfileEditorSheetState extends State<ProfileEditorSheet> {
       evasion: _evasion,
       tlsEch: _tlsEch,
       echConfig: echConfig,
+      appMode: widget.supportsPerAppSplitTunnel ? _appMode : null,
+      apps: widget.supportsPerAppSplitTunnel
+          ? (_selectedApps.toList()..sort())
+          : null,
     );
 
     final ok = await widget.onSave(draft);
@@ -291,7 +330,9 @@ class _ProfileEditorSheetState extends State<ProfileEditorSheet> {
       padding: widget.asDialog
           ? const EdgeInsets.fromLTRB(24, 20, 24, 24)
           : EdgeInsets.fromLTRB(20, 14, 20, 20 + bottomInset),
-      child: SingleChildScrollView(
+      child: Material(
+        type: MaterialType.transparency,
+        child: SingleChildScrollView(
         child: Form(
           key: _formKey,
           child: Column(
@@ -566,6 +607,34 @@ class _ProfileEditorSheetState extends State<ProfileEditorSheet> {
                     hintText: s.echConfigHint,
                   ),
                 ),
+                if (widget.supportsPerAppSplitTunnel) ...<Widget>[
+                  const SizedBox(height: 12),
+                  DropdownButtonFormField<String>(
+                    key: ValueKey<String>('app-mode-$_appMode'),
+                    initialValue: _appMode,
+                    decoration: InputDecoration(labelText: s.appSplitTitle),
+                    items: <DropdownMenuItem<String>>[
+                      DropdownMenuItem(value: 'all', child: Text(s.appModeAll)),
+                      DropdownMenuItem(value: 'except', child: Text(s.appModeExcept)),
+                      DropdownMenuItem(value: 'only', child: Text(s.appModeOnly)),
+                    ],
+                    onChanged: (v) {
+                      if (v != null) setState(() => _appMode = v);
+                    },
+                  ),
+                  if (_appMode != 'all') ...<Widget>[
+                    const SizedBox(height: 8),
+                    OutlinedButton.icon(
+                      onPressed: _openAppPicker,
+                      icon: const Icon(Icons.apps_rounded, size: 17),
+                      label: Text(
+                        _selectedApps.isEmpty
+                            ? s.selectApps
+                            : '${s.selectApps} (${s.appsSelectedCount(_selectedApps.length)})',
+                      ),
+                    ),
+                  ],
+                ],
                 const SizedBox(height: 8),
                 SwitchListTile.adaptive(
                   contentPadding: EdgeInsets.zero,
@@ -667,7 +736,146 @@ class _ProfileEditorSheetState extends State<ProfileEditorSheet> {
             ],
           ),
         ),
+        ),
       ),
+    );
+  }
+}
+
+class _AppPickerDialog extends StatefulWidget {
+  const _AppPickerDialog({
+    required this.strings,
+    required this.installedApps,
+    required this.initialSelected,
+  });
+
+  final PortaStrings strings;
+  final List<InstalledAppInfo> installedApps;
+  final Set<String> initialSelected;
+
+  @override
+  State<_AppPickerDialog> createState() => _AppPickerDialogState();
+}
+
+class _AppPickerDialogState extends State<_AppPickerDialog> {
+  late final Set<String> _selected;
+  final TextEditingController _searchCtrl = TextEditingController();
+  String _query = '';
+
+  @override
+  void initState() {
+    super.initState();
+    _selected = Set<String>.from(widget.initialSelected);
+  }
+
+  @override
+  void dispose() {
+    _searchCtrl.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final palette = PortaPalette.of(context);
+    final s = widget.strings;
+    final all = <InstalledAppInfo>[...widget.installedApps];
+    final known = all.map((a) => a.packageName).toSet();
+    for (final pkg in _selected) {
+      if (!known.contains(pkg)) {
+        all.add(InstalledAppInfo(packageName: pkg, label: pkg));
+      }
+    }
+    final q = _query.trim().toLowerCase();
+    final visible = q.isEmpty
+        ? all
+        : all
+            .where(
+              (a) =>
+                  a.label.toLowerCase().contains(q) ||
+                  a.packageName.toLowerCase().contains(q),
+            )
+            .toList(growable: false);
+
+    return AlertDialog(
+      title: Text(s.selectApps),
+      content: SizedBox(
+        width: 420,
+        height: 420,
+        child: Column(
+          children: <Widget>[
+            TextField(
+              controller: _searchCtrl,
+              decoration: InputDecoration(
+                hintText: s.searchAppsHint,
+                prefixIcon: const Icon(Icons.search_rounded, size: 18),
+                isDense: true,
+              ),
+              onChanged: (v) => setState(() => _query = v),
+            ),
+            const SizedBox(height: 10),
+            Expanded(
+              child: visible.isEmpty
+                  ? Center(
+                      child: Text(
+                        s.noAppsMatch,
+                        style: TextStyle(fontSize: 13, color: palette.textMuted),
+                      ),
+                    )
+                  : ListView.builder(
+                      itemCount: visible.length,
+                      itemBuilder: (context, index) {
+                        final app = visible[index];
+                        final checked = _selected.contains(app.packageName);
+                        return CheckboxListTile(
+                          dense: true,
+                          contentPadding: EdgeInsets.zero,
+                          value: checked,
+                          activeColor: palette.accent,
+                          title: Text(
+                            app.label,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(fontSize: 13.5),
+                          ),
+                          subtitle: Text(
+                            app.packageName,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              fontSize: 11.5,
+                              color: palette.textMuted,
+                            ),
+                          ),
+                          onChanged: (val) {
+                            setState(() {
+                              if (val == true) {
+                                _selected.add(app.packageName);
+                              } else {
+                                _selected.remove(app.packageName);
+                              }
+                            });
+                          },
+                        );
+                      },
+                    ),
+            ),
+          ],
+        ),
+      ),
+      actions: <Widget>[
+        TextButton(
+          onPressed: () => Navigator.of(context).pop(),
+          child: Text(s.cancel),
+        ),
+        FilledButton(
+          onPressed: () => Navigator.of(context).pop(_selected),
+          style: FilledButton.styleFrom(
+            backgroundColor: palette.accent,
+            foregroundColor: Colors.white,
+          ),
+          child: Text('${s.done} (${_selected.length})'),
+        ),
+      ],
     );
   }
 }

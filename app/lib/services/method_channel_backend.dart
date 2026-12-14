@@ -31,6 +31,9 @@ class MethodChannelBackend extends PortaBackend {
   bool get supportsQrScan => Platform.isAndroid || Platform.isIOS;
 
   @override
+  bool get supportsPerAppSplitTunnel => Platform.isAndroid;
+
+  @override
   bool get supportsConnectAtLogin => Platform.isMacOS || Platform.isIOS;
 
   @override
@@ -198,6 +201,32 @@ class MethodChannelBackend extends PortaBackend {
       throw PortaBackendException(e.message ?? e.code);
     } on MissingPluginException {
       return null;
+    }
+  }
+
+  @override
+  Future<List<InstalledAppInfo>> listInstalledApps() async {
+    if (!supportsPerAppSplitTunnel) return const <InstalledAppInfo>[];
+    try {
+      final raw = await _methodChannel.invokeMethod<dynamic>('listInstalledApps');
+      if (raw == null) return const <InstalledAppInfo>[];
+      final List<dynamic> list;
+      if (raw is String) {
+        list = jsonDecode(raw) as List<dynamic>;
+      } else if (raw is List) {
+        list = raw;
+      } else {
+        return const <InstalledAppInfo>[];
+      }
+      return list
+          .whereType<Map<dynamic, dynamic>>()
+          .map((item) => InstalledAppInfo.fromJson(Map<String, dynamic>.from(item)))
+          .where((item) => item.packageName.isNotEmpty)
+          .toList(growable: false);
+    } on PlatformException {
+      return const <InstalledAppInfo>[];
+    } on MissingPluginException {
+      return const <InstalledAppInfo>[];
     }
   }
 
