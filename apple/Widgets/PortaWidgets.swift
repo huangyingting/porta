@@ -1,6 +1,7 @@
 import ActivityKit
 import AppIntents
 import Foundation
+import NetworkExtension
 import SwiftUI
 import WidgetKit
 
@@ -8,14 +9,18 @@ import WidgetKit
 /// `app/ios/Runner/AppDelegate.swift`.
 public struct PortaWidgetSnapshot: Codable, Sendable {
   public var connected: Bool
+  public var running: Bool
   public var status: String
   public var profileName: String
   public var server: String
   public var transport: String
   public var updatedAt: TimeInterval
 
+  public static let storageKey = "dev.porta.widget.snapshot.v1"
+
   public static let placeholder = PortaWidgetSnapshot(
     connected: false,
+    running: false,
     status: "Disconnected",
     profileName: "Porta",
     server: "",
@@ -25,7 +30,7 @@ public struct PortaWidgetSnapshot: Codable, Sendable {
 
   public static func load(appGroup: String = "group.dev.porta.portaApp") -> PortaWidgetSnapshot {
     guard let defaults = UserDefaults(suiteName: appGroup),
-          let data = defaults.data(forKey: "porta_widget_snapshot_v1"),
+          let data = defaults.data(forKey: storageKey),
           let decoded = try? JSONDecoder().decode(PortaWidgetSnapshot.self, from: data)
     else {
       return .placeholder
@@ -34,8 +39,9 @@ public struct PortaWidgetSnapshot: Codable, Sendable {
   }
 }
 
-/// Interactive AppIntent used by both the WidgetKit button and the iOS 18
-/// Control Center `ControlWidget`.
+/// Interactive cross-process AppIntent used by both the WidgetKit button and
+/// the iOS 18 Control Center `ControlWidget`, driving `NETunnelProviderManager`
+/// directly from the extension process.
 @available(iOS 17.0, *)
 public struct PortaWidgetToggleIntent: AppIntent {
   public static var title: LocalizedStringResource = "Toggle Porta VPN"
@@ -44,11 +50,24 @@ public struct PortaWidgetToggleIntent: AppIntent {
   public init() {}
 
   public func perform() async throws -> some IntentResult {
-    let snapshot = PortaWidgetSnapshot.load()
-    if snapshot.connected {
-      NotificationCenter.default.post(name: Notification.Name("dev.porta.widget.disconnect"), object: nil)
-    } else {
-      NotificationCenter.default.post(name: Notification.Name("dev.porta.widget.connect"), object: nil)
+    let manager: NETunnelProviderManager? = try await withCheckedThrowingContinuation { cont in
+      NETunnelProviderManager.loadAllFromPreferences { managers, error in
+        if let error {
+          cont.resume(throwing: error)
+          return
+        }
+        let list = managers ?? []
+        let preferred = list.first(where: { $0.isEnabled }) ?? list.first
+        cont.resume(returning: preferred)
+      }
+    }
+    if let manager {
+      let st = manager.connection.status
+      if st == .connected || st == .connecting || st == .reasserting {
+        manager.connection.stopVPNTunnel()
+      } else {
+        try manager.connection.startVPNTunnel()
+      }
     }
     WidgetCenter.shared.reloadAllTimelines()
     return .result()
@@ -84,56 +103,64 @@ public struct PortaHomeWidgetView: View {
   let entry: PortaTimelineEntry
 
   public var body: some View {
-    switch family {
-    case .accessoryCircular:
-      ZStack {
-        AccessoryWidgetBackground()
-        Image(systemName: entry.snapshot.connected ? "lock.shield.fill" : "lock.shield")
-          .font(.title3)
-      }
-    case .accessoryRectangular:
-      VStack(alignment: .leading, spacing: 2) {
-        Label(entry.snapshot.profileName, systemImage: entry.snapshot.connected ? "lock.shield.fill" : "lock.shield")
-          .font(.headline)
-          .lineLimit(1)
-        Text(entry.snapshot.status)
-          .font(.caption)
-          .foregroundStyle(.secondary)
-          .lineLimit(1)
-      }
-    default:
-      VStack(alignment: .leading, spacing: 8) {
-        HStack(spacing: 6) {
-          Circle()
-            .fill(entry.snapshot.connected ? Color.green : Color.secondary)
-            .frame(width: 8, height: 8)
-          Text(entry.snapshot.profileName)
+    Group {
+      switch family {
+      case .accessoryCircular:
+        ZStack {
+          AccessoryWidgetBackground()
+          Image(systemName: entry.snapshot.connected ? "lock.shield.fill" : "lock.shield")
+            .font(.title3)
+        }
+      case .accessoryRectangular:
+        VStack(alignment: .leading, spacing: 2) {
+          Label(entry.snapshot.profileName, systemImage: entry.snapshot.connected ? "lock.shield.fill" : "lock.shield")
             .font(.headline)
             .lineLimit(1)
-          Spacer()
-        }
-        Text(entry.snapshot.status)
-          .font(.subheadline)
-          .foregroundStyle(.secondary)
-          .lineLimit(1)
-        if !entry.snapshot.server.isEmpty {
-          Text(entry.snapshot.server.replacingOccurrences(of: "https://", with: ""))
-            .font(.caption2)
-            .foregroundStyle(.tertiary)
+          Text(entry.snapshot.status)
+            .font(.caption)
+            .foregroundStyle(.secondary)
             .lineLimit(1)
         }
-        Spacer(minLength: 0)
-        Button(intent: PortaWidgetToggleIntent()) {
-          Text(entry.snapshot.connected ? "Disconnect" : "Connect")
-            .font(.caption.weight(.semibold))
-            .frame(maxWidth: .infinity)
-            .padding(.vertical, 6)
+      default:
+        VStack(alignment: .leading, spacing: 8) {
+          HStack(spacing: 6) {
+            Circle()
+              .fill(entry.snapshot.connected ? Color.green : Color.secondary)
+              .frame(width: 8, height: 8)
+            Text(entry.snapshot.profileName)
+              .font(.headline)
+              .lineLimit(1)
+            Spacer()
+          }
+          Text(entry.snapshot.status)
+            .font(.subheadline)
+            .foregroundStyle(.secondary)
+            .lineLimit(1)
+          if !entry.snapshot.server.isEmpty {
+            Text(entry.snapshot.server.replacingOccurrences(of: "https://", with: ""))
+              .font(.caption2)
+              .foregroundStyle(.tertiary)
+              .lineLimit(1)
+          }
+          Spacer(minLength: 0)
+          Button(intent: PortaWidgetToggleIntent()) {
+            Text(entry.snapshot.connected ? "Disconnect" : "Connect")
+              .font(.caption.weight(.semibold))
+              .frame(maxWidth: .infinity)
+              .padding(.vertical, 6)
+          }
+          .buttonStyle(.borderedProminent)
+          .tint(entry.snapshot.connected ? .red : .blue)
         }
-        .buttonStyle(.borderedProminent)
-        .tint(entry.snapshot.connected ? .red : .blue)
+        .padding(4)
       }
-      .padding(4)
-      .containerBackground(.fill.tertiary, for: .widget)
+    }
+    .containerBackground(for: .widget) {
+      if family == .accessoryCircular || family == .accessoryRectangular {
+        Color.clear
+      } else {
+        Color.clear.background(.fill.tertiary)
+      }
     }
   }
 }

@@ -3,11 +3,25 @@ package dev.porta.android
 import android.app.PendingIntent
 import android.appwidget.AppWidgetManager
 import android.appwidget.AppWidgetProvider
+import android.content.BroadcastReceiver
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.net.VpnService
 import android.widget.RemoteViews
+
+/**
+ * Private non-exported receiver invoked exclusively via Porta's own
+ * PendingIntent from the home screen widget so third-party apps cannot forge
+ * VPN connect/disconnect broadcasts.
+ */
+class PortaWidgetActionReceiver : BroadcastReceiver() {
+    override fun onReceive(context: Context, intent: Intent) {
+        if (intent.action == PortaWidgetProvider.ACTION_WIDGET_TOGGLE) {
+            PortaWidgetProvider.handleToggle(context)
+        }
+    }
+}
 
 /**
  * Native Android home screen AppWidget displaying live Porta VPN status and
@@ -26,44 +40,45 @@ class PortaWidgetProvider : AppWidgetProvider() {
 
     override fun onReceive(context: Context, intent: Intent) {
         super.onReceive(context, intent)
-        when (intent.action) {
-            ACTION_WIDGET_TOGGLE -> handleToggle(context)
-            TunnelService.ACTION_STATUS, ACTION_WIDGET_REFRESH -> refreshAll(context)
-        }
-    }
-
-    private fun handleToggle(context: Context) {
-        val store = VpnProfileStore(context)
-        val profiles = store.profiles()
-        val selectedId = store.selectedProfileId()
-        val profile = profiles.firstOrNull { it.id == selectedId } ?: profiles.firstOrNull()
-        val visual = classifyQuickTile(
-            TunnelService.currentStatus(),
-            profile != null,
-            profile?.name,
-            isRunning = TunnelService.isRunning(),
-        )
-        if (visual.isConnectingOrConnected) {
-            context.startService(
-                Intent(context, TunnelService::class.java).setAction(TunnelService.ACTION_STOP),
-            )
+        if (intent.action == TunnelService.ACTION_STATUS ||
+            intent.action == ACTION_WIDGET_REFRESH
+        ) {
             refreshAll(context)
-            return
         }
-        if (profile == null || !profile.hasEndpointOrManifest() || VpnService.prepare(context) != null) {
-            val launch = Intent(context, MainActivity::class.java).apply {
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
-            }
-            context.startActivity(launch)
-            return
-        }
-        context.startForegroundService(TunnelService.startIntent(context, profile))
-        refreshAll(context)
     }
 
     companion object {
         const val ACTION_WIDGET_TOGGLE = "dev.porta.android.WIDGET_TOGGLE"
         const val ACTION_WIDGET_REFRESH = "dev.porta.android.WIDGET_REFRESH"
+
+        internal fun handleToggle(context: Context) {
+            val store = VpnProfileStore(context)
+            val profiles = store.profiles()
+            val selectedId = store.selectedProfileId()
+            val profile = profiles.firstOrNull { it.id == selectedId } ?: profiles.firstOrNull()
+            val visual = classifyQuickTile(
+                TunnelService.currentStatus(),
+                profile != null,
+                profile?.name,
+                isRunning = TunnelService.isRunning(),
+            )
+            if (visual.isConnectingOrConnected) {
+                context.startService(
+                    Intent(context, TunnelService::class.java).setAction(TunnelService.ACTION_STOP),
+                )
+                refreshAll(context)
+                return
+            }
+            if (profile == null || !profile.hasEndpointOrManifest() || VpnService.prepare(context) != null) {
+                val launch = Intent(context, MainActivity::class.java).apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+                }
+                context.startActivity(launch)
+                return
+            }
+            context.startForegroundService(TunnelService.startIntent(context, profile))
+            refreshAll(context)
+        }
 
         fun requestRefresh(context: Context) {
             runCatching { refreshAll(context) }
@@ -120,7 +135,7 @@ class PortaWidgetProvider : AppWidgetProvider() {
                 ),
             )
 
-            val toggleIntent = Intent(context, PortaWidgetProvider::class.java)
+            val toggleIntent = Intent(context, PortaWidgetActionReceiver::class.java)
                 .setAction(ACTION_WIDGET_TOGGLE)
             val togglePending = PendingIntent.getBroadcast(
                 context,

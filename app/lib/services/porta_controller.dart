@@ -11,6 +11,7 @@ import 'diagnostics.dart';
 import 'gateway_prober.dart';
 import 'notification_service.dart';
 import 'porta_backend.dart';
+import 'profile_backup.dart';
 import 'update_checker.dart';
 
 class PortaController extends ChangeNotifier {
@@ -22,7 +23,15 @@ class PortaController extends ChangeNotifier {
     AppLockService? appLockService,
     ThemeMode initialThemeMode = ThemeMode.dark,
     PortaLocale initialLocale = PortaLocale.en,
-  })  : _appLock = appLockService ?? AppLockService(),
+  })  : _appLock = appLockService ??
+            AppLockService(
+              readStorage: backend.usesNativeAppLockStorage
+                  ? backend.readAppLockConfig
+                  : null,
+              writeStorage: backend.usesNativeAppLockStorage
+                  ? backend.writeAppLockConfig
+                  : null,
+            ),
         _themeMode = initialThemeMode,
         _locale = initialLocale;
 
@@ -678,6 +687,50 @@ class PortaController extends ChangeNotifier {
       _notify();
     }
     return ok;
+  }
+
+  Future<bool> unlockWithPinAsync(String pin) async {
+    final ok = await _appLock.verifyPinAsync(pin);
+    if (ok) {
+      _notify();
+    }
+    return ok;
+  }
+
+  /// Builds a passphrase-encrypted `.porta-backup` payload in a background
+  /// isolate (including Keychain/Keystore tokens & fleet metadata when the
+  /// native bridge supplies them) and saves it to a `.porta-backup` file.
+  Future<({String encoded, String? filePath, bool includesSecrets})>
+      exportEncryptedBackup(String passphrase) async {
+    final nativeProfiles = await backend.exportBackupProfiles();
+    final includesSecrets = nativeProfiles != null && nativeProfiles.isNotEmpty;
+    final rawProfiles = includesSecrets
+        ? nativeProfiles
+        : _snapshot.profiles.map((p) => p.toJson()).toList(growable: false);
+    final encoded = await ProfileBackupCodec.encryptRawProfilesAsync(
+      rawProfiles: rawProfiles,
+      passphrase: passphrase,
+    );
+    String? path;
+    try {
+      final p = await backend.exportBackupFile(encoded);
+      if (p.isNotEmpty) path = p;
+    } catch (_) {}
+    return (encoded: encoded, filePath: path, includesSecrets: includesSecrets);
+  }
+
+  Future<int> importEncryptedBackup(String encoded, String passphrase) async {
+    final drafts = await ProfileBackupCodec.decryptProfilesAsync(
+      encoded: encoded,
+      passphrase: passphrase,
+    );
+    var imported = 0;
+    for (final draft in drafts) {
+      if (await saveProfile(draft)) {
+        imported++;
+      }
+    }
+    return imported;
   }
 
   Future<String?> exportRawContent(String content) async {

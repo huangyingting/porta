@@ -115,12 +115,15 @@
             android:label="@string/app_name">
             <intent-filter>
                 <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
-                <action android:name="dev.porta.android.WIDGET_TOGGLE" />
             </intent-filter>
             <meta-data
                 android:name="android.appwidget.provider"
                 android:resource="@xml/porta_widget_info" />
         </receiver>
+
+        <receiver
+            android:name=".PortaWidgetActionReceiver"
+            android:exported="false" />
 
         <meta-data
             android:name="flutterEmbedding"

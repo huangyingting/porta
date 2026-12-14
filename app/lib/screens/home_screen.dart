@@ -81,7 +81,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   }
 
   void _checkPendingDeepLink() {
-    if (!mounted || _openingPendingLink) return;
+    if (!mounted || _openingPendingLink || _ctrl.appLocked) return;
     if (_ctrl.pendingProfileUri == null) return;
     final uri = _ctrl.takePendingProfileUri();
     if (uri == null || uri.isEmpty) return;
@@ -269,10 +269,6 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
             ),
           ),
         );
-
-        if (_ctrl.appLocked) {
-          return _AppLockGate(controller: _ctrl, palette: palette);
-        }
 
         return Scaffold(
           appBar: AppBar(
@@ -1166,8 +1162,9 @@ class _NoticeBanner extends StatelessWidget {
   }
 }
 
-class _AppLockGate extends StatefulWidget {
-  const _AppLockGate({
+class PortaAppLockGate extends StatefulWidget {
+  const PortaAppLockGate({
+    super.key,
     required this.controller,
     required this.palette,
   });
@@ -1176,12 +1173,13 @@ class _AppLockGate extends StatefulWidget {
   final PortaPalette palette;
 
   @override
-  State<_AppLockGate> createState() => _AppLockGateState();
+  State<PortaAppLockGate> createState() => _PortaAppLockGateState();
 }
 
-class _AppLockGateState extends State<_AppLockGate> {
+class _PortaAppLockGateState extends State<PortaAppLockGate> {
   final TextEditingController _pinCtrl = TextEditingController();
   String? _error;
+  bool _verifying = false;
   bool _promptedBiometrics = false;
 
   @override
@@ -1206,11 +1204,20 @@ class _AppLockGateState extends State<_AppLockGate> {
     super.dispose();
   }
 
-  void _submitPin() {
-    final ok = widget.controller.unlockWithPin(_pinCtrl.text.trim());
-    if (!ok) {
-      setState(() => _error = widget.controller.strings.invalidPin);
-    }
+  Future<void> _submitPin() async {
+    if (_verifying) return;
+    setState(() {
+      _verifying = true;
+      _error = null;
+    });
+    final ok = await widget.controller.unlockWithPinAsync(_pinCtrl.text.trim());
+    if (!mounted) return;
+    setState(() {
+      _verifying = false;
+      if (!ok) {
+        _error = widget.controller.strings.invalidPin;
+      }
+    });
   }
 
   @override

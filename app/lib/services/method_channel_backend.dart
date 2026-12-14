@@ -302,6 +302,57 @@ class MethodChannelBackend extends PortaBackend {
   }
 
   @override
+  bool get usesNativeAppLockStorage =>
+      Platform.isAndroid || Platform.isIOS || Platform.isMacOS;
+
+  @override
+  Future<String?> readAppLockConfig() async {
+    return _methodChannel.invokeMethod<String>('readAppLockConfig');
+  }
+
+  @override
+  Future<void> writeAppLockConfig(String content) async {
+    final ok = await _methodChannel.invokeMethod<bool>(
+      'writeAppLockConfig',
+      <String, dynamic>{'content': content},
+    );
+    if (ok != true) {
+      throw const PortaBackendException('Could not persist App Lock settings.');
+    }
+  }
+
+  @override
+  Future<List<Map<String, dynamic>>?> exportBackupProfiles() async {
+    try {
+      final raw = await _methodChannel.invokeMethod<String>('exportBackupProfiles');
+      if (raw == null || raw.trim().isEmpty) return null;
+      final decoded = jsonDecode(raw);
+      if (decoded is! List) return null;
+      return decoded
+          .whereType<Map<dynamic, dynamic>>()
+          .map((e) => Map<String, dynamic>.from(e))
+          .toList(growable: false);
+    } on PlatformException {
+      return null;
+    } on MissingPluginException {
+      return null;
+    }
+  }
+
+  @override
+  Future<String> exportBackupFile(String content) async {
+    try {
+      final res = await _methodChannel.invokeMethod<String>(
+        'exportBackupFile',
+        <String, dynamic>{'content': content},
+      );
+      return res ?? '';
+    } on PlatformException catch (e) {
+      throw PortaBackendException(e.message ?? e.code);
+    }
+  }
+
+  @override
   void dispose() {
     _disposed = true;
     _eventSub?.cancel();

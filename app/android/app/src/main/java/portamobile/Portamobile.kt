@@ -203,14 +203,16 @@ class Session internal constructor(handle: Long) : AutoCloseable {
         if (h != 0L) Portamobile.sessionSetFailClosed(h, enabled)
     }
 
-    /** Returns `(uploadedBytes, downloadedBytes)` from the native TUN pump. */
-    fun stats(): Pair<Long, Long> {
+    /** Returns `(uploadedBytes, downloadedBytes)` from the native TUN pump, or null if closed. */
+    fun stats(): Pair<Long, Long>? {
         val h = handle.get()
-        if (h == 0L) return 0L to 0L
-        val raw = Portamobile.sessionStats(h)
+        if (h == 0L) return null
+        val raw = runCatching { Portamobile.sessionStats(h) }.getOrNull() ?: return null
         val parts = raw.split('|')
-        if (parts.size != 2) return 0L to 0L
-        return (parts[0].toLongOrNull() ?: 0L) to (parts[1].toLongOrNull() ?: 0L)
+        if (parts.size != 2) return null
+        val up = parts[0].toLongOrNull() ?: return null
+        val down = parts[1].toLongOrNull() ?: return null
+        return up to down
     }
 
     fun setPowerSave(enabled: Boolean) {

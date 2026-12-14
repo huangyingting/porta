@@ -97,6 +97,11 @@ class _SecurityBackupDialogState extends State<SecurityBackupDialog> {
       );
       _pinCtrl.clear();
       _setFeedback(_s.t('App Lock enabled.', '已开启应用锁。'));
+    } catch (e) {
+      _setFeedback(
+        _s.t('Could not save App Lock: $e', '无法保存应用锁设置：$e'),
+        error: true,
+      );
     } finally {
       if (mounted) setState(() => _busy = false);
     }
@@ -106,17 +111,13 @@ class _SecurityBackupDialogState extends State<SecurityBackupDialog> {
     final pass = _passphraseCtrl.text;
     setState(() => _busy = true);
     try {
-      final encoded = ProfileBackupCodec.encryptProfiles(
-        profiles: _ctrl.snapshot.profiles,
-        passphrase: pass,
-      );
-      await Clipboard.setData(ClipboardData(text: encoded));
-      final savedPath = await _ctrl.exportRawContent(encoded);
+      final result = await _ctrl.exportEncryptedBackup(pass);
+      await Clipboard.setData(ClipboardData(text: result.encoded));
       _setFeedback(
-        savedPath != null && savedPath.isNotEmpty
+        result.filePath != null
             ? _s.t(
-                'Encrypted backup copied & saved to $savedPath',
-                '加密备份已复制到剪贴板并保存至 $savedPath',
+                'Encrypted backup copied & saved to ${result.filePath}',
+                '加密备份已复制到剪贴板并保存至 ${result.filePath}',
               )
             : _s.t(
                 'Encrypted backup copied to clipboard.',
@@ -135,16 +136,7 @@ class _SecurityBackupDialogState extends State<SecurityBackupDialog> {
     final payload = _importPayloadCtrl.text;
     setState(() => _busy = true);
     try {
-      final drafts = ProfileBackupCodec.decryptProfiles(
-        encoded: payload,
-        passphrase: pass,
-      );
-      var imported = 0;
-      for (final draft in drafts) {
-        if (await _ctrl.saveProfile(draft)) {
-          imported++;
-        }
-      }
+      final imported = await _ctrl.importEncryptedBackup(payload, pass);
       if (imported == 0) {
         _setFeedback(
           _ctrl.errorMessage ??

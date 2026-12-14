@@ -1763,46 +1763,71 @@ pub extern "system" fn Java_portamobile_Portamobile_nativeSessionRunTun(
                     if downlink_tun_rx.has_changed().unwrap_or(false) {
                         current_fd = downlink_tun_rx.borrow_and_update().clone();
                     }
-                    let Some(fd) = current_fd.as_ref() else {
-                        return Ok(());
-                    };
-                    let mut written = false;
-                    for _ in 0..4 {
-                        let raw_fd = fd.get_ref().as_raw_fd();
-                        let res = unsafe {
-                            libc::write(
-                                raw_fd,
-                                packet.as_ptr().cast::<libc::c_void>(),
-                                packet.len(),
-                            )
+                    loop {
+                        let Some(fd) = current_fd.as_ref() else {
+                            return Ok(());
                         };
-                        if res >= 0 {
-                            written = true;
-                            break;
-                        }
-                        let err = io::Error::last_os_error();
-                        match err.kind() {
-                            io::ErrorKind::Interrupted => continue,
-                            io::ErrorKind::WouldBlock => {
-                                tokio::select! {
-                                    biased;
-                                    _ = down_cancel.cancelled() => return Ok(()),
-                                    _ = fd.writable() => continue,
+                        let write_outcome = tokio::select! {
+                            biased;
+                            _ = down_cancel.cancelled() => return Ok(()),
+                            changed = downlink_tun_rx.changed() => {
+                                if changed.is_err() {
+                                    return Ok(());
                                 }
+                                current_fd = downlink_tun_rx.borrow().clone();
+                                continue;
                             }
-                            _ => {
+                            ready = fd.writable() => {
+                                let mut guard = match ready {
+                                    Ok(g) => g,
+                                    Err(err) => {
+                                        if downlink_tun_rx.has_changed().unwrap_or(false) {
+                                            current_fd = downlink_tun_rx.borrow_and_update().clone();
+                                            continue;
+                                        }
+                                        return Err(BridgeError::Message(format!(
+                                            "retryable: TUN writable failed: {err}"
+                                        )));
+                                    }
+                                };
+                                guard.try_io(|inner| {
+                                    let res = unsafe {
+                                        libc::write(
+                                            inner.get_ref().as_raw_fd(),
+                                            packet.as_ptr().cast::<libc::c_void>(),
+                                            packet.len(),
+                                        )
+                                    };
+                                    if res < 0 {
+                                        Err(io::Error::last_os_error())
+                                    } else {
+                                        Ok(res as usize)
+                                    }
+                                })
+                            }
+                        };
+                        match write_outcome {
+                            Ok(Ok(_)) => {
+                                bytes_downloaded
+                                    .fetch_add(packet.len() as u64, Ordering::Relaxed);
+                                break;
+                            }
+                            Ok(Err(err)) if err.kind() == io::ErrorKind::Interrupted => continue,
+                            Ok(Err(err)) => {
                                 if downlink_tun_rx.has_changed().unwrap_or(false) {
                                     current_fd = downlink_tun_rx.borrow_and_update().clone();
-                                    break;
+                                    continue;
                                 }
                                 return Err(BridgeError::Message(format!(
                                     "retryable: VPN packet write failed: {err}"
                                 )));
                             }
+                            Err(_) => {
+                                // `try_io` cleared Tokio's edge-triggered readiness on EAGAIN;
+                                // re-loop to genuinely await epoll writable notification.
+                                continue;
+                            }
                         }
-                    }
-                    if written {
-                        bytes_downloaded.fetch_add(packet.len() as u64, Ordering::Relaxed);
                     }
                 }
             });
@@ -1993,7 +2018,8 @@ mod tests {
 
     #[test]
     fn bridge_error_preserves_intercepted_prefix_for_android_failover() {
-        let intercepted = ClientError::intercepted("captive portal certificate mismatch");
+        let intercepted =
+            ClientError::Intercepted("captive portal certificate mismatch".to_owned());
         let bridged = BridgeError::from(intercepted);
         assert!(
             bridged.to_string().starts_with("intercepted: "),

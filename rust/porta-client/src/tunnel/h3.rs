@@ -98,13 +98,13 @@ pub(super) async fn migrate_connection(
     if let Some(protector) = protector {
         protector.prepare(socket_descriptor(&socket))?;
     }
-    let before_rx = handle.quic.stats().udp_rx.datagrams;
+    let before_path_challenges = handle.quic.stats().frame_rx.path_challenge;
     handle
         .endpoint
         .rebind(socket)
         .map_err(ClientError::retryable)?;
     // Send a tiny RFC 9297 §5.4 GREASE capsule so Quinn immediately transmits
-    // over the rebound socket and triggers server path validation + ACK.
+    // over the rebound socket and triggers server RFC 9000 §8.2 PATH_CHALLENGE.
     let probe_type =
         porta_wire::masque::grease_capsule_type(rand::rng().random_range(2_u64..=0x00ff_ffff_u64));
     let mut payload = [0_u8; 4];
@@ -119,7 +119,10 @@ pub(super) async fn migrate_connection(
 
     let deadline = Instant::now() + QUIC_MIGRATION_PROBE_TIMEOUT;
     loop {
-        if handle.quic.stats().udp_rx.datagrams > before_rx {
+        // Only a server PATH_CHALLENGE received on the rebound address confirms
+        // genuine QUIC migration (immune to late packets still arriving on
+        // Quinn's `prev_socket` after `Endpoint::rebind`).
+        if handle.quic.stats().frame_rx.path_challenge > before_path_challenges {
             return Ok(());
         }
         if handle.quic.close_reason().is_some() {

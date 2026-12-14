@@ -513,9 +513,10 @@ class TunnelService : VpnService() {
                 if (!this@TunnelService.protect(fd)) {
                     return "configuration: Android refused to protect the transport socket"
                 }
+                val boundNetwork = selectedNetwork.get() ?: network
                 return try {
                     ParcelFileDescriptor.fromFd(fd).use { socket ->
-                        network.bindSocket(socket.fileDescriptor)
+                        boundNetwork.bindSocket(socket.fileDescriptor)
                     }
                     ""
                 } catch (error: IOException) {
@@ -1001,9 +1002,10 @@ class TunnelService : VpnService() {
                 }
                 if (isRunActive(runGeneration)) throw IOException("Gateway closed the native tunnel")
             } finally {
-                val (sessionUp, sessionDown) = activeSession.stats()
-                uploadedBytes.set(previousUploadBase + sessionUp)
-                downloadedBytes.set(previousDownloadBase + sessionDown)
+                activeSession.stats()?.let { (sessionUp, sessionDown) ->
+                    uploadedBytes.updateAndGet { cur -> maxOf(cur, previousUploadBase + sessionUp) }
+                    downloadedBytes.updateAndGet { cur -> maxOf(cur, previousDownloadBase + sessionDown) }
+                }
                 manifestRefresher?.interrupt()
             }
         } catch (error: DrainMigrationRequested) {
@@ -1349,12 +1351,14 @@ class TunnelService : VpnService() {
         onInvalidated: (String) -> Unit,
     ): SelectedNetworkCallbacks {
         val connectivity = getSystemService(ConnectivityManager::class.java)
+        val attemptNetwork = AtomicReference(network)
+        val lostDuringMigration = AtomicBoolean(false)
         fun invalidate(reason: String, replacement: Network? = null) {
             invalidateTransportAttempt(
                 this,
                 attemptActive,
                 isCurrentAttempt = {
-                    isRunActive(runGeneration) && selectedNetwork.get() == network
+                    isRunActive(runGeneration) && selectedNetwork.get() == attemptNetwork.get()
                 },
                 cancel = {
                     replacement?.let(preferredNetwork::set)
@@ -1364,7 +1368,7 @@ class TunnelService : VpnService() {
         }
         val defaultCallback = object : ConnectivityManager.NetworkCallback() {
             override fun onAvailable(available: Network) {
-                val activeNetwork = selectedNetwork.get() ?: network
+                val activeNetwork = attemptNetwork.get()
                 if (available == activeNetwork) return
                 val capabilities = connectivity.getNetworkCapabilities(available) ?: return
                 if (!capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) ||
@@ -1377,6 +1381,7 @@ class TunnelService : VpnService() {
                     runCatching { activeSession.transport() }.getOrNull() == "h3" &&
                     migratingNetwork.compareAndSet(false, true)
                 ) {
+                    lostDuringMigration.set(false)
                     Thread({
                         try {
                             if (!isRunActive(runGeneration) || !attemptActive.get()) return@Thread
@@ -1397,10 +1402,12 @@ class TunnelService : VpnService() {
                             if (activeSession.migrateNetwork(migrationProtector)) {
                                 synchronized(this@TunnelService) {
                                     if (isRunActive(runGeneration) && nativeSession.get() === activeSession) {
+                                        attemptNetwork.set(available)
                                         selectedNetwork.set(available)
                                         setUnderlyingNetworks(arrayOf(available))
                                     }
                                 }
+                                lostDuringMigration.set(false)
                                 logEvent("Underlying network changed; migrated HTTP/3 session seamlessly")
                                 return@Thread
                             }
@@ -1419,7 +1426,13 @@ class TunnelService : VpnService() {
         }
         val physicalCallback = object : ConnectivityManager.NetworkCallback() {
             override fun onLost(lost: Network) {
-                if (lost == (selectedNetwork.get() ?: network)) {
+                if (lost == attemptNetwork.get()) {
+                    if (migratingNetwork.get()) {
+                        // Outgoing network dropped while QUIC migration to the new
+                        // network is in flight; let the migration probe decide.
+                        lostDuringMigration.set(true)
+                        return
+                    }
                     invalidate("Underlying network was lost")
                 }
             }
@@ -1428,10 +1441,14 @@ class TunnelService : VpnService() {
                 changed: Network,
                 capabilities: NetworkCapabilities,
             ) {
-                if (changed == (selectedNetwork.get() ?: network) &&
+                if (changed == attemptNetwork.get() &&
                     (!capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) ||
                         capabilities.hasTransport(NetworkCapabilities.TRANSPORT_VPN))
                 ) {
+                    if (migratingNetwork.get()) {
+                        lostDuringMigration.set(true)
+                        return
+                    }
                     invalidate("Underlying network is no longer usable")
                 }
             }
@@ -1693,9 +1710,12 @@ class TunnelService : VpnService() {
                 tickCount++
                 val active = nativeSession.get()
                 if (active != null) {
-                    val (sessionUp, sessionDown) = active.stats()
-                    uploadedBytes.set(sessionUploadedBase.get() + sessionUp)
-                    downloadedBytes.set(sessionDownloadedBase.get() + sessionDown)
+                    active.stats()?.let { (sessionUp, sessionDown) ->
+                        val upBase = sessionUploadedBase.get()
+                        val downBase = sessionDownloadedBase.get()
+                        uploadedBytes.updateAndGet { cur -> maxOf(cur, upBase + sessionUp) }
+                        downloadedBytes.updateAndGet { cur -> maxOf(cur, downBase + sessionDown) }
+                    }
                     if (tickCount % 2L == 0L) {
                         val polled = active.pollDynamicExcludes(lastDynamicVersion)
                         if (polled != null) {
@@ -1719,8 +1739,8 @@ class TunnelService : VpnService() {
                 val upload = uploadedBytes.get()
                 val elapsedNanos = (now - previousTime).coerceAtLeast(1L)
                 val snapshot = TrafficSnapshot(
-                    downloadBytesPerSecond = (download - previousDownload) * NANOS_PER_SECOND / elapsedNanos,
-                    uploadBytesPerSecond = (upload - previousUpload) * NANOS_PER_SECOND / elapsedNanos,
+                    downloadBytesPerSecond = ((download - previousDownload) * NANOS_PER_SECOND / elapsedNanos).coerceAtLeast(0L),
+                    uploadBytesPerSecond = ((upload - previousUpload) * NANOS_PER_SECOND / elapsedNanos).coerceAtLeast(0L),
                     totalDownloadedBytes = download,
                     totalUploadedBytes = upload,
                 )

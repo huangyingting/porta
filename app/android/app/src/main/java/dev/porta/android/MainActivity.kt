@@ -337,6 +337,63 @@ class MainActivity : FlutterActivity() {
                         .ifEmpty { "Unlock Porta" }
                     authenticateWithBiometrics(reason, result)
                 }
+                "readAppLockConfig" -> {
+                    val file = File(filesDir, "app-lock.json")
+                    result.success(if (file.exists()) file.readText() else null)
+                }
+                "writeAppLockConfig" -> {
+                    val content = call.argument<String>("content").orEmpty()
+                    val file = File(filesDir, "app-lock.json")
+                    val tmp = File(filesDir, "app-lock.json.tmp")
+                    tmp.writeText(content)
+                    if (!tmp.renameTo(file)) {
+                        file.writeText(content)
+                        tmp.delete()
+                    }
+                    result.success(true)
+                }
+                "exportBackupFile" -> {
+                    val content = call.argument<String>("content").orEmpty()
+                    val dir = getExternalFilesDir(null) ?: filesDir
+                    val stamp = SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(Date())
+                    val outFile = File(dir, "porta-backup-$stamp.porta-backup")
+                    outFile.writeText(content)
+                    result.success(outFile.absolutePath)
+                }
+                "exportBackupProfiles" -> {
+                    val arr = JSONArray()
+                    for (p in store.profiles()) {
+                        arr.put(
+                            JSONObject()
+                                .put("id", p.id)
+                                .put("name", p.name)
+                                .put("serverUrl", p.server)
+                                .put("token", p.token)
+                                .put("backupServers", JSONArray(p.backupServers))
+                                .put("manifestSources", JSONArray(p.manifestUrls))
+                                .put("manifestKey", p.manifestKey)
+                                .put("manifestSecret", p.manifestSecret)
+                                .put("dohUrls", JSONArray(p.dohUrls))
+                                .put("wsPath", p.wsPath)
+                                .put("tlsSni", p.tlsSni)
+                                .put("thumbprint", p.thumbprint)
+                                .put("relays", JSONArray(p.relays))
+                                .put("bypassChina", p.bypassChina)
+                                .put("transport", p.transport)
+                                .put("allowLan", p.allowLan)
+                                .put("connectAtLogin", p.autoConnect)
+                                .put("relay", p.relay)
+                                .put("evasion", p.evasion)
+                                .put("tlsEch", p.tlsEch)
+                                .put("echConfig", p.echConfig)
+                                .put("excludeRoutes", JSONArray(p.excludeRoutes))
+                                .put("excludeDomains", JSONArray(p.excludeDomains))
+                                .put("appMode", p.appMode.code)
+                                .put("apps", JSONArray(p.apps)),
+                        )
+                    }
+                    result.success(arr.toString())
+                }
                 else -> result.notImplemented()
             }
         } catch (error: Exception) {
@@ -559,29 +616,29 @@ class MainActivity : FlutterActivity() {
     }
 
     private fun canAuthenticateBiometrics(): Boolean {
+        // Require API 29+ where BiometricManager and device-credential fallback
+        // agree strictly with authenticateWithBiometrics(); API 26-28 uses PIN lock.
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            val bm = getSystemService(BiometricManager::class.java)
-            if (bm != null) {
-                val allowed = BiometricManager.Authenticators.BIOMETRIC_STRONG or
-                    BiometricManager.Authenticators.BIOMETRIC_WEAK or
-                    BiometricManager.Authenticators.DEVICE_CREDENTIAL
-                if (bm.canAuthenticate(allowed) == BiometricManager.BIOMETRIC_SUCCESS) {
-                    return true
-                }
-            }
-        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val bm = getSystemService(BiometricManager::class.java) ?: return false
+            val allowed = BiometricManager.Authenticators.BIOMETRIC_STRONG or
+                BiometricManager.Authenticators.BIOMETRIC_WEAK or
+                BiometricManager.Authenticators.DEVICE_CREDENTIAL
+            return bm.canAuthenticate(allowed) == BiometricManager.BIOMETRIC_SUCCESS
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             val bm = getSystemService(BiometricManager::class.java)
             @Suppress("DEPRECATION")
             if (bm?.canAuthenticate() == BiometricManager.BIOMETRIC_SUCCESS) {
                 return true
             }
+            val km = getSystemService(KeyguardManager::class.java)
+            return km?.isDeviceSecure == true
         }
-        val km = getSystemService(KeyguardManager::class.java)
-        return km?.isDeviceSecure == true
+        return false
     }
 
     private fun authenticateWithBiometrics(reason: String, result: MethodChannel.Result) {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
             result.success(false)
             return
         }
@@ -601,13 +658,9 @@ class MainActivity : FlutterActivity() {
                         BiometricManager.Authenticators.BIOMETRIC_WEAK or
                         BiometricManager.Authenticators.DEVICE_CREDENTIAL,
                 )
-            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            } else {
                 @Suppress("DEPRECATION")
                 builder.setDeviceCredentialAllowed(true)
-            } else {
-                builder.setNegativeButton(getString(R.string.cancel), mainExecutor) { _, _ ->
-                    finish(false)
-                }
             }
             val prompt = builder.build()
             prompt.authenticate(

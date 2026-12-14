@@ -86,6 +86,21 @@ class _PortaAppState extends State<PortaApp> with WidgetsBindingObserver {
           themeMode: _controller.themeMode,
           theme: buildPortaTheme(Brightness.light),
           darkTheme: buildPortaTheme(Brightness.dark),
+          builder: (ctx, child) {
+            final content = child ?? const SizedBox.shrink();
+            if (!_controller.appLocked) return content;
+            return Stack(
+              children: <Widget>[
+                content,
+                Positioned.fill(
+                  child: PortaAppLockGate(
+                    controller: _controller,
+                    palette: PortaPalette.of(ctx),
+                  ),
+                ),
+              ],
+            );
+          },
           home: HomeScreen(controller: _controller),
         );
       },

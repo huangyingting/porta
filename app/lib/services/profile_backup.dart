@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'dart:isolate';
 import 'dart:math';
 import 'dart:typed_data';
 
@@ -20,8 +21,9 @@ class ProfileBackupException implements Exception {
 /// Passphrase-protected, authenticated `.porta-backup` exporter and importer.
 ///
 /// Format (`v1`):
-/// - Derives 64 bytes (32-byte encryption key + 32-byte MAC key) using
-///   PBKDF2-HMAC-SHA256 (`100_000` iterations, random 16-byte salt).
+/// - Derives a single 32-byte master key via 1-block PBKDF2-HMAC-SHA256
+///   (`100_000` iterations, random 16-byte salt), then expands independent
+///   32-byte `encKey` and `macKey` via domain-separated HMAC-SHA256.
 /// - Encrypts UTF-8 JSON payload using a keyed HMAC-SHA256 CTR keystream with
 ///   a random 16-byte nonce.
 /// - Authenticates `(version || iterations || salt || nonce || ciphertext)`
@@ -29,6 +31,7 @@ class ProfileBackupException implements Exception {
 class ProfileBackupCodec {
   static const int formatVersion = 1;
   static const int defaultIterations = 100000;
+  static const int maxAcceptedIterations = 500000;
   static const int _saltBytes = 16;
   static const int _nonceBytes = 16;
 
@@ -61,6 +64,27 @@ class ProfileBackupCodec {
       out.setRange((block - 1) * hashLen, block * hashLen, t);
     }
     return Uint8List.sublistView(out, 0, length);
+  }
+
+  static ({Uint8List encKey, Uint8List macKey}) _deriveKeys({
+    required String passphrase,
+    required Uint8List salt,
+    required int iterations,
+  }) {
+    final masterKey = pbkdf2HmacSha256(
+      password: utf8.encode(passphrase),
+      salt: salt,
+      iterations: iterations,
+      length: 32,
+    );
+    final expander = Hmac(sha256, masterKey);
+    final encKey = Uint8List.fromList(
+      expander.convert(utf8.encode('porta-backup-enc-v1')).bytes,
+    );
+    final macKey = Uint8List.fromList(
+      expander.convert(utf8.encode('porta-backup-mac-v1')).bytes,
+    );
+    return (encKey: encKey, macKey: macKey);
   }
 
   static bool constantTimeEquals(List<int> a, List<int> b) {
@@ -121,12 +145,11 @@ class ProfileBackupCodec {
     return Uint8List.fromList(Hmac(sha256, macKey).convert(buf.toBytes()).bytes);
   }
 
-  /// Encrypts [profiles] (and optional per-profile access tokens keyed by
-  /// `profile.id`) with [passphrase] into a portable JSON `.porta-backup`.
-  static String encryptProfiles({
-    required List<PortaProfile> profiles,
+  /// Encrypts raw profile JSON maps (including tokens and fleet/manifest
+  /// metadata) with [passphrase] into a `.porta-backup` string.
+  static String encryptRawProfiles({
+    required List<Map<String, dynamic>> rawProfiles,
     required String passphrase,
-    Map<String, String> tokensByProfileId = const <String, String>{},
     int iterations = defaultIterations,
   }) {
     if (passphrase.length < 6) {
@@ -134,41 +157,36 @@ class ProfileBackupCodec {
         'Passphrase must be at least 6 characters long.',
       );
     }
-    if (profiles.isEmpty) {
+    if (rawProfiles.isEmpty) {
       throw const ProfileBackupException('There are no profiles to export.');
     }
+    final sanitized = rawProfiles.map((entry) {
+      final map = Map<String, dynamic>.from(entry)
+        ..remove('selected')
+        ..remove('active')
+        ..remove('status');
+      return map;
+    }).toList(growable: false);
+
     final payloadObj = <String, dynamic>{
       'exportedAt': DateTime.now().toUtc().toIso8601String(),
-      'profiles': profiles.map((p) {
-        final map = p.toJson()
-          ..remove('selected')
-          ..remove('active')
-          ..remove('status');
-        final tok = tokensByProfileId[p.id];
-        if (tok != null && tok.isNotEmpty) {
-          map['token'] = tok;
-        }
-        return map;
-      }).toList(growable: false),
+      'profiles': sanitized,
     };
     final plaintext = Uint8List.fromList(utf8.encode(jsonEncode(payloadObj)));
     final salt = _randomBytes(_saltBytes);
     final nonce = _randomBytes(_nonceBytes);
-    final material = pbkdf2HmacSha256(
-      password: utf8.encode(passphrase),
+    final keys = _deriveKeys(
+      passphrase: passphrase,
       salt: salt,
       iterations: iterations,
-      length: 64,
     );
-    final encKey = Uint8List.sublistView(material, 0, 32);
-    final macKey = Uint8List.sublistView(material, 32, 64);
     final ciphertext = _xorCtrStream(
-      encKey: encKey,
+      encKey: keys.encKey,
       nonce: nonce,
       input: plaintext,
     );
     final mac = _computeMac(
-      macKey: macKey,
+      macKey: keys.macKey,
       version: formatVersion,
       iterations: iterations,
       salt: salt,
@@ -187,6 +205,119 @@ class ProfileBackupCodec {
       'mac': base64Url.encode(mac),
     };
     return const JsonEncoder.withIndent('  ').convert(envelope);
+  }
+
+  /// Encrypts [profiles] (and optional per-profile access tokens keyed by
+  /// `profile.id`) with [passphrase] into a portable JSON `.porta-backup`.
+  static String encryptProfiles({
+    required List<PortaProfile> profiles,
+    required String passphrase,
+    Map<String, String> tokensByProfileId = const <String, String>{},
+    int iterations = defaultIterations,
+  }) {
+    final rawProfiles = profiles.map((p) {
+      final map = p.toJson();
+      final tok = tokensByProfileId[p.id];
+      if (tok != null && tok.isNotEmpty) {
+        map['token'] = tok;
+      }
+      return map;
+    }).toList(growable: false);
+    return encryptRawProfiles(
+      rawProfiles: rawProfiles,
+      passphrase: passphrase,
+      iterations: iterations,
+    );
+  }
+
+  /// Runs [encryptRawProfiles] in a background isolate so the Flutter UI thread
+  /// remains completely responsive during PBKDF2 key derivation.
+  static Future<String> encryptRawProfilesAsync({
+    required List<Map<String, dynamic>> rawProfiles,
+    required String passphrase,
+    int iterations = defaultIterations,
+  }) {
+    return Isolate.run(
+      () => encryptRawProfiles(
+        rawProfiles: rawProfiles,
+        passphrase: passphrase,
+        iterations: iterations,
+      ),
+    );
+  }
+
+  /// Runs [decryptProfiles] in a background isolate so the Flutter UI thread
+  /// never stalls during PBKDF2 verification.
+  static Future<List<ProfileDraft>> decryptProfilesAsync({
+    required String encoded,
+    required String passphrase,
+  }) {
+    return Isolate.run(
+      () => decryptProfiles(encoded: encoded, passphrase: passphrase),
+    );
+  }
+
+  /// Reconstructs a canonical `porta://profile?...` URI when a backup profile
+  /// carries fleet/manifest/DoH/SNI/pin/relay metadata so every native backend
+  /// restores the complete configuration cleanly.
+  static String _buildRestorableServerField(
+    PortaProfile profile,
+    Map<String, dynamic> raw,
+  ) {
+    final token = (raw['token'] ?? '').toString().trim();
+    final manifestKey = (raw['manifestKey'] ?? '').toString().trim();
+    final manifestSecret = (raw['manifestSecret'] ?? '').toString().trim();
+    final dohUrls = (raw['dohUrls'] is List)
+        ? (raw['dohUrls'] as List).map((e) => e.toString().trim()).where((e) => e.isNotEmpty).toList()
+        : const <String>[];
+    final wsPath = (raw['wsPath'] ?? '').toString().trim();
+    final tlsSni = (raw['tlsSni'] ?? '').toString().trim();
+    final thumbprint = (raw['thumbprint'] ?? '').toString().trim();
+    final relays = (raw['relays'] is List)
+        ? (raw['relays'] as List).map((e) => e.toString().trim()).where((e) => e.isNotEmpty).toList()
+        : const <String>[];
+    final hasFleetMeta = profile.manifestSources.isNotEmpty ||
+        manifestKey.isNotEmpty ||
+        manifestSecret.isNotEmpty ||
+        dohUrls.isNotEmpty ||
+        wsPath.isNotEmpty ||
+        tlsSni.isNotEmpty ||
+        thumbprint.isNotEmpty ||
+        relays.isNotEmpty;
+    if (!hasFleetMeta) {
+      return profile.serverUrl;
+    }
+    final params = <String>[
+      'v=1',
+      if (profile.name.isNotEmpty) 'name=${Uri.encodeQueryComponent(profile.name)}',
+      if (profile.serverUrl.isNotEmpty) 'server=${Uri.encodeQueryComponent(profile.serverUrl)}',
+      if (token.isNotEmpty) 'token=${Uri.encodeQueryComponent(token)}',
+      for (final b in profile.backupServers)
+        'backup=${Uri.encodeQueryComponent(b)}',
+      for (final m in profile.manifestSources)
+        'manifest=${Uri.encodeQueryComponent(m)}',
+      if (manifestKey.isNotEmpty)
+        'manifest_key=${Uri.encodeQueryComponent(manifestKey)}',
+      if (manifestSecret.isNotEmpty)
+        'manifest_secret=${Uri.encodeQueryComponent(manifestSecret)}',
+      for (final d in dohUrls) 'doh=${Uri.encodeQueryComponent(d)}',
+      if (wsPath.isNotEmpty) 'ws_path=${Uri.encodeQueryComponent(wsPath)}',
+      if (tlsSni.isNotEmpty) 'sni=${Uri.encodeQueryComponent(tlsSni)}',
+      if (thumbprint.isNotEmpty)
+        'thumbprint=${Uri.encodeQueryComponent(thumbprint)}',
+      if (profile.relay.isNotEmpty)
+        'relay=${Uri.encodeQueryComponent(profile.relay)}',
+      for (final r in relays) 'relays=${Uri.encodeQueryComponent(r)}',
+      if (profile.transport.isNotEmpty)
+        'transport=${Uri.encodeQueryComponent(profile.transport)}',
+      if (profile.bypassChina) 'bypass_china=1',
+      if (profile.allowLan) 'allow_lan=1',
+      for (final r in profile.excludeRoutes)
+        'exclude=${Uri.encodeQueryComponent(r)}',
+      for (final d in profile.excludeDomains)
+        'exclude_domain=${Uri.encodeQueryComponent(d)}',
+    ];
+    return 'porta://profile?${params.join('&')}';
   }
 
   /// Decrypts and authenticates a `.porta-backup` JSON string using [passphrase]
@@ -215,7 +346,9 @@ class ProfileBackupCodec {
       throw const ProfileBackupException('Unsupported Porta backup version.');
     }
     final iterations = envelope['iterations'];
-    if (iterations is! int || iterations < 1000 || iterations > 2000000) {
+    if (iterations is! int ||
+        iterations < 1000 ||
+        iterations > maxAcceptedIterations) {
       throw const ProfileBackupException('Invalid KDF parameters in backup.');
     }
     final Uint8List salt;
@@ -236,16 +369,13 @@ class ProfileBackupCodec {
       throw const ProfileBackupException('Backup header lengths are invalid.');
     }
 
-    final material = pbkdf2HmacSha256(
-      password: utf8.encode(passphrase),
+    final keys = _deriveKeys(
+      passphrase: passphrase,
       salt: salt,
       iterations: iterations,
-      length: 64,
     );
-    final encKey = Uint8List.sublistView(material, 0, 32);
-    final macKey = Uint8List.sublistView(material, 32, 64);
     final expectedMac = _computeMac(
-      macKey: macKey,
+      macKey: keys.macKey,
       version: formatVersion,
       iterations: iterations,
       salt: salt,
@@ -259,7 +389,7 @@ class ProfileBackupCodec {
     }
 
     final plaintext = _xorCtrStream(
-      encKey: encKey,
+      encKey: keys.encKey,
       nonce: nonce,
       input: ciphertext,
     );
@@ -286,7 +416,7 @@ class ProfileBackupCodec {
       drafts.add(
         ProfileDraft(
           name: profile.name.isNotEmpty ? profile.name : 'Porta',
-          serverUrl: profile.serverUrl,
+          serverUrl: _buildRestorableServerField(profile, map),
           backupServers: profile.backupServers,
           transport: profile.transport,
           token: (map['token'] ?? '').toString().trim(),

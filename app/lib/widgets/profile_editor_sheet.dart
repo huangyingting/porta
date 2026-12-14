@@ -289,6 +289,7 @@ class _ProfileEditorSheetState extends State<ProfileEditorSheet> {
         strings: widget.strings,
         installedApps: installed,
         initialSelected: _selectedApps,
+        appMode: _appMode,
       ),
     );
     if (picked != null && mounted) {
@@ -972,11 +973,13 @@ class _AppPickerDialog extends StatefulWidget {
     required this.strings,
     required this.installedApps,
     required this.initialSelected,
+    this.appMode = 'except',
   });
 
   final PortaStrings strings;
   final List<InstalledAppInfo> installedApps;
   final Set<String> initialSelected;
+  final String appMode;
 
   @override
   State<_AppPickerDialog> createState() => _AppPickerDialogState();
@@ -1073,15 +1076,16 @@ class _AppPickerDialogState extends State<_AppPickerDialog> {
                   onSelected: (v) => setState(() => _showSystemApps = v),
                   visualDensity: VisualDensity.compact,
                 ),
-                ActionChip(
-                  avatar: Icon(Icons.public_rounded, size: 15, color: palette.accent),
-                  label: Text(
-                    s.excludeChinaApps,
-                    style: const TextStyle(fontSize: 12),
+                if (widget.appMode == 'except')
+                  ActionChip(
+                    avatar: Icon(Icons.public_rounded, size: 15, color: palette.accent),
+                    label: Text(
+                      s.excludeChinaApps,
+                      style: const TextStyle(fontSize: 12),
+                    ),
+                    onPressed: _applyChinaAppsPreset,
+                    visualDensity: VisualDensity.compact,
                   ),
-                  onPressed: _applyChinaAppsPreset,
-                  visualDensity: VisualDensity.compact,
-                ),
               ],
             ),
             if (_presetNote != null) ...<Widget>[

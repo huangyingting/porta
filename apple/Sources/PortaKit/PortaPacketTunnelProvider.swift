@@ -35,6 +35,7 @@ open class PortaPacketTunnelProvider: NEPacketTunnelProvider {
     private var stopped = false
     private var reconnecting = false
     private var migrating = false
+    private var migrationPending = false
     private var sleeping = false
     private var consecutiveShortFailures = 0
     private var connectedAt: Date?
@@ -53,6 +54,7 @@ open class PortaPacketTunnelProvider: NEPacketTunnelProvider {
             stopped = false
             reconnecting = false
             migrating = false
+            migrationPending = false
             sleeping = false
             consecutiveShortFailures = 0
             cachedDomainExcludeRoutes = []
@@ -226,10 +228,12 @@ open class PortaPacketTunnelProvider: NEPacketTunnelProvider {
                     return nil
                 }
                 if self.migrating {
+                    self.migrationPending = true
                     return nil
                 }
                 if self.session != nil {
                     self.migrating = true
+                    self.migrationPending = false
                 }
                 return self.session
             }
@@ -237,16 +241,38 @@ open class PortaPacketTunnelProvider: NEPacketTunnelProvider {
                 TunnelSession.notifyNetworkChange()
                 if let active = sessionToHandle {
                     self.connectQueue.async {
-                        defer { self.lock.withLock { self.migrating = false } }
-                        guard self.lock.withLock({ self.running && !self.stopped && self.session === active }) else {
-                            return
-                        }
-                        if active.info.transport == "h3", active.migrateNetwork() {
+                        while true {
+                            guard self.lock.withLock({ self.running && !self.stopped && self.session === active }) else {
+                                self.lock.withLock {
+                                    self.migrating = false
+                                    self.migrationPending = false
+                                }
+                                return
+                            }
+                            let migrated = (active.info.transport == "h3") && active.migrateNetwork()
+                            if !migrated {
+                                self.lock.withLock {
+                                    self.migrating = false
+                                    self.migrationPending = false
+                                }
+                                self.record("Underlying network changed; refreshing gateway paths")
+                                active.cancel()
+                                return
+                            }
                             self.record("Underlying network changed; migrated HTTP/3 session seamlessly")
-                            return
+                            let shouldRetry = self.lock.withLock { () -> Bool in
+                                if self.migrationPending {
+                                    self.migrationPending = false
+                                    return true
+                                }
+                                self.migrating = false
+                                return false
+                            }
+                            if !shouldRetry {
+                                return
+                            }
+                            TunnelSession.notifyNetworkChange()
                         }
-                        self.record("Underlying network changed; refreshing gateway paths")
-                        active.cancel()
                     }
                 }
             }
