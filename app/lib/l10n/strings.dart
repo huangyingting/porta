@@ -140,6 +140,31 @@ class PortaStrings {
   String get exitNodesTitle => t('Gateway nodes & latency', '节点延迟与首选出口');
   String get primaryExit => t('Primary', '首选');
   String get useAsPrimary => t('Prefer', '设为首选');
+  String get excludeRoutesLabel =>
+      t('Bypass IP/CIDR routes (one per line)', '直连绕过 IP/网段（每行一条）');
+  String get excludeRoutesHint =>
+      t('e.g. 198.51.100.0/24 or 2001:db8::/32', '例如 198.51.100.0/24 或 2001:db8::/32');
+  String get excludeDomainsLabel =>
+      t('Bypass domains (one per line)', '直连绕过域名（每行一个）');
+  String get excludeDomainsHint =>
+      t('e.g. corp.example.com or bank.cn', '例如 corp.example.com 或 bank.cn');
+  String updateAvailableTitle(String version) =>
+      t('Update available: v$version', '发现新版本：v$version');
+  String get copyDownloadLink => t('Copy Portal URL', '复制下载链接');
+  String get downloadLinkCopied =>
+      t('Portal download URL copied to clipboard.', '已复制客户端下载页链接。');
+  String get diagnosticsTitle => t('Network Diagnostics', '网络诊断');
+  String get runDiagnostics => t('Diagnose', '网络诊断');
+  String get rerunDiagnostics => t('Run again', '重新检测');
+  String get runningDiagnostics =>
+      t('Checking tunnel, gateways, and DNS...', '正在检测隧道、网关与 DNS...');
+  String get copyDiagnostics => t('Copy Report', '复制诊断报告');
+  String get diagnosticsCopied =>
+      t('Redacted diagnostic report copied.', '已复制脱敏诊断报告。');
+  String get trustedWifiSsidsLabel =>
+      t('Trusted Wi-Fi SSIDs (auto-pause On-Demand)', '受信任 Wi-Fi 名称（自动断开按需连接）');
+  String get trustedWifiSsidsHint =>
+      t('One SSID per line, e.g. Home-WiFi', '每行一个 Wi-Fi 名称，例如 Home-WiFi');
 
   String statusLabel(String raw) {
     if (!isZh) return raw;

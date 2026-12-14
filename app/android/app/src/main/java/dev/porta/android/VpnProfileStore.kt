@@ -57,6 +57,8 @@ internal data class VpnProfile(
     val bypassChina: Boolean = false,
     /** Explicit IPv4/IPv6 CIDRs bypassed outside a full tunnel. */
     val excludeRoutes: List<String> = emptyList(),
+    /** Explicit DNS domains resolved and bypassed outside a full tunnel. */
+    val excludeDomains: List<String> = emptyList(),
     /** Optional DPI evasion preset (`off`, `auto`, `aggressive`, or empty for default). */
     val evasion: String = "",
     /** Optional TLS ECH mode (`off`, `auto`, `require`, or empty for default). */
@@ -210,6 +212,7 @@ internal class VpnProfileStore(private val context: Context) {
             .put(KEY_THUMBPRINT, profile.thumbprint)
             .put(KEY_BYPASS_CHINA, profile.bypassChina)
             .put(KEY_EXCLUDE_ROUTES, org.json.JSONArray(profile.excludeRoutes))
+            .put(KEY_EXCLUDE_DOMAINS, org.json.JSONArray(profile.excludeDomains))
             .put(KEY_EVASION, profile.evasion)
             .put(KEY_TLS_ECH, profile.tlsEch)
             .put(KEY_ECH_CONFIG, profile.echConfig)
@@ -271,6 +274,9 @@ internal class VpnProfileStore(private val context: Context) {
                     (0 until array.length()).map { array.getString(it).trim() }
                         .filter(::isExcludedPrefix)
                 }.orEmpty().take(64),
+                excludeDomains = entry.optJSONArray(KEY_EXCLUDE_DOMAINS)?.let { array ->
+                    (0 until array.length()).mapNotNull { normalizeExcludeDomain(array.getString(it)) }
+                }.orEmpty().distinct().take(64),
                 evasion = normalizeProfileEvasion(entry.optString(KEY_EVASION)),
                 tlsEch = normalizeProfileTlsEch(entry.optString(KEY_TLS_ECH)),
                 echConfig = normalizeEchConfig(entry.optString(KEY_ECH_CONFIG).trim()).orEmpty(),
@@ -373,6 +379,7 @@ internal class VpnProfileStore(private val context: Context) {
         private const val KEY_THUMBPRINT = "thumbprint"
         private const val KEY_BYPASS_CHINA = "bypassChina"
         private const val KEY_EXCLUDE_ROUTES = "excludeRoutes"
+        private const val KEY_EXCLUDE_DOMAINS = "excludeDomains"
         private const val KEY_EVASION = "evasion"
         private const val KEY_TLS_ECH = "tlsEch"
         private const val KEY_ECH_CONFIG = "echConfig"
@@ -390,6 +397,22 @@ internal fun normalizeProfileTransport(value: String?): String = when (value?.tr
     "h2" -> "h2"
     "ws" -> "ws"
     else -> "auto"
+}
+
+internal fun normalizeExcludeDomain(value: String?): String? {
+    var trimmed = value?.trim()?.lowercase().orEmpty()
+    if (trimmed.startsWith("*.")) trimmed = trimmed.removePrefix("*.")
+    trimmed = trimmed.trimStart('.').trimEnd('.')
+    if (trimmed.isEmpty() || trimmed.length > 253) return null
+    if (trimmed.all { it in '0'..'9' || it == '.' } || trimmed.contains(':')) return null
+    val labels = trimmed.split('.')
+    if (labels.size < 2) return null
+    for (label in labels) {
+        if (label.isEmpty() || label.length > 63) return null
+        if (label.first() == '-' || label.last() == '-') return null
+        if (!label.all { it in 'a'..'z' || it in '0'..'9' || it == '-' }) return null
+    }
+    return trimmed
 }
 
 internal fun normalizeProfileEvasionPreset(value: String?): String = when (value?.trim()?.lowercase()) {

@@ -901,12 +901,38 @@ private final class PortaMacBridge: NSObject, FlutterStreamHandler {
 
     let fullTunnel = prevOpts["fullTunnel"] as? Bool ?? true
     let excludeRoutes: [String]
-    if let link = parsedLink, !link.excludeRoutes.isEmpty {
+    if let explicitRoutes = args["excludeRoutes"] as? [String] {
+      excludeRoutes = explicitRoutes
+        .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+        .filter { !$0.isEmpty }
+    } else if let link = parsedLink, !link.excludeRoutes.isEmpty {
       excludeRoutes = link.excludeRoutes
     } else {
       excludeRoutes = prevOpts["excludeRoutes"] as? [String] ?? []
     }
-    let hasBypassRoutes = bypassChina || !excludeRoutes.isEmpty
+    let excludeDomains: [String]
+    if let explicitDomains = args["excludeDomains"] as? [String] {
+      excludeDomains = explicitDomains
+        .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+        .filter { !$0.isEmpty }
+    } else {
+      excludeDomains = prevOpts["excludeDomains"] as? [String] ?? []
+    }
+    let trustedWifiSsids: [String]
+    if let explicitSsids = args["trustedWifiSsids"] as? [String] {
+      var dedup: [String] = []
+      for item in explicitSsids {
+        let trimmed = item.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty && trimmed.utf8.count <= 32 && !dedup.contains(trimmed) {
+          dedup.append(trimmed)
+        }
+        if dedup.count >= 32 { break }
+      }
+      trustedWifiSsids = dedup
+    } else {
+      trustedWifiSsids = prevOpts["trustedWifiSsids"] as? [String] ?? []
+    }
+    let hasBypassRoutes = bypassChina || !excludeRoutes.isEmpty || !excludeDomains.isEmpty
     var options: [String: Any] = [
       "profileID": id,
       "serverOrigin": serverOrigin,
@@ -933,6 +959,8 @@ private final class PortaMacBridge: NSObject, FlutterStreamHandler {
     if let tlsSni, !tlsSni.isEmpty { options["tlsSni"] = tlsSni }
     if let thumbprint, !thumbprint.isEmpty { options["thumbprint"] = thumbprint }
     if !excludeRoutes.isEmpty { options["excludeRoutes"] = excludeRoutes }
+    if !excludeDomains.isEmpty { options["excludeDomains"] = excludeDomains }
+    if !trustedWifiSsids.isEmpty { options["trustedWifiSsids"] = trustedWifiSsids }
 
     proto.providerConfiguration = options
     proto.includeAllNetworks = fullTunnel && !hasBypassRoutes
@@ -949,9 +977,17 @@ private final class PortaMacBridge: NSObject, FlutterStreamHandler {
 
     manager.protocolConfiguration = proto
     manager.localizedDescription = name
-    let rule = NEOnDemandRuleConnect()
-    rule.interfaceTypeMatch = .any
-    manager.onDemandRules = [rule]
+    var onDemandRules: [NEOnDemandRule] = []
+    if !trustedWifiSsids.isEmpty {
+      let disconnectOnTrusted = NEOnDemandRuleDisconnect()
+      disconnectOnTrusted.interfaceTypeMatch = .wiFi
+      disconnectOnTrusted.ssidMatch = trustedWifiSsids
+      onDemandRules.append(disconnectOnTrusted)
+    }
+    let connectRule = NEOnDemandRuleConnect()
+    connectRule.interfaceTypeMatch = .any
+    onDemandRules.append(connectRule)
+    manager.onDemandRules = onDemandRules
     manager.isEnabled = true
     manager.isOnDemandEnabled = connectAtLogin
 
@@ -1276,6 +1312,9 @@ private final class PortaMacBridge: NSObject, FlutterStreamHandler {
         "evasion": opts["evasion"] as? String ?? "off",
         "tlsEch": opts["tlsEch"] as? String ?? "off",
         "echConfig": opts["echConfig"] as? String ?? "",
+        "excludeRoutes": opts["excludeRoutes"] as? [String] ?? [],
+        "excludeDomains": opts["excludeDomains"] as? [String] ?? [],
+        "trustedWifiSsids": opts["trustedWifiSsids"] as? [String] ?? [],
         "selected": id == selectedProfileID,
         "active": isActive,
         "status": statusString(st),
@@ -1287,7 +1326,7 @@ private final class PortaMacBridge: NSObject, FlutterStreamHandler {
     let disconnecting = activeStatus == .disconnecting
     let hasError = !connected && !running && !disconnecting && (!lastDisconnectDetail.isEmpty || !lastAccountDenial.isEmpty)
     let tone = connected ? "connected" : (hasError ? "danger" : (running || disconnecting ? "working" : "offline"))
-    let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.1.76"
+    let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.1.77"
     let connectedAt = (connected ? activeConnectedDate : nil).map { isoFormatter.string(from: $0) } ?? ""
     let reportInfo = connected ? latestReportInfo : nil
     let accountInfo = reportInfo?["account"] as? [String: Any]

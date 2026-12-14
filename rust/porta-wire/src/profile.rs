@@ -17,6 +17,7 @@ pub const PROFILE_URI_PREFIX: &str = "porta://profile?";
 pub const MAX_PROFILE_URI_LEN: usize = 12_288;
 pub const MAX_PROFILE_BACKUPS: usize = 16;
 pub const MAX_PROFILE_EXCLUDES: usize = 64;
+pub const MAX_PROFILE_EXCLUDE_DOMAINS: usize = 64;
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct ProfileUri {
@@ -41,6 +42,8 @@ pub struct ProfileUri {
     pub bypass_china: bool,
     /// Optional non-default unicast IPv4/IPv6 CIDRs bypassed outside a full tunnel.
     pub exclude_routes: Vec<String>,
+    /// Optional DNS domain names resolved and bypassed outside a full tunnel.
+    pub exclude_domains: Vec<String>,
     /// Optional custom WebSocket upgrade path (e.g. `/api/v2/realtime`).
     pub ws_path: String,
     /// Optional benign TLS ClientHello SNI hostname while still verifying X.509 against `server`.
@@ -79,6 +82,8 @@ pub enum ProfileUriError {
     InvalidDohUrl,
     #[error("invalid bypass_china or exclude CIDR in profile URI")]
     InvalidExcludeRoute,
+    #[error("invalid exclude_domain hostname in profile URI")]
+    InvalidExcludeDomain,
     #[error("invalid WebSocket path in profile URI")]
     InvalidWsPath,
     #[error("invalid TLS SNI hostname in profile URI")]
@@ -166,6 +171,14 @@ impl ProfileUri {
         {
             return Err(ProfileUriError::InvalidExcludeRoute);
         }
+        if self.exclude_domains.len() > MAX_PROFILE_EXCLUDE_DOMAINS
+            || self
+                .exclude_domains
+                .iter()
+                .any(|domain| !valid_exclude_domain(domain))
+        {
+            return Err(ProfileUriError::InvalidExcludeDomain);
+        }
         if !self.ws_path.is_empty() && !valid_ws_path(&self.ws_path) {
             return Err(ProfileUriError::InvalidWsPath);
         }
@@ -224,6 +237,11 @@ impl ProfileUri {
         }
         for cidr in &self.exclude_routes {
             params.push(format!("exclude={}", urlencode(cidr.trim())));
+        }
+        for domain in &self.exclude_domains {
+            if let Some(norm) = normalize_exclude_domain(domain) {
+                params.push(format!("exclude_domain={}", urlencode(&norm)));
+            }
         }
         if !self.ws_path.is_empty() {
             params.push(format!("ws_path={}", urlencode(&self.ws_path)));
@@ -349,6 +367,19 @@ impl ProfileUri {
                         }
                     }
                 }
+                "exclude_domain" | "exclude_domains" => {
+                    for part in value.split(',') {
+                        let trimmed_domain = part.trim();
+                        if trimmed_domain.is_empty() {
+                            continue;
+                        }
+                        let normalized = normalize_exclude_domain(trimmed_domain)
+                            .ok_or(ProfileUriError::InvalidExcludeDomain)?;
+                        if !profile.exclude_domains.contains(&normalized) {
+                            profile.exclude_domains.push(normalized);
+                        }
+                    }
+                }
                 "ws_path" => profile.ws_path = value,
                 "sni" => {
                     let trimmed_sni = value.trim().trim_end_matches('.').to_ascii_lowercase();
@@ -469,6 +500,48 @@ fn valid_exclude_cidr(value: &str) -> bool {
     true
 }
 
+/// Normalizes and validates an excluded DNS domain (optional leading `*.` or `.`
+/// and trailing `.` stripped, lowercase ASCII RFC 1035 hostname with at least two
+/// labels, excluding IP literals).
+pub fn normalize_exclude_domain(value: &str) -> Option<String> {
+    let mut trimmed = value.trim();
+    if let Some(rest) = trimmed.strip_prefix("*.") {
+        trimmed = rest;
+    }
+    trimmed = trimmed.trim_start_matches('.').trim_end_matches('.');
+    if trimmed.is_empty() || trimmed.len() > 253 || !trimmed.is_ascii() {
+        return None;
+    }
+    if trimmed.parse::<std::net::IpAddr>().is_ok() {
+        return None;
+    }
+    let normalized = trimmed.to_ascii_lowercase();
+    let labels: Vec<&str> = normalized.split('.').collect();
+    if labels.len() < 2 {
+        return None;
+    }
+    for label in labels {
+        if label.is_empty() || label.len() > 63 {
+            return None;
+        }
+        let bytes = label.as_bytes();
+        if bytes[0] == b'-' || bytes[bytes.len() - 1] == b'-' {
+            return None;
+        }
+        if !bytes
+            .iter()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-')
+        {
+            return None;
+        }
+    }
+    Some(normalized)
+}
+
+pub fn valid_exclude_domain(value: &str) -> bool {
+    normalize_exclude_domain(value).as_deref() == Some(value)
+}
+
 const HEX: &[u8; 16] = b"0123456789ABCDEF";
 
 fn urldecode(input: &str) -> Result<String, ProfileUriError> {
@@ -550,6 +623,7 @@ mod tests {
             doh_urls: vec!["https://1.1.1.1/dns-query".into()],
             bypass_china: true,
             exclude_routes: vec!["36.0.0.0/10".into(), "240e::/18".into()],
+            exclude_domains: vec!["intranet.example.com".into()],
             ws_path: "/api/v2/realtime".into(),
             sni: "cdn.cloudflare.com".into(),
             thumbprint: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".into(),
@@ -636,5 +710,29 @@ mod tests {
         ))
         .unwrap();
         assert_eq!(evasion_off.evasion.tls_ech, crate::evasion::TlsEchMode::Off);
+    }
+
+    #[test]
+    fn exclude_domains_round_trip_and_reject_invalid_values() {
+        let parsed = ProfileUri::parse(
+            "porta://profile?v=1&server=https%3A%2F%2Fgw.example.com&token=secret&exclude_domain=*.Corp.Example.COM.&exclude_domain=bank.cn",
+        )
+        .unwrap();
+        assert_eq!(
+            parsed.exclude_domains,
+            vec!["corp.example.com".to_owned(), "bank.cn".to_owned()]
+        );
+        let roundtripped = ProfileUri::parse(&parsed.to_uri().unwrap()).unwrap();
+        assert_eq!(roundtripped.exclude_domains, parsed.exclude_domains);
+
+        for invalid in ["localhost", "198.51.100.1", "https://a.example", "-bad.com"] {
+            assert_eq!(
+                ProfileUri::parse(&format!(
+                    "porta://profile?v=1&server=https%3A%2F%2Fgw.example.com&token=secret&exclude_domain={invalid}"
+                )),
+                Err(ProfileUriError::InvalidExcludeDomain),
+                "expected {invalid} to be rejected"
+            );
+        }
     }
 }

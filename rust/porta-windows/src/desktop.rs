@@ -73,6 +73,12 @@ struct ProfileInput {
     /// Optional base64-encoded RFC 9849 `ECHConfigList`; absent keeps the saved setting.
     #[serde(default)]
     ech_config: Option<String>,
+    /// Custom bypassed IPv4/IPv6 CIDRs; absent keeps the saved setting.
+    #[serde(default)]
+    exclude_routes: Option<Vec<String>>,
+    /// Custom bypassed DNS domains; absent keeps the saved setting.
+    #[serde(default)]
+    exclude_domains: Option<Vec<String>>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -96,6 +102,8 @@ struct DesktopProfile {
     tls_ech: String,
     /// Optional base64-encoded RFC 9849 `ECHConfigList`.
     ech_config: String,
+    exclude_routes: Vec<String>,
+    exclude_domains: Vec<String>,
     selected: bool,
     active: bool,
     status: String,
@@ -433,6 +441,7 @@ impl Controller {
             profile.manifest_secret = parsed.manifest_secret;
             profile.bypass_china = input.bypass_china.unwrap_or(parsed.bypass_china);
             profile.exclude_routes = parsed.exclude_routes;
+            profile.exclude_domains = parsed.exclude_domains;
             profile.ws_path = parsed.ws_path;
             profile.tls_sni = parsed.sni;
             profile.thumbprint = parsed.thumbprint;
@@ -510,6 +519,47 @@ impl Controller {
 
         profile.allow_lan = input.allow_lan;
         profile.connect_at_login = input.connect_at_login;
+        if let Some(raw_excludes) = &input.exclude_routes {
+            let trimmed: Vec<String> = raw_excludes
+                .iter()
+                .map(|item| item.trim())
+                .filter(|item| !item.is_empty())
+                .map(str::to_owned)
+                .collect();
+            let normalized: Vec<String> =
+                porta_client::tunnel::expand_client_exclude_routes(&trimmed, false)?
+                    .into_iter()
+                    .map(|net| net.to_string())
+                    .collect();
+            if normalized.len() > porta_wire::profile::MAX_PROFILE_EXCLUDES {
+                return Err(format!(
+                    "at most {} custom excluded routes are supported",
+                    porta_wire::profile::MAX_PROFILE_EXCLUDES
+                ));
+            }
+            profile.exclude_routes = normalized;
+        }
+        if let Some(raw_domains) = &input.exclude_domains {
+            let mut normalized = Vec::new();
+            for item in raw_domains {
+                let trimmed = item.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let domain = porta_wire::profile::normalize_exclude_domain(trimmed)
+                    .ok_or_else(|| format!("invalid excluded domain {trimmed:?}"))?;
+                if !normalized.contains(&domain) {
+                    normalized.push(domain);
+                }
+            }
+            if normalized.len() > porta_wire::profile::MAX_PROFILE_EXCLUDE_DOMAINS {
+                return Err(format!(
+                    "at most {} custom excluded domains are supported",
+                    porta_wire::profile::MAX_PROFILE_EXCLUDE_DOMAINS
+                ));
+            }
+            profile.exclude_domains = normalized;
+        }
         match input.browser.as_deref().map(str::trim) {
             None => {}
             Some("" | "auto") => profile.browser.clear(),
@@ -858,8 +908,14 @@ impl Controller {
                 (!profile.thumbprint.is_empty()).then_some(profile.thumbprint.as_str());
             let tls = tls::config(ca_path.as_deref(), thumbprint, false)
                 .map_err(|error| (error.to_string(), None))?;
-            let exclude_routes = porta_client::tunnel::expand_client_exclude_routes(
+            let domain_routes = porta_client::tunnel::resolve_exclude_domain_routes(
+                &profile.exclude_domains,
+                Duration::from_secs(2),
+            )
+            .await;
+            let exclude_routes = porta_client::tunnel::expand_client_exclude_routes_with_extras(
                 &profile.exclude_routes,
+                &domain_routes,
                 profile.bypass_china,
             )
             .map_err(|error| (error, None))?;
@@ -1954,6 +2010,8 @@ fn snapshot_from(state: &DesktopState, profiles: Vec<Profile>) -> DesktopSnapsho
                 evasion: profile.evasion.preset_label().to_owned(),
                 tls_ech: profile.evasion.tls_ech.as_str().to_owned(),
                 ech_config: profile.ech_config,
+                exclude_routes: profile.exclude_routes,
+                exclude_domains: profile.exclude_domains,
                 relay: profile.relay,
                 status,
             }

@@ -28,6 +28,9 @@ abstract class PortaBackend {
   /// True when the native platform supports per-app split tunneling (Android).
   bool get supportsPerAppSplitTunnel => false;
 
+  /// True when the native platform supports Wi-Fi SSID On-Demand exclusions (iOS/macOS).
+  bool get supportsTrustedWifiSsids => false;
+
   /// True when the native platform applies per-profile browser fingerprint selection.
   bool get supportsBrowserFingerprint =>
       platformName == 'linux' || platformName == 'windows';

@@ -315,6 +315,31 @@ class MainActivity : FlutterActivity() {
         val autoConnect = call.argument<Boolean>("connectAtLogin") ?: false
         val bypassChinaArg = call.argument<Boolean>("bypassChina")
         val rawRelay = call.argument<String>("relay")?.trim().orEmpty()
+        val excludeRoutesArg = call.argument<List<String>>("excludeRoutes")
+        val normalizedExcludeRoutes = excludeRoutesArg?.let { raw ->
+            val out = mutableListOf<String>()
+            for (item in raw) {
+                val trimmed = item.trim()
+                if (trimmed.isEmpty()) continue
+                require(isExcludedPrefix(trimmed)) { "Enter valid IPv4/IPv6 excluded route CIDRs." }
+                if (trimmed !in out) out.add(trimmed)
+            }
+            require(out.size <= 64) { "At most 64 custom excluded routes are supported." }
+            out
+        }
+        val excludeDomainsArg = call.argument<List<String>>("excludeDomains")
+        val normalizedExcludeDomains = excludeDomainsArg?.let { raw ->
+            val out = mutableListOf<String>()
+            for (item in raw) {
+                val trimmed = item.trim()
+                if (trimmed.isEmpty()) continue
+                val norm = normalizeExcludeDomain(trimmed)
+                    ?: throw IllegalArgumentException("Enter valid excluded domain names (e.g. corp.example.com).")
+                if (norm !in out) out.add(norm)
+            }
+            require(out.size <= 64) { "At most 64 custom excluded domains are supported." }
+            out
+        }
         val appModeArg = call.argument<String>("appMode")
         val appsArg = call.argument<List<String>>("apps")
         val normalizedApps = appsArg
@@ -388,6 +413,8 @@ class MainActivity : FlutterActivity() {
                 relay = rawRelay.ifEmpty { imported.relay },
                 appMode = if (appModeArg != null) AppMode.fromCode(appModeArg) else (existing?.appMode ?: imported.appMode),
                 apps = normalizedApps ?: (existing?.apps ?: imported.apps),
+                excludeRoutes = normalizedExcludeRoutes ?: imported.excludeRoutes.ifEmpty { existing?.excludeRoutes.orEmpty() },
+                excludeDomains = normalizedExcludeDomains ?: imported.excludeDomains.ifEmpty { existing?.excludeDomains.orEmpty() },
                 evasion = mergedEvasion,
                 tlsEch = mergedTlsEch,
                 echConfig = mergedEchConfig,
@@ -476,7 +503,8 @@ class MainActivity : FlutterActivity() {
             tlsSni = existing?.tlsSni.orEmpty(),
             thumbprint = existing?.thumbprint.orEmpty(),
             bypassChina = bypassChinaArg ?: (existing?.bypassChina ?: false),
-            excludeRoutes = existing?.excludeRoutes.orEmpty(),
+            excludeRoutes = normalizedExcludeRoutes ?: existing?.excludeRoutes.orEmpty(),
+            excludeDomains = normalizedExcludeDomains ?: existing?.excludeDomains.orEmpty(),
             evasion = resolvedEvasion,
             tlsEch = effectiveTlsEch,
             echConfig = normalizedEchConfig ?: existing?.echConfig.orEmpty(),
@@ -584,6 +612,8 @@ class MainActivity : FlutterActivity() {
                     )
                     .put("tlsEch", p.tlsEch.ifEmpty { "off" })
                     .put("echConfig", p.echConfig)
+                    .put("excludeRoutes", JSONArray(p.excludeRoutes))
+                    .put("excludeDomains", JSONArray(p.excludeDomains))
                     .put("appMode", p.appMode.code)
                     .put("apps", JSONArray(p.apps))
                     .put("browser", "auto")
@@ -609,7 +639,7 @@ class MainActivity : FlutterActivity() {
         val versionName = try {
             packageManager.getPackageInfo(packageName, 0).versionName.orEmpty()
         } catch (_: Exception) {
-            "0.1.76"
+            "0.1.77"
         }
 
         val evasionTelemetry = runCatching { JSONObject(Portamobile.evasionTelemetry()) }.getOrNull()

@@ -34,6 +34,9 @@ class MethodChannelBackend extends PortaBackend {
   bool get supportsPerAppSplitTunnel => Platform.isAndroid;
 
   @override
+  bool get supportsTrustedWifiSsids => Platform.isIOS || Platform.isMacOS;
+
+  @override
   bool get supportsConnectAtLogin => Platform.isMacOS || Platform.isIOS;
 
   @override

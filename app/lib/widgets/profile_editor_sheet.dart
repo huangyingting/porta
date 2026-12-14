@@ -12,6 +12,7 @@ class ProfileEditorSheet extends StatefulWidget {
     required this.supportsConnectAtLogin,
     required this.supportsQrScan,
     this.supportsPerAppSplitTunnel = false,
+    this.supportsTrustedWifiSsids = false,
     this.supportsBrowserFingerprint = true,
     this.asDialog = false,
     this.initialProfileUri,
@@ -26,6 +27,7 @@ class ProfileEditorSheet extends StatefulWidget {
   final bool supportsConnectAtLogin;
   final bool supportsQrScan;
   final bool supportsPerAppSplitTunnel;
+  final bool supportsTrustedWifiSsids;
   final bool supportsBrowserFingerprint;
   final bool asDialog;
   final String? initialProfileUri;
@@ -48,6 +50,9 @@ class _ProfileEditorSheetState extends State<ProfileEditorSheet> {
   late final TextEditingController _backupsCtrl;
   late final TextEditingController _relayCtrl;
   late final TextEditingController _echConfigCtrl;
+  late final TextEditingController _excludeRoutesCtrl;
+  late final TextEditingController _excludeDomainsCtrl;
+  late final TextEditingController _trustedWifiSsidsCtrl;
 
   String _transport = 'auto';
   String _browser = 'auto';
@@ -101,6 +106,15 @@ class _ProfileEditorSheetState extends State<ProfileEditorSheet> {
     );
     _relayCtrl = TextEditingController(text: existing?.relay ?? '');
     _echConfigCtrl = TextEditingController(text: existing?.echConfig ?? '');
+    _excludeRoutesCtrl = TextEditingController(
+      text: existing?.excludeRoutes.join('\n') ?? '',
+    );
+    _excludeDomainsCtrl = TextEditingController(
+      text: existing?.excludeDomains.join('\n') ?? '',
+    );
+    _trustedWifiSsidsCtrl = TextEditingController(
+      text: existing?.trustedWifiSsids.join('\n') ?? '',
+    );
     _transport = normalizeTransport(existing?.transport ?? 'auto');
     _browser = normalizeBrowser(existing?.browser ?? 'auto');
     _evasion = normalizeEvasion(existing?.evasion ?? 'auto');
@@ -115,6 +129,9 @@ class _ProfileEditorSheetState extends State<ProfileEditorSheet> {
     _showAdvanced = (existing?.backupServers.isNotEmpty ?? false) ||
         (existing?.relay.isNotEmpty ?? false) ||
         (existing?.echConfig.isNotEmpty ?? false) ||
+        (existing?.excludeRoutes.isNotEmpty ?? false) ||
+        (existing?.excludeDomains.isNotEmpty ?? false) ||
+        (existing?.trustedWifiSsids.isNotEmpty ?? false) ||
         _appMode != 'all' ||
         _selectedApps.isNotEmpty ||
         _evasion != 'auto' ||
@@ -144,6 +161,8 @@ class _ProfileEditorSheetState extends State<ProfileEditorSheet> {
     _evasion = parsed.evasion.isEmpty ? 'auto' : normalizeEvasion(parsed.evasion);
     _tlsEch = parsed.tlsEch.isEmpty ? 'auto' : normalizeTlsEch(parsed.tlsEch);
     _echConfigCtrl.text = parsed.echConfig;
+    _excludeRoutesCtrl.text = parsed.excludeRoutes.join('\n');
+    _excludeDomainsCtrl.text = parsed.excludeDomains.join('\n');
     _quickUriSynced = true;
     _quickFeedback = widget.strings.t(
       'Profile link parsed — tap Save Profile to finish.',
@@ -160,6 +179,9 @@ class _ProfileEditorSheetState extends State<ProfileEditorSheet> {
     _backupsCtrl.dispose();
     _relayCtrl.dispose();
     _echConfigCtrl.dispose();
+    _excludeRoutesCtrl.dispose();
+    _excludeDomainsCtrl.dispose();
+    _trustedWifiSsidsCtrl.dispose();
     super.dispose();
   }
 
@@ -191,6 +213,8 @@ class _ProfileEditorSheetState extends State<ProfileEditorSheet> {
       _evasion = parsed.evasion.isEmpty ? 'auto' : normalizeEvasion(parsed.evasion);
       _tlsEch = parsed.tlsEch.isEmpty ? 'auto' : normalizeTlsEch(parsed.tlsEch);
       _echConfigCtrl.text = parsed.echConfig;
+      _excludeRoutesCtrl.text = parsed.excludeRoutes.join('\n');
+      _excludeDomainsCtrl.text = parsed.excludeDomains.join('\n');
       _quickUriSynced = true;
       _saveError = null;
       _quickFeedback = widget.strings.t(
@@ -248,6 +272,16 @@ class _ProfileEditorSheetState extends State<ProfileEditorSheet> {
         .map((s) => s.trim())
         .where((s) => s.isNotEmpty)
         .toList(growable: false);
+    final excludeRoutes = _excludeRoutesCtrl.text
+        .split(RegExp(r'[\r\n,]+'))
+        .map((s) => s.trim())
+        .where((s) => s.isNotEmpty)
+        .toList(growable: false);
+    final excludeDomains = _excludeDomainsCtrl.text
+        .split(RegExp(r'[\r\n,]+'))
+        .map((s) => normalizeExcludeDomain(s) ?? s.trim())
+        .where((s) => s.isNotEmpty)
+        .toList(growable: false);
 
     final name = _nameCtrl.text.trim();
     final token = _tokenCtrl.text.trim();
@@ -269,6 +303,8 @@ class _ProfileEditorSheetState extends State<ProfileEditorSheet> {
             evasion: _evasion,
             tlsEch: _tlsEch,
             echConfig: echConfig,
+            excludeRoutes: excludeRoutes,
+            excludeDomains: excludeDomains,
           )
         : rawServer;
 
@@ -287,6 +323,16 @@ class _ProfileEditorSheetState extends State<ProfileEditorSheet> {
       evasion: _evasion,
       tlsEch: _tlsEch,
       echConfig: echConfig,
+      excludeRoutes: excludeRoutes,
+      excludeDomains: excludeDomains,
+      trustedWifiSsids: widget.supportsTrustedWifiSsids
+          ? _trustedWifiSsidsCtrl.text
+              .split(RegExp(r'[\r\n,]+'))
+              .map((s) => s.trim())
+              .where((s) => s.isNotEmpty)
+              .toSet()
+              .toList(growable: false)
+          : null,
       appMode: widget.supportsPerAppSplitTunnel ? _appMode : null,
       apps: widget.supportsPerAppSplitTunnel
           ? (_selectedApps.toList()..sort())
@@ -607,6 +653,58 @@ class _ProfileEditorSheetState extends State<ProfileEditorSheet> {
                     hintText: s.echConfigHint,
                   ),
                 ),
+                const SizedBox(height: 12),
+                TextFormField(
+                  controller: _excludeRoutesCtrl,
+                  maxLines: 3,
+                  minLines: 2,
+                  decoration: InputDecoration(
+                    labelText: s.excludeRoutesLabel,
+                    hintText: s.excludeRoutesHint,
+                  ),
+                  validator: (val) {
+                    if (val == null || val.trim().isEmpty) return null;
+                    final items = val
+                        .split(RegExp(r'[\r\n,]+'))
+                        .map((e) => e.trim())
+                        .where((e) => e.isNotEmpty);
+                    for (final item in items) {
+                      if (!isValidExcludeCidr(item)) {
+                        return s.t(
+                          'Invalid CIDR: $item',
+                          '无效网段：$item',
+                        );
+                      }
+                    }
+                    return null;
+                  },
+                ),
+                const SizedBox(height: 12),
+                TextFormField(
+                  controller: _excludeDomainsCtrl,
+                  maxLines: 3,
+                  minLines: 2,
+                  decoration: InputDecoration(
+                    labelText: s.excludeDomainsLabel,
+                    hintText: s.excludeDomainsHint,
+                  ),
+                  validator: (val) {
+                    if (val == null || val.trim().isEmpty) return null;
+                    final items = val
+                        .split(RegExp(r'[\r\n,]+'))
+                        .map((e) => e.trim())
+                        .where((e) => e.isNotEmpty);
+                    for (final item in items) {
+                      if (normalizeExcludeDomain(item) == null) {
+                        return s.t(
+                          'Invalid domain: $item',
+                          '无效域名：$item',
+                        );
+                      }
+                    }
+                    return null;
+                  },
+                ),
                 if (widget.supportsPerAppSplitTunnel) ...<Widget>[
                   const SizedBox(height: 12),
                   DropdownButtonFormField<String>(
@@ -661,6 +759,18 @@ class _ProfileEditorSheetState extends State<ProfileEditorSheet> {
                     activeTrackColor: palette.accent,
                     onChanged: (v) => setState(() => _connectAtLogin = v),
                   ),
+                if (widget.supportsTrustedWifiSsids && _connectAtLogin) ...<Widget>[
+                  const SizedBox(height: 8),
+                  TextFormField(
+                    controller: _trustedWifiSsidsCtrl,
+                    maxLines: 3,
+                    minLines: 2,
+                    decoration: InputDecoration(
+                      labelText: s.trustedWifiSsidsLabel,
+                      hintText: s.trustedWifiSsidsHint,
+                    ),
+                  ),
+                ],
               ],
               if (_saveError != null) ...<Widget>[
                 const SizedBox(height: 12),

@@ -1,11 +1,14 @@
+import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../l10n/strings.dart';
 import '../models/porta_models.dart';
 import '../services/porta_controller.dart';
+import '../services/update_checker.dart';
 import '../theme/porta_theme.dart';
 import '../theme/responsive.dart';
 import '../widgets/activity_log_view.dart';
+import '../widgets/diagnostics_dialog.dart';
 import '../widgets/profile_card.dart';
 import '../widgets/profile_editor_sheet.dart';
 import '../widgets/status_hero_card.dart';
@@ -92,6 +95,7 @@ class _HomeScreenState extends State<HomeScreen> {
               supportsConnectAtLogin: _ctrl.backend.supportsConnectAtLogin,
               supportsQrScan: _ctrl.backend.supportsQrScan,
               supportsPerAppSplitTunnel: _ctrl.backend.supportsPerAppSplitTunnel,
+              supportsTrustedWifiSsids: _ctrl.backend.supportsTrustedWifiSsids,
               supportsBrowserFingerprint: _ctrl.backend.supportsBrowserFingerprint,
               asDialog: true,
               initialProfileUri: initialProfileUri,
@@ -116,6 +120,7 @@ class _HomeScreenState extends State<HomeScreen> {
         supportsConnectAtLogin: _ctrl.backend.supportsConnectAtLogin,
         supportsQrScan: _ctrl.backend.supportsQrScan,
         supportsPerAppSplitTunnel: _ctrl.backend.supportsPerAppSplitTunnel,
+        supportsTrustedWifiSsids: _ctrl.backend.supportsTrustedWifiSsids,
         supportsBrowserFingerprint: _ctrl.backend.supportsBrowserFingerprint,
         initialProfileUri: initialProfileUri,
         onScanQr: _ctrl.scanQrCode,
@@ -199,6 +204,23 @@ class _HomeScreenState extends State<HomeScreen> {
                       onRetry: _ctrl.refresh,
                       onDismiss: _ctrl.clearError,
                     ),
+                  if (_ctrl.availableUpdate != null)
+                    _UpdateBanner(
+                      update: _ctrl.availableUpdate!,
+                      strings: s,
+                      palette: palette,
+                      onCopyLink: () async {
+                        await Clipboard.setData(
+                          ClipboardData(text: _ctrl.availableUpdate!.downloadUrl),
+                        );
+                        if (context.mounted) {
+                          ScaffoldMessenger.of(context).showSnackBar(
+                            SnackBar(content: Text(s.downloadLinkCopied)),
+                          );
+                        }
+                      },
+                      onDismiss: _ctrl.dismissUpdate,
+                    ),
                   Expanded(
                     child: _buildTabContent(snap, palette),
                   ),
@@ -269,6 +291,15 @@ class _HomeScreenState extends State<HomeScreen> {
                   palette.isDark
                       ? Icons.light_mode_rounded
                       : Icons.dark_mode_rounded,
+                  size: 19,
+                  color: palette.textSecondary,
+                ),
+              ),
+              IconButton(
+                tooltip: s.diagnosticsTitle,
+                onPressed: _openDiagnostics,
+                icon: Icon(
+                  Icons.health_and_safety_outlined,
                   size: 19,
                   color: palette.textSecondary,
                 ),
@@ -387,6 +418,16 @@ class _HomeScreenState extends State<HomeScreen> {
       onConnect: () => _ctrl.connectProfile(profile.id),
       onEdit: () => _openEditor(existing: profile),
       onDelete: () => _confirmDelete(profile),
+    );
+  }
+
+  Future<void> _openDiagnostics() async {
+    await showDialog<void>(
+      context: context,
+      builder: (ctx) => DiagnosticsDialog(
+        strings: _ctrl.strings,
+        onRun: _ctrl.runDiagnostics,
+      ),
     );
   }
 
@@ -711,6 +752,7 @@ class _HomeScreenState extends State<HomeScreen> {
       onExport: _ctrl.exportActivityLog,
       onClear: _ctrl.requestClearActivity,
       onRestoreNetwork: _ctrl.restoreNetwork,
+      onDiagnose: _openDiagnostics,
     );
   }
 }
@@ -818,6 +860,60 @@ class _ErrorBanner extends StatelessWidget {
               onPressed: onRetry,
               child: Text(strings.retry),
             ),
+          IconButton(
+            onPressed: onDismiss,
+            icon: Icon(Icons.close_rounded, size: 16, color: palette.textMuted),
+            visualDensity: VisualDensity.compact,
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _UpdateBanner extends StatelessWidget {
+  const _UpdateBanner({
+    required this.update,
+    required this.strings,
+    required this.palette,
+    required this.onCopyLink,
+    required this.onDismiss,
+  });
+
+  final UpdateInfo update;
+  final PortaStrings strings;
+  final PortaPalette palette;
+  final VoidCallback onCopyLink;
+  final VoidCallback onDismiss;
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      margin: const EdgeInsets.only(bottom: 12),
+      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+      decoration: BoxDecoration(
+        color: palette.info.withValues(alpha: 0.12),
+        borderRadius: BorderRadius.circular(14),
+        border: Border.all(color: palette.info.withValues(alpha: 0.45)),
+      ),
+      child: Row(
+        children: <Widget>[
+          Icon(Icons.system_update_alt_rounded, size: 18, color: palette.info),
+          const SizedBox(width: 10),
+          Expanded(
+            child: Text(
+              strings.updateAvailableTitle(update.latestVersion),
+              style: TextStyle(
+                fontSize: 12.5,
+                fontWeight: FontWeight.w600,
+                color: palette.textPrimary,
+              ),
+            ),
+          ),
+          TextButton(
+            onPressed: onCopyLink,
+            child: Text(strings.copyDownloadLink),
+          ),
           IconButton(
             onPressed: onDismiss,
             icon: Icon(Icons.close_rounded, size: 16, color: palette.textMuted),

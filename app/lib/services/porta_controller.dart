@@ -6,13 +6,17 @@ import 'package:material_ui/material_ui.dart';
 import '../l10n/strings.dart';
 import '../models/porta_models.dart';
 import 'desktop_tray.dart';
+import 'diagnostics.dart';
 import 'gateway_prober.dart';
 import 'porta_backend.dart';
+import 'update_checker.dart';
 
 class PortaController extends ChangeNotifier {
   PortaController({
     required this.backend,
     this.gatewayProber = const GatewayProber(),
+    this.updateChecker = const UpdateChecker(),
+    this.diagnosticsRunner = const NetworkDiagnosticsRunner(),
     ThemeMode initialThemeMode = ThemeMode.dark,
     PortaLocale initialLocale = PortaLocale.en,
   })  : _themeMode = initialThemeMode,
@@ -22,6 +26,8 @@ class PortaController extends ChangeNotifier {
 
   final PortaBackend backend;
   final GatewayProber gatewayProber;
+  final UpdateChecker updateChecker;
+  final NetworkDiagnosticsRunner diagnosticsRunner;
   ThemeMode _themeMode;
   PortaLocale _locale;
   PortaSnapshot _snapshot = const PortaSnapshot();
@@ -39,6 +45,9 @@ class PortaController extends ChangeNotifier {
   final Map<String, GatewayProbeResult> _gatewayProbes =
       <String, GatewayProbeResult>{};
   bool _probingGateways = false;
+  UpdateInfo? _availableUpdate;
+  String? _dismissedUpdateVersion;
+  bool _checkedForUpdates = false;
   LogFilter _logFilter = LogFilter.all;
   bool _confirmClearArmed = false;
 
@@ -64,6 +73,11 @@ class PortaController extends ChangeNotifier {
   Map<String, GatewayProbeResult> get gatewayProbes =>
       Map<String, GatewayProbeResult>.unmodifiable(_gatewayProbes);
   bool get probingGateways => _probingGateways;
+  UpdateInfo? get availableUpdate =>
+      (_availableUpdate != null &&
+              _availableUpdate!.latestVersion != _dismissedUpdateVersion)
+          ? _availableUpdate
+          : null;
   LogFilter get logFilter => _logFilter;
   bool get confirmClearArmed => _confirmClearArmed;
 
@@ -235,6 +249,10 @@ class PortaController extends ChangeNotifier {
       _trafficHistory.clear();
     }
     _trayBridge?.syncSnapshot(_snapshot);
+    if (!_checkedForUpdates && _snapshot.profiles.isNotEmpty) {
+      _checkedForUpdates = true;
+      unawaited(checkForUpdates());
+    }
     _notify();
   }
 
@@ -355,6 +373,40 @@ class PortaController extends ChangeNotifier {
     }
   }
 
+  void dismissUpdate() {
+    if (_availableUpdate == null) return;
+    _dismissedUpdateVersion = _availableUpdate!.latestVersion;
+    _notify();
+  }
+
+  Future<UpdateInfo?> checkForUpdates() async {
+    if (_disposed) return null;
+    final origin = _snapshot.connectedServer.isNotEmpty
+        ? _snapshot.connectedServer
+        : (_snapshot.activeProfile?.serverUrl.isNotEmpty == true
+            ? _snapshot.activeProfile!.serverUrl
+            : (_snapshot.selectedProfile?.serverUrl ?? ''));
+    if (origin.isEmpty || _snapshot.version.isEmpty) return null;
+    final info = await updateChecker.check(
+      gatewayOrigin: origin,
+      currentVersion: _snapshot.version,
+    );
+    if (_disposed) return null;
+    if (info != null) {
+      _availableUpdate = info;
+      _notify();
+    }
+    return info;
+  }
+
+  Future<DiagnosticReport> runDiagnostics() {
+    return diagnosticsRunner.run(
+      snapshot: _snapshot,
+      strings: strings,
+      prober: gatewayProber,
+    );
+  }
+
   Future<void> probeAllGateways() async {
     if (_disposed || _probingGateways) return;
     final urls = <String>[];
@@ -401,6 +453,11 @@ class PortaController extends ChangeNotifier {
         evasion: profile.evasion,
         tlsEch: profile.tlsEch,
         echConfig: profile.echConfig,
+        excludeRoutes: profile.excludeRoutes,
+        excludeDomains: profile.excludeDomains,
+        trustedWifiSsids: backend.supportsTrustedWifiSsids
+            ? profile.trustedWifiSsids
+            : null,
         appMode: backend.supportsPerAppSplitTunnel ? profile.appMode : null,
         apps: backend.supportsPerAppSplitTunnel ? profile.apps : null,
       ),

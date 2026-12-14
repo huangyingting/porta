@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io';
 
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -6,9 +7,11 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:porta_app/l10n/strings.dart';
 import 'package:porta_app/main.dart';
 import 'package:porta_app/models/porta_models.dart';
+import 'package:porta_app/services/diagnostics.dart';
 import 'package:porta_app/services/gateway_prober.dart';
 import 'package:porta_app/services/porta_backend.dart';
 import 'package:porta_app/services/porta_controller.dart';
+import 'package:porta_app/services/update_checker.dart';
 import 'package:porta_app/theme/porta_theme.dart';
 import 'package:porta_app/theme/responsive.dart';
 import 'package:porta_app/widgets/profile_card.dart';
@@ -21,7 +24,7 @@ class _FakeBackend extends PortaBackend {
 
   PortaSnapshot state = const PortaSnapshot(
     platform: 'linux',
-    version: '0.1.76',
+    version: '0.1.77',
     selectedProfileId: 'p1',
     status: 'Disconnected',
     detail: 'Choose a profile to connect securely.',
@@ -1085,6 +1088,191 @@ void main() {
     );
 
     controller.dispose();
+  });
+
+  test('excludeRoutes and excludeDomains validate and round-trip through porta:// URIs', () {
+    expect(isValidExcludeCidr('198.51.100.0/24'), isTrue);
+    expect(isValidExcludeCidr('2001:db8::/32'), isTrue);
+    expect(isValidExcludeCidr('0.0.0.0/0'), isFalse);
+    expect(isValidExcludeCidr('127.0.0.1/32'), isFalse);
+    expect(isValidExcludeCidr('not-a-cidr'), isFalse);
+
+    expect(normalizeExcludeDomain('*.Corp.Example.COM.'), 'corp.example.com');
+    expect(normalizeExcludeDomain('bank.cn'), 'bank.cn');
+    expect(normalizeExcludeDomain('localhost'), isNull);
+    expect(normalizeExcludeDomain('198.51.100.1'), isNull);
+
+    final parsed = ParsedProfileUri.tryParse(
+      'porta://profile?v=1&server=https://gw.example.com:443&token=tok'
+      '&exclude=198.51.100.0/24&exclude_domain=*.Corp.Example.com&exclude_domain=bank.cn',
+    );
+    expect(parsed, isNotNull);
+    expect(parsed!.excludeRoutes, <String>['198.51.100.0/24']);
+    expect(parsed.excludeDomains, <String>['corp.example.com', 'bank.cn']);
+
+    final synced = ParsedProfileUri.syncFormOverrides(
+      'porta://profile?v=1&server=https://gw.example.com:443&token=tok',
+      name: 'Split',
+      backupServers: const <String>[],
+      transport: 'auto',
+      token: 'tok',
+      allowLan: false,
+      bypassChina: false,
+      relay: '',
+      browser: 'auto',
+      evasion: 'auto',
+      tlsEch: 'auto',
+      echConfig: '',
+      excludeRoutes: const <String>['10.90.0.0/16'],
+      excludeDomains: const <String>['intranet.company.com'],
+    );
+    final reparsed = ParsedProfileUri.tryParse(synced);
+    expect(reparsed, isNotNull);
+    expect(reparsed!.excludeRoutes, <String>['10.90.0.0/16']);
+    expect(reparsed.excludeDomains, <String>['intranet.company.com']);
+  });
+
+  testWidgets('UpdateChecker detects newer gateway release and renders dismissible banner',
+      (WidgetTester tester) async {
+    expect(compareSemver('0.1.77', '0.1.76'), greaterThan(0));
+    expect(compareSemver('v0.1.76+1073', '0.1.76'), 0);
+    expect(isNewerVersion('0.2.0', '0.1.99'), isTrue);
+    expect(isNewerVersion('0.1.75', '0.1.76'), isFalse);
+
+    tester.view.physicalSize = const Size(768, 1024);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(() {
+      tester.view.resetPhysicalSize();
+      tester.view.resetDevicePixelRatio();
+    });
+
+    final backend = _FakeBackend();
+    final controller = PortaController(
+      backend: backend,
+      updateChecker: UpdateChecker(
+        fetchVersion: (uri, _) async {
+          expect(uri.path, '/v1/version');
+          return '9.9.9';
+        },
+      ),
+    );
+    await tester.pumpWidget(PortaApp(controller: controller));
+    await tester.pumpAndSettle();
+
+    expect(find.text('Update available: v9.9.9'), findsOneWidget);
+    expect(find.text('Copy Portal URL'), findsOneWidget);
+
+    await tester.tap(find.byIcon(Icons.close_rounded));
+    await tester.pumpAndSettle();
+    expect(find.text('Update available: v9.9.9'), findsNothing);
+
+    controller.dispose();
+  });
+
+  testWidgets('One-tap Network Diagnostics evaluates checks and redacts secrets',
+      (WidgetTester tester) async {
+    tester.view.physicalSize = const Size(768, 1024);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(() {
+      tester.view.resetPhysicalSize();
+      tester.view.resetDevicePixelRatio();
+    });
+
+    final backend = _FakeBackend();
+    final controller = PortaController(
+      backend: backend,
+      gatewayProber: GatewayProber(
+        probeEndpoint: (url, _) async => GatewayProbeResult(
+          url: url,
+          host: Uri.parse(url).host,
+          latencyMs: 42,
+          reachable: true,
+        ),
+      ),
+      diagnosticsRunner: NetworkDiagnosticsRunner(
+        dnsLookup: (_) async => <InternetAddress>[
+          InternetAddress('198.51.100.10'),
+        ],
+      ),
+    );
+    await tester.pumpWidget(PortaApp(controller: controller));
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.byTooltip('Network Diagnostics'));
+    await tester.pumpAndSettle();
+
+    expect(find.text('Network Diagnostics'), findsOneWidget);
+    expect(find.text('Profile configuration'), findsOneWidget);
+    expect(find.text('Gateway reachability'), findsOneWidget);
+    expect(find.textContaining('42 ms'), findsOneWidget);
+    expect(find.text('DNS resolution'), findsOneWidget);
+    expect(find.text('Copy Report'), findsOneWidget);
+
+    final redacted = DiagnosticReport(
+      generatedAt: DateTime.utc(2026, 12, 14),
+      platform: 'linux',
+      version: '1.0.0',
+      checks: const <DiagnosticCheck>[
+        DiagnosticCheck(
+          title: 'Link',
+          detail: 'porta://profile?token=supersecret&manifest_secret=abc',
+          severity: DiagnosticSeverity.pass,
+        ),
+      ],
+    ).toRedactedText();
+    expect(redacted, isNot(contains('supersecret')));
+    expect(redacted, isNot(contains('=abc')));
+    expect(redacted, contains('token=<redacted>'));
+
+    controller.dispose();
+  });
+
+  testWidgets('Apple ProfileEditorSheet edits and persists trustedWifiSsids when On-Demand is enabled',
+      (WidgetTester tester) async {
+    ProfileDraft? savedDraft;
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: buildPortaTheme(Brightness.dark),
+        home: Scaffold(
+          body: ProfileEditorSheet(
+            strings: const PortaStrings(PortaLocale.en),
+            supportsConnectAtLogin: true,
+            supportsQrScan: true,
+            supportsTrustedWifiSsids: true,
+            supportsBrowserFingerprint: false,
+            onScanQr: () async => null,
+            onSave: (draft) async {
+              savedDraft = draft;
+              return true;
+            },
+            existing: const PortaProfile(
+              id: 'p1',
+              name: 'iPhone Fleet',
+              serverUrl: 'https://sg.porta.example:443',
+              connectAtLogin: true,
+              trustedWifiSsids: <String>['Home-WiFi'],
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    final ssidField = find.widgetWithText(
+      TextFormField,
+      'Trusted Wi-Fi SSIDs (auto-pause On-Demand)',
+    );
+    await tester.ensureVisible(ssidField);
+    expect(ssidField, findsOneWidget);
+    await tester.enterText(ssidField, 'Home-WiFi\nOffice-5G\nHome-WiFi');
+    await tester.pumpAndSettle();
+
+    await tester.ensureVisible(find.widgetWithText(FilledButton, 'Save Profile'));
+    await tester.tap(find.widgetWithText(FilledButton, 'Save Profile'));
+    await tester.pumpAndSettle();
+
+    expect(savedDraft, isNotNull);
+    expect(savedDraft!.trustedWifiSsids, <String>['Home-WiFi', 'Office-5G']);
   });
 }
 

@@ -56,6 +56,51 @@ class InstalledAppInfo {
   }
 }
 
+String? normalizeExcludeDomain(String raw) {
+  var trimmed = raw.trim().toLowerCase();
+  if (trimmed.startsWith('*.')) {
+    trimmed = trimmed.substring(2);
+  }
+  trimmed = trimmed.replaceFirst(RegExp(r'^\.+'), '').replaceFirst(RegExp(r'\.+$'), '');
+  if (trimmed.isEmpty || trimmed.length > 253) return null;
+  if (trimmed.contains(':') || RegExp(r'^[0-9.]+$').hasMatch(trimmed)) {
+    return null;
+  }
+  final labels = trimmed.split('.');
+  if (labels.length < 2) return null;
+  for (final label in labels) {
+    if (label.isEmpty || label.length > 63) return null;
+    if (label.startsWith('-') || label.endsWith('-')) return null;
+    if (!RegExp(r'^[a-z0-9-]+$').hasMatch(label)) return null;
+  }
+  return trimmed;
+}
+
+bool isValidExcludeCidr(String raw) {
+  final trimmed = raw.trim();
+  final slash = trimmed.indexOf('/');
+  if (slash <= 0 || slash != trimmed.lastIndexOf('/')) return false;
+  final addr = trimmed.substring(0, slash);
+  final prefix = int.tryParse(trimmed.substring(slash + 1));
+  if (prefix == null || prefix <= 0) return false;
+  if (addr.contains(':')) {
+    return prefix <= 128 &&
+        RegExp(r'^[0-9a-fA-F:]+$').hasMatch(addr) &&
+        addr != '::' &&
+        addr != '::1';
+  }
+  final parts = addr.split('.');
+  if (parts.length != 4 || prefix > 32) return false;
+  final octets = <int>[];
+  for (final part in parts) {
+    final v = int.tryParse(part);
+    if (v == null || v < 0 || v > 255) return false;
+    octets.add(v);
+  }
+  if (octets[0] == 0 || octets[0] == 127 || octets[0] >= 224) return false;
+  return true;
+}
+
 class PortaProfile {
   const PortaProfile({
     required this.id,
@@ -72,6 +117,9 @@ class PortaProfile {
     this.evasion = 'auto',
     this.tlsEch = 'auto',
     this.echConfig = '',
+    this.excludeRoutes = const <String>[],
+    this.excludeDomains = const <String>[],
+    this.trustedWifiSsids = const <String>[],
     this.appMode = 'all',
     this.apps = const <String>[],
     this.selected = false,
@@ -93,6 +141,9 @@ class PortaProfile {
   final String evasion;
   final String tlsEch;
   final String echConfig;
+  final List<String> excludeRoutes;
+  final List<String> excludeDomains;
+  final List<String> trustedWifiSsids;
   final String appMode;
   final List<String> apps;
   final bool selected;
@@ -115,6 +166,9 @@ class PortaProfile {
       evasion: normalizeEvasion(_asString(json['evasion'], fallback: 'auto')),
       tlsEch: normalizeTlsEch(_asString(json['tlsEch'], fallback: 'auto')),
       echConfig: _asString(json['echConfig']),
+      excludeRoutes: _asStringList(json['excludeRoutes']),
+      excludeDomains: _asStringList(json['excludeDomains']),
+      trustedWifiSsids: _asStringList(json['trustedWifiSsids']),
       appMode: normalizeAppMode(_asString(json['appMode'], fallback: 'all')),
       apps: _asStringList(json['apps']),
       selected: _asBool(json['selected']),
@@ -138,6 +192,9 @@ class PortaProfile {
         'evasion': evasion,
         'tlsEch': tlsEch,
         'echConfig': echConfig,
+        'excludeRoutes': excludeRoutes,
+        'excludeDomains': excludeDomains,
+        'trustedWifiSsids': trustedWifiSsids,
         'appMode': appMode,
         'apps': apps,
         'selected': selected,
@@ -174,6 +231,9 @@ class ProfileDraft {
     this.evasion = 'auto',
     this.tlsEch = 'auto',
     this.echConfig = '',
+    this.excludeRoutes,
+    this.excludeDomains,
+    this.trustedWifiSsids,
     this.appMode,
     this.apps,
   });
@@ -192,6 +252,9 @@ class ProfileDraft {
   final String evasion;
   final String tlsEch;
   final String echConfig;
+  final List<String>? excludeRoutes;
+  final List<String>? excludeDomains;
+  final List<String>? trustedWifiSsids;
   final String? appMode;
   final List<String>? apps;
 
@@ -213,6 +276,15 @@ class ProfileDraft {
     };
     if (bypassChina != null) {
       map['bypassChina'] = bypassChina;
+    }
+    if (excludeRoutes != null) {
+      map['excludeRoutes'] = excludeRoutes;
+    }
+    if (excludeDomains != null) {
+      map['excludeDomains'] = excludeDomains;
+    }
+    if (trustedWifiSsids != null) {
+      map['trustedWifiSsids'] = trustedWifiSsids;
     }
     if (appMode != null) {
       map['appMode'] = appMode;
@@ -316,7 +388,7 @@ class GatewayProbeResult {
 class PortaSnapshot {
   const PortaSnapshot({
     this.platform = 'unknown',
-    this.version = '0.1.76',
+    this.version = '0.1.77',
     this.profiles = const <PortaProfile>[],
     this.selectedProfileId = '',
     this.activeProfileId = '',
@@ -404,7 +476,7 @@ class PortaSnapshot {
         : null;
     return PortaSnapshot(
       platform: _asString(json['platform'], fallback: 'unknown'),
-      version: _asString(json['version'], fallback: '0.1.76'),
+      version: _asString(json['version'], fallback: '0.1.77'),
       profiles: profiles,
       selectedProfileId: _asString(json['selectedProfileId']),
       activeProfileId: _asString(json['activeProfileId']),
@@ -601,6 +673,8 @@ class ParsedProfileUri {
     this.transport = 'auto',
     this.relay = '',
     this.bypassChina = false,
+    this.excludeRoutes = const <String>[],
+    this.excludeDomains = const <String>[],
     this.evasion = '',
     this.tlsEch = '',
     this.echConfig = '',
@@ -614,6 +688,8 @@ class ParsedProfileUri {
   final String transport;
   final String relay;
   final bool bypassChina;
+  final List<String> excludeRoutes;
+  final List<String> excludeDomains;
   final String evasion;
   final String tlsEch;
   final String echConfig;
@@ -738,6 +814,18 @@ class ParsedProfileUri {
     if (name.isEmpty && manifests.isNotEmpty) {
       name = 'Porta Fleet';
     }
+    final excludeRoutes = allOf(<String>['exclude'])
+        .where(isValidExcludeCidr)
+        .toList(growable: false);
+    final excludeDomains = <String>[];
+    for (final rawDom in allOf(<String>['exclude_domain', 'exclude_domains'])) {
+      for (final part in rawDom.split(',')) {
+        final norm = normalizeExcludeDomain(part);
+        if (norm != null && !excludeDomains.contains(norm)) {
+          excludeDomains.add(norm);
+        }
+      }
+    }
     return ParsedProfileUri(
       name: name,
       serverUrl: server,
@@ -747,6 +835,8 @@ class ParsedProfileUri {
       transport: normalizeTransport(transport),
       relay: relay,
       bypassChina: bypassChina,
+      excludeRoutes: excludeRoutes,
+      excludeDomains: excludeDomains,
       evasion: normalizedEvasion,
       tlsEch: normalizedTlsEch,
       echConfig: echConfig,
@@ -769,6 +859,8 @@ class ParsedProfileUri {
     required String evasion,
     required String tlsEch,
     required String echConfig,
+    List<String>? excludeRoutes,
+    List<String>? excludeDomains,
   }) {
     final trimmed = rawServerUrl.trim();
     if (!trimmed.toLowerCase().startsWith('porta://')) return trimmed;
@@ -782,7 +874,7 @@ class ParsedProfileUri {
       return trimmed;
     }
 
-    const replacedKeys = <String>{
+    final replacedKeys = <String>{
       'name',
       'token',
       't',
@@ -800,6 +892,8 @@ class ParsedProfileUri {
       'tlsEch',
       'ech_config',
       'echConfig',
+      if (excludeRoutes != null) 'exclude',
+      if (excludeDomains != null) ...<String>['exclude_domain', 'exclude_domains'],
     };
 
     final out = <String, List<String>>{};
@@ -898,6 +992,12 @@ class ParsedProfileUri {
     }
     if (echConfig.trim().isNotEmpty) {
       out['ech_config'] = <String>[echConfig.trim()];
+    }
+    if (excludeRoutes != null && excludeRoutes.isNotEmpty) {
+      out['exclude'] = List<String>.from(excludeRoutes);
+    }
+    if (excludeDomains != null && excludeDomains.isNotEmpty) {
+      out['exclude_domain'] = List<String>.from(excludeDomains);
     }
 
     final parts = <String>[];

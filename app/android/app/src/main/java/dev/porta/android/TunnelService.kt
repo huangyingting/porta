@@ -84,29 +84,43 @@ class TunnelService : VpnService() {
             stopTunnel("Disconnected")
             return START_NOT_STICKY
         }
-        if (intent?.action != ACTION_START || running.getAndSet(true)) return START_NOT_STICKY
+        val effectiveIntent = when {
+            intent?.action == ACTION_START -> intent
+            intent == null || intent.action == SERVICE_INTERFACE -> {
+                val store = VpnProfileStore(this)
+                val alwaysOn = selectAlwaysOnProfile(store.profiles(), store.selectedProfileId())
+                if (alwaysOn == null) {
+                    logEvent("Always-On VPN start skipped: no saved profile configured")
+                    return START_NOT_STICKY
+                }
+                logEvent("Always-On VPN starting saved profile ${alwaysOn.name}")
+                startIntent(this, alwaysOn)
+            }
+            else -> return START_NOT_STICKY
+        }
+        if (running.getAndSet(true)) return START_STICKY
         val runGeneration = nextSessionId.incrementAndGet()
         generation.set(runGeneration)
 
-        val server = intent.getStringExtra(EXTRA_SERVER).orEmpty()
-        val token = intent.getStringExtra(EXTRA_TOKEN).orEmpty()
-        val profileId = intent.getStringExtra(EXTRA_PROFILE_ID).orEmpty()
-        val profileLabel = intent.getStringExtra(EXTRA_PROFILE_NAME).orEmpty()
-        val backupServers = intent.getStringArrayExtra(EXTRA_BACKUP_SERVERS)
+        val server = effectiveIntent.getStringExtra(EXTRA_SERVER).orEmpty()
+        val token = effectiveIntent.getStringExtra(EXTRA_TOKEN).orEmpty()
+        val profileId = effectiveIntent.getStringExtra(EXTRA_PROFILE_ID).orEmpty()
+        val profileLabel = effectiveIntent.getStringExtra(EXTRA_PROFILE_NAME).orEmpty()
+        val backupServers = effectiveIntent.getStringArrayExtra(EXTRA_BACKUP_SERVERS)
             ?.filter(::isHttpsOrigin)?.take(16).orEmpty()
-        val manifestUrls = intent.getStringArrayExtra(EXTRA_MANIFEST_URLS)
+        val manifestUrls = effectiveIntent.getStringArrayExtra(EXTRA_MANIFEST_URLS)
             ?.map { it.trim() }
             ?.filter { it.startsWith("https://") || it.startsWith("dns:") || it.startsWith("inline:") }
             ?.take(16)
             .orEmpty()
-        val manifestKey = intent.getStringExtra(EXTRA_MANIFEST_KEY)?.trim().orEmpty()
-        val manifestSecret = intent.getStringExtra(EXTRA_MANIFEST_SECRET).orEmpty()
-        val dohUrls = intent.getStringArrayExtra(EXTRA_DOH_URLS)
+        val manifestKey = effectiveIntent.getStringExtra(EXTRA_MANIFEST_KEY)?.trim().orEmpty()
+        val manifestSecret = effectiveIntent.getStringExtra(EXTRA_MANIFEST_SECRET).orEmpty()
+        val dohUrls = effectiveIntent.getStringArrayExtra(EXTRA_DOH_URLS)
             ?.map { it.trim() }
             ?.filter { it == "auto" || it.startsWith("https://") }
             ?.take(8)
             .orEmpty()
-        val originRelays = intent.getStringArrayExtra(EXTRA_RELAYS)
+        val originRelays = effectiveIntent.getStringArrayExtra(EXTRA_RELAYS)
             ?.filter(::isOriginRelayMapping)
             ?.take(16)
             .orEmpty()
@@ -124,29 +138,36 @@ class TunnelService : VpnService() {
         currentProfileName = profileLabel.ifBlank {
             if (server.isNotEmpty()) profileName(server) else "Porta"
         }
-        currentAllowLan = intent.getBooleanExtra(EXTRA_ALLOW_LAN, false)
-        currentAppMode = AppMode.fromCode(intent.getStringExtra(EXTRA_APP_MODE))
-        currentApps = intent.getStringArrayExtra(EXTRA_APPS)
+        currentAllowLan = effectiveIntent.getBooleanExtra(EXTRA_ALLOW_LAN, false)
+        currentAppMode = AppMode.fromCode(effectiveIntent.getStringExtra(EXTRA_APP_MODE))
+        currentApps = effectiveIntent.getStringArrayExtra(EXTRA_APPS)
             ?.filter(::isPackageName)?.take(MAX_PROFILE_APPS).orEmpty()
-        currentRelay = intent.getStringExtra(EXTRA_RELAY)?.trim()?.takeIf(::isRelayAddress).orEmpty()
+        currentRelay = effectiveIntent.getStringExtra(EXTRA_RELAY)?.trim()?.takeIf(::isRelayAddress).orEmpty()
         currentRelays = originRelays
         currentManifestUrls = manifestUrls
         currentManifestKey = manifestKey
         currentManifestSecret = manifestSecret
         currentDohUrls = dohUrls
-        currentTransport = normalizeProfileTransport(intent.getStringExtra(EXTRA_TRANSPORT))
-        currentWsPath = intent.getStringExtra(EXTRA_WS_PATH)?.trim()?.takeIf(::isWsPath).orEmpty()
-        currentTlsSni = normalizeTlsSni(intent.getStringExtra(EXTRA_TLS_SNI)?.trim().orEmpty()).orEmpty()
-        currentThumbprint = normalizeThumbprint(intent.getStringExtra(EXTRA_THUMBPRINT)?.trim().orEmpty()).orEmpty()
-        currentBypassChina = intent.getBooleanExtra(EXTRA_BYPASS_CHINA, false)
-        currentExcludeRoutes = intent.getStringArrayExtra(EXTRA_EXCLUDE_ROUTES)
+        currentTransport = normalizeProfileTransport(effectiveIntent.getStringExtra(EXTRA_TRANSPORT))
+        currentWsPath = effectiveIntent.getStringExtra(EXTRA_WS_PATH)?.trim()?.takeIf(::isWsPath).orEmpty()
+        currentTlsSni = normalizeTlsSni(effectiveIntent.getStringExtra(EXTRA_TLS_SNI)?.trim().orEmpty()).orEmpty()
+        currentThumbprint = normalizeThumbprint(effectiveIntent.getStringExtra(EXTRA_THUMBPRINT)?.trim().orEmpty()).orEmpty()
+        currentBypassChina = effectiveIntent.getBooleanExtra(EXTRA_BYPASS_CHINA, false)
+        val rawExcludeRoutes = effectiveIntent.getStringArrayExtra(EXTRA_EXCLUDE_ROUTES)
             ?.map { it.trim() }
             ?.filter(::isExcludedPrefix)
             ?.take(64)
             .orEmpty()
-        currentEvasion = normalizeProfileEvasion(intent.getStringExtra(EXTRA_EVASION))
-        currentTlsEch = normalizeProfileTlsEch(intent.getStringExtra(EXTRA_TLS_ECH))
-        currentEchConfig = normalizeEchConfig(intent.getStringExtra(EXTRA_ECH_CONFIG)?.trim().orEmpty()).orEmpty()
+        val excludeDomains = effectiveIntent.getStringArrayExtra(EXTRA_EXCLUDE_DOMAINS)
+            ?.mapNotNull(::normalizeExcludeDomain)
+            ?.distinct()
+            ?.take(64)
+            .orEmpty()
+        currentExcludeRoutes = rawExcludeRoutes
+        currentExcludeDomains = excludeDomains
+        currentEvasion = normalizeProfileEvasion(effectiveIntent.getStringExtra(EXTRA_EVASION))
+        currentTlsEch = normalizeProfileTlsEch(effectiveIntent.getStringExtra(EXTRA_TLS_ECH))
+        currentEchConfig = normalizeEchConfig(effectiveIntent.getStringExtra(EXTRA_ECH_CONFIG)?.trim().orEmpty()).orEmpty()
         currentSessionId = runGeneration
         if (Build.VERSION.SDK_INT >= 34) {
             startForeground(NOTIFICATION_ID, notification("Connecting"), ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
@@ -184,7 +205,7 @@ class TunnelService : VpnService() {
             { runTunnel(initialServers, token, deviceIdentity, runGeneration, startId) },
             "porta-transport",
         ).also { it.start() }
-        return START_NOT_STICKY
+        return START_STICKY
     }
 
     override fun onRevoke() {
@@ -627,6 +648,7 @@ class TunnelService : VpnService() {
                 val candidateEchConfig = candidate.echConfig.ifEmpty { currentEchConfig }
                 val candidateEvasion = candidate.evasion.ifEmpty { currentEvasion }
                 val candidateDohUrls = candidate.dohUrls.ifEmpty { currentDohUrls }
+                val effectiveExcludeRoutes = buildEffectiveExcludeRoutes(network)
                 try {
                     if (!isRunActive(runGeneration)) throw InterruptedException("Tunnel stopped")
                     if (!attemptActive.get()) {
@@ -644,7 +666,7 @@ class TunnelService : VpnService() {
                             candidateSni,
                             candidateWsPath,
                             currentBypassChina,
-                            currentExcludeRoutes,
+                            effectiveExcludeRoutes,
                             candidateDohUrls,
                             candidateEvasion,
                             currentTlsEch,
@@ -686,7 +708,7 @@ class TunnelService : VpnService() {
                             candidateSni,
                             candidateWsPath,
                             currentBypassChina,
-                            currentExcludeRoutes,
+                            effectiveExcludeRoutes,
                             candidateDohUrls,
                             candidateEvasion,
                             currentTlsEch,
@@ -1436,6 +1458,24 @@ class TunnelService : VpnService() {
         stopSelfResult(startId)
     }
 
+    private fun buildEffectiveExcludeRoutes(network: Network): List<String> {
+        val out = LinkedHashSet<String>(currentExcludeRoutes)
+        for (domain in currentExcludeDomains) {
+            val resolved = runCatching { network.getAllByName(domain) }.getOrNull() ?: continue
+            for (addr in resolved) {
+                if (addr.isAnyLocalAddress || addr.isLoopbackAddress || addr.isMulticastAddress || addr.isLinkLocalAddress) {
+                    continue
+                }
+                val host = addr.hostAddress?.substringBefore('%') ?: continue
+                val prefix = if (host.contains(':')) "$host/128" else "$host/32"
+                if (isExcludedPrefix(prefix)) {
+                    out.add(prefix)
+                }
+            }
+        }
+        return out.toList()
+    }
+
     private fun closeVpn() {
         val reader = vpnReader
         vpnReader = null
@@ -1654,6 +1694,7 @@ class TunnelService : VpnService() {
         const val EXTRA_THUMBPRINT = "thumbprint"
         const val EXTRA_BYPASS_CHINA = "bypassChina"
         const val EXTRA_EXCLUDE_ROUTES = "excludeRoutes"
+        const val EXTRA_EXCLUDE_DOMAINS = "excludeDomains"
         const val EXTRA_EVASION = "evasion"
         const val EXTRA_TLS_ECH = "tlsEch"
         const val EXTRA_ECH_CONFIG = "echConfig"
@@ -1692,6 +1733,7 @@ class TunnelService : VpnService() {
                 .putExtra(EXTRA_THUMBPRINT, profile.thumbprint)
                 .putExtra(EXTRA_BYPASS_CHINA, profile.bypassChina)
                 .putExtra(EXTRA_EXCLUDE_ROUTES, profile.excludeRoutes.toTypedArray())
+                .putExtra(EXTRA_EXCLUDE_DOMAINS, profile.excludeDomains.toTypedArray())
                 .putExtra(EXTRA_EVASION, profile.evasion)
                 .putExtra(EXTRA_TLS_ECH, profile.tlsEch)
                 .putExtra(EXTRA_ECH_CONFIG, profile.echConfig)
@@ -1723,6 +1765,7 @@ class TunnelService : VpnService() {
         @Volatile private var currentThumbprint = ""
         @Volatile private var currentBypassChina = false
         @Volatile private var currentExcludeRoutes = emptyList<String>()
+        @Volatile private var currentExcludeDomains = emptyList<String>()
         @Volatile private var currentEvasion = ""
         @Volatile private var currentTlsEch = ""
         @Volatile private var currentEchConfig = ""
@@ -1803,6 +1846,15 @@ internal data class TrafficSnapshot(
     val totalDownloadedBytes: Long = 0,
     val totalUploadedBytes: Long = 0,
 )
+
+internal fun selectAlwaysOnProfile(
+    profiles: List<VpnProfile>,
+    selectedId: String?,
+): VpnProfile? {
+    val valid = profiles.filter { it.hasEndpointOrManifest() && isValidToken(it.token) }
+    if (valid.isEmpty()) return null
+    return valid.firstOrNull { it.id == selectedId } ?: valid.first()
+}
 
 internal fun gatewayHost(server: String): String? = try {
     URI(server).host?.removePrefix("[")?.removeSuffix("]")?.takeIf { it.isNotBlank() }

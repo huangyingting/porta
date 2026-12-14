@@ -869,7 +869,18 @@ pub fn expand_client_exclude_routes(
     raw_cidrs: &[String],
     bypass_china: bool,
 ) -> Result<Vec<ipnet::IpNet>, String> {
-    let mut parsed = Vec::with_capacity(raw_cidrs.len());
+    expand_client_exclude_routes_with_extras(raw_cidrs, &[], bypass_china)
+}
+
+/// Validates and normalizes client-side `raw_cidrs`, merges any pre-resolved
+/// host prefixes (`extra_nets`, such as resolved `exclude_domains` IPs), and
+/// optionally expands Mainland China domestic supernets.
+pub fn expand_client_exclude_routes_with_extras(
+    raw_cidrs: &[String],
+    extra_nets: &[ipnet::IpNet],
+    bypass_china: bool,
+) -> Result<Vec<ipnet::IpNet>, String> {
+    let mut parsed = Vec::with_capacity(raw_cidrs.len() + extra_nets.len());
     for item in raw_cidrs {
         let trimmed = item.trim();
         if trimmed.is_empty() {
@@ -880,7 +891,67 @@ pub fn expand_client_exclude_routes(
             .map_err(|_| format!("invalid excluded route CIDR {trimmed:?}"))?;
         parsed.push(net);
     }
+    parsed.extend_from_slice(extra_nets);
     expand_client_exclude_ipnets(&parsed, bypass_china)
+}
+
+/// Best-effort concurrent DNS resolution for user-configured `exclude_domains`,
+/// converting every routable unicast IPv4/IPv6 answer into a `/32` or `/128`
+/// host bypass prefix. Unresolvable domains are skipped without failing setup.
+pub async fn resolve_exclude_domain_routes(
+    domains: &[String],
+    timeout: Duration,
+) -> Vec<ipnet::IpNet> {
+    if domains.is_empty() {
+        return Vec::new();
+    }
+    let mut tasks = tokio::task::JoinSet::new();
+    for raw in domains
+        .iter()
+        .take(porta_wire::profile::MAX_PROFILE_EXCLUDE_DOMAINS)
+    {
+        let Some(domain) = porta_wire::profile::normalize_exclude_domain(raw) else {
+            continue;
+        };
+        tasks.spawn(async move {
+            let mut resolved = Vec::new();
+            if let Ok(Ok(addrs)) =
+                tokio::time::timeout(timeout, tokio::net::lookup_host((domain.as_str(), 443))).await
+            {
+                for addr in addrs {
+                    let ip = match addr.ip() {
+                        IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(IpAddr::V6(v6), IpAddr::V4),
+                        ip => ip,
+                    };
+                    if ip.is_unspecified() || ip.is_loopback() || ip.is_multicast() {
+                        continue;
+                    }
+                    match ip {
+                        IpAddr::V4(v4) => {
+                            if let Ok(net) = ipnet::Ipv4Net::new(v4, 32) {
+                                resolved.push(ipnet::IpNet::V4(net));
+                            }
+                        }
+                        IpAddr::V6(v6) => {
+                            if !v6.is_unicast_link_local() {
+                                if let Ok(net) = ipnet::Ipv6Net::new(v6, 128) {
+                                    resolved.push(ipnet::IpNet::V6(net));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            resolved
+        });
+    }
+    let mut out = Vec::new();
+    while let Some(joined) = tasks.join_next().await {
+        if let Ok(nets) = joined {
+            out.extend(nets);
+        }
+    }
+    porta_wire::routes::normalize_ip_nets(&out)
 }
 
 /// Validates pre-parsed `IpNet` exclusions and optionally merges Mainland
