@@ -284,6 +284,12 @@ mod linux {
             help = "Group whose members may control --daemon; root only without it"
         )]
         control_group: Option<String>,
+        #[arg(
+            long,
+            action = ArgAction::SetTrue,
+            help = "Check --server /v1/version for a newer Porta client release and exit"
+        )]
+        check_update: bool,
     }
 
     fn parse_duration(value: &str) -> Result<Duration, String> {
@@ -305,7 +311,53 @@ mod linux {
             signal_cancellation.cancel();
         });
 
-        let result = if arguments.cleanup_network {
+        let result = if arguments.check_update {
+            let origin = arguments
+                .servers
+                .first()
+                .cloned()
+                .or_else(|| {
+                    super::load_profile_uri(arguments.profile_file.as_deref())
+                        .ok()
+                        .flatten()
+                        .map(|p| p.server)
+                        .filter(|s| !s.is_empty())
+                })
+                .ok_or_else(|| {
+                    client::RunError::Invalid(
+                        "--check-update requires --server https://... or --profile-file".to_owned(),
+                    )
+                })?;
+            let tls_cfg = porta_client::tls::config(
+                arguments.ca.as_deref(),
+                arguments.thumbprint.as_deref(),
+                arguments.insecure,
+            )
+            .map_err(|e| client::RunError::Invalid(e.to_string()))?;
+            let info = porta_client::updater::check_gateway_version(
+                &origin,
+                porta_client::VERSION.trim(),
+                tls_cfg,
+            )
+            .await
+            .map_err(|e| client::RunError::Invalid(e.to_string()))?;
+            if info.update_available {
+                println!(
+                    "update available: {} -> {} ({}{})",
+                    porta_client::VERSION.trim(),
+                    info.latest_version,
+                    origin.trim_end_matches('/'),
+                    info.portal_path
+                );
+            } else {
+                println!(
+                    "up to date: {} (gateway advertises {})",
+                    porta_client::VERSION.trim(),
+                    info.latest_version
+                );
+            }
+            Ok(())
+        } else if arguments.cleanup_network {
             client::cleanup_network(arguments.network_state, &cancellation).await
         } else if arguments.daemon {
             porta_client::linux::daemon::run(
@@ -885,6 +937,71 @@ mod windows {
         local_proxy: Option<String>,
         #[arg(long, help = "Absolute path to the official wintun.dll")]
         wintun: Option<PathBuf>,
+        #[arg(
+            long,
+            action = ArgAction::SetTrue,
+            help = "Run as the privileged PortaClient Windows Service (SCM + Named Pipe)"
+        )]
+        service: bool,
+        #[arg(
+            long,
+            action = ArgAction::SetTrue,
+            help = "Run the Windows Named Pipe control daemon in the foreground"
+        )]
+        daemon: bool,
+        #[arg(
+            long,
+            action = ArgAction::SetTrue,
+            help = "Check --server /v1/version for a newer Porta client release and exit"
+        )]
+        check_update: bool,
+    }
+
+    fn run_windows_service_dll(foreground: bool) -> Result<(), client::RunError> {
+        use std::os::windows::ffi::OsStrExt as _;
+        use windows_sys::Win32::Foundation::FreeLibrary;
+        use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+
+        let dll_path = std::env::current_exe()
+            .ok()
+            .and_then(|exe| exe.parent().map(|dir| dir.join("porta_windows.dll")))
+            .unwrap_or_else(|| PathBuf::from("porta_windows.dll"));
+        let wide: Vec<u16> = dll_path
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        // SAFETY: `wide` is NUL-terminated; handle is freed before returning.
+        let module = unsafe { LoadLibraryW(wide.as_ptr()) };
+        if module.is_null() {
+            return Err(client::RunError::Invalid(format!(
+                "could not load {} for Windows service mode",
+                dll_path.display()
+            )));
+        }
+        // SAFETY: `porta_win_run_service` is exported by `porta_windows.dll` with
+        // signature `extern "C" fn(bool) -> i32`.
+        let proc = unsafe { GetProcAddress(module, c"porta_win_run_service".as_ptr().cast()) };
+        let code = match proc {
+            Some(sym) => {
+                let func: extern "C" fn(bool) -> i32 = unsafe { std::mem::transmute(sym) };
+                func(foreground)
+            }
+            None => {
+                unsafe { FreeLibrary(module) };
+                return Err(client::RunError::Invalid(
+                    "porta_windows.dll does not export porta_win_run_service".to_owned(),
+                ));
+            }
+        };
+        unsafe { FreeLibrary(module) };
+        if code == 0 {
+            Ok(())
+        } else {
+            Err(client::RunError::Invalid(format!(
+                "Porta Windows service exited with status {code}"
+            )))
+        }
     }
 
     fn parse_duration(value: &str) -> Result<Duration, String> {
@@ -893,6 +1010,57 @@ mod windows {
 
     pub async fn run() -> Result<(), client::RunError> {
         let arguments = Arguments::parse();
+        if arguments.service || arguments.daemon {
+            return run_windows_service_dll(arguments.daemon);
+        }
+        if arguments.check_update {
+            let origin = arguments
+                .servers
+                .first()
+                .cloned()
+                .or_else(|| {
+                    super::load_profile_uri(arguments.profile_file.as_deref())
+                        .ok()
+                        .flatten()
+                        .map(|p| p.server)
+                        .filter(|s| !s.is_empty())
+                })
+                .ok_or_else(|| {
+                    client::RunError::Invalid(
+                        "--check-update requires --server https://... or --profile-file".to_owned(),
+                    )
+                })?;
+            let ca_path = arguments.ca.map(absolute).transpose()?;
+            let tls_cfg = tls::config(
+                ca_path.as_deref(),
+                arguments.thumbprint.as_deref(),
+                arguments.insecure,
+            )
+            .map_err(|e| client::RunError::Invalid(e.to_string()))?;
+            let info = porta_client::updater::check_gateway_version(
+                &origin,
+                porta_client::VERSION.trim(),
+                tls_cfg,
+            )
+            .await
+            .map_err(|e| client::RunError::Invalid(e.to_string()))?;
+            if info.update_available {
+                println!(
+                    "update available: {} -> {} ({}{})",
+                    porta_client::VERSION.trim(),
+                    info.latest_version,
+                    origin.trim_end_matches('/'),
+                    info.portal_path
+                );
+            } else {
+                println!(
+                    "up to date: {} (gateway advertises {})",
+                    porta_client::VERSION.trim(),
+                    info.latest_version
+                );
+            }
+            return Ok(());
+        }
         let network_state = paths::network_state_path()
             .map_err(|error| client::RunError::Invalid(error.to_string()))?;
         if arguments.cleanup_network {

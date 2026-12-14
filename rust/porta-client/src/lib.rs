@@ -14,6 +14,7 @@ pub mod tcp_evasion;
 pub mod tls;
 pub mod tpm;
 pub mod tunnel;
+pub mod updater;
 #[cfg(target_os = "windows")]
 pub mod windows;
 
