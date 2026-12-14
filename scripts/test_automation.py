@@ -2465,8 +2465,13 @@ class AutomationTests(unittest.TestCase):
         self.assertRegex(
             manifest,
             r'android:name="android\.net\.VpnService\.SUPPORTS_ALWAYS_ON"\s+'
-            r'android:value="false"',
+            r'android:value="true"',
         )
+        tunnel_service = (
+            ROOT / "app/android/app/src/main/java/dev/porta/android/TunnelService.kt"
+        ).read_text()
+        self.assertIn("SERVICE_INTERFACE", tunnel_service)
+        self.assertIn("selectAlwaysOnProfile", tunnel_service)
 
     def test_android_jni_entrypoints_are_not_obfuscated(self):
         rules = (ROOT / "app/android/app/proguard-rules.pro").read_text()
