@@ -89,6 +89,8 @@ struct StoredProfile {
     bypass_china: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     exclude_routes: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    exclude_domains: Vec<String>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     ws_path: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -162,6 +164,12 @@ struct ProfileInput {
     /// Optional per-profile NFQUEUE queue number; absent keeps the saved setting.
     #[serde(default)]
     tcp_evasion_queue: Option<u16>,
+    /// Custom bypassed IPv4/IPv6 CIDRs; absent keeps the saved setting.
+    #[serde(default)]
+    exclude_routes: Option<Vec<String>>,
+    /// Custom bypassed DNS domains; absent keeps the saved setting.
+    #[serde(default)]
+    exclude_domains: Option<Vec<String>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -220,6 +228,8 @@ struct SnapshotProfile {
     tcp_evasion: bool,
     /// Effective Linux NFQUEUE queue number when TCP DPI evasion is enabled.
     tcp_evasion_queue: u16,
+    exclude_routes: Vec<String>,
+    exclude_domains: Vec<String>,
     selected: bool,
     active: bool,
     status: String,
@@ -484,6 +494,8 @@ impl Daemon {
                 tcp_evasion_queue: profile
                     .tcp_evasion_queue
                     .unwrap_or(self.config.tcp_evasion_queue),
+                exclude_routes: profile.exclude_routes.clone(),
+                exclude_domains: profile.exclude_domains.clone(),
                 selected: profile.id == store.selected,
                 active: profile.id == status.active_id && status.running,
                 status: if profile.id == status.active_id {
@@ -605,7 +617,8 @@ impl Daemon {
             manifest_key,
             manifest_secret,
             bypass_china,
-            exclude_routes,
+            mut exclude_routes,
+            mut exclude_domains,
             ws_path,
             tls_sni,
             thumbprint,
@@ -640,6 +653,7 @@ impl Daemon {
                 parsed.manifest_secret,
                 parsed.bypass_china,
                 parsed.exclude_routes,
+                parsed.exclude_domains,
                 parsed.ws_path,
                 parsed.sni,
                 parsed.thumbprint,
@@ -718,6 +732,9 @@ impl Daemon {
                     .map_or_else(Vec::new, |p| p.exclude_routes.clone()),
                 existing_profile
                     .as_ref()
+                    .map_or_else(Vec::new, |p| p.exclude_domains.clone()),
+                existing_profile
+                    .as_ref()
                     .map_or_else(String::new, |p| p.ws_path.clone()),
                 existing_profile
                     .as_ref()
@@ -735,6 +752,51 @@ impl Daemon {
                 None,
             )
         };
+        if let Some(raw_excludes) = &input.exclude_routes {
+            let mut normalized = Vec::new();
+            for item in raw_excludes {
+                let trimmed = item.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let net: ipnet::IpNet = trimmed
+                    .parse()
+                    .map_err(|_| format!("invalid excluded route CIDR {trimmed:?}"))?;
+                let canonical = net.trunc().to_string();
+                if !normalized.contains(&canonical) {
+                    normalized.push(canonical);
+                }
+            }
+            if normalized.len() > porta_wire::profile::MAX_PROFILE_EXCLUDES {
+                return Err(format!(
+                    "at most {} custom excluded routes are supported",
+                    porta_wire::profile::MAX_PROFILE_EXCLUDES
+                ));
+            }
+            crate::tunnel::expand_client_exclude_routes(&normalized, false)?;
+            exclude_routes = normalized;
+        }
+        if let Some(raw_domains) = &input.exclude_domains {
+            let mut normalized = Vec::new();
+            for item in raw_domains {
+                let trimmed = item.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let domain = porta_wire::profile::normalize_exclude_domain(trimmed)
+                    .ok_or_else(|| format!("invalid excluded domain {trimmed:?}"))?;
+                if !normalized.contains(&domain) {
+                    normalized.push(domain);
+                }
+            }
+            if normalized.len() > porta_wire::profile::MAX_PROFILE_EXCLUDE_DOMAINS {
+                return Err(format!(
+                    "at most {} custom excluded domains are supported",
+                    porta_wire::profile::MAX_PROFILE_EXCLUDE_DOMAINS
+                ));
+            }
+            exclude_domains = normalized;
+        }
         if let Some(raw_evasion) = input.evasion.as_deref().map(str::trim) {
             let preserve_uri_evasion = imported_from_uri
                 && raw_evasion.eq_ignore_ascii_case("auto")
@@ -875,6 +937,7 @@ impl Daemon {
             manifest_secret,
             bypass_china,
             exclude_routes,
+            exclude_domains,
             ws_path,
             tls_sni,
             thumbprint,
@@ -1034,8 +1097,14 @@ impl Daemon {
             .chain(profile.backup_servers.iter().cloned())
             .filter(|url| !url.trim().is_empty())
             .collect();
-        let exclude_routes = match crate::tunnel::expand_client_exclude_routes(
+        let domain_routes = crate::tunnel::resolve_exclude_domain_routes(
+            &profile.exclude_domains,
+            Duration::from_secs(2),
+        )
+        .await;
+        let exclude_routes = match crate::tunnel::expand_client_exclude_routes_with_extras(
             &profile.exclude_routes,
+            &domain_routes,
             profile.bypass_china,
         ) {
             Ok(routes) => routes,
@@ -2204,6 +2273,7 @@ mod tests {
                     manifest_secret: String::new(),
                     bypass_china: false,
                     exclude_routes: Vec::new(),
+                    exclude_domains: Vec::new(),
                     ws_path: String::new(),
                     tls_sni: String::new(),
                     thumbprint: String::new(),
@@ -2255,6 +2325,8 @@ mod tests {
                 ech_config: None,
                 tcp_evasion: None,
                 tcp_evasion_queue: None,
+                exclude_routes: None,
+                exclude_domains: None,
             })
             .unwrap_err();
         assert!(save_err.contains("busy"));

@@ -884,12 +884,24 @@ private final class PortaAppleBridge: NSObject, FlutterStreamHandler {
 
     let fullTunnel = prevOpts["fullTunnel"] as? Bool ?? true
     let excludeRoutes: [String]
-    if let link = parsedLink, !link.excludeRoutes.isEmpty {
+    if let explicitRoutes = args["excludeRoutes"] as? [String] {
+      excludeRoutes = explicitRoutes
+        .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+        .filter { !$0.isEmpty }
+    } else if let link = parsedLink, !link.excludeRoutes.isEmpty {
       excludeRoutes = link.excludeRoutes
     } else {
       excludeRoutes = prevOpts["excludeRoutes"] as? [String] ?? []
     }
-    let hasBypassRoutes = bypassChina || !excludeRoutes.isEmpty
+    let excludeDomains: [String]
+    if let explicitDomains = args["excludeDomains"] as? [String] {
+      excludeDomains = explicitDomains
+        .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+        .filter { !$0.isEmpty }
+    } else {
+      excludeDomains = prevOpts["excludeDomains"] as? [String] ?? []
+    }
+    let hasBypassRoutes = bypassChina || !excludeRoutes.isEmpty || !excludeDomains.isEmpty
     var options: [String: Any] = [
       "profileID": id,
       "serverOrigin": serverOrigin,
@@ -916,6 +928,7 @@ private final class PortaAppleBridge: NSObject, FlutterStreamHandler {
     if let tlsSni, !tlsSni.isEmpty { options["tlsSni"] = tlsSni }
     if let thumbprint, !thumbprint.isEmpty { options["thumbprint"] = thumbprint }
     if !excludeRoutes.isEmpty { options["excludeRoutes"] = excludeRoutes }
+    if !excludeDomains.isEmpty { options["excludeDomains"] = excludeDomains }
 
     proto.providerConfiguration = options
     proto.includeAllNetworks = fullTunnel && !hasBypassRoutes
@@ -1262,6 +1275,8 @@ private final class PortaAppleBridge: NSObject, FlutterStreamHandler {
         "evasion": opts["evasion"] as? String ?? "off",
         "tlsEch": opts["tlsEch"] as? String ?? "off",
         "echConfig": opts["echConfig"] as? String ?? "",
+        "excludeRoutes": opts["excludeRoutes"] as? [String] ?? [],
+        "excludeDomains": opts["excludeDomains"] as? [String] ?? [],
         "selected": id == selectedProfileID,
         "active": isActive,
         "status": statusString(st),

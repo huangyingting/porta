@@ -2205,6 +2205,7 @@ impl Portal {
             doh_urls: self.profile_options.doh_urls.clone(),
             bypass_china: self.profile_options.bypass_china,
             exclude_routes: self.profile_options.exclude_routes.clone(),
+            exclude_domains: Vec::new(),
             ws_path: self.profile_options.ws_path.clone().unwrap_or_default(),
             sni: self.profile_options.tls_sni.clone().unwrap_or_default(),
             thumbprint: self.profile_options.thumbprint.clone().unwrap_or_default(),

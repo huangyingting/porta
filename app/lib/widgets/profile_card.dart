@@ -136,6 +136,14 @@ class ProfileCard extends StatelessWidget {
                             color: palette.warning,
                             palette: palette,
                           ),
+                        if (profile.excludeRoutes.isNotEmpty ||
+                            profile.excludeDomains.isNotEmpty)
+                          _Tag(
+                            label:
+                                'SPLIT(${profile.excludeRoutes.length + profile.excludeDomains.length})',
+                            color: palette.warning,
+                            palette: palette,
+                          ),
                         if (profile.evasion == 'aggressive' || profile.evasion == 'custom')
                           _Tag(
                             label: 'DPI+',

@@ -401,6 +401,8 @@ class PortaController extends ChangeNotifier {
         evasion: profile.evasion,
         tlsEch: profile.tlsEch,
         echConfig: profile.echConfig,
+        excludeRoutes: profile.excludeRoutes,
+        excludeDomains: profile.excludeDomains,
         appMode: backend.supportsPerAppSplitTunnel ? profile.appMode : null,
         apps: backend.supportsPerAppSplitTunnel ? profile.apps : null,
       ),

@@ -139,11 +139,18 @@ class TunnelService : VpnService() {
         currentTlsSni = normalizeTlsSni(intent.getStringExtra(EXTRA_TLS_SNI)?.trim().orEmpty()).orEmpty()
         currentThumbprint = normalizeThumbprint(intent.getStringExtra(EXTRA_THUMBPRINT)?.trim().orEmpty()).orEmpty()
         currentBypassChina = intent.getBooleanExtra(EXTRA_BYPASS_CHINA, false)
-        currentExcludeRoutes = intent.getStringArrayExtra(EXTRA_EXCLUDE_ROUTES)
+        val rawExcludeRoutes = intent.getStringArrayExtra(EXTRA_EXCLUDE_ROUTES)
             ?.map { it.trim() }
             ?.filter(::isExcludedPrefix)
             ?.take(64)
             .orEmpty()
+        val excludeDomains = intent.getStringArrayExtra(EXTRA_EXCLUDE_DOMAINS)
+            ?.mapNotNull(::normalizeExcludeDomain)
+            ?.distinct()
+            ?.take(64)
+            .orEmpty()
+        currentExcludeRoutes = rawExcludeRoutes
+        currentExcludeDomains = excludeDomains
         currentEvasion = normalizeProfileEvasion(intent.getStringExtra(EXTRA_EVASION))
         currentTlsEch = normalizeProfileTlsEch(intent.getStringExtra(EXTRA_TLS_ECH))
         currentEchConfig = normalizeEchConfig(intent.getStringExtra(EXTRA_ECH_CONFIG)?.trim().orEmpty()).orEmpty()
@@ -627,6 +634,7 @@ class TunnelService : VpnService() {
                 val candidateEchConfig = candidate.echConfig.ifEmpty { currentEchConfig }
                 val candidateEvasion = candidate.evasion.ifEmpty { currentEvasion }
                 val candidateDohUrls = candidate.dohUrls.ifEmpty { currentDohUrls }
+                val effectiveExcludeRoutes = buildEffectiveExcludeRoutes(network)
                 try {
                     if (!isRunActive(runGeneration)) throw InterruptedException("Tunnel stopped")
                     if (!attemptActive.get()) {
@@ -644,7 +652,7 @@ class TunnelService : VpnService() {
                             candidateSni,
                             candidateWsPath,
                             currentBypassChina,
-                            currentExcludeRoutes,
+                            effectiveExcludeRoutes,
                             candidateDohUrls,
                             candidateEvasion,
                             currentTlsEch,
@@ -686,7 +694,7 @@ class TunnelService : VpnService() {
                             candidateSni,
                             candidateWsPath,
                             currentBypassChina,
-                            currentExcludeRoutes,
+                            effectiveExcludeRoutes,
                             candidateDohUrls,
                             candidateEvasion,
                             currentTlsEch,
@@ -1436,6 +1444,24 @@ class TunnelService : VpnService() {
         stopSelfResult(startId)
     }
 
+    private fun buildEffectiveExcludeRoutes(network: Network): List<String> {
+        val out = LinkedHashSet<String>(currentExcludeRoutes)
+        for (domain in currentExcludeDomains) {
+            val resolved = runCatching { network.getAllByName(domain) }.getOrNull() ?: continue
+            for (addr in resolved) {
+                if (addr.isAnyLocalAddress || addr.isLoopbackAddress || addr.isMulticastAddress || addr.isLinkLocalAddress) {
+                    continue
+                }
+                val host = addr.hostAddress?.substringBefore('%') ?: continue
+                val prefix = if (host.contains(':')) "$host/128" else "$host/32"
+                if (isExcludedPrefix(prefix)) {
+                    out.add(prefix)
+                }
+            }
+        }
+        return out.toList()
+    }
+
     private fun closeVpn() {
         val reader = vpnReader
         vpnReader = null
@@ -1654,6 +1680,7 @@ class TunnelService : VpnService() {
         const val EXTRA_THUMBPRINT = "thumbprint"
         const val EXTRA_BYPASS_CHINA = "bypassChina"
         const val EXTRA_EXCLUDE_ROUTES = "excludeRoutes"
+        const val EXTRA_EXCLUDE_DOMAINS = "excludeDomains"
         const val EXTRA_EVASION = "evasion"
         const val EXTRA_TLS_ECH = "tlsEch"
         const val EXTRA_ECH_CONFIG = "echConfig"
@@ -1692,6 +1719,7 @@ class TunnelService : VpnService() {
                 .putExtra(EXTRA_THUMBPRINT, profile.thumbprint)
                 .putExtra(EXTRA_BYPASS_CHINA, profile.bypassChina)
                 .putExtra(EXTRA_EXCLUDE_ROUTES, profile.excludeRoutes.toTypedArray())
+                .putExtra(EXTRA_EXCLUDE_DOMAINS, profile.excludeDomains.toTypedArray())
                 .putExtra(EXTRA_EVASION, profile.evasion)
                 .putExtra(EXTRA_TLS_ECH, profile.tlsEch)
                 .putExtra(EXTRA_ECH_CONFIG, profile.echConfig)
@@ -1723,6 +1751,7 @@ class TunnelService : VpnService() {
         @Volatile private var currentThumbprint = ""
         @Volatile private var currentBypassChina = false
         @Volatile private var currentExcludeRoutes = emptyList<String>()
+        @Volatile private var currentExcludeDomains = emptyList<String>()
         @Volatile private var currentEvasion = ""
         @Volatile private var currentTlsEch = ""
         @Volatile private var currentEchConfig = ""

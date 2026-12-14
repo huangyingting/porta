@@ -1086,6 +1086,48 @@ void main() {
 
     controller.dispose();
   });
+
+  test('excludeRoutes and excludeDomains validate and round-trip through porta:// URIs', () {
+    expect(isValidExcludeCidr('198.51.100.0/24'), isTrue);
+    expect(isValidExcludeCidr('2001:db8::/32'), isTrue);
+    expect(isValidExcludeCidr('0.0.0.0/0'), isFalse);
+    expect(isValidExcludeCidr('127.0.0.1/32'), isFalse);
+    expect(isValidExcludeCidr('not-a-cidr'), isFalse);
+
+    expect(normalizeExcludeDomain('*.Corp.Example.COM.'), 'corp.example.com');
+    expect(normalizeExcludeDomain('bank.cn'), 'bank.cn');
+    expect(normalizeExcludeDomain('localhost'), isNull);
+    expect(normalizeExcludeDomain('198.51.100.1'), isNull);
+
+    final parsed = ParsedProfileUri.tryParse(
+      'porta://profile?v=1&server=https://gw.example.com:443&token=tok'
+      '&exclude=198.51.100.0/24&exclude_domain=*.Corp.Example.com&exclude_domain=bank.cn',
+    );
+    expect(parsed, isNotNull);
+    expect(parsed!.excludeRoutes, <String>['198.51.100.0/24']);
+    expect(parsed.excludeDomains, <String>['corp.example.com', 'bank.cn']);
+
+    final synced = ParsedProfileUri.syncFormOverrides(
+      'porta://profile?v=1&server=https://gw.example.com:443&token=tok',
+      name: 'Split',
+      backupServers: const <String>[],
+      transport: 'auto',
+      token: 'tok',
+      allowLan: false,
+      bypassChina: false,
+      relay: '',
+      browser: 'auto',
+      evasion: 'auto',
+      tlsEch: 'auto',
+      echConfig: '',
+      excludeRoutes: const <String>['10.90.0.0/16'],
+      excludeDomains: const <String>['intranet.company.com'],
+    );
+    final reparsed = ParsedProfileUri.tryParse(synced);
+    expect(reparsed, isNotNull);
+    expect(reparsed!.excludeRoutes, <String>['10.90.0.0/16']);
+    expect(reparsed.excludeDomains, <String>['intranet.company.com']);
+  });
 }
 
 class _StaleRefreshBackend extends _FakeBackend {

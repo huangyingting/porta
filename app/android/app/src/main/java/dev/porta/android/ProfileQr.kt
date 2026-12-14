@@ -25,6 +25,7 @@ internal class ProfileQr private constructor(
     val allowLan: Boolean? = null,
     val bypassChina: Boolean = false,
     val excludeRoutes: List<String> = emptyList(),
+    val excludeDomains: List<String> = emptyList(),
     val evasion: String = "",
     val tlsEch: String = "",
     val echConfig: String = "",
@@ -49,6 +50,7 @@ internal class ProfileQr private constructor(
         thumbprint = thumbprint,
         bypassChina = bypassChina,
         excludeRoutes = excludeRoutes,
+        excludeDomains = excludeDomains,
         evasion = evasion,
         tlsEch = tlsEch,
         echConfig = echConfig,
@@ -83,6 +85,7 @@ internal class ProfileQr private constructor(
             val dohs = mutableListOf<String>()
             val rawRelays = mutableListOf<String>()
             val rawExcludes = mutableListOf<String>()
+            val rawExcludeDomains = mutableListOf<String>()
             for (part in query.split('&')) {
                 val separator = part.indexOf('=')
                 if (separator <= 0) return null
@@ -105,6 +108,12 @@ internal class ProfileQr private constructor(
                     "doh" -> dohs += value
                     "relay" -> rawRelays += value
                     "exclude" -> rawExcludes += value
+                    "exclude_domain", "exclude_domains" -> {
+                        for (item in value.split(',')) {
+                            val trimmed = item.trim()
+                            if (trimmed.isNotEmpty()) rawExcludeDomains += trimmed
+                        }
+                    }
                     else -> return null
                 }
             }
@@ -261,6 +270,8 @@ internal class ProfileQr private constructor(
             }
             if (rawExcludes.size > 64 || rawExcludes.any { !isExcludedPrefix(it) }) return null
             val excludeRoutes = rawExcludes.distinct()
+            val normalizedExcludeDomains = rawExcludeDomains.map { normalizeExcludeDomain(it) ?: return null }.distinct()
+            if (normalizedExcludeDomains.size > 64) return null
             if (token.length !in 1..512 || !isValidToken(token) || token != token.trim()) return null
             if (name.toByteArray(Charsets.UTF_8).size > 80 || name != name.trim() ||
                 name.any { Character.isISOControl(it) }
@@ -290,6 +301,7 @@ internal class ProfileQr private constructor(
                 allowLan = allowLan,
                 bypassChina = bypassChina,
                 excludeRoutes = excludeRoutes,
+                excludeDomains = normalizedExcludeDomains,
                 evasion = evasion,
                 tlsEch = tlsEch,
                 echConfig = echConfig,

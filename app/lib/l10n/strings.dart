@@ -140,6 +140,14 @@ class PortaStrings {
   String get exitNodesTitle => t('Gateway nodes & latency', '节点延迟与首选出口');
   String get primaryExit => t('Primary', '首选');
   String get useAsPrimary => t('Prefer', '设为首选');
+  String get excludeRoutesLabel =>
+      t('Bypass IP/CIDR routes (one per line)', '直连绕过 IP/网段（每行一条）');
+  String get excludeRoutesHint =>
+      t('e.g. 198.51.100.0/24 or 2001:db8::/32', '例如 198.51.100.0/24 或 2001:db8::/32');
+  String get excludeDomainsLabel =>
+      t('Bypass domains (one per line)', '直连绕过域名（每行一个）');
+  String get excludeDomainsHint =>
+      t('e.g. corp.example.com or bank.cn', '例如 corp.example.com 或 bank.cn');
 
   String statusLabel(String raw) {
     if (!isZh) return raw;
