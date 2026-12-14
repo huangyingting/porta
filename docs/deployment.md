@@ -957,11 +957,21 @@ test "$actual" = "$expected" &&
   { set -o pipefail; grep ' porta-android-arm64-v8a.apk$' SHA256SUMS | sha256sum -c -; }
 ```
 
-Only the listed release filenames are served. When `--download-base-url URL`
+Only the listed release filenames are served (`scripts/deploy.sh` stages Linux
+AMD64/ARM64 CLIs, the Linux desktop tarball, Windows AMD64 and ARM64 ZIPs,
+per-ABI Android APKs, `CLIENT_VERSION`, `SHA256SUMS`, `SHA256SUMS.sig`, and
+`release-signing-cert.der`). When `--download-base-url URL`
 (`deploy.sh --download-base-url https://downloads.example.com/porta`, cleared
 with `--download-base-url=`) is configured, authenticated `/download/<artifact>`
 requests return `302 Found` to `<URL>/<artifact>` (for example on zero-egress
-Cloudflare R2) instead of consuming gateway bandwidth. There is no directory
+Cloudflare R2) instead of consuming gateway bandwidth. Signed-in client
+accounts also use `GET /portal/api/account` and
+`DELETE /portal/api/devices/{device_id}` on the Downloads page to view
+quota/expiry/devices (readable even when quota-exhausted or expired) and
+self-service forget unused devices on the primary gateway (federated replicas
+return `403` read-only). When public portal is enabled, `GET /v1/version`
+advertises the staged `CLIENT_VERSION` for in-app update notices (hidden when
+`--disable-public-portal` is set). There is no directory
 listing, and unauthenticated requests retain the neutral landing behavior.
 Authenticated GitHub release downloads remain available as an operator
 fallback.

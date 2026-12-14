@@ -71,20 +71,20 @@ flowchart TB
     CI --> CIJobs
     CIJobs -->|"全部门禁通过后合并至 main"| Main["main 分支"]
 
-    Main -->|"手动触发 Release 工作流"| Rel["统一 Release 工作流（release.yml）"]
+    Main -->|"main CI 成功后经 workflow_run 自动触发"| Rel["统一 Release 工作流（release.yml）"]
 
     subgraph RelBuild["全平台签名构建矩阵"]
         direction LR
         LinuxRel["Linux 服务端 / CLI / 桌面端<br/>（amd64 + arm64）"]
-        WinRel["Windows 桌面 + CLI + Wintun<br/>（amd64 ZIP）"]
+        WinRel["Windows x64 桌面/CLI + ARM64 CLI/FFI + Wintun<br/>（amd64 & arm64 ZIP）"]
         AndroidRel["Android 分架构签名 APK<br/>（arm64 / armv7 / x86_64）"]
         Sign["生成 SHA256SUMS + OpenSSL 签名<br/>打包 porta-deploy.tar.gz"]
     end
 
     Rel --> RelBuild --> GHRel["GitHub Release vX.Y.Z"]
-    Main -.->|"可选 Apple 签名分发"| AppleRel["Apple Release（TestFlight / App Store）"]
+    Main -.->|"手动触发 Apple 签名分发"| AppleRel["Apple Release（TestFlight / App Store）"]
     GHRel --> Deploy["网关原地部署<br/>sudo ./scripts/deploy.sh --release vX.Y.Z"]
 ```
 
 - **统一复用的复合安装 Action（`.github/actions/`）：** Rust 工具链、Flutter SDK 与 Android NDK 安装缓存已抽离为共享复合 Action，确保 PR CI 与 Release 构建环境完全一致。
-- **发布产物校验链：** 每次发布都会使用仓库签名证书对全部 15 项产物生成 `SHA256SUMS` 与 `SHA256SUMS.sig`，所有 `scripts/deploy.sh` 部署与文档中的下载脚本均强制验证证书 SHA-256 指纹与签名后才允许解压执行。
+- **发布产物校验链：** 每次发布都会使用仓库签名证书对全部 16 项产物（含 `porta-client-windows-arm64.zip`）生成 `SHA256SUMS` 与 `SHA256SUMS.sig`，所有 `scripts/deploy.sh` 部署与文档中的下载脚本均强制验证证书 SHA-256 指纹与签名后才允许解压执行。

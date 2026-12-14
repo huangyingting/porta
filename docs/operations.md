@@ -178,10 +178,12 @@ Clients keep their device approval, and devices keep their addresses.
 
 ```sh
 sudo ./scripts/deploy.sh                 # latest release, saved options
-sudo ./scripts/deploy.sh --release v0.1.40
+sudo ./scripts/deploy.sh --release v0.1.80   # illustrative release tag
 ```
 
-`deploy.sh` reuses the options in `/etc/porta/deploy.conf`.
+`deploy.sh` reuses the options in `/etc/porta/deploy.conf` and stages all
+verified release packages (including `porta-client-windows-arm64.zip` and
+`CLIENT_VERSION`, which drives client `/v1/version` update banners).
 - **Restart:** when only the server binary changes, it reloads Porta in
   place. Sockets, tunnels and leases survive, and clients do not reconnect.
   Option or helper changes restart the service; clients reconnect within
@@ -198,7 +200,7 @@ them. To go back without losing anything:
 
 ```sh
 sudo porta-backup list                      # the "pre-upgrade" archive
-sudo ./scripts/deploy.sh --release v0.1.40
+sudo ./scripts/deploy.sh --release v0.1.79   # target prior release tag
 sudo porta-backup restore /var/backups/porta/porta-<time before the upgrade>.tar.gz
 ```
 
@@ -214,9 +216,15 @@ in the `restore-replaced-*` copy.
   admin page. Its devices reconnect after their users import the new
   profile.
 - **Require an app update:** redeploy with `--min-client-version` set to the
-  fixed release; older apps tell their users to update.
-- **Revoke a device:** use **Forget** or **Deny** on the device. Its live
-  tunnel ends at once, and with `--peer-to-peer` its peers drop their
-  direct paths to it.
+  fixed release; older apps tell their users to update, and non-stealth
+  gateways also advertise the staged `CLIENT_VERSION` via `GET /v1/version`
+  for in-app update banners.
+- **Revoke or self-service forget a device:** administrators use **Forget** or
+  **Deny** in Porta Control, and users can also self-service **Forget** their
+  own unused devices on the primary gateway's Downloads page (`DELETE
+  /portal/api/devices/{id}`; read-only replicas return `403`). Its live tunnel
+  ends at once, and with `--peer-to-peer` its peers drop their direct paths to
+  it.
 - **Read the audit log:** `sudo tail -f /var/lib/porta/audit.log`. Each line
-  is a JSON event, and rotated files are `audit.log.1` and onward.
+  is a JSON event (including client self-service `portal.device.forget`
+  entries), and rotated files are `audit.log.1` and onward.

@@ -17,42 +17,53 @@ apple/
   Tunnel/
     PacketTunnelProvider.swift      the packet tunnel extension principal class
 app/
-  ios/Runner/AppDelegate.swift      Flutter MethodChannel/EventChannel bridge (iOS)
-  macos/Runner/MainFlutterWindow.swift Flutter bridge (macOS)
+  ios/Runner/AppDelegate.swift      Flutter bridge & native QR scanner (iOS)
+  ios/Runner/SceneDelegate.swift    UIScene porta:// deep-link forwarding (iOS)
+  macos/Runner/MainFlutterWindow.swift Flutter bridge & NSStatusItem tray (macOS)
 rust/porta-apple/                   the C interface (include/porta.h)
 ```
 
 ## The apps
 
-The iOS and macOS apps share the unified Flutter UI (`app/`) with Linux,
-Windows, and Android, backed by native `NETunnelProviderManager` + Keychain
-storage and `PortaKit`:
+The iOS, iPadOS, and macOS apps share the unified adaptive Flutter UI (`app/`)
+with Linux, Windows, and Android (supporting iPhone, iPad split/rail tablet
+layouts, and macOS menu bar tray), backed by native `NETunnelProviderManager` +
+Keychain storage and `PortaKit`:
 
 - **Profiles** are system VPN configurations, so they also appear under
   Settings → VPN. Each profile's access token (`dev.porta.token`) and optional
   manifest decryption secret (`dev.porta.manifest-secret`) are stored in the
   shared App Group Keychain, accessible only to Porta and its packet tunnel
-  extension. Add a profile with **Paste setup** after **Copy setup**, by
-  opening a `porta://profile?...` link directly, or by entering fields
-  manually. Full `porta://profile?...` parsing supports manifest mirrors,
-  `manifest_key`, `manifest_secret`, `doh`, `sni`, `thumbprint`, `ws_path`,
-  `bypass_china`, `exclude_routes`, `relays`, and `browser` while preserving
-  all fleet/censorship-resistance options across edits.
-- **Options:** backup gateways, a relay address, **Allow local network**
-  (`excludeLocalNetworks`), and **Connect automatically** (connect on demand
-  on any network; one profile at most). Activating a profile automatically
-  stops any other active Porta tunnel first.
-- **Fail closed:** full tunnels set `includeAllNetworks`, so nothing leaves
-  outside the tunnel while it reconnects (plus an explicit IPv6 blackhole
-  shield on IPv4-only gateways). When a gateway turns out to use a split
-  tunnel, the app saves the profile without `includeAllNetworks` and reconnects
-  once so non-tunnelled traffic keeps using the local network.
-- **Status:** connection state, ISO-8601 `connectedAt` timestamp, transport,
-  MTU, routing and account limits, live traffic, and a log combining the app's
-  and the extension's events. The extension answers `TunnelReport.request`
-  messages; why a tunnel stopped reaches the app through
-  `fetchLastDisconnectError`, with the same denial messages as the other
-  clients.
+  extension. Add a profile by scanning a QR code with the native iOS camera
+  scanner (`AVCaptureSession`), opening a `porta://profile?...` deep link
+  (forwarded through `SceneDelegate` on iOS and `application(_:open:)` on
+  macOS into a confirmation sheet—never auto-saving), pasting a setup link, or
+  entering fields manually. Full `porta://profile?...` parsing supports
+  manifest mirrors, `manifest_key`, `manifest_secret`, `doh`, `sni`,
+  `thumbprint`, `ws_path`, `bypass_china`, `exclude`, `exclude_domain` /
+  `exclude_domains`, `allow_lan`, `relays`, and `browser` while preserving all
+  fleet/censorship-resistance options across edits.
+- **Options:** backup gateways, preferred-exit RTT picker, a relay address,
+  custom IP/CIDR (`excludeRoutes`) and domain (`excludeDomains`, pre-resolved
+  concurrently with a 2-second deadline before tunnel DNS activates and cached
+  across reconnects), **Allow local network** (`excludeLocalNetworks`),
+  **Connect automatically** (connect on demand on any network; one profile at
+  most), and **Trusted Wi-Fi SSIDs** (`NEOnDemandRuleDisconnect` with
+  `ssidMatch`, one SSID per line). Activating a profile automatically stops any
+  other active Porta tunnel first.
+- **Fail closed:** full tunnels set `includeAllNetworks` when no bypass rules
+  are active, so nothing leaves outside the tunnel while it reconnects (plus an
+  explicit IPv6 blackhole shield on IPv4-only gateways). When bypass rules or a
+  split tunnel are configured, `enforceRoutes` is enabled instead so excluded
+  routes keep reaching the local network cleanly.
+- **Status, diagnostics & updates:** connection state, live active exit origin
+  (`TunnelReport.server`, even across failovers or manifest-only profiles),
+  ISO-8601 `connectedAt` timestamp, transport, MTU, routing and account limits,
+  live traffic, one-tap Network Diagnostics with redacted export, gateway
+  `/v1/version` update notices, and a log combining the app's and the
+  extension's events. The extension answers `TunnelReport.request` messages;
+  why a tunnel stopped reaches the app through `fetchLastDisconnectError`, with
+  the same denial messages as the other clients.
 - English and Simplified Chinese.
 
 The device key is a P-256 key in the Secure Enclave where available,

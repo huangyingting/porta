@@ -9,7 +9,8 @@ Porta 发布版本提供 Linux 命令行客户端、Linux 桌面应用、Windows
 打开已部署的 Porta 门户地址，输入有效客户端令牌或点击**使用组织账号登录**（若已配置 SSO，参见[生产部署指南](deployment.md)）。受保护下载页会展示网关地址、客户端版本号、安装包大小与 `SHA256SUMS` 校验和：
 
 - `porta-client-linux-amd64` / `porta-client-linux-arm64`
-- `porta-client-windows-amd64.zip`
+- `porta-client-windows-amd64.zip`（桌面端、命令行、FFI 动态库与 amd64 Wintun）
+- `porta-client-windows-arm64.zip`（Windows ARM64 命令行、FFI 动态库与 arm64 Wintun）
 - `porta-desktop-linux-amd64.tar.gz`
 - `porta-android-arm64-v8a.apk` / `porta-android-armeabi-v7a.apk` / `porta-android-x86_64.apk`
 
@@ -110,6 +111,13 @@ macOS 与 iOS 共用统一 **Flutter** 界面（`app/ios/`、`app/macos/`），�
 - **钥匙串与安全隔区：** 访问令牌（`dev.porta.token`）、可选清单密钥（`dev.porta.manifest-secret`）及设备 `d-...` 密钥均存于 App 与扩展共享的 App Group Keychain。
 - **完整 `porta://profile?...` 解析：** 支持清单镜像、`manifest_key`、`manifest_secret`、`doh`、`sni`、`thumbprint`、`ws_path`、`bypass_china`、`exclude`、`relay` 与 `backup`，并在编辑已有配置时完整保留所有高级字段。
 - **Fail-closed 与 IPv6 盾牌：** 全隧道启用 `includeAllNetworks`，连接 IPv4-only 网关时自动安装 IPv6 黑洞防泄漏盾牌；分流隧道自动取消 `includeAllNetworks` 保持本地直连。
+
+## 本地 HTTP `CONNECT` / SOCKS5 代理（Linux 与 Windows）
+
+Linux（`porta-client` 命令行及 `--daemon`）与 Windows（`porta-cli.exe`、`porta.exe`）提供可选纯 Rust 本地双协议代理（`--local-proxy` 或配置高级选项中的**本地 HTTP/SOCKS5 代理**）：
+
+- 支持 `127.0.0.1:PORT`、`[::1]:PORT`、纯端口号（自动绑定 `127.0.0.1:PORT`）或局域网共享地址 `0.0.0.0:1080`（非回环共享需同时开启**允许局域网** / `--allow-lan`，且仅限可信内网）。
+- 受 `LocalProxyGate` 门控：未连接或重连期间返回 `503` / SOCKS5 `0x02`，断线瞬间立即取消所有活跃转发流；单一总握手超时防御慢速连接耗尽（上限 256 并发），并拦截回环、链路本地、组播、广播、IPv4 映射 IPv6 及本机各网卡 IP 防止 SSRF。
 
 ## HTTPS 正向代理客户端
 

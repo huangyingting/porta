@@ -6,7 +6,7 @@ Porta 网关面向单台 Linux 虚机开箱即用，同时也支持无缝扩展�
 
 ## 系统要求
 
-- 一台具备公网 IPv4（建议同时具备公网 IPv6）的 Linux（`amd64` 或 `arm64`）主机，运行 `systemd`，支持 `/dev/net/tun`、`iptables` 与可选 `nftables`。
+- 一台具备公网 IPv4（建议同时具备公网 IPv6）的 Linux（`amd64` 或 `arm64`）主机，运行 `systemd`，支持 `/dev/net/tun` 与 `nftables`（NAT 转发与宿主防探测规则均由 `nftables` 原子托管）。
 - 指向该主机公网 IP 的域名。
 - 防火墙策略：放行监听端口（默认 **443**）的 **TCP 与 UDP**；若使用内置 Let's Encrypt HTTP-01 自动签发证书，同时放行 **TCP 80**。
 - `gh`（GitHub CLI，已登录私有仓库访问权限）或具备下载发布产物权限的 `GH_TOKEN`。
@@ -62,7 +62,7 @@ sudo sed -n 's/^PORTA_ADMIN_TOKEN=//p' /etc/porta/porta.env
 sudo sed -n 's/^PORTA_TOKEN=//p' /etc/porta/porta.env
 ```
 
-如需在无客户端直连 GitHub 的环境启用浏览器门户一键分发，默认已由 `deploy.sh` 将当前版本客户端镜像下载至 `/var/lib/porta/downloads/`。
+如需在无客户端直连 GitHub 的环境启用浏览器下载门户一键分发，默认已由 `deploy.sh` 将当前版本客户端镜像（含 Linux AMD64/ARM64 CLI、Linux 桌面端、Windows AMD64 与 ARM64 ZIP 及分架构 Android APK）及 `CLIENT_VERSION` 下载并校验至 `/var/lib/porta/downloads/`；同时公开端口上的 `GET /v1/version` 会依据 `CLIENT_VERSION` 为客户端应用提供更新提醒（启用 `--disable-public-portal` 时自动隐藏）。
 
 ## 主动探测伪装与自选 SNI
 

@@ -154,3 +154,18 @@ flowchart LR
 - **Linux 桌面（`LinuxSocketBackend`）：** 通过 `/run/porta-client/control.sock` Unix Domain Socket 与 root 权限 `porta-client --daemon` 异步通信，GUI 进程完全无特权。
 - **Windows 桌面（`WindowsFfiBackend`）：** 通过 `dart:ffi` 直接调用 `porta_windows.dll` C-ABI 导出（每个入口均包裹 `catch_unwind` 并支持超时优雅关闭），底层操作 Wintun、WFP 防泄漏子层、DPAPI 与 TPM 2.0。
 - **Android / iOS / macOS（`MethodChannelBackend`）：** 通过 Flutter `MethodChannel` 与 `EventChannel` 对接平台宿主——Android 驱动 `TunnelService`（`VpnService` + JNI `libporta_android.so` + Keystore）；iOS & macOS 驱动 `NETunnelProviderManager` + [`PortaKit`](../../apple/README.md)（`NEPacketTunnelProvider` + `libporta.a` + 共享 Keychain）。
+
+## 客户端关键设计与工程权衡
+
+- **自适应手机 / 平板 / 桌面布局：** 统一 Flutter UI 按 Material 3 断点分为 `compact`（`<720px`）、`medium`（`720–1079px`）与 `expanded`（`>=1080px`）。手机使用底部 `NavigationBar` 与抽屉编辑器；平板与宽屏桌面切换为左侧 `NavigationRail`、双栏总览仪表盘、多列配置网格及居中弹窗编辑器。
+- **原生托盘、快捷磁贴与自动重连策略：**
+  - **macOS** 提供 `NSStatusItem` 菜单栏图标且关闭窗口隐藏到托盘；
+  - **Windows** 提供 Win32 托盘，通过 `ChangeWindowMessageFilterEx` 跨 UIPI 放行 `TaskbarCreated` 与托盘回调（确保非提权 Explorer 能与提权 `porta.exe` 正常交互），并以 `WM_CLOSE` 触发优雅退出；
+  - **Linux** 通过 GIO D-Bus 暴露 `StatusNotifierItem`（监听 `StatusNotifierWatcher` 重启并经 `gtk_menu_popup_at_rect` 弹出右键菜单）；
+  - **Android** 提供快捷设置磁贴（连接中/重试中均显示活跃以便一键停止）与 Always-On VPN，并将 `lastActiveProfileId` 与 `selectedProfileId` 分离持久化，确保系统 `START_STICKY` 重启时恢复原先活跃的配置而非误切至新浏览的配置；
+  - **Apple** 在按需连接中叠加**受信任 Wi-Fi SSID**（`NEOnDemandRuleDisconnect`，仅按换行分割以保留合法 SSID 中的逗号）。
+- **`porta://` 深度链接与原生扫码：** 五大平台均注册 `porta://` 协议（含 iOS `SceneDelegate` 冷/热启动转发、Windows `WM_COPYDATA` 单实例转发及启动缓冲与 `SecureZeroMemory` 清零、Linux `main.cc` 就地擦除进程 `argv` 避免 `/proc/<pid>/cmdline` 残留令牌）；Android 与 iOS 均内置原生相机扫码器。导入链接一律进入确认表单（含绕过/中继/规避规则时自动展开高级选项），绝不静默保存。
+- **自定义 CIDR 与域名直连分流权衡：** `excludeRoutes` 经严格 IPv4/IPv6 语法校验后从全隧道路由表扣除；`excludeDomains` 在建连前（隧道 DNS 接管前）通过有界 2 秒并发解析生成去重 `/32`、`/128` 主机绕过路由（Apple 端在重连期间复用缓存避免死隧道 DNS 阻塞）。因匹配发生在解析后的 IP 层，与其它站点共享 CDN Anycast IP 的域名可能导致同 IP 站点一并直连。
+- **实时出口探测与首选节点切换：** 全平台回报实际连接的出口节点（含 Apple `TunnelReport.server`）。`GatewayProber` 以每批 8 个并发探测最多 64 个网关 RTT；在 Linux/Windows 桌面端对活跃配置切换首选节点时，`PortaController` 会先断开、等待守护进程彻底停稳（`_waitUntilTunnelStopped`）、保存重排结果并自动重连。
+- **本地 HTTP `CONNECT` / SOCKS5 代理（`--local-proxy`）：** Linux 与 Windows 可开启纯 Rust 双协议本地代理（上限 256 并发，默认监听 `127.0.0.1:PORT`，可配 `0.0.0.0:PORT` 并配合 `allow_lan` 共享给局域网设备）。`LocalProxyGate` 仅在隧道处于 `Connected` 状态时允许出站，并在断线或重连瞬间立即取消所有存量转发流；整个握手共用单次截止时间防御慢速连接耗尽，保留跨 8 KiB 头边界的早期载荷，并在单次 DNS 解析后拦截回环、链路本地、组播、广播、IPv4 映射 IPv6 及本机各网卡 IP（Unix 通过 `getifaddrs`，Windows 通过适配器绑定校验）。
+- **门户自助与主从一致性：** `GET /portal/api/account` 允许配额用尽或到期但令牌有效且启用的账户继续查看配额与设备列表（停用或轮换令牌仍以 `401` 吊销）；`DELETE /portal/api/devices/{id}` 强制同源 CSRF 校验、按账户隔离与审计记录，且在只读边缘副本上返回 `403` 以保证单一写入事实源；`GET /v1/version` 优先返回下载目录中 `CLIENT_VERSION` 的客户端版本，并在隐身模式（`--disable-public-portal`）下自动隐藏。
