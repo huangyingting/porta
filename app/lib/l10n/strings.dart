@@ -153,6 +153,14 @@ class PortaStrings {
   String get copyDownloadLink => t('Copy Portal URL', '复制下载链接');
   String get downloadLinkCopied =>
       t('Portal download URL copied to clipboard.', '已复制客户端下载页链接。');
+  String get diagnosticsTitle => t('Network Diagnostics', '网络诊断');
+  String get runDiagnostics => t('Diagnose', '网络诊断');
+  String get rerunDiagnostics => t('Run again', '重新检测');
+  String get runningDiagnostics =>
+      t('Checking tunnel, gateways, and DNS...', '正在检测隧道、网关与 DNS...');
+  String get copyDiagnostics => t('Copy Report', '复制诊断报告');
+  String get diagnosticsCopied =>
+      t('Redacted diagnostic report copied.', '已复制脱敏诊断报告。');
 
   String statusLabel(String raw) {
     if (!isZh) return raw;

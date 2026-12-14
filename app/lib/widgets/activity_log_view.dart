@@ -18,6 +18,7 @@ class ActivityLogView extends StatelessWidget {
     required this.onExport,
     required this.onClear,
     required this.onRestoreNetwork,
+    this.onDiagnose,
   });
 
   final List<String> lines;
@@ -30,6 +31,7 @@ class ActivityLogView extends StatelessWidget {
   final Future<String?> Function() onExport;
   final VoidCallback onClear;
   final VoidCallback onRestoreNetwork;
+  final VoidCallback? onDiagnose;
 
   @override
   Widget build(BuildContext context) {
@@ -110,6 +112,12 @@ class ActivityLogView extends StatelessWidget {
           icon: const Icon(Icons.healing_rounded, size: 15),
           label: Text(strings.restoreNetwork),
         ),
+        if (onDiagnose != null)
+          OutlinedButton.icon(
+            onPressed: onDiagnose,
+            icon: const Icon(Icons.health_and_safety_outlined, size: 15),
+            label: Text(strings.runDiagnostics),
+          ),
       ],
     );
 

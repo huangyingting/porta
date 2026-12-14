@@ -6,6 +6,7 @@ import 'package:material_ui/material_ui.dart';
 import '../l10n/strings.dart';
 import '../models/porta_models.dart';
 import 'desktop_tray.dart';
+import 'diagnostics.dart';
 import 'gateway_prober.dart';
 import 'porta_backend.dart';
 import 'update_checker.dart';
@@ -15,6 +16,7 @@ class PortaController extends ChangeNotifier {
     required this.backend,
     this.gatewayProber = const GatewayProber(),
     this.updateChecker = const UpdateChecker(),
+    this.diagnosticsRunner = const NetworkDiagnosticsRunner(),
     ThemeMode initialThemeMode = ThemeMode.dark,
     PortaLocale initialLocale = PortaLocale.en,
   })  : _themeMode = initialThemeMode,
@@ -25,6 +27,7 @@ class PortaController extends ChangeNotifier {
   final PortaBackend backend;
   final GatewayProber gatewayProber;
   final UpdateChecker updateChecker;
+  final NetworkDiagnosticsRunner diagnosticsRunner;
   ThemeMode _themeMode;
   PortaLocale _locale;
   PortaSnapshot _snapshot = const PortaSnapshot();
@@ -394,6 +397,14 @@ class PortaController extends ChangeNotifier {
       _notify();
     }
     return info;
+  }
+
+  Future<DiagnosticReport> runDiagnostics() {
+    return diagnosticsRunner.run(
+      snapshot: _snapshot,
+      strings: strings,
+      prober: gatewayProber,
+    );
   }
 
   Future<void> probeAllGateways() async {

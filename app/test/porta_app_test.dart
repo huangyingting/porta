@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io';
 
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -6,6 +7,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:porta_app/l10n/strings.dart';
 import 'package:porta_app/main.dart';
 import 'package:porta_app/models/porta_models.dart';
+import 'package:porta_app/services/diagnostics.dart';
 import 'package:porta_app/services/gateway_prober.dart';
 import 'package:porta_app/services/porta_backend.dart';
 import 'package:porta_app/services/porta_controller.dart';
@@ -1163,6 +1165,64 @@ void main() {
     await tester.tap(find.byIcon(Icons.close_rounded));
     await tester.pumpAndSettle();
     expect(find.text('Update available: v9.9.9'), findsNothing);
+
+    controller.dispose();
+  });
+
+  testWidgets('One-tap Network Diagnostics evaluates checks and redacts secrets',
+      (WidgetTester tester) async {
+    tester.view.physicalSize = const Size(768, 1024);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(() {
+      tester.view.resetPhysicalSize();
+      tester.view.resetDevicePixelRatio();
+    });
+
+    final backend = _FakeBackend();
+    final controller = PortaController(
+      backend: backend,
+      gatewayProber: GatewayProber(
+        probeEndpoint: (url, _) async => GatewayProbeResult(
+          url: url,
+          host: Uri.parse(url).host,
+          latencyMs: 42,
+          reachable: true,
+        ),
+      ),
+      diagnosticsRunner: NetworkDiagnosticsRunner(
+        dnsLookup: (_) async => <InternetAddress>[
+          InternetAddress('198.51.100.10'),
+        ],
+      ),
+    );
+    await tester.pumpWidget(PortaApp(controller: controller));
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.byTooltip('Network Diagnostics'));
+    await tester.pumpAndSettle();
+
+    expect(find.text('Network Diagnostics'), findsOneWidget);
+    expect(find.text('Profile configuration'), findsOneWidget);
+    expect(find.text('Gateway reachability'), findsOneWidget);
+    expect(find.textContaining('42 ms'), findsOneWidget);
+    expect(find.text('DNS resolution'), findsOneWidget);
+    expect(find.text('Copy Report'), findsOneWidget);
+
+    final redacted = DiagnosticReport(
+      generatedAt: DateTime.utc(2026, 12, 14),
+      platform: 'linux',
+      version: '1.0.0',
+      checks: const <DiagnosticCheck>[
+        DiagnosticCheck(
+          title: 'Link',
+          detail: 'porta://profile?token=supersecret&manifest_secret=abc',
+          severity: DiagnosticSeverity.pass,
+        ),
+      ],
+    ).toRedactedText();
+    expect(redacted, isNot(contains('supersecret')));
+    expect(redacted, isNot(contains('=abc')));
+    expect(redacted, contains('token=<redacted>'));
 
     controller.dispose();
   });

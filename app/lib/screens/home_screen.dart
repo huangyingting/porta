@@ -8,6 +8,7 @@ import '../services/update_checker.dart';
 import '../theme/porta_theme.dart';
 import '../theme/responsive.dart';
 import '../widgets/activity_log_view.dart';
+import '../widgets/diagnostics_dialog.dart';
 import '../widgets/profile_card.dart';
 import '../widgets/profile_editor_sheet.dart';
 import '../widgets/status_hero_card.dart';
@@ -293,6 +294,15 @@ class _HomeScreenState extends State<HomeScreen> {
                 ),
               ),
               IconButton(
+                tooltip: s.diagnosticsTitle,
+                onPressed: _openDiagnostics,
+                icon: Icon(
+                  Icons.health_and_safety_outlined,
+                  size: 19,
+                  color: palette.textSecondary,
+                ),
+              ),
+              IconButton(
                 tooltip: s.addProfile,
                 onPressed: () => _openEditor(),
                 icon: Icon(Icons.add_circle_outline_rounded, color: palette.accent),
@@ -406,6 +416,16 @@ class _HomeScreenState extends State<HomeScreen> {
       onConnect: () => _ctrl.connectProfile(profile.id),
       onEdit: () => _openEditor(existing: profile),
       onDelete: () => _confirmDelete(profile),
+    );
+  }
+
+  Future<void> _openDiagnostics() async {
+    await showDialog<void>(
+      context: context,
+      builder: (ctx) => DiagnosticsDialog(
+        strings: _ctrl.strings,
+        onRun: _ctrl.runDiagnostics,
+      ),
     );
   }
 
@@ -730,6 +750,7 @@ class _HomeScreenState extends State<HomeScreen> {
       onExport: _ctrl.exportActivityLog,
       onClear: _ctrl.requestClearActivity,
       onRestoreNetwork: _ctrl.restoreNetwork,
+      onDiagnose: _openDiagnostics,
     );
   }
 }
