@@ -95,6 +95,7 @@ private struct ParsedMacPortaProfileLink {
   let relay: String
   let relays: [String]
   let excludeRoutes: [String]
+  let excludeDomains: [String]
   let transport: String
   let evasion: String
   let tlsEch: String
@@ -295,6 +296,24 @@ private struct ParsedMacPortaProfileLink {
       relay: singleRelay,
       relays: originRelays,
       excludeRoutes: all(["exclude"]),
+      excludeDomains: {
+        var out: [String] = []
+        for raw in all(["exclude_domain", "exclude_domains", "excludeDomain", "excludeDomains"]) {
+          for part in raw.split(separator: ",") {
+            let clean = String(part)
+              .trimmingCharacters(in: .whitespacesAndNewlines)
+              .lowercased()
+              .trimmingCharacters(in: CharacterSet(charactersIn: "."))
+            let stripped = clean.hasPrefix("*.") ? String(clean.dropFirst(2)) : clean
+            if !stripped.isEmpty && !out.contains(stripped) {
+              out.append(stripped)
+              if out.count >= 64 { break }
+            }
+          }
+          if out.count >= 64 { break }
+        }
+        return out
+      }(),
       transport: first(["transport"]),
       evasion: resolvedEvasion,
       tlsEch: rawTlsEch,
@@ -338,6 +357,7 @@ private final class PortaMacBridge: NSObject, FlutterStreamHandler {
   private var activity: [String] = []
   private var extensionLogs: [String] = []
   private var latestReportInfo: [String: Any]?
+  private var latestConnectedServer: String?
   private var latestBytesUploaded: UInt64 = 0
   private var latestBytesDownloaded: UInt64 = 0
   private var latestUploadRate: UInt64 = 0
@@ -915,6 +935,10 @@ private final class PortaMacBridge: NSObject, FlutterStreamHandler {
       excludeDomains = explicitDomains
         .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
         .filter { !$0.isEmpty }
+    } else if let link = parsedLink, !link.excludeDomains.isEmpty {
+      excludeDomains = link.excludeDomains
+        .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+        .filter { !$0.isEmpty }
     } else {
       excludeDomains = prevOpts["excludeDomains"] as? [String] ?? []
     }
@@ -1181,6 +1205,7 @@ private final class PortaMacBridge: NSObject, FlutterStreamHandler {
           let session = manager.connection as? NETunnelProviderSession
     else {
       latestReportInfo = nil
+      latestConnectedServer = nil
       syncReportTimer(connected: false)
       completion?()
       return
@@ -1195,6 +1220,9 @@ private final class PortaMacBridge: NSObject, FlutterStreamHandler {
           }
           if let data,
              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+            if let server = json["server"] as? String, !server.isEmpty {
+              self.latestConnectedServer = server
+            }
             if let info = json["info"] as? [String: Any] {
               self.latestReportInfo = info
               self.reconcileSplitTunnelFlag(manager: manager, info: info)
@@ -1253,6 +1281,7 @@ private final class PortaMacBridge: NSObject, FlutterStreamHandler {
       refreshActiveReport { [weak self] in self?.sendSnapshotNow() }
     } else {
       latestReportInfo = nil
+      latestConnectedServer = nil
       syncReportTimer(connected: false)
       sendSnapshotNow()
     }
@@ -1326,7 +1355,7 @@ private final class PortaMacBridge: NSObject, FlutterStreamHandler {
     let disconnecting = activeStatus == .disconnecting
     let hasError = !connected && !running && !disconnecting && (!lastDisconnectDetail.isEmpty || !lastAccountDenial.isEmpty)
     let tone = connected ? "connected" : (hasError ? "danger" : (running || disconnecting ? "working" : "offline"))
-    let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.1.78"
+    let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.1.79"
     let connectedAt = (connected ? activeConnectedDate : nil).map { isoFormatter.string(from: $0) } ?? ""
     let reportInfo = connected ? latestReportInfo : nil
     let accountInfo = reportInfo?["account"] as? [String: Any]
@@ -1357,7 +1386,8 @@ private final class PortaMacBridge: NSObject, FlutterStreamHandler {
       "mtu": (reportInfo?["mtu"] as? Int) ?? 0,
       "connectedAt": connectedAt,
       "connectedServer": connected
-        ? ((reportInfo?["server"] as? String)
+        ? (latestConnectedServer
+            ?? (reportInfo?["server"] as? String)
             ?? (managers[activeID]?.protocolConfiguration as? NETunnelProviderProtocol)?.providerConfiguration?["serverOrigin"] as? String
             ?? (managers[activeID]?.protocolConfiguration as? NETunnelProviderProtocol)?.serverAddress
             ?? "")

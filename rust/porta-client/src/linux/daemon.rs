@@ -907,10 +907,17 @@ impl Daemon {
         let token = if token.is_empty() {
             if let Some(idx) = index {
                 let existing = &store.profiles[idx];
-                let new_destination = (!server_url.is_empty() && server_url != existing.server_url)
-                    || backup_servers
-                        .iter()
-                        .any(|srv| !existing.backup_servers.contains(srv))
+                let allowed_origins: Vec<_> = std::iter::once(existing.server_url.as_str())
+                    .chain(existing.backup_servers.iter().map(String::as_str))
+                    .filter(|s| !s.trim().is_empty())
+                    .filter_map(|s| parse_origin(s.trim()).ok())
+                    .collect();
+                let next_origins: Vec<_> = std::iter::once(server_url.as_str())
+                    .chain(backup_servers.iter().map(String::as_str))
+                    .filter(|s| !s.trim().is_empty())
+                    .filter_map(|s| parse_origin(s.trim()).ok())
+                    .collect();
+                let new_destination = next_origins.iter().any(|u| !allowed_origins.contains(u))
                     || manifest_sources
                         .iter()
                         .any(|src| !existing.manifest_sources.contains(src))
@@ -1137,29 +1144,44 @@ impl Daemon {
                 return;
             }
         };
-        let _local_proxy = if profile.local_proxy.trim().is_empty() {
+        let proxy_active = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let local_proxy = if profile.local_proxy.trim().is_empty() {
             None
         } else {
             match crate::local_proxy::parse_bind_addr(&profile.local_proxy) {
-                Ok(addr) => {
-                    match crate::local_proxy::LocalProxy::start(addr, cancellation.clone()).await {
-                        Ok(proxy) => {
-                            self.log(&format!(
-                                "Local HTTP/SOCKS5 proxy listening on {}",
-                                proxy.local_addr()
-                            ));
-                            Some(proxy)
-                        }
-                        Err(err) => {
-                            self.log(&format!("Local proxy failed to bind {addr}: {err}"));
-                            None
-                        }
+                Ok(addr) => match crate::local_proxy::LocalProxy::start(
+                    addr,
+                    Arc::clone(&proxy_active),
+                    cancellation.clone(),
+                )
+                .await
+                {
+                    Ok(proxy) => {
+                        self.log(&format!(
+                            "Local HTTP/SOCKS5 proxy listening on {} (active while connected)",
+                            proxy.local_addr()
+                        ));
+                        Some(proxy)
                     }
-                }
+                    Err(err) => {
+                        self.log(&format!("Local proxy failed to bind {addr}: {err}"));
+                        None
+                    }
+                },
                 Err(err) => {
                     self.log(&format!("Ignoring invalid local proxy setting: {err}"));
                     None
                 }
+            }
+        };
+        let observer = {
+            let proxy_gate = Arc::clone(&proxy_active);
+            move |event: Event| {
+                proxy_gate.store(
+                    event.state == State::Connected,
+                    std::sync::atomic::Ordering::Release,
+                );
+                observer(event);
             }
         };
         let result = client::run(
@@ -1216,6 +1238,10 @@ impl Daemon {
             observer,
         )
         .await;
+        proxy_active.store(false, std::sync::atomic::Ordering::Release);
+        if let Some(proxy) = local_proxy {
+            proxy.shutdown().await;
+        }
         let recovery = network_recovery(&self.config.network_state);
         let mut status = self.lock_status();
         status.running = false;
@@ -2041,6 +2067,24 @@ mod tests {
         assert!(
             redirect_err.contains("re-enter the access token"),
             "{redirect_err}"
+        );
+        // Promoting an already-configured backup gateway (preferred-exit switch)
+        // preserves the saved token without asking the user to re-enter it.
+        let promoted = request(
+            &socket,
+            &json!({"command": "save_profile", "input": {"id": id, "name": "Work",
+                "serverUrl": "https://backup.example.com",
+                "backupServers": ["https://vpn.example.com"]}}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            promoted["profiles"][0]["serverUrl"],
+            "https://backup.example.com"
+        );
+        assert_eq!(
+            promoted["profiles"][0]["backupServers"],
+            json!(["https://vpn.example.com"])
         );
         request(
             &socket,

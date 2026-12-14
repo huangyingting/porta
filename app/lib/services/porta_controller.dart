@@ -47,7 +47,8 @@ class PortaController extends ChangeNotifier {
   bool _probingGateways = false;
   UpdateInfo? _availableUpdate;
   String? _dismissedUpdateVersion;
-  bool _checkedForUpdates = false;
+  String? _checkedUpdateOrigin;
+  bool _checkingForUpdates = false;
   LogFilter _logFilter = LogFilter.all;
   bool _confirmClearArmed = false;
 
@@ -171,12 +172,21 @@ class PortaController extends ChangeNotifier {
       _linkSub?.cancel();
       _linkSub = backend.incomingLinks.listen(submitIncomingProfileUri);
       final launchedLink = await backend.consumeInitialLink();
-      if (launchedLink != null && !_disposed) {
+      if (_disposed) return;
+      if (launchedLink != null) {
         submitIncomingProfileUri(launchedLink);
       }
       _trayBridge ??= DesktopTrayBridge(
         onToggleConnection: togglePrimaryConnection,
+        onDeepLink: submitIncomingProfileUri,
       )..attach();
+      unawaited(
+        _trayBridge!.consumeInitialLink().then((trayLaunchLink) {
+          if (trayLaunchLink != null && !_disposed) {
+            submitIncomingProfileUri(trayLaunchLink);
+          }
+        }),
+      );
       _initialized = true;
       await refresh();
       if (connectAtLogin && !_disposed) {
@@ -249,8 +259,11 @@ class PortaController extends ChangeNotifier {
       _trafficHistory.clear();
     }
     _trayBridge?.syncSnapshot(_snapshot);
-    if (!_checkedForUpdates && _snapshot.profiles.isNotEmpty) {
-      _checkedForUpdates = true;
+    final updateOrigin = _resolveUpdateOrigin();
+    if (updateOrigin.isNotEmpty &&
+        _snapshot.version.isNotEmpty &&
+        _checkedUpdateOrigin != updateOrigin &&
+        !_checkingForUpdates) {
       unawaited(checkForUpdates());
     }
     _notify();
@@ -379,24 +392,36 @@ class PortaController extends ChangeNotifier {
     _notify();
   }
 
-  Future<UpdateInfo?> checkForUpdates() async {
-    if (_disposed) return null;
-    final origin = _snapshot.connectedServer.isNotEmpty
-        ? _snapshot.connectedServer
-        : (_snapshot.activeProfile?.serverUrl.isNotEmpty == true
-            ? _snapshot.activeProfile!.serverUrl
-            : (_snapshot.selectedProfile?.serverUrl ?? ''));
-    if (origin.isEmpty || _snapshot.version.isEmpty) return null;
-    final info = await updateChecker.check(
-      gatewayOrigin: origin,
-      currentVersion: _snapshot.version,
-    );
-    if (_disposed) return null;
-    if (info != null) {
-      _availableUpdate = info;
-      _notify();
+  String _resolveUpdateOrigin() {
+    if (_snapshot.connectedServer.isNotEmpty) {
+      return _snapshot.connectedServer;
     }
-    return info;
+    if (_snapshot.activeProfile?.serverUrl.isNotEmpty == true) {
+      return _snapshot.activeProfile!.serverUrl;
+    }
+    return _snapshot.selectedProfile?.serverUrl ?? '';
+  }
+
+  Future<UpdateInfo?> checkForUpdates() async {
+    if (_disposed || _checkingForUpdates) return null;
+    final origin = _resolveUpdateOrigin();
+    if (origin.isEmpty || _snapshot.version.isEmpty) return null;
+    _checkingForUpdates = true;
+    try {
+      final info = await updateChecker.check(
+        gatewayOrigin: origin,
+        currentVersion: _snapshot.version,
+      );
+      if (_disposed) return null;
+      _checkedUpdateOrigin = origin;
+      if (info != null) {
+        _availableUpdate = info;
+        _notify();
+      }
+      return info;
+    } finally {
+      _checkingForUpdates = false;
+    }
   }
 
   Future<DiagnosticReport> runDiagnostics() {
@@ -410,6 +435,11 @@ class PortaController extends ChangeNotifier {
   Future<void> probeAllGateways() async {
     if (_disposed || _probingGateways) return;
     final urls = <String>[];
+    final prioritized = _snapshot.activeProfile ?? _snapshot.selectedProfile;
+    if (prioritized != null) {
+      if (prioritized.serverUrl.isNotEmpty) urls.add(prioritized.serverUrl);
+      urls.addAll(prioritized.backupServers);
+    }
     for (final profile in _snapshot.profiles) {
       if (profile.serverUrl.isNotEmpty) urls.add(profile.serverUrl);
       urls.addAll(profile.backupServers);

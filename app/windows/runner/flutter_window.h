@@ -43,9 +43,11 @@ class FlutterWindow : public Win32Window {
   std::unique_ptr<flutter::MethodChannel<flutter::EncodableValue>> tray_channel_;
 
   NOTIFYICONDATAW tray_icon_{};
+  UINT taskbar_created_msg_ = 0;
   bool tray_icon_added_ = false;
   bool tray_running_ = false;
   std::wstring tray_status_ = L"Disconnected";
+  std::wstring tray_tip_ = L"Porta — Disconnected";
 };
 
 #endif  // RUNNER_FLUTTER_WINDOW_H_

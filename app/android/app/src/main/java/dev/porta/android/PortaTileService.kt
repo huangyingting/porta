@@ -21,12 +21,14 @@ internal fun classifyQuickTile(
     status: String,
     hasProfile: Boolean,
     profileName: String?,
+    isRunning: Boolean = false,
 ): QuickTileVisual {
     val trimmed = status.trim()
     val connected = trimmed.startsWith("Connected")
     val connecting = trimmed == "Connecting" ||
         trimmed.startsWith("Reconnecting") ||
-        trimmed.startsWith("Waiting for a network")
+        trimmed.startsWith("Waiting for a network") ||
+        trimmed.contains("retrying in", ignoreCase = true)
     val labelProfile = profileName?.trim().orEmpty()
     return when {
         connected -> QuickTileVisual(
@@ -34,7 +36,7 @@ internal fun classifyQuickTile(
             isConnectingOrConnected = true,
             subtitle = labelProfile.ifEmpty { "Connected" },
         )
-        connecting -> QuickTileVisual(
+        connecting || isRunning -> QuickTileVisual(
             tileState = Tile.STATE_ACTIVE,
             isConnectingOrConnected = true,
             subtitle = "Connecting",
@@ -78,7 +80,12 @@ class PortaTileService : TileService() {
         val profiles = store.profiles()
         val selectedId = store.selectedProfileId()
         val profile = profiles.firstOrNull { it.id == selectedId } ?: profiles.firstOrNull()
-        val visual = classifyQuickTile(TunnelService.currentStatus(), profile != null, profile?.name)
+        val visual = classifyQuickTile(
+            TunnelService.currentStatus(),
+            profile != null,
+            profile?.name,
+            isRunning = TunnelService.isRunning(),
+        )
 
         if (visual.isConnectingOrConnected) {
             startService(Intent(this, TunnelService::class.java).setAction(TunnelService.ACTION_STOP))
@@ -119,7 +126,12 @@ class PortaTileService : TileService() {
         val profiles = store.profiles()
         val activeId = TunnelService.currentProfileId() ?: store.selectedProfileId()
         val profile = profiles.firstOrNull { it.id == activeId } ?: profiles.firstOrNull()
-        val visual = classifyQuickTile(TunnelService.currentStatus(), profile != null, profile?.name)
+        val visual = classifyQuickTile(
+            TunnelService.currentStatus(),
+            profile != null,
+            profile?.name,
+            isRunning = TunnelService.isRunning(),
+        )
 
         tile.label = getString(R.string.app_name)
         tile.state = visual.tileState

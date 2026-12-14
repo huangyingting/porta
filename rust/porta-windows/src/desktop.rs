@@ -939,12 +939,14 @@ impl Controller {
                         .map_err(|error| (error.to_string(), None))?,
                 )
             };
-            let _local_proxy = if profile.local_proxy.trim().is_empty() {
+            let proxy_active = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let local_proxy = if profile.local_proxy.trim().is_empty() {
                 None
             } else {
                 match porta_client::local_proxy::parse_bind_addr(&profile.local_proxy) {
                     Ok(addr) => match porta_client::local_proxy::LocalProxy::start(
                         addr,
+                        Arc::clone(&proxy_active),
                         cancellation.clone(),
                     )
                     .await
@@ -954,7 +956,7 @@ impl Controller {
                                 let _ = add_activity(
                                     &mut state,
                                     &format!(
-                                        "Local HTTP/SOCKS5 proxy listening on {}",
+                                        "Local HTTP/SOCKS5 proxy listening on {} (active while connected)",
                                         proxy.local_addr()
                                     ),
                                 );
@@ -975,7 +977,8 @@ impl Controller {
                 }
             };
             let observer_controller = Arc::clone(&self);
-            match client::run(
+            let proxy_gate = Arc::clone(&proxy_active);
+            let client_outcome = client::run(
                 client::Config {
                     servers,
                     token,
@@ -1017,10 +1020,18 @@ impl Controller {
                 cancellation,
                 Arc::new(move |event| {
                     observer_controller.handle_connection_event(event);
+                    let connected = observer_controller
+                        .lock_state()
+                        .is_ok_and(|state| state.connected);
+                    proxy_gate.store(connected, std::sync::atomic::Ordering::Release);
                 }),
             )
-            .await
-            {
+            .await;
+            proxy_active.store(false, std::sync::atomic::Ordering::Release);
+            if let Some(proxy) = local_proxy {
+                proxy.shutdown().await;
+            }
+            match client_outcome {
                 Ok(()) | Err(client::RunError::Cancelled) => Ok(()),
                 Err(error) => Err((
                     error.to_string(),

@@ -149,6 +149,17 @@ class _ProfileEditorSheetState extends State<ProfileEditorSheet> {
     }
   }
 
+  bool _hasImportedAdvancedOptions(ParsedProfileUri parsed) {
+    return parsed.backupServers.isNotEmpty ||
+        parsed.relay.isNotEmpty ||
+        parsed.echConfig.isNotEmpty ||
+        parsed.excludeRoutes.isNotEmpty ||
+        parsed.excludeDomains.isNotEmpty ||
+        parsed.bypassChina ||
+        (parsed.evasion.isNotEmpty && normalizeEvasion(parsed.evasion) != 'auto') ||
+        (parsed.tlsEch.isNotEmpty && normalizeTlsEch(parsed.tlsEch) != 'auto');
+  }
+
   void _applyProfileUriInitial(String raw) {
     final parsed = ParsedProfileUri.tryParse(raw);
     if (parsed == null) return;
@@ -168,6 +179,9 @@ class _ProfileEditorSheetState extends State<ProfileEditorSheet> {
     _echConfigCtrl.text = parsed.echConfig;
     _excludeRoutesCtrl.text = parsed.excludeRoutes.join('\n');
     _excludeDomainsCtrl.text = parsed.excludeDomains.join('\n');
+    if (_hasImportedAdvancedOptions(parsed)) {
+      _showAdvanced = true;
+    }
     _quickUriSynced = true;
     _quickFeedback = widget.strings.t(
       'Profile link parsed — tap Save Profile to finish.',
@@ -221,6 +235,9 @@ class _ProfileEditorSheetState extends State<ProfileEditorSheet> {
       _echConfigCtrl.text = parsed.echConfig;
       _excludeRoutesCtrl.text = parsed.excludeRoutes.join('\n');
       _excludeDomainsCtrl.text = parsed.excludeDomains.join('\n');
+      if (_hasImportedAdvancedOptions(parsed)) {
+        _showAdvanced = true;
+      }
       _quickUriSynced = true;
       _saveError = null;
       _quickFeedback = widget.strings.t(
@@ -294,6 +311,8 @@ class _ProfileEditorSheetState extends State<ProfileEditorSheet> {
     final relay = _relayCtrl.text.trim();
     final echConfig = _echConfigCtrl.text.trim();
     final rawServer = _serverCtrl.text.trim();
+    final isRawPastedPortaUri =
+        !_quickUriSynced && !_isEdit && rawServer.toLowerCase().startsWith('porta://');
     final baseUri = _importedProfileUri ?? rawServer;
     final serverUrl = (_quickUriSynced || _isEdit) && baseUri.toLowerCase().startsWith('porta://')
         ? ParsedProfileUri.syncFormOverrides(
@@ -323,14 +342,16 @@ class _ProfileEditorSheetState extends State<ProfileEditorSheet> {
       token: token,
       allowLan: _allowLan,
       connectAtLogin: _connectAtLogin,
-      bypassChina: _bypassChina,
+      bypassChina: isRawPastedPortaUri && !_bypassChina ? null : _bypassChina,
       relay: relay,
       browser: _browser,
       evasion: _evasion,
       tlsEch: _tlsEch,
       echConfig: echConfig,
-      excludeRoutes: excludeRoutes,
-      excludeDomains: excludeDomains,
+      excludeRoutes:
+          isRawPastedPortaUri && excludeRoutes.isEmpty ? null : excludeRoutes,
+      excludeDomains:
+          isRawPastedPortaUri && excludeDomains.isEmpty ? null : excludeDomains,
       trustedWifiSsids: widget.supportsTrustedWifiSsids
           ? _trustedWifiSsidsCtrl.text
               .split(RegExp(r'[\r\n,]+'))
@@ -694,6 +715,8 @@ class _ProfileEditorSheetState extends State<ProfileEditorSheet> {
                   decoration: InputDecoration(
                     labelText: s.excludeDomainsLabel,
                     hintText: s.excludeDomainsHint,
+                    helperText: s.excludeDomainsHelper,
+                    helperMaxLines: 2,
                   ),
                   validator: (val) {
                     if (val == null || val.trim().isEmpty) return null;

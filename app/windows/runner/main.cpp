@@ -22,6 +22,27 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
   std::vector<std::string> command_line_arguments =
       GetCommandLineArguments();
 
+  for (const auto& arg : command_line_arguments) {
+    if (arg.size() >= 8 && _strnicmp(arg.c_str(), "porta://", 8) == 0 &&
+        arg.size() <= 16384) {
+      HWND existing = ::FindWindowW(L"FLUTTER_RUNNER_WIN32_WINDOW", L"Porta");
+      if (existing != nullptr) {
+        COPYDATASTRUCT cds{};
+        cds.dwData = 0x504F5254;  // "PORT"
+        cds.cbData = static_cast<DWORD>(arg.size());
+        cds.lpData = const_cast<char*>(arg.data());
+        ::SendMessageW(existing, WM_COPYDATA, 0,
+                       reinterpret_cast<LPARAM>(&cds));
+        ::ShowWindow(existing, SW_SHOW);
+        ::ShowWindow(existing, SW_RESTORE);
+        ::SetForegroundWindow(existing);
+        ::CoUninitialize();
+        return EXIT_SUCCESS;
+      }
+      break;
+    }
+  }
+
   project.set_dart_entrypoint_arguments(std::move(command_line_arguments));
 
   FlutterWindow window(project);

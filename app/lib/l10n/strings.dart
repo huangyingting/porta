@@ -148,6 +148,10 @@ class PortaStrings {
       t('Bypass domains (one per line)', '直连绕过域名（每行一个）');
   String get excludeDomainsHint =>
       t('e.g. corp.example.com or bank.cn', '例如 corp.example.com 或 bank.cn');
+  String get excludeDomainsHelper => t(
+        'Resolved to host IP routes at connect time; shared CDN IPs may also bypass.',
+        '连接时解析为主机 IP 绕过路由；同享 CDN IP 的站点也会直连。',
+      );
   String updateAvailableTitle(String version) =>
       t('Update available: v$version', '发现新版本：v$version');
   String get copyDownloadLink => t('Copy Portal URL', '复制下载链接');

@@ -5,13 +5,18 @@ import 'package:flutter/services.dart';
 import '../models/porta_models.dart';
 
 /// Synchronizes Windows and Linux native system tray indicators with
-/// [PortaController] state and forwards tray toggle actions back into Dart.
+/// [PortaController] state and forwards tray actions & scrubbed desktop deep
+/// links back into Dart.
 class DesktopTrayBridge {
-  DesktopTrayBridge({required this.onToggleConnection});
+  DesktopTrayBridge({
+    required this.onToggleConnection,
+    this.onDeepLink,
+  });
 
   static const MethodChannel _channel = MethodChannel('dev.porta/desktop_tray');
 
   final Future<void> Function() onToggleConnection;
+  final void Function(String uri)? onDeepLink;
   bool _attached = false;
 
   bool get _supported {
@@ -28,9 +33,25 @@ class DesktopTrayBridge {
     _channel.setMethodCallHandler((call) async {
       if (call.method == 'toggleConnection') {
         await onToggleConnection();
+      } else if (call.method == 'deepLink') {
+        final raw = call.arguments;
+        if (raw is String && raw.trim().isNotEmpty) {
+          onDeepLink?.call(raw.trim());
+        }
       }
       return null;
     });
+  }
+
+  Future<String?> consumeInitialLink() async {
+    if (!_attached || !_supported) return null;
+    try {
+      final raw = await _channel.invokeMethod<String>('consumeInitialLink');
+      if (raw != null && raw.trim().isNotEmpty) {
+        return raw.trim();
+      }
+    } catch (_) {}
+    return null;
   }
 
   void syncSnapshot(PortaSnapshot snapshot) {

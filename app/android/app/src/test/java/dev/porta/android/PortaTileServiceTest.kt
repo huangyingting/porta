@@ -23,6 +23,16 @@ class PortaTileServiceTest {
         assertEquals(Tile.STATE_ACTIVE, reconnecting.tileState)
         assertTrue(reconnecting.isConnectingOrConnected)
 
+        val retrying = classifyQuickTile(
+            "Connection lost; retrying in 5s",
+            hasProfile = true,
+            profileName = "Tokyo",
+            isRunning = true,
+        )
+        assertEquals(Tile.STATE_ACTIVE, retrying.tileState)
+        assertTrue(retrying.isConnectingOrConnected)
+        assertEquals("Connecting", retrying.subtitle)
+
         val disconnected = classifyQuickTile("Disconnected", hasProfile = true, profileName = "Tokyo")
         assertEquals(Tile.STATE_INACTIVE, disconnected.tileState)
         assertFalse(disconnected.isConnectingOrConnected)

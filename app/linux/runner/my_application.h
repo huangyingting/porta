@@ -18,4 +18,13 @@ G_DECLARE_FINAL_TYPE(MyApplication,
  */
 MyApplication* my_application_new();
 
+/**
+ * my_application_set_initial_deep_link:
+ *
+ * Stores a scrubbed `porta://` launch URI so Flutter can consume it over the
+ * desktop tray channel without leaving the token in process `argv`.
+ */
+void my_application_set_initial_deep_link(MyApplication* self,
+                                          const gchar* uri);
+
 #endif  // FLUTTER_MY_APPLICATION_H_

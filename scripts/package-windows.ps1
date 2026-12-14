@@ -81,7 +81,42 @@ try {
 
     $wintunZip = Join-Path $stagingRoot "wintun.zip"
     $wintunDir = Join-Path $stagingRoot "wintun"
-    Invoke-WebRequest -Uri $wintunUrl -OutFile $wintunZip
+    $wintunCachePath = Join-Path ([IO.Path]::GetTempPath()) "porta-wintun-$wintunVersion.zip"
+    if ((Test-Path -LiteralPath $wintunCachePath) -and ((Get-FileHash $wintunCachePath -Algorithm SHA256).Hash -eq $wintunSha256)) {
+        Copy-Item -LiteralPath $wintunCachePath -Destination $wintunZip -Force
+    } else {
+        $downloaded = $false
+        $lastErr = $null
+        for ($attempt = 1; $attempt -le 4; $attempt++) {
+            try {
+                if ($attempt -le 2) {
+                    Invoke-WebRequest -Uri $wintunUrl -OutFile $wintunZip
+                } else {
+                    & curl.exe --fail --silent --show-error --location --retry 2 --output $wintunZip $wintunUrl
+                    if ($LASTEXITCODE -ne 0) {
+                        throw "curl.exe failed with exit code $LASTEXITCODE"
+                    }
+                }
+                if ((Test-Path -LiteralPath $wintunZip) -and ((Get-FileHash $wintunZip -Algorithm SHA256).Hash -eq $wintunSha256)) {
+                    $downloaded = $true
+                    break
+                }
+                $lastErr = "Wintun archive checksum mismatch on attempt $attempt"
+            } catch {
+                $lastErr = $_.Exception.Message
+            }
+            if (Test-Path -LiteralPath $wintunZip) {
+                Remove-Item -LiteralPath $wintunZip -Force -ErrorAction SilentlyContinue
+            }
+            if ($attempt -lt 4) {
+                Start-Sleep -Seconds ($attempt * 3)
+            }
+        }
+        if (-not $downloaded) {
+            throw "Failed to download verified Wintun archive: $lastErr"
+        }
+        Copy-Item -LiteralPath $wintunZip -Destination $wintunCachePath -Force -ErrorAction SilentlyContinue
+    }
     if ((Get-FileHash $wintunZip -Algorithm SHA256).Hash -ne $wintunSha256) {
         throw "Wintun archive checksum mismatch"
     }

@@ -52,6 +52,9 @@ class GatewayProber {
     }
   }
 
+  static const int maxProbedGateways = 64;
+  static const int _batchSize = 8;
+
   Future<Map<String, GatewayProbeResult>> probeAll(
     Iterable<String> urls, {
     Duration timeout = const Duration(seconds: 3),
@@ -66,14 +69,20 @@ class GatewayProber {
         continue;
       }
       unique.add(trimmed);
-      if (unique.length >= 12) break;
+      if (unique.length >= maxProbedGateways) break;
     }
     if (unique.isEmpty) return const <String, GatewayProbeResult>{};
-    final results = await Future.wait(
-      unique.map((u) => probeEndpoint(u, timeout)),
-    );
-    return <String, GatewayProbeResult>{
-      for (final res in results) res.url: res,
-    };
+    final out = <String, GatewayProbeResult>{};
+    for (var i = 0; i < unique.length; i += _batchSize) {
+      final end = (i + _batchSize).clamp(0, unique.length);
+      final batch = unique.sublist(i, end);
+      final results = await Future.wait(
+        batch.map((u) => probeEndpoint(u, timeout)),
+      );
+      for (final res in results) {
+        out[res.url] = res;
+      }
+    }
+    return out;
   }
 }
