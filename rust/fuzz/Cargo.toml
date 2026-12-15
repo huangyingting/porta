@@ -1,6 +1,6 @@
 [package]
 name = "porta-fuzz"
-version = "0.1.86"
+version = "0.1.87"
 edition = "2021"
 publish = false
 
@@ -55,6 +55,13 @@ bench = false
 [[bin]]
 name = "durations"
 path = "fuzz_targets/durations.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "profile_uris"
+path = "fuzz_targets/profile_uris.rs"
 test = false
 doc = false
 bench = false

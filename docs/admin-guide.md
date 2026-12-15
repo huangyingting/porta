@@ -165,9 +165,28 @@ takes effect immediately.
 
 ## Audit log
 
-Owners and operators can open **Audit log**. It lists administrative changes, sign-ins and tunnel connections,
-newest first, with who did it, the target, the outcome and the address.
-**Export JSON lines** downloads the full log. On the server, the log is
-`/var/lib/porta/audit.log`.
+Owners and operators can open **Audit log**. It lists administrative changes,
+sign-ins and tunnel connections, newest first, with who did it, the target, the
+outcome and the address, protected by a continuous SHA-256 hash chain with
+search, outcome, and category filters. **Export JSON lines** downloads the full
+log. On the server, the log is `/var/lib/porta/audit.log`.
 
 ![The audit log](images/admin-audit.png)
+
+## Analytics, Security Posture & interface preferences
+
+- **Bilingual & adaptive interface:** Porta Control and the client portal share
+  persistent **EN / 中文** language switching (auto-detecting `zh-CN`) and
+  adaptive Light/Dark themes, enforce strict `script-src 'self'` CSP, support
+  multi-select bulk enable/disable/disconnect/delete, a top-level Pending
+  Approvals action bar, Fleet replica health cards, read-only replica guidance,
+  and keyboard shortcuts (`/` search, `n` new client, `Esc` close dialog).
+- **Analytics tab (`GET /api/analytics`):** Zero-knowledge aggregate 24-hour
+  hourly and 30-day daily traffic and peak-session SVG charts, transport mix
+  (`H3` / `H2` / `WS` / `Proxy`), disconnect & auth-denial reasons, Safe-DNS
+  totals, Top 10 clients, and gateway memory/FD/uptime health without ever
+  recording destination domains or IPs.
+- **Security Posture (`GET /api/security` & `GET /api/audit/verify`):** Owners
+  and operators can verify the continuous SHA-256 hash chain across active and
+  rotated `audit.log*` files on demand, review AbuseGuard rate-limit activity,
+  admin 2FA coverage, TLS certificate expiry, and outbound alert webhook state.

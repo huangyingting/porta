@@ -48,8 +48,8 @@ flowchart LR
 
 - **高韧性多传输隧道：** 自动按 HTTP/3 MASQUE → 多通道 HTTP/2 → WebSocket 救援切换；内置 Chrome、Edge、Firefox 真实抓包级 TLS/QUIC/H2/H3 握手指纹；自动 MTU 探测、内层 TCP MSS 钳制与认证 HTTPS 正向代理。
 - **单配置全球负载均衡与抗审查：** 支持 ECDSA P-256 签名及 AES-256-GCM 加密网关清单（`https://` R2/CDN、`dns:` DoH TXT 分片、`inline:` 冷启动种子与隧道内 Gossip 刷新）、抗污染多 ASN DoH + Happy Eyeballs v2 + NAT64 合成、主动探测伪装反代（`--camouflage-upstream`）、TLS SNI 伪装 + 证书指纹锁定、可选 RFC 兼容 DPI 规避（`--evasion off|auto|aggressive`，含微步距 TCP/TLS `ClientHello` 记录分片、SNI 变体、RFC 7685 填充、RFC 9849 TLS ECH 与 DoH `HTTPS` 记录发现、QUIC 诱饵 `CRYPTO` 帧及实时规避遥测），以及中国大陆直连分流（`--bypass-china`）。
-- **五大平台统一客户端（手机、平板与桌面）：** `app/` 提供自适应 Material 3 跨平台共享 Flutter UI，底层直连原生隧道引擎（Windows x64 桌面与 ARM64 CLI/FFI `porta_windows.dll` Wintun/WFP、Linux `porta-client --daemon` Unix Socket、Android `VpnService`/JNI、iOS/iPadOS & macOS `PortaKit`/`NEPacketTunnelProvider`）；内置系统托盘（macOS 菜单栏、Windows 托盘、Linux SNI 托盘）、Android 快捷设置磁贴与 Always-On VPN、Apple 受信任 Wi-Fi 自动暂停、全平台 `porta://` 深度链接、Android & iOS 原生相机扫码、自定义网段/域名直连与 Android 分应用分流、实时出口延迟探测与首选节点切换、可选本地 HTTP `CONNECT`/SOCKS5 代理与局域网共享、一键网络诊断、客户端更新提醒、Fail-closed 防泄漏保护、公共 Wi-Fi 认证暂停，以及中英双语界面。
-- **集群治理、用户自助与低成本运维：** 每设备独立 ECDSA P-256 密钥、TPM 2.0 与 Android Key Attestation 硬件证明、OIDC 单点登录、多角色 RBAC + 2FA + 审计日志、浏览器下载门户配额与设备自助管理、无密钥多区域联邦副本、多跳级联中继、节点连接数/月流量/出口带宽护栏、零停机 `SIGHUP` 热升级、自动备份与 Prometheus 告警。
+- **五大平台统一客户端（手机、平板与桌面）：** `app/` 提供自适应 Material 3 跨平台共享 Flutter UI，底层直连原生隧道引擎（Windows x64 桌面与 ARM64 CLI/FFI `porta_windows.dll` Wintun/WFP、Linux `porta-client --daemon` Unix Socket、Android 零拷贝 Rust `AsyncFd` 直驱 `VpnService`/JNI、iOS/iPadOS & macOS `PortaKit` 批量 C-ABI 与 50 MiB 低内存档位）；内置带应用锁脱敏的三端托盘/菜单栏快捷切节点、Wi-Fi ↔ 5G QUIC 无感热迁移、合盖休眠唤醒秒级恢复、移动端自适应省电心跳、生物识别/PIN 应用锁、口令加密 `.porta-backup` 备份恢复、应用内自助账户与设备管理、Android 快捷磁贴/桌面小组件/Always-On、Apple 受信任 Wi-Fi/WidgetKit、全平台 `porta://` 深度链接与分享、Android & iOS 原生相机扫码、自定义网段/通配符域名直连与 Android 分应用（含一键排除国内应用）、一键全局/大陆直连切换、实时出口延迟探测与最快节点切换、本地 HTTP/SOCKS5 代理与环境变量复制、一键网络诊断与公共 Wi-Fi 登录页唤起、更新提醒，以及持久化中英双语和深浅主题偏好。
+- **集群治理、可观测性、用户自助与低成本运维：** 每设备独立 ECDSA P-256 密钥、TPM 2.0 与 Android Key Attestation 硬件证明、OIDC 单点登录、严格 `script-src 'self'` CSP 的中英双语深浅主题 **Porta Control** 与用户自助门户（按需加载令牌、`Open in Porta` 一键导入、OS 智能推荐、批量建号与多选批量操作、待审批直达、多节点 Fleet 卡片、零隐私泄露内置 SVG **数据看板**与**安全态势**）、多角色 RBAC + 2FA + SHA-256 防篡改哈希链审计日志、全链路 `X-Request-Id` Tracing 与 HSTS、内置防 SSRF 签名告警 Webhook、AdGuard Safe-DNS 过滤（`builtin:safe`）、无密钥多区域联邦副本、多跳级联中继、节点容量/月流量/出口带宽护栏、零停机 `SIGHUP` 热升级、`scripts/porta-doctor.sh` 一键体检、Prometheus 告警与 Grafana 仪表盘。
 
 ## 快速开始
 
@@ -146,7 +146,7 @@ unset PORTA_UPSTREAM_TOKEN
 
 ```sh
 sudo systemctl status porta
-curl http://127.0.0.1:9090/readyz
+sudo ./scripts/porta-doctor.sh
 sudo --preserve-env=GH_TOKEN ./scripts/deploy.sh   # 自动备份并原地升级
 ```
 
@@ -159,11 +159,11 @@ sudo --preserve-env=GH_TOKEN ./scripts/deploy.sh   # 自动备份并原地升级
 | **总览** | [文档总览](docs/zh-CN/README.md) | [Documentation Hub](docs/README.md) | 按角色文档地图、五大平台矩阵与仓库目录结构 |
 | **终端用户** | [用户手册](docs/zh-CN/user-manual.md) | [User manual](docs/user-manual.md) | 全平台图文安装、`porta://profile` 单配置导入、常见排错 |
 | **终端用户** | [客户端指南](docs/zh-CN/clients.md) | [Client guide](docs/clients.md) | Linux/Windows/Android/iOS/macOS 细节、硬件密钥、分流、正向代理 |
-| **运维部署** | [生产部署指南](docs/zh-CN/deployment.md) | [Production deployment](docs/deployment.md) | 一键安装、多区域联邦、签名清单、级联/传输中继、成本护栏 |
-| **运维部署** | [管理员指南](docs/zh-CN/admin-guide.md) | [Administrator guide](docs/admin-guide.md) | Porta Control 控制台、账户/设备管理、配额、角色、2FA/SSO 与审计 |
-| **运维部署** | [运维手册](docs/zh-CN/operations.md) | [Operations](docs/operations.md) | 目录清单、Prometheus 监控告警、备份恢复、零停机升级与回滚 |
+| **运维部署** | [生产部署指南](docs/zh-CN/deployment.md) | [Production deployment](docs/deployment.md) | 一键安装、多区域联邦、签名清单、级联/传输中继、告警 Webhook 与成本护栏 |
+| **运维部署** | [管理员指南](docs/zh-CN/admin-guide.md) | [Administrator guide](docs/admin-guide.md) | Porta Control 控制台、账户/设备管理、批量操作、数据看板、安全态势与哈希链审计 |
+| **运维部署** | [运维手册](docs/zh-CN/operations.md) | [Operations](docs/operations.md) | `porta-doctor.sh` 体检、Grafana/Prometheus 告警、备份恢复、零停机升级与回滚 |
 | **架构协议** | [系统架构](docs/zh-CN/architecture.md) | [Architecture](docs/architecture.md) | 协议设计、全球拓扑、浏览器握手指纹与统一 Flutter 桥接架构 |
-| **架构协议** | [接口参考](docs/zh-CN/endpoints.md) | [Endpoint reference](docs/endpoints.md) | HTTP、MASQUE、清单、联邦、硬件证明与回环运维接口规范 |
-| **安全模型** | [威胁模型](docs/zh-CN/threat-model.md) | [Threat model](docs/threat-model.md) | 安全保证、运维职责、网络可观测性与运行边界 |
-| **开发发布** | [开发与发布](docs/zh-CN/development.md) | [Development & releases](docs/development.md) | 本地验证矩阵、Android 签名、模糊测试与统一 CI/CD 发布流水线 |
+| **架构协议** | [接口参考](docs/zh-CN/endpoints.md) | [Endpoint reference](docs/endpoints.md) | HTTP、MASQUE、清单、联邦、硬件证明、数据看板/安全态势与回环运维接口 |
+| **安全模型** | [威胁模型](docs/zh-CN/threat-model.md) · [安全政策](SECURITY.md) | [Threat model](docs/threat-model.md) · [Security policy](SECURITY.md) | 安全保证、漏洞私密披露流程与应急密钥轮换手册 |
+| **开发发布** | [开发与发布](docs/zh-CN/development.md) · [更新日志](CHANGELOG.md) | [Development & releases](docs/development.md) · [Changelog](CHANGELOG.md) | 本地验证矩阵、Web VM 回归、Android 签名、模糊测试与统一 CI/CD 流水线 |
 | **客户端源码** | [文档总览 · 平台矩阵](docs/zh-CN/README.md#客户端平台矩阵) | [`app/README.md`](app/README.md) · [`apple/README.md`](apple/README.md) | 统一 Flutter 界面代码、原生平台桥接与 Apple 扩展打包 |

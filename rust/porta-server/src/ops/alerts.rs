@@ -298,4 +298,66 @@ mod tests {
             sign_webhook_body(b"secret-key", br#"{"event":"test"}"#)
         );
     }
+
+    #[test]
+    fn cooldown_deduplicates_identical_keys_without_blocking_when_channel_is_full() {
+        // Capacity 2 ensures a duplicate "k1" would be enqueued (and caught below)
+        // if cooldown deduplication failed, while a distinct "k3" exercises
+        // non-blocking drop when the bounded queue is full.
+        let (tx, mut rx) = mpsc::channel(2);
+        let dispatcher = AlertDispatcher {
+            tx,
+            cooldowns: Arc::new(Mutex::new(HashMap::new())),
+        };
+        // First alert for key "k1" enters slot 1.
+        dispatcher.notify(
+            "k1",
+            Duration::from_secs(60),
+            AlertSeverity::Warning,
+            "security.abuse_throttled",
+            "Title",
+            "Body",
+            serde_json::Value::Null,
+        );
+        // Immediate duplicate key "k1" must be suppressed even though slot 2 is free.
+        dispatcher.notify(
+            "k1",
+            Duration::from_secs(60),
+            AlertSeverity::Warning,
+            "security.abuse_throttled",
+            "Title",
+            "Body",
+            serde_json::Value::Null,
+        );
+        // Different key "k2" enters slot 2.
+        dispatcher.notify(
+            "k2",
+            Duration::from_secs(60),
+            AlertSeverity::Critical,
+            "ops.tls_expiry",
+            "TLS",
+            "Expiring",
+            serde_json::Value::Null,
+        );
+        // Third distinct key "k3" hits the full queue and drops non-blockingly.
+        dispatcher.notify(
+            "k3",
+            Duration::from_secs(60),
+            AlertSeverity::Critical,
+            "ops.overflow",
+            "Overflow",
+            "Dropped",
+            serde_json::Value::Null,
+        );
+        let first = rx.try_recv().expect("first alert queued");
+        assert_eq!(first.event, "security.abuse_throttled");
+        assert!(first.text.starts_with("[Porta WARNING]"));
+        let second = rx.try_recv().expect("second distinct alert queued");
+        assert_eq!(second.event, "ops.tls_expiry");
+        assert!(second.text.starts_with("[Porta CRITICAL]"));
+        assert!(
+            rx.try_recv().is_err(),
+            "duplicate k1 suppressed and k3 overflow non-blocking"
+        );
+    }
 }

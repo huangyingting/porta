@@ -22,6 +22,11 @@
   advertises the staged download catalog's `CLIENT_VERSION` when present
   (falling back to the server binary version) and is hidden when
   `--disable-public-portal` is enabled.
+- `POST /portal/api/setup` (active client session, same-origin CSRF check)
+  returns `{"server","token","setup_uri"}` with `Cache-Control: private, no-store`
+  on demand when the user taps **Open in Porta**, **Copy setup**, **Reveal
+  token**, **Copy token**, or **Copy CLI command** so initial `/portal/downloads`
+  HTML never embeds plaintext access tokens.
 - `GET /portal/api/account` (client session) returns JSON account summary,
   monthly quota/usage, expiry, rate limit, `read_only` flag (true on federated
   replicas), and enrolled `devices` for the signed-in client account only.
@@ -36,6 +41,27 @@
   `POST /federation/v1/forget-device` to the primary and mirrored back
   immediately (`can_forget_devices: true`); replicas without proxy-enrollment
   return `403`.
+- **Admin observability & security endpoints** (public HTTPS admin session or
+  loopback `PORTA_ADMIN_TOKEN`):
+  - `GET /api/analytics` (Viewer+) returns zero-knowledge rolling 24-hour
+    hourly and 30-day daily traffic/peak-session buckets, transport protocol
+    mix (`h3`/`h2`/`ws`/`proxy`), disconnect & auth-denial breakdowns,
+    Safe-DNS totals, Top 10 clients, and Linux process RSS/FD/uptime stats.
+  - `GET /api/security` (Operator+) returns live security posture including
+    SHA-256 audit hash-chain status, AbuseGuard rate-limit buckets, admin 2FA
+    coverage, hardware-enforced client counts, TLS certificate days remaining,
+    and alert webhook status.
+  - `GET /api/audit/verify` (Operator+) runs a non-blocking SHA-256 hash-chain
+    verification across all retained rotated and active `audit.log*` files.
+- **Web security headers & request correlation:** public portal and admin
+  responses enforce `Content-Security-Policy: script-src 'self'`,
+  `Permissions-Policy: camera=(), microphone=(), geolocation=()`,
+  `Strict-Transport-Security: max-age=31536000; includeSubDomains`,
+  `X-Frame-Options: DENY`, and `Referrer-Policy: no-referrer`. Non-camouflage
+  API/portal responses also include a per-request `X-Request-Id` correlation
+  header (strictly omitted on landing pages, camouflage decoys, and
+  CDN-cacheable public manifests). `/assets/admin.js` on the public portal
+  requires an authenticated admin session.
 
 ## Tunnel and proxy routes
 

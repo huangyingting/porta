@@ -610,5 +610,32 @@ mod tests {
         assert!(truncated.error.unwrap().contains("truncation"));
     }
 
+    #[test]
+    fn hash_chain_continues_across_rotation_and_reopen() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("audit.log");
+        let admin = Actor {
+            kind: "admin",
+            id: "a1".into(),
+            name: "alice".into(),
+        };
+
+        let log1 = AuditLog::open(&path).unwrap();
+        log1.record(AuditEvent::new(admin.clone(), "client.create", "c1"));
+        log1.record(AuditEvent::new(admin.clone(), "client.update", "c1"));
+        drop(log1);
+
+        // Simulate rotation: move audit.log -> audit.log.1 and reopen fresh audit.log.
+        std::fs::rename(&path, rotated(&path, 1)).unwrap();
+        let log2 = AuditLog::open(&path).unwrap();
+        log2.record(AuditEvent::new(admin, "client.delete", "c1"));
+
+        let verify = log2.verify_chain();
+        assert!(verify.valid, "{verify:?}");
+        assert_eq!(verify.verified_events, 3);
+        assert_eq!(verify.first_seq, Some(1));
+        assert_eq!(verify.last_seq, Some(3));
+    }
+
     use std::os::unix::fs::PermissionsExt;
 }

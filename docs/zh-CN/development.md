@@ -50,7 +50,13 @@ flowchart LR
 ## 浏览器握手指纹抓取与模糊测试
 
 - **浏览器指纹回归：** `rust/porta-client` 维护真实浏览器 TLS/QUIC/H2/H3 握手参数表；更新主流浏览器版本样本后需重新运行客户端指纹与协商集成测试，确保与服务端伪装行为完全兼容。
-- **模糊测试（`rust/fuzz/`）：** 针对 `porta-wire` Capsule 解析器、清单解码器、HTTP/代理头部解析与 DNS 报文解析器配置了 `cargo-fuzz` / `libFuzzer` 目标，每晚在 CI 定时执行。
+- **模糊测试（`rust/fuzz/`）：** 针对 `porta-wire` Capsule 解析器、清单解码器、HTTP/代理头部解析、DNS 报文解析器以及 `porta://` 配置文件 URI / 深度链接解析器（`profile_uris`）配置了 `cargo-fuzz` / `libFuzzer` 目标，每晚在 CI 定时执行。
+- **前端与安全回归：** `make test-server-web` 在 Node VM 中执行 `/assets/web-prefs.js`、`/assets/admin.js` 与用户门户按需凭据流程的自动化行为测试；`make test-admin-identity` 端到端覆盖 OIDC、2FA、RBAC、`/api/analytics`、`/api/security`、`/api/audit/verify`、HSTS、`X-Request-Id` 伪装边界与 `scripts/porta-doctor.sh`。
+- **统一 CI / CD 与滚动部署：**
+  - `.github/workflows/ci.yml` 仅在 `pull_request` 和推送至 `main` 时触发（消除 PR 分支双倍构建），全量任务配置硬性 `timeout-minutes`，并额外包含 Android NDK `porta-android` `clippy -D warnings` 与 Windows PowerShell 服务安装脚本语法检查；
+  - `.github/workflows/release.yml` 在 `main` CI 成功后自动构建全平台产物、签名 `SHA256SUMS.sig`，并将 `scripts/porta-doctor.sh` 与 `deploy/grafana/porta-dashboard.json` 一并打包入 `porta-deploy.tar.gz`；
+  - `.github/workflows/deploy.yml` 提供手动 `workflow_dispatch` 滚动发布流水线（按 `dev` → 主网关 → 边缘副本顺序强制校验固定发布证书指纹与 `SHA256SUMS.sig`，每台主机均以 `porta-doctor.sh` 验收通过后才继续推进）。
+  - `.github/workflows/live.yml` 端到端覆盖 `h3`、`h2` 与 `ws` 三种传输协议。
 
 ## 统一 CI / CD 与发布流水线
 

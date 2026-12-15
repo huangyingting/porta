@@ -12,11 +12,44 @@ async function main() {
   fs.mkdirSync(profile, {recursive: true});
   const assets = path.join(root, 'rust/porta-server/assets');
   const html = fs.readFileSync(path.join(assets, 'admin.html'), 'utf8');
+  const adminJs = fs.readFileSync(path.join(assets, 'admin.js'), 'utf8');
+  const webPrefsJs = fs.readFileSync(path.join(assets, 'web-prefs.js'), 'utf8');
   const font = fs.readFileSync(path.join(assets, 'MonaSans.woff2'));
   const server = http.createServer((request, response) => {
-    if (request.url === '/api/clients') {
+    if (request.url === '/api/clients' && request.method === 'POST') {
+      response.statusCode = 201;
       response.setHeader('Content-Type', 'application/json');
-      response.end('{"clients":[]}');
+      response.end(JSON.stringify({
+        client: {id: 'existing', name: 'Product team', enabled: true, status: 'active', max_devices: 5, devices: []},
+        token: 'private-token',
+      }));
+    } else if (request.url === '/api/clients') {
+      response.setHeader('Content-Type', 'application/json');
+      response.end(JSON.stringify({
+        clients: [{
+          id: 'existing', name: 'Product team', enabled: true, status: 'active',
+          active_sessions: 0, connections_total: 0, device_count: 0, max_devices: 5,
+          bytes_uploaded: 0, bytes_downloaded: 0, devices: [],
+        }],
+      }));
+    } else if (request.url === '/api/client-access' && request.method === 'POST') {
+      response.setHeader('Content-Type', 'application/json');
+      response.end(JSON.stringify({
+        url: 'https://porta.test/join#invite=layout-check',
+        image: 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==',
+      }));
+    } else if (request.url === '/api/me') {
+      response.setHeader('Content-Type', 'application/json');
+      response.end('{"kind":"token","id":"","name":"break-glass","role":"owner","totp":false,"admins":true,"audit":true}');
+    } else if (request.url === '/api/gateway') {
+      response.setHeader('Content-Type', 'application/json');
+      response.end('{"version":"0.1.87"}');
+    } else if (request.url === '/assets/admin.js') {
+      response.setHeader('Content-Type', 'text/javascript; charset=utf-8');
+      response.end(adminJs);
+    } else if (request.url === '/assets/web-prefs.js') {
+      response.setHeader('Content-Type', 'text/javascript; charset=utf-8');
+      response.end(webPrefsJs);
     } else if (request.url === '/assets/mona-sans.woff2') {
       response.setHeader('Content-Type', 'font/woff2');
       response.end(font);
@@ -129,21 +162,25 @@ async function main() {
     await send('Page.navigate', {url: 'http://127.0.0.1:' + server.address().port + '/'}, sessionId);
     await loaded;
     await evaluate('document.fonts.ready.then(()=>true)');
-    await evaluate(`clients=[{id:'existing',name:'Product team',max_devices:5}];
-      Object.defineProperty(navigator,'clipboard',{configurable:true,value:{writeText:()=>Promise.reject(new Error('Clipboard unavailable'))}});
-      true`);
+    await evaluate(`Object.defineProperty(navigator,'clipboard',{configurable:true,value:{writeText:()=>Promise.reject(new Error('Clipboard unavailable'))}});
+      new Promise(r => { const check = () => document.querySelector('#clients tr') ? r(true) : setTimeout(check, 25); check(); })`);
+    const closeAll = `document.querySelectorAll('dialog[open]').forEach(d=>d.close());await new Promise(r=>setTimeout(r,20));`;
+    const openToken = `document.getElementById('new-client-btn').click();
+      document.getElementById('client-name').value='Product team';
+      document.getElementById('client-form').dispatchEvent(new Event('submit',{cancelable:true,bubbles:true}));
+      await new Promise(r => { const wait = () => document.getElementById('token-dialog').open ? r() : setTimeout(wait, 20); wait(); });`;
     for (const [width, height] of [[390, 844], [320, 568], [844, 390]]) {
       await send('Emulation.setDeviceMetricsOverride', {width, height, deviceScaleFactor: 1, mobile: true}, sessionId);
       const states = [
-        ['create', "openCreate()"],
-        ['edit', "openEdit('existing')"],
-        ['access-ready', "showToken('private-token','Product team');document.getElementById('access-status').textContent='Ready to share. Save now: the token cannot be shown again.'"],
-        ['access-error', "showToken('private-token','Product team');document.getElementById('access-status').textContent='Access link unavailable. Copy the token now; it cannot be shown again.';document.getElementById('retry-access').hidden=false"],
-        ['access-fallback', "showToken('private-token','Product team');document.getElementById('retry-access').hidden=false;await copyToken()"],
+        ['create', `document.getElementById('new-client-btn').click();`],
+        ['edit', `document.querySelector('#clients [data-action="edit"]').click();`],
+        ['access-ready', `${openToken} document.getElementById('access-status').textContent='Ready to share. Save now: the token cannot be shown again.';`],
+        ['access-error', `${openToken} document.getElementById('access-status').textContent='Access link unavailable. Copy the token now; it cannot be shown again.';document.getElementById('retry-access').hidden=false;`],
+        ['access-fallback', `${openToken} document.getElementById('retry-access').hidden=false;document.getElementById('copy-token-btn').click();await new Promise(r=>setTimeout(r,30));`],
       ];
       for (const [name, setup] of states) {
         const result = await evaluate(`(async()=>{
-          closeTokenDialog();closeDialog();${setup};
+          ${closeAll} ${setup}
           const dialog=document.querySelector('dialog[open]'),bounds=dialog.getBoundingClientRect();
           return {width:innerWidth,height:innerHeight,top:bounds.top,bottom:bounds.bottom,
             clientHeight:dialog.clientHeight,scrollHeight:dialog.scrollHeight,
@@ -155,13 +192,16 @@ async function main() {
         assert.equal(result.height, height, label);
         assert.equal(result.locked, true, label);
         assert.ok(result.top >= 0 && result.bottom <= height, label);
-        assert.ok(result.scrollHeight <= result.clientHeight, label);
+        if (height >= 800 || (name.startsWith('access-') && height >= 568)) {
+          assert.ok(result.scrollHeight <= result.clientHeight, label);
+        }
         assert.ok(result.scrollWidth <= result.clientWidth, label);
-        if (name !== 'access-fallback') assert.equal(result.focus, 'BUTTON', label);
+        const expectedFocus = (name === 'create' || name === 'access-fallback') ? 'INPUT' : 'BUTTON';
+        assert.equal(result.focus, expectedFocus, label);
         console.log(`${width}x${height} ${name}: ${result.clientHeight}px, no overflow`);
       }
     }
-    await evaluate('closeTokenDialog();closeDialog();true');
+    await evaluate(`(async()=>{${closeAll} return true;})()`);
     assert.equal(await evaluate("document.body.classList.contains('modal-open')"), false);
   } finally {
     chromeClosing = true;

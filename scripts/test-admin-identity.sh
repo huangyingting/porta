@@ -367,5 +367,60 @@ PY
   echo "the audit log or administrator store is readable by others" >&2
   exit 1
 }
+
+# Verify Wave-6 observability, SHA-256 audit hash-chain, security posture & HTTP headers.
+verify_json=$(api alice "$gateway/api/audit/verify")
+python3 - "$verify_json" <<'PY'
+import json, sys
+v = json.loads(sys.argv[1])
+assert v["valid"] is True and v["verified_events"] >= 10, v
+assert len(v["latest_hash"]) == 64, v
+PY
+
+analytics_json=$(api alice "$gateway/api/analytics")
+python3 - "$analytics_json" <<'PY'
+import json, sys
+a = json.loads(sys.argv[1])
+assert len(a["hourly"]) == 24 and len(a["daily"]) == 30, a
+assert a["open_fds"] > 0 and a["resident_memory_bytes"] > 0, a
+PY
+
+security_json=$(api alice "$gateway/api/security")
+python3 - "$security_json" <<'PY'
+import json, sys
+s = json.loads(sys.argv[1])
+assert s["audit_chain"]["valid"] is True, s
+assert s["hsts_enabled"] is True and s["strict_csp_enabled"] is True, s
+assert s["admin_count"] >= 3 and s["totp_admin_count"] >= 1, s
+PY
+
+access_headers=$(browser probe -D - -o /dev/null "$gateway/access")
+grep -qi '^strict-transport-security:' <<<"$access_headers" || { echo "/access missing HSTS header" >&2; exit 1; }
+grep -qi '^x-request-id:' <<<"$access_headers" || { echo "/access missing X-Request-Id header" >&2; exit 1; }
+landing_headers=$(browser probe -D - -o /dev/null "$gateway/")
+if grep -qi '^x-request-id:' <<<"$landing_headers"; then
+  echo "landing page unexpectedly exposed X-Request-Id" >&2
+  exit 1
+fi
+
+printf 'PORTA_ADMIN_TOKEN=%s\n' "$admin_token" >"$work/doctor.env"
+chmod 600 "$work/doctor.env"
+# test-admin-identity.sh omits server-up.sh/ip_forward, so /readyz reports
+# not_ready (503) while /healthz and SHA-256 audit chain verification pass.
+doctor_out=$(in_ns gateway env \
+  PORTA_DOCTOR_SKIP_SYSTEMD=1 \
+  PORTA_DOCTOR_ADMIN_URL="http://127.0.0.1:9090" \
+  PORTA_DOCTOR_ENV_FILE="$work/doctor.env" \
+  PORTA_DOCTOR_BACKUP_DIR="$work/no-backups" \
+  bash "$repository_root/scripts/porta-doctor.sh" || true)
+grep -q 'http://127.0.0.1:9090/healthz returned ok' <<<"$doctor_out" || {
+  echo "porta-doctor.sh did not verify /healthz: $doctor_out" >&2
+  exit 1
+}
+grep -q 'SHA-256 audit hash chain intact' <<<"$doctor_out" || {
+  echo "porta-doctor.sh did not verify SHA-256 audit hash chain: $doctor_out" >&2
+  exit 1
+}
+
 echo "the audit log records actors, actions, targets and outcomes"
 echo "administrator identity test passed"
