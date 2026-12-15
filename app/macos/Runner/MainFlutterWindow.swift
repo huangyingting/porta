@@ -1235,7 +1235,9 @@ private final class PortaMacBridge: NSObject, FlutterStreamHandler, NSMenuDelega
     if let explicitProxy = args["localProxy"] as? String {
       let trimmedProxy = explicitProxy.trimmingCharacters(in: .whitespacesAndNewlines)
       if !trimmedProxy.isEmpty && PortaMacLocalProxy.parseBindSpec(trimmedProxy) == nil {
-        result(FlutterError(code: "INVALID_LOCAL_PROXY", message: "Local proxy address must be a valid host:port.", details: nil))
+        completion(NSError(domain: "dev.porta", code: 2, userInfo: [
+          NSLocalizedDescriptionKey: "Local proxy address must be a valid host:port."
+        ]))
         return
       }
       localProxySpec = trimmedProxy
