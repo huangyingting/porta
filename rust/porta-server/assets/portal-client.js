@@ -310,16 +310,16 @@
     }
   }
 
-  document.getElementById('setup-copy-server')?.addEventListener('click', () => {
-    copyAsyncText(async () => server?.value || '', t('Server', '网关地址'));
-  });
+  document.getElementById('setup-copy-server')?.addEventListener('click', () =>
+    copyAsyncText(async () => server?.value || '', t('Server', '网关地址'))
+  );
 
-  document.getElementById('setup-copy-token')?.addEventListener('click', () => {
+  document.getElementById('setup-copy-token')?.addEventListener('click', () =>
     copyAsyncText(async () => {
       const secrets = await ensureSetupSecrets();
       return secrets?.token || '';
-    }, t('Token', '访问令牌'), true);
-  });
+    }, t('Token', '访问令牌'), true)
+  );
 
   reveal?.addEventListener('click', async () => {
     if (!active) return;
@@ -353,14 +353,14 @@
     }
   });
 
-  copyUriBtn?.addEventListener('click', () => {
+  copyUriBtn?.addEventListener('click', () =>
     copyAsyncText(async () => {
       const secrets = await ensureSetupSecrets();
       return secrets?.setupUri || '';
-    }, t('Setup link', '配置链接'));
-  });
+    }, t('Setup link', '配置链接'))
+  );
 
-  copyCliBtn?.addEventListener('click', () => {
+  copyCliBtn?.addEventListener('click', () =>
     copyAsyncText(async () => {
       const secrets = await ensureSetupSecrets();
       if (!secrets) return '';
@@ -378,8 +378,8 @@
       return clientOs === 'windows'
         ? '$env:PORTA_TOKEN=' + psQuote(secrets.token) + '; .\\porta-cli.exe --server ' + psQuote(secrets.server)
         : 'PORTA_TOKEN=' + shQuote(secrets.token) + ' sudo --preserve-env=PORTA_TOKEN porta-client --server ' + shQuote(secrets.server);
-    }, t('CLI command', 'CLI 启动命令'));
-  });
+    }, t('CLI command', 'CLI 启动命令'))
+  );
 
   addEventListener('pagehide', () => {
     active = false;

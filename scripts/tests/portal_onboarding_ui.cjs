@@ -73,67 +73,106 @@ module.exports = async function testOnboarding(directory) {
   const events = {}, nodes = new Map(), copied = [];
   function node(id) {
     if (!nodes.has(id)) nodes.set(id, {
-      value: '', type: 'text', listeners: {},
+      value: '', type: 'text', listeners: {}, style: {}, parentNode: { insertBefore() {} },
       addEventListener(name, callback) { this.listeners[name] = callback; },
+      removeEventListener() {},
       setAttribute(name, value) { this[name] = value; },
       removeAttribute(name) { if (name === 'value') this.defaultValue = ''; else delete this[name]; },
       select() { this.selected = true; },
-      querySelectorAll() { return [node('setup-copy-server'), node('setup-copy-token'), node('setup-reveal-token'), node('setup-copy-uri')]; },
+      querySelectorAll(sel) {
+        if (sel && sel.includes('download-row')) return [];
+        return [node('setup-copy-server'), node('setup-copy-token'), node('setup-reveal-token'), node('setup-copy-uri'), node('setup-copy-cli'), node('setup-open-app')];
+      },
     });
     return nodes.get(id);
   }
+  const setupUri = 'porta://profile?v=1&server=https%3A%2F%2Fvpn.example.test&token=private-token';
   let reloads = 0;
+  let setupFetches = 0;
+  const timers = [];
+  const win = { location: { href: '' }, PortaWeb: { lang: 'en', t: (en) => en, onChange() {} } };
   const context = vm.createContext({
-    document: {getElementById: node},
-    navigator: {clipboard: {async writeText(value) { copied.push(value); }}},
-    location: {reload() { reloads++; }},
+    window: win,
+    setTimeout(fn) { timers.push(fn); return timers.length; },
+    clearTimeout() {},
+    fetch: async (url, opts) => {
+      if (url === '/portal/api/setup' && opts && opts.method === 'POST') {
+        setupFetches++;
+        return {
+          ok: true,
+          async json() {
+            return { server: 'https://vpn.example.test', token: 'private-token', setup_uri: setupUri };
+          },
+        };
+      }
+      return { ok: false, async json() { return {}; } };
+    },
+    document: {
+      getElementById: node,
+      createElement(tag) {
+        return { tag, style: {}, value: '', hidden: false, select() { this.selected = true; } };
+      },
+    },
+    navigator: {
+      userAgent: 'Mozilla/5.0 (X11; Linux x86_64)',
+      platform: 'Linux x86_64',
+      clipboard: { async writeText(value) { copied.push(value); } },
+    },
+    location: { reload() { reloads++; } },
     addEventListener(name, callback) { events[name] = callback; },
   });
   node('setup-server').value = 'https://vpn.example.test';
-  node('setup-token').value = 'private-token';
+  node('setup-token').value = '';
   node('setup-token').type = 'password';
-  node('setup-uri').value = 'porta://profile?v=1&server=https%3A%2F%2Fvpn.example.test&token=private-token';
-  node('setup-uri').type = 'hidden';
   node('setup-qr').src = 'data:image/png;base64,aW1hZ2U=';
   vm.runInContext(script('portal-client.js'), context);
-  node('setup-reveal-token').listeners.click();
+  assert.equal(setupFetches, 0, 'setup secrets must not be fetched until user action');
+  await node('setup-reveal-token').listeners.click();
+  assert.equal(setupFetches, 1);
   assert.equal(node('setup-token').type, 'text');
+  assert.equal(node('setup-token').value, 'private-token');
   assert.equal(node('setup-reveal-token')['aria-pressed'], 'true');
-  node('setup-reveal-token').listeners.click();
+  await node('setup-reveal-token').listeners.click();
   assert.equal(node('setup-token').type, 'password');
+  assert.equal(node('setup-token').value, '');
   await node('setup-copy-token').listeners.click();
   await node('setup-copy-server').listeners.click();
   await node('setup-copy-uri').listeners.click();
-  assert.deepEqual(copied, ['private-token', 'https://vpn.example.test', node('setup-uri').value]);
+  await node('setup-copy-cli').listeners.click();
+  assert.equal(copied[0], 'private-token');
+  assert.equal(copied[1], 'https://vpn.example.test');
+  assert.equal(copied[2], setupUri);
+  assert.match(copied[3], /^PORTA_PROFILE=/);
+  assert.doesNotMatch(copied[3], /--token/);
+  await node('setup-open-app').listeners.click();
+  assert.equal(win.location.href, setupUri);
   context.navigator.clipboard.writeText = async () => { throw new Error('Denied'); };
   await node('setup-copy-uri').listeners.click();
-  assert.match(node('setup-status').textContent, /Clipboard unavailable/);
-  assert.equal(node('setup-uri').type, 'hidden');
-  assert.equal(node('setup-uri').selected, undefined);
+  assert.match(node('setup-status').textContent, /Clipboard blocked/);
   await node('setup-copy-token').listeners.click();
   assert.equal(node('setup-token').type, 'text');
   assert.equal(node('setup-token').selected, true);
+  assert.equal(node('setup-reveal-token')['aria-pressed'], 'true');
   let rejectCopy;
   context.navigator.clipboard.writeText = () => new Promise((resolve, reject) => { rejectCopy = reject; });
   const copying = node('setup-copy-uri').listeners.click();
+  await Promise.resolve();
+  await Promise.resolve();
   events.pagehide();
   rejectCopy(new Error('Denied after navigation'));
   await copying;
   assert.equal(node('setup-token').value, '');
-  assert.equal(node('setup-token').defaultValue, '');
   assert.equal(node('setup-token').type, 'password');
-  assert.equal(node('setup-uri').value, '');
-  assert.equal(node('setup-uri').defaultValue, '');
   assert.equal(node('setup-copy-uri').disabled, true);
   assert.equal(node('setup-qr').src, undefined);
   assert.equal(node('setup-qr').hidden, true);
   assert.equal(node('setup-copy-token').disabled, true);
   assert.equal(node('setup-status').textContent, '');
-  events.pageshow({persisted: false});
+  events.pageshow({ persisted: false });
   assert.equal(reloads, 0);
-  events.pageshow({persisted: true});
+  events.pageshow({ persisted: true });
   assert.equal(reloads, 1);
-  console.log('Join fragment redemption and client profile copy, reveal, cleanup and bfcache regressions passed.');
+  console.log('Join fragment redemption and on-demand client profile copy, reveal, CLI, cleanup and bfcache regressions passed.');
 };
 
 if (require.main === module) {
