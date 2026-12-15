@@ -1,10 +1,21 @@
 name: Rolling Fleet Deploy
 
 on:
+  workflow_call:
+    inputs:
+      release_tag:
+        description: Signed release tag to deploy (e.g. v0.1.88)
+        required: true
+        type: string
+      target_scope:
+        description: Deployment wave scope (dev-only or all-nodes)
+        required: false
+        default: all-nodes
+        type: string
   workflow_dispatch:
     inputs:
       release_tag:
-        description: Signed release tag to deploy (e.g. v0.1.87)
+        description: Signed release tag to deploy (e.g. v0.1.88)
         required: true
         type: string
       target_scope:
@@ -80,6 +91,10 @@ jobs:
           GH_RELEASE_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
+          [[ "$SCOPE" == dev-only || "$SCOPE" == all-nodes ]] || {
+            echo "Invalid target_scope: $SCOPE (expected dev-only or all-nodes)" >&2
+            exit 1
+          }
           [[ "$BUNDLE_SHA256" =~ ^[0-9a-f]{64}$ ]] || {
             echo "Verified bundle SHA-256 missing or invalid." >&2
             exit 1
@@ -122,21 +137,21 @@ jobs:
               printf 'BUNDLE_SHA256=%q\n' "$BUNDLE_SHA256"
               printf 'GH_TOKEN=%q\n' "$GH_RELEASE_TOKEN"
               cat <<'EOF'
-set -euo pipefail
-export GH_TOKEN
-tmp=$(mktemp -d)
-trap 'rm -rf "$tmp"' EXIT
-printf 'header = "Authorization: Bearer %s"\n' "$GH_TOKEN" | \
-  curl -fsSL -K - \
-    "https://github.com/huangyingting/porta/releases/download/${TAG}/porta-deploy.tar.gz" \
-    -o "$tmp/porta-deploy.tar.gz"
-printf '%s  %s\n' "$BUNDLE_SHA256" "$tmp/porta-deploy.tar.gz" | sha256sum -c -
-tar -xzf "$tmp/porta-deploy.tar.gz" -C "$tmp"
-[[ -x "$tmp/porta/scripts/deploy.sh" && -x "$tmp/porta/scripts/porta-doctor.sh" ]]
-cd "$tmp/porta"
-sudo -n --preserve-env=GH_TOKEN ./scripts/deploy.sh --release "$TAG" </dev/null
-sudo -n ./scripts/porta-doctor.sh </dev/null
-EOF
+          set -euo pipefail
+          export GH_TOKEN
+          tmp=$(mktemp -d)
+          trap 'rm -rf "$tmp"' EXIT
+          printf 'header = "Authorization: Bearer %s"\n' "$GH_TOKEN" | \
+            curl -fsSL -K - \
+              "https://github.com/huangyingting/porta/releases/download/${TAG}/porta-deploy.tar.gz" \
+              -o "$tmp/porta-deploy.tar.gz"
+          printf '%s  %s\n' "$BUNDLE_SHA256" "$tmp/porta-deploy.tar.gz" | sha256sum -c -
+          tar -xzf "$tmp/porta-deploy.tar.gz" -C "$tmp"
+          [[ -x "$tmp/porta/scripts/deploy.sh" && -x "$tmp/porta/scripts/porta-doctor.sh" ]]
+          cd "$tmp/porta"
+          sudo -n --preserve-env=GH_TOKEN ./scripts/deploy.sh --release "$TAG" </dev/null
+          sudo -n ./scripts/porta-doctor.sh </dev/null
+          EOF
             } | ssh "${ssh_opts[@]}" -- "$target" bash -s
           }
 

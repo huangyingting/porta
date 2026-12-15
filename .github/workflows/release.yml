@@ -26,6 +26,7 @@ jobs:
     permissions:
       contents: read
     runs-on: windows-latest
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -51,22 +52,139 @@ jobs:
           path: porta-client-windows-arm64.zip
           if-no-files-found: error
 
+  apple:
+    if: >-
+      ${{ github.event.workflow_run.conclusion == 'success' &&
+          github.event.workflow_run.event == 'push' &&
+          github.event.workflow_run.head_branch == 'main' &&
+          github.event.workflow_run.head_repository.full_name == github.repository }}
+    permissions:
+      contents: read
+    runs-on: macos-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.workflow_run.head_sha }}
+      - uses: ./.github/actions/setup-rust
+        with:
+          shared-key: apple
+      - uses: ./.github/actions/setup-flutter
+      - name: Build PortaKit XCFramework, macOS DMG & unsigned iOS IPA
+        env:
+          APPLE_DEVELOPER_ID_APP: ${{ secrets.APPLE_DEVELOPER_ID_APP }}
+          APPLE_DEVELOPER_ID_P12_BASE64: ${{ secrets.APPLE_DEVELOPER_ID_P12_BASE64 }}
+          APPLE_DEVELOPER_ID_P12_PASSWORD: ${{ secrets.APPLE_DEVELOPER_ID_P12_PASSWORD }}
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          ASC_KEY_P8: ${{ secrets.ASC_KEY_P8 }}
+        run: |
+          set -euo pipefail
+          make build-apple
+          (cd app && flutter pub get && flutter build macos --release && flutter build ios --release --no-codesign)
+
+          mkdir -p dist-apple
+          keychain=""
+          p12_file=""
+          notary_key=""
+          cleanup_signing() {
+            [[ -n "$notary_key" ]] && rm -f "$notary_key"
+            [[ -n "$p12_file" ]] && rm -f "$p12_file"
+            [[ -n "$keychain" ]] && security delete-keychain "$keychain" 2>/dev/null || true
+          }
+          trap cleanup_signing EXIT
+
+          # 1. Package macOS DMG (Developer ID signed + notarized if cert + identity secrets exist, otherwise ad-hoc signed)
+          mac_app=$(find app/build/macos/Build/Products/Release -maxdepth 1 -name '*.app' | head -n 1)
+          test -d "$mac_app"
+          if [[ -n "${APPLE_DEVELOPER_ID_APP:-}" && -n "${APPLE_DEVELOPER_ID_P12_BASE64:-}" && -n "${APPLE_DEVELOPER_ID_P12_PASSWORD:-}" ]]; then
+            keychain="$RUNNER_TEMP/porta-signing.keychain-db"
+            kc_pass=$(openssl rand -hex 16)
+            p12_file=$(mktemp)
+            chmod 600 "$p12_file"
+            printf '%s' "$APPLE_DEVELOPER_ID_P12_BASE64" | base64 --decode > "$p12_file"
+            security create-keychain -p "$kc_pass" "$keychain"
+            security set-keychain-settings -lut 21600 "$keychain"
+            security unlock-keychain -p "$kc_pass" "$keychain"
+            security import "$p12_file" -P "$APPLE_DEVELOPER_ID_P12_PASSWORD" -A -t cert -f pkcs12 -k "$keychain"
+            security list-keychain -d user -s "$keychain" $(security list-keychains -d user | tr -d '"')
+            security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$kc_pass" "$keychain" >/dev/null
+
+            sign_dirs=()
+            for d in "$mac_app/Contents/Frameworks" "$mac_app/Contents/PlugIns"; do
+              [[ -d "$d" ]] && sign_dirs+=("$d")
+            done
+            if ((${#sign_dirs[@]} > 0)); then
+              find "${sign_dirs[@]}" -depth -maxdepth 3 \
+                \( -name '*.dylib' -o -name '*.framework' -o -name '*.appex' \) | \
+                while IFS= read -r item; do
+                  codesign --force --options runtime --timestamp \
+                    --preserve-metadata=entitlements \
+                    --keychain "$keychain" \
+                    --sign "$APPLE_DEVELOPER_ID_APP" "$item"
+                done
+            fi
+            codesign --force --options runtime --timestamp \
+              --entitlements app/macos/Runner/Release.entitlements \
+              --keychain "$keychain" \
+              --sign "$APPLE_DEVELOPER_ID_APP" "$mac_app"
+            codesign --verify --deep --strict --verbose=2 "$mac_app"
+          else
+            codesign --force --deep --sign - "$mac_app"
+            echo "::notice::Developer ID certificate secrets not configured; macOS DMG is ad-hoc signed (re-signing with a Network Extension Developer ID or TestFlight is required to start the system VPN)."
+          fi
+          hdiutil create -volname "Porta" -srcfolder "$mac_app" -ov -format UDZO dist-apple/porta-macos-arm64.dmg
+          if [[ -n "$keychain" ]]; then
+            codesign --force --timestamp --keychain "$keychain" \
+              --sign "$APPLE_DEVELOPER_ID_APP" dist-apple/porta-macos-arm64.dmg
+            if [[ -n "${ASC_KEY_ID:-}" && -n "${ASC_ISSUER_ID:-}" && -n "${ASC_KEY_P8:-}" ]]; then
+              notary_key=$(mktemp)
+              chmod 600 "$notary_key"
+              printf '%s' "$ASC_KEY_P8" > "$notary_key"
+              xcrun notarytool submit dist-apple/porta-macos-arm64.dmg \
+                --key "$notary_key" \
+                --key-id "$ASC_KEY_ID" \
+                --issuer "$ASC_ISSUER_ID" \
+                --wait
+              xcrun stapler staple dist-apple/porta-macos-arm64.dmg
+            fi
+          fi
+
+          # 2. Package unsigned iOS IPA (for AltStore / Sideloadly / local Xcode re-signing)
+          ios_app=$(find app/build/ios/iphoneos -maxdepth 1 -name '*.app' | head -n 1)
+          test -d "$ios_app"
+          ios_stage=$(mktemp -d)
+          mkdir -p "$ios_stage/Payload"
+          cp -R "$ios_app" "$ios_stage/Payload/Porta.app"
+          (cd "$ios_stage" && zip -qry "$GITHUB_WORKSPACE/dist-apple/porta-ios-arm64-unsigned.ipa" Payload)
+          rm -rf "$ios_stage"
+          ls -lh dist-apple/
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: porta-apple-release
+          path: dist-apple/*
+          if-no-files-found: error
+
   release:
     if: >-
       ${{ github.event.workflow_run.conclusion == 'success' &&
           github.event.workflow_run.event == 'push' &&
           github.event.workflow_run.head_branch == 'main' &&
           github.event.workflow_run.head_repository.full_name == github.repository }}
-    needs: windows
+    needs: [windows, apple]
     permissions:
       contents: write
     runs-on: ubuntu-22.04
+    timeout-minutes: 45
+    outputs:
+      release_tag: ${{ steps.verify.outputs.release_tag }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.event.workflow_run.head_sha }}
           fetch-depth: 0
-      - name: Verify release version
+      - id: verify
+        name: Verify release version
         run: |
           ./scripts/check-version.sh
           version=$(<VERSION)
@@ -92,6 +210,7 @@ jobs:
             echo "PORTA_ANDROID_VERSION_NAME=$version"
             echo "PORTA_ANDROID_VERSION_CODE=$((1000 + 10#$patch))"
           } >> "$GITHUB_ENV"
+          echo "release_tag=$tag" >> "$GITHUB_OUTPUT"
       - uses: ./.github/actions/setup-flutter
       - uses: ./.github/actions/setup-rust
         with:
@@ -163,6 +282,10 @@ jobs:
         with:
           name: porta-windows-arm64-release
           path: dist
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: porta-apple-release
+          path: dist
       - name: Package deployment tools
         run: |
           mkdir -p dist/deploy-bundle/porta/scripts dist/deploy-bundle/porta/deploy/grafana
@@ -206,7 +329,7 @@ jobs:
           cp app/build/app/outputs/apk/release/app-x86_64-release.apk dist/porta-android-x86_64.apk
           cd dist
           sha256sum porta-server-* porta-client-* porta-keygen-* porta-android-* porta-desktop-* \
-            porta-deploy.tar.gz > SHA256SUMS
+            porta-macos-* porta-ios-* porta-deploy.tar.gz > SHA256SUMS
       - name: Sign release manifest
         env:
           PORTA_ANDROID_KEYSTORE_PASSWORD: ${{ secrets.PORTA_ANDROID_KEYSTORE_PASSWORD }}
@@ -243,6 +366,8 @@ jobs:
             dist/porta-keygen-* \
             dist/porta-android-* \
             dist/porta-desktop-* \
+            dist/porta-macos-* \
+            dist/porta-ios-* \
             dist/porta-deploy.tar.gz \
             dist/SHA256SUMS \
             dist/SHA256SUMS.sig \
@@ -251,3 +376,49 @@ jobs:
       - name: Remove temporary Android signing key
         if: always()
         run: rm -f "$RUNNER_TEMP/porta-release.p12"
+
+  apple-app-store:
+    # Opt-in non-blocking App Store Connect / TestFlight upload after the
+    # signed GitHub Release is live. Enable via repository variable
+    # APPLE_APP_STORE_UPLOAD=true with secrets in the app-store environment.
+    if: >-
+      ${{ vars.APPLE_APP_STORE_UPLOAD == 'true' &&
+          github.event.workflow_run.conclusion == 'success' &&
+          github.event.workflow_run.event == 'push' &&
+          github.event.workflow_run.head_branch == 'main' &&
+          github.event.workflow_run.head_repository.full_name == github.repository }}
+    needs: release
+    runs-on: macos-latest
+    timeout-minutes: 45
+    environment: app-store
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.workflow_run.head_sha }}
+      - uses: ./.github/actions/setup-rust
+        with:
+          shared-key: apple
+      - uses: ./.github/actions/setup-flutter
+      - name: Build the Rust tunnel framework
+        run: make build-apple
+      - name: Archive and upload iOS & macOS apps to App Store Connect
+        env:
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          ASC_KEY_P8: ${{ secrets.ASC_KEY_P8 }}
+        run: ./scripts/upload-apple.sh "${{ github.run_number }}"
+
+  deploy-fleet:
+    # Opt-in automatic rolling fleet rollout after the signed Release is live.
+    # Enable via repository variable FLEET_DEPLOY_ENABLED=true with SSH secrets
+    # in the production environment (or run deploy.yml manually anytime).
+    if: ${{ vars.FLEET_DEPLOY_ENABLED == 'true' }}
+    needs: release
+    uses: ./.github/workflows/deploy.yml
+    with:
+      release_tag: ${{ needs.release.outputs.release_tag }}
+      target_scope: all-nodes
+    secrets: inherit

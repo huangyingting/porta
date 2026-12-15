@@ -455,7 +455,7 @@ pinned h3 revision as sources. `make check-dependencies` runs it with
 `cargo-deny` (`cargo install cargo-deny --locked`), and the required
 **dependencies** CI job runs it on every push, so a newly published advisory
 fails CI until the dependency is updated or the exception is justified in
-`deny.toml`. Dependabot proposes weekly updates to the `rust` branch.
+`deny.toml`. Dependabot proposes weekly updates to the `dev` branch.
 
 `rustls-platform-verifier` is pinned to exactly 0.7.0: later releases stop
 bundling the Android verifier AAR that the Android build loads from the
@@ -545,29 +545,30 @@ flowchart LR
 
 Keep major and minor fixed at `0.1`. PR CI compares the PR base and all release
 tags; `main` push CI compares the previous main revision and all release tags.
-This lets a lagging main promote Rust without reusing an already published
+This lets a lagging main promote `dev` without reusing an already published
 version: base `0.1.29` and tag `v0.1.38` require `0.1.39`. The tested commit's
 own matching tag is excluded to permit CI reruns after publication.
 Feature-branch pushes and manual CI validate version format only.
-Run `./scripts/check-version.sh origin/main` before promoting Rust and keep all
+Run `./scripts/check-version.sh origin/main` before promoting `dev` and keep all
 Porta Cargo package versions synchronized with `VERSION`.
 The wire-protocol version remains
 independent and changes only for compatibility-breaking protocol changes.
 
 ## Continuous integration and releases
 
-The promotion path is **`rust` -> `main`**. `main` is downstream of Rust and
-retains its Cargo, Flutter, Rust Android/JNI, native WFP, Apple `PortaKit`, and
-Linux glibc-baseline workflows. `golang` is a separate implementation branch;
-do not merge its Go build/release workflows into `main`.
+The promotion path is **`dev` -> `main`**. All active development and
+Dependabot updates land on `dev`, while `main` remains strictly protected and
+only accepts promotion PRs from `dev`. `golang` is a separate archived Go
+implementation branch; do not merge its Go build/release workflows into `main`.
 
 ```mermaid
 flowchart LR
-    R["rust branch"] --> PR["Promotion PR -> main<br/>(Rust PR required)"]
-    PR --> M["main push CI<br/>(Rust CI required)"]
-    M -->|"workflow_run"| REL["Release Workflow<br/>(Linux · Windows · Android · Deploy Bundle)"]
-    REL --> GH["Signed GitHub Release<br/>(SHA256SUMS.sig)"]
-    M -.->|"manual dispatch"| APL["Apple Release Workflow<br/>(App Store Connect / TestFlight)"]
+    D["dev branch"] -->|"auto rolling PR"| PR["Promotion PR -> main<br/>(PR required)"]
+    PR --> M["main push CI<br/>(CI required)"]
+    M -->|"workflow_run"| REL["Unified Release Workflow<br/>(Linux · Windows · Android · macOS · iOS · Deploy Bundle)"]
+    REL --> GH["Signed GitHub Release<br/>(18 assets + SHA256SUMS.sig)"]
+    REL -.->|"opt-in APPLE_APP_STORE_UPLOAD"| APL["App Store Connect / TestFlight"]
+    REL -.->|"opt-in FLEET_DEPLOY_ENABLED or manual"| DEP["Rolling Fleet Deploy<br/>(deploy.yml + porta-doctor.sh)"]
     M -.->|"push & daily schedule"| LIVE["Live Diagnostics<br/>(TLS Probes + Linux VPN E2E)"]
 ```
 
@@ -580,26 +581,24 @@ toolchain versions and caching consistent across CI and release jobs:
 
 | Workflow | File | Purpose |
 | --- | --- | --- |
-| **CI** | `.github/workflows/ci.yml` | Runs `flutter` (`analyze` + `test`), `rust` (unit, clippy, fmt, automation, Web VM tests, Linux namespace suites), `dependencies` (`cargo-deny`), `fuzz`, `windows` (WFP tests + PS1 syntax check + `porta_windows.dll` + Flutter Windows x64 ZIP + Windows ARM64 CLI/FFI ZIP), `masque-interop`, `opengfw`, `android` (NDK Rust JNI `clippy -D warnings` + Flutter debug APKs + unit tests), and `apple` (`Porta.xcframework` + Swift tests + unsigned Flutter iOS/macOS builds), all bounded by explicit `timeout-minutes` and aggregated by **Rust PR required** / **Rust CI required**. |
-| **Release** | `.github/workflows/release.yml` | Triggered only by successful push CI on `main` (`workflow_run`); builds, signs, and publishes all 16 Linux, Windows (x64 & ARM64), Android, and deployment artifacts (including `scripts/porta-doctor.sh` and `deploy/grafana/porta-dashboard.json` inside `porta-deploy.tar.gz`) to a GitHub release. |
-| **Deploy fleet** | `.github/workflows/deploy.yml` | Manual `workflow_dispatch` rolling deployment workflow (`dev` → primary → replicas) that verifies pinned release signing cert SHA-256 and `SHA256SUMS.sig`, deploys signed release bundles over SSH, and gates every wave on `scripts/porta-doctor.sh`. |
-| **Apple release** | `.github/workflows/apple-release.yml` | Manual workflow on `main` that builds `Porta.xcframework`, archives and signs the Flutter iOS and macOS apps, uploads them to App Store Connect / TestFlight, and supports an optional macOS DMG packaging job (note: direct distribution outside the Mac App Store requires Developer ID signing, notarization, and a System Extension). |
+| **CI** | `.github/workflows/ci.yml` | Runs smart path-filtered layers on `dev` pushes/PRs and the **full 9-job matrix** on `dev -> main` PRs, `main` pushes, and manual runs (`rust`, `flutter`, `dependencies`, `fuzz`, `windows`, `masque-interop`, `opengfw`, `android`, `apple`), bounded by `timeout-minutes`, aggregated by **PR required** / **CI required**, plus automatic rolling `dev -> main` Release PR sync (`sync-dev-release-pr`). |
+| **Release** | `.github/workflows/release.yml` | Triggered only by successful push CI on `main` (`workflow_run`); builds, signs, and publishes all 18 Linux, Windows (x64 & ARM64), Android, Apple (`porta-macos-arm64.dmg`, `porta-ios-arm64-unsigned.ipa`), and deployment artifacts (`porta-deploy.tar.gz` with `porta-doctor.sh` & Grafana JSON) to a GitHub release, with optional post-publish App Store Connect / TestFlight (`APPLE_APP_STORE_UPLOAD=true`) and rolling fleet deploy (`FLEET_DEPLOY_ENABLED=true`). |
+| **Rolling Fleet Deploy** | `.github/workflows/deploy.yml` | Reusable (`workflow_call`) and manual (`workflow_dispatch`) rolling deployment workflow (`dev` → primary → replicas) that verifies pinned release signing cert SHA-256, `SHA256SUMS.sig`, and remote tarball SHA-256 over pinned SSH `known_hosts`, gating every wave on `scripts/porta-doctor.sh`. |
 | **Live diagnostics** | `.github/workflows/live.yml` | Daily and post-`main`-push credential-free TLS probes (Windows + Android emulator) and credentialed Linux full-tunnel E2E test (`vpn-e2e-linux`, covering `h3`, `h2`, and `ws`). |
 
-**CI** builds and tests PRs targeting `main`, pushes to `main` (avoiding
-duplicate branch-push + PR runs on feature branches), and manual runs.
-The Flutter client, Linux/Rust, dependency policy, fuzzing, standard CONNECT-IP
-interop, Apple `PortaKit`/apps, native Windows, and Android jobs must all pass.
-The stable **Rust PR required** check rejects failed, cancelled or skipped jobs
-and rejects promotion PRs whose source is not this repository's `rust` branch.
-`main` push and manual runs use **Rust CI required**, so they cannot substitute
-for the PR merge check. Branch and PR runs have separate cancellation groups.
+**CI** runs on pushes and PRs for `dev` and `main`, plus manual runs. On `dev`,
+the `changes` job runs only affected layers for fast feedback, and
+`sync-dev-release-pr` automatically opens or updates the rolling `dev -> main`
+Release PR. On any PR targeting `main` or push to `main`, all 9 jobs run in
+full. The stable **PR required** check rejects failed, cancelled, or skipped
+jobs and rejects promotion PRs whose source is not this repository's `dev`
+branch. `main` push and manual runs use **CI required**, so they cannot
+substitute for the PR merge check.
 
-`main` requires an up-to-date **Rust PR required** result from GitHub Actions,
+`main` requires an up-to-date **PR required** result from GitHub Actions,
 a PR, and resolved conversations. Administrator bypass, force pushes and
-deletion are disabled. A second human approval is not required for this
-single-maintainer workflow. After promotion, sync the main merge commit back
-into `rust` before its next promotion, without replacing Rust-specific tooling.
+deletion are disabled. After merging `dev -> main`, fast-forward `dev` to the
+`main` merge commit before the next release.
 
 After merging the promotion PR, successful **push CI on `main`** triggers
 **Release** through `workflow_run`. Feature-branch, PR, failed, cancelled, and
@@ -617,6 +616,7 @@ The release workflow publishes:
 - the Linux AMD64 unified Flutter desktop tarball (`porta-desktop-linux-amd64.tar.gz`);
 - the Windows x64 unified Flutter desktop and CLI ZIP (`porta-client-windows-amd64.zip`) and Windows ARM64 CLI/FFI ZIP (`porta-client-windows-arm64.zip`, both packaged via `scripts/package-windows.ps1` with SHA-256-verified Wintun caching and retry);
 - per-architecture Android APKs (`arm64-v8a`, `armeabi-v7a`, `x86_64`);
+- macOS ARM64 DMG (`porta-macos-arm64.dmg`, Developer ID signed/notarized when secrets are configured, otherwise ad-hoc signed) and unsigned iOS IPA (`porta-ios-arm64-unsigned.ipa`);
 - the deployment bundle (`porta-deploy.tar.gz`);
 - `SHA256SUMS`, `SHA256SUMS.sig`, and `release-signing-cert.der`.
 

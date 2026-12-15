@@ -156,11 +156,16 @@ an App Store Connect API key kept in GitHub secrets.
 
 ## Releasing
 
-1. Run the **Apple release** workflow from the repository's **Actions** tab
-   on `main`. It builds the tunnel, archives both apps with automatic signing
-   and uploads them to App Store Connect (`scripts/upload-apple.sh`). The
-   version is `VERSION` and the build number is the
-   workflow's run number.
+1. Every signed GitHub Release produced by `.github/workflows/release.yml`
+   automatically builds `Porta.xcframework` and attaches `porta-macos-arm64.dmg`
+   (Developer ID signed & notarized when `APPLE_DEVELOPER_ID_APP` and
+   App Store Connect secrets are configured, otherwise ad-hoc signed) and
+   `porta-ios-arm64-unsigned.ipa` (signed into `SHA256SUMS.sig`). To also
+   archive and upload both apps directly to App Store Connect / TestFlight
+   after each release, set the repository variable
+   `APPLE_APP_STORE_UPLOAD=true` and configure the four secrets in the
+   `app-store` environment (`scripts/upload-apple.sh`). The version is `VERSION`
+   and the build number is the workflow's run number.
 2. In App Store Connect, answer the export compliance question for the build.
    Porta uses standard encryption (TLS 1.3 and QUIC).
 3. **TestFlight:** add yourself and other testers under **TestFlight →

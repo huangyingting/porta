@@ -811,8 +811,11 @@ Rust `porta-apple` C-ABI static library (`Porta.xcframework`):
   to IPv4-only gateways; split tunnels or profiles with bypass routes switch to
   `enforceRoutes` so excluded prefixes keep using the local network.
 - **Distribution:** CI validates `Porta.xcframework`, Swift tests, and unsigned
-  Flutter iOS/macOS builds on every push, and the **Apple release** workflow
-  archives, signs, and uploads both apps to App Store Connect / TestFlight
+  Flutter iOS/macOS builds; the unified **Release** workflow publishes signed
+  `porta-macos-arm64.dmg` (ad-hoc signed unless Developer ID secrets are set)
+  and `porta-ios-arm64-unsigned.ipa` alongside Linux/Windows/Android artifacts,
+  and optionally archives, signs, and uploads both apps to App Store Connect /
+  TestFlight when `APPLE_APP_STORE_UPLOAD=true`
   (see [`apple/README.md`](../apple/README.md#releasing)). Apple does not
   expose device-key hardware attestation to servers, so accounts requiring
   hardware-protected devices refuse Apple clients.

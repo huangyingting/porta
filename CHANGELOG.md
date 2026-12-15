@@ -4,6 +4,25 @@ All notable production milestones of **Porta** are documented here.
 Every release is signed with Porta's pinned offline signing certificate and
 verified via `SHA256SUMS.sig`.
 
+## [0.1.88] — `dev → main` Promotion Flow & Unified 4-Workflow Release Pipeline
+
+- **Branch & Workflow Consolidation:** Renamed the development branch from
+  `rust` to `dev` (keeping only `main`, `dev`, and archived `golang`) and
+  retargeted `.github/dependabot.yml` to `dev` while keeping `main` strictly
+  protected (`PR required`).
+- **Smart-Layer CI & Rolling Release PR:** Added path-based layer detection on
+  `dev` pushes/PRs (always running the full 9-job matrix on `dev → main` PRs
+  and `main` pushes) plus `sync-dev-release-pr` to automatically create and
+  update the rolling `dev → main` Release PR.
+- **Unified Apple Release & Reusable Deploy:** Merged `apple-release.yml` into
+  `.github/workflows/release.yml` so every signed Release includes
+  `porta-macos-arm64.dmg` and `porta-ios-arm64-unsigned.ipa` (plus opt-in
+  post-publish App Store Connect upload via `APPLE_APP_STORE_UPLOAD=true` and
+  reusable `deploy.yml` rolling rollout via `FLEET_DEPLOY_ENABLED=true`).
+- **Workflow Hygiene Guardrail:** Fixed YAML block-scalar heredoc indentation
+  in `.github/workflows/deploy.yml` and added `test_all_workflows_have_valid_yaml_and_bash_syntax`
+  to `scripts/test_automation.py`.
+
 ## [0.1.87] — CI/CD, Testing & Documentation Governance
 
 - **CI Hardening (#179):** Deduplicated PR vs `main` push CI runs (cutting PR

@@ -111,5 +111,5 @@ porta/
 ├── docs/                  中英文文档中心（英文位于 docs/，简体中文位于 docs/zh-CN/）
 ├── SECURITY.md            安全漏洞披露政策、核心安全不变量与应急密钥轮换手册
 ├── CHANGELOG.md           签名发布版本里程碑更新日志
-└── .github/               统一 CI、Release、滚动部署 Deploy、Apple Release、Live 诊断与复合 Action
+└── .github/               统一 CI、全平台 Release（含 Apple）、滚动部署 Deploy、Live 诊断与复合 Action
 ```

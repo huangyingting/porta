@@ -2079,40 +2079,97 @@ class AutomationTests(unittest.TestCase):
         return self.workflow_script("release.yml", name)
 
     def workflow_script(self, filename, name):
-        workflow = (ROOT / ".github/workflows" / filename).read_text()
-        step = workflow.split(f"      - name: {name}\n", 1)[1]
-        step = step.split("\n      - ", 1)[0]
+        workflow_path = ROOT / ".github/workflows" / filename
+        workflow = workflow_path.read_text(encoding="utf-8")
+        try:
+            import yaml
+            doc = yaml.safe_load(workflow)
+            for job in (doc.get("jobs") or {}).values():
+                for step in (job or {}).get("steps") or []:
+                    if step.get("name") == name and "run" in step:
+                        return step["run"].strip()
+        except ImportError:
+            pass
+        match = re.search(
+            rf"(?m)^      - (?:id: [^\n]+\n        )?name: {re.escape(name)}\n",
+            workflow,
+        )
+        self.assertIsNotNone(match, f"step {name!r} not found in {filename}")
+        step = workflow[match.end():]
+        step = re.split(r"\n(?:      - |  [A-Za-z0-9_-]+:)", step, maxsplit=1)[0]
         script = step.split("        run: ", 1)[1]
         if script.startswith("|\n"):
             return "\n".join(line[10:] for line in script[2:].splitlines())
         return script.strip()
 
+    def test_all_workflows_have_valid_yaml_and_bash_syntax(self):
+        try:
+            import yaml
+        except ImportError:
+            self.skipTest("PyYAML not installed")
+        workflows = sorted((ROOT / ".github/workflows").glob("*.yml"))
+        self.assertGreaterEqual(len(workflows), 4)
+        for path in workflows:
+            with self.subTest(workflow=path.name):
+                doc = yaml.safe_load(path.read_text(encoding="utf-8"))
+                self.assertIsInstance(doc, dict)
+                self.assertIn("jobs", doc)
+                for job_name, job in (doc.get("jobs") or {}).items():
+                    for step in (job or {}).get("steps") or []:
+                        script = step.get("run")
+                        shell = step.get("shell", "bash")
+                        if script and shell in ("bash", "sh"):
+                            check = subprocess.run(
+                                ["bash", "-n"],
+                                input=script,
+                                text=True,
+                                capture_output=True,
+                                timeout=10,
+                            )
+                            self.assertEqual(
+                                check.returncode, 0,
+                                f"{path.name} job {job_name} bash syntax error:\n{check.stderr}",
+                            )
+
     def test_main_requires_rust_promotion_and_all_platform_results(self):
         workflow = (ROOT / ".github/workflows/ci.yml").read_text()
         triggers = workflow.split("\non:\n", 1)[1].split("\npermissions:", 1)[0]
-        self.assertIn("  push:\n    branches:\n      - main", triggers)
-        self.assertIn("  pull_request:\n    branches:\n      - main", triggers)
+        self.assertIn("  push:\n    branches:\n      - main\n      - dev", triggers)
+        self.assertIn("  pull_request:\n    branches:\n      - main\n      - dev", triggers)
         self.assertNotIn("tags:", triggers)
         self.assertNotIn("schedule:", triggers)
         self.assertNotIn("secrets.", workflow)
-        self.assertIn("name: ${{ github.event_name == 'pull_request' && 'Rust PR required' || 'Rust CI required' }}\n"
+        self.assertIn("name: ${{ github.event_name == 'pull_request' && 'PR required' || 'CI required' }}\n"
                       "    if: ${{ always() }}", workflow)
-        self.assertIn("needs: [rust, flutter, dependencies, fuzz, masque-interop, opengfw, apple, windows, android]", workflow)
-        script = self.workflow_script("ci.yml", "Require Rust promotion and every build")
+        self.assertIn(
+            "needs: [changes, rust, flutter, dependencies, fuzz, masque-interop, opengfw, apple, windows, android]",
+            workflow,
+        )
+        script = self.workflow_script("ci.yml", "Require dev promotion and every required build")
         good = {
-            "EVENT_NAME": "pull_request", "HEAD_BRANCH": "rust",
+            "EVENT_NAME": "pull_request", "REF_NAME": "",
+            "BASE_BRANCH": "main", "HEAD_BRANCH": "dev",
             "HEAD_REPOSITORY": "huangyingting/porta", "REPOSITORY": "huangyingting/porta",
+            "CHANGES_RESULT": "success",
             "RUST_RESULT": "success", "FLUTTER_RESULT": "success",
             "WINDOWS_RESULT": "success", "ANDROID_RESULT": "success",
             "INTEROP_RESULT": "success", "OPENGFW_RESULT": "success",
             "APPLE_RESULT": "success", "DEPENDENCIES_RESULT": "success",
             "FUZZ_RESULT": "success",
         }
-        cases = [(good, True), (good | {"EVENT_NAME": "push", "HEAD_BRANCH": ""}, True)]
+        cases = [
+            (good, True),
+            (good | {"EVENT_NAME": "push", "REF_NAME": "main", "BASE_BRANCH": "", "HEAD_BRANCH": ""}, True),
+            (good | {"EVENT_NAME": "push", "REF_NAME": "dev", "BASE_BRANCH": "", "HEAD_BRANCH": "", "APPLE_RESULT": "skipped"}, True),
+            (good | {"EVENT_NAME": "pull_request", "BASE_BRANCH": "dev", "HEAD_BRANCH": "dependabot/cargo", "WINDOWS_RESULT": "skipped"}, True),
+            (good | {"EVENT_NAME": "push", "REF_NAME": "dev", "BASE_BRANCH": "", "HEAD_BRANCH": "", "RUST_RESULT": "failure"}, False),
+            (good | {"CHANGES_RESULT": "failure"}, False),
+        ]
         for job in ("RUST_RESULT", "FLUTTER_RESULT", "WINDOWS_RESULT", "ANDROID_RESULT", "INTEROP_RESULT", "OPENGFW_RESULT", "APPLE_RESULT", "DEPENDENCIES_RESULT", "FUZZ_RESULT"):
             for outcome in ("failure", "cancelled", "skipped"):
                 cases.append((good | {job: outcome}, False))
         cases.extend([
+            (good | {"HEAD_BRANCH": "rust"}, False),
             (good | {"HEAD_BRANCH": "golang"}, False),
             (good | {"HEAD_BRANCH": "feature"}, False),
             (good | {"HEAD_REPOSITORY": "other/porta"}, False),
@@ -2140,17 +2197,19 @@ class AutomationTests(unittest.TestCase):
             "github.event.workflow_run.head_branch == 'main'",
             "github.event.workflow_run.head_repository.full_name == github.repository",
         ):
-            self.assertEqual(workflow.count(guard), 2)
-        self.assertEqual(workflow.count("ref: ${{ github.event.workflow_run.head_sha }}"), 2)
+            self.assertEqual(workflow.count(guard), 4)
+        self.assertEqual(workflow.count("ref: ${{ github.event.workflow_run.head_sha }}"), 4)
         self.assertIn("group: release-main\n  cancel-in-progress: false", workflow)
-        self.assertLess(workflow.index("- name: Verify release version"),
+        self.assertIn("uses: ./.github/workflows/deploy.yml", workflow)
+        self.assertLess(workflow.index("- id: verify\n        name: Verify release version"),
                         workflow.index("- name: Prepare persistent Android signing key"))
 
     def test_release_version_checks_real_commit_ancestry_and_tag_identity(self):
         repository = self.root / "repository"
         git = shutil.which("git")
         environment = self.env | {"PATH": os.environ["PATH"],
-                                  "GITHUB_ENV": str(self.root / "github.env")}
+                                  "GITHUB_ENV": str(self.root / "github.env"),
+                                  "GITHUB_OUTPUT": str(self.root / "github.output")}
 
         def run_git(*args):
             result = subprocess.run([git, "-C", str(repository), *args],
@@ -2174,7 +2233,9 @@ class AutomationTests(unittest.TestCase):
 
         def verify(sha, accepted):
             output = self.root / "github.env"
+            gh_output = self.root / "github.output"
             output.unlink(missing_ok=True)
+            gh_output.unlink(missing_ok=True)
             result = subprocess.run(
                 ["bash", "-euo", "pipefail", "-c", self.release_script("Verify release version")],
                 cwd=repository, env=environment | {"PORTA_RELEASE_SHA": sha},
@@ -2185,8 +2246,10 @@ class AutomationTests(unittest.TestCase):
             if accepted:
                 self.assertIn("PORTA_RELEASE_TAG=v0.1.39\n", output.read_text())
                 self.assertIn("PORTA_ANDROID_VERSION_CODE=1039\n", output.read_text())
+                self.assertIn("release_tag=v0.1.39\n", gh_output.read_text())
             else:
                 self.assertFalse(output.exists())
+                self.assertFalse(gh_output.exists())
 
         verify(head, True)
         verify(base, False)
@@ -2369,6 +2432,7 @@ class AutomationTests(unittest.TestCase):
     def test_workflows_pin_actions_and_gradle_distribution(self):
         action_reference = re.compile(r"^[^@\s]+@[0-9a-f]{40}(?:\s+#\s+v\S+)?$")
         local_action = re.compile(r"^\./\.github/actions/[A-Za-z0-9_-]+$")
+        local_workflow = re.compile(r"^\./\.github/workflows/[A-Za-z0-9_-]+\.yml$")
         action_files = [
             *(ROOT / ".github/workflows").glob("*.yml"),
             *(ROOT / ".github/actions").glob("*/action.yml"),
@@ -2380,9 +2444,13 @@ class AutomationTests(unittest.TestCase):
                     continue
                 reference = line.split("uses:", 1)[1].strip()
                 if reference.startswith("./"):
-                    self.assertRegex(reference, local_action, f"unexpected local action in {workflow}")
-                    self.assertTrue((ROOT / reference[2:] / "action.yml").is_file(),
-                                    f"missing local action {reference} in {workflow}")
+                    if local_workflow.match(reference):
+                        self.assertTrue((ROOT / reference[2:]).is_file(),
+                                        f"missing local workflow {reference} in {workflow}")
+                    else:
+                        self.assertRegex(reference, local_action, f"unexpected local action in {workflow}")
+                        self.assertTrue((ROOT / reference[2:] / "action.yml").is_file(),
+                                        f"missing local action {reference} in {workflow}")
                 else:
                     self.assertRegex(reference, action_reference, f"mutable action in {workflow}")
         wrapper = (ROOT / "app/android/gradle/wrapper/gradle-wrapper.properties").read_text()

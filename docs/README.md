@@ -114,5 +114,5 @@ porta/
 ├── docs/                  Documentation guides and screenshots (this directory)
 ├── SECURITY.md            Security disclosure policy, invariants & emergency key rotation runbook
 ├── CHANGELOG.md           Signed release milestone changelog
-└── .github/               Unified CI, Release, Rolling Deploy, Apple Release, Live diagnostics & actions
+└── .github/               Unified CI, Release (all 5 platforms), Rolling Deploy, Live diagnostics & actions
 ```
