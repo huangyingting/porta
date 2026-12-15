@@ -604,8 +604,11 @@ pub enum QueueDrop {
 
 pub trait Metrics: Send + Sync {
     fn authentication_failed(&self) {}
+    fn auth_denied_reason(&self, _reason: &str) {}
     fn connected(&self) {}
     fn disconnected(&self) {}
+    fn tunnel_connected_transport(&self, _transport: &str) {}
+    fn tunnel_disconnected_transport(&self, _transport: &str, _reason: &str, _duration: Duration) {}
     fn received_from_client(&self) {}
     fn sent_to_client(&self) {}
     /// IP bytes accounted to a client's usage, by direction.
@@ -1017,9 +1020,22 @@ impl Services {
             Ok(authenticated) => authenticated,
             Err(AuthenticationError::Unauthorized) => {
                 self.metrics.authentication_failed();
+                self.metrics.auth_denied_reason("invalid_token");
                 return Err(OpenSessionError::Unauthorized);
             }
             Err(AuthenticationError::Forbidden(reason)) => {
+                self.metrics.authentication_failed();
+                self.metrics.auth_denied_reason(match reason {
+                    DenialReason::AccountExpired => "expired",
+                    DenialReason::QuotaExceeded => "quota_exceeded",
+                    DenialReason::DevicePending => "pending_approval",
+                    DenialReason::EnrollmentClosed => "device_limit",
+                    DenialReason::DeviceDenied | DenialReason::StandardClientsDisabled => {
+                        "disabled"
+                    }
+                    DenialReason::ClientOutdated => "min_version",
+                    DenialReason::HardwareRequired => "hardware_required",
+                });
                 return Err(OpenSessionError::Forbidden(reason));
             }
             Err(AuthenticationError::RateLimited {
@@ -1115,6 +1131,7 @@ impl Services {
             }
         });
         self.metrics.connected();
+        self.metrics.tunnel_connected_transport(&transport);
         tracing::info!(
             tunnel_id,
             account_id = %authenticated.identity.account_id,
@@ -1221,7 +1238,11 @@ impl Session {
         self.capacity_permit.lock().take();
         self.usage.close();
         self.auth_cleanup.close();
+        let elapsed = self.opened_at.elapsed();
         self.services.metrics.disconnected();
+        self.services
+            .metrics
+            .tunnel_disconnected_transport(&self.transport, reason, elapsed);
         tracing::info!(
             tunnel_id = self.tunnel_id,
             account_id = %self.identity.account_id,
@@ -1230,7 +1251,7 @@ impl Session {
             transport = %self.transport,
             peer = %self.peer,
             session_id = %self.session_id,
-            duration_ms = u64::try_from(self.opened_at.elapsed().as_millis()).unwrap_or(u64::MAX),
+            duration_ms = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX),
             reason,
             uploaded_ip_bytes = self.counted_usage.uploaded_bytes.load(Ordering::Relaxed),
             uploaded_ip_packets = self.counted_usage.uploaded_packets.load(Ordering::Relaxed),

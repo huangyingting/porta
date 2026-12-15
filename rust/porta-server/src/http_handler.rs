@@ -1,3 +1,4 @@
+use crate::ops::metrics::Metrics;
 use crate::proxy::service::{ForwardProxy, ProxyAction, ProxyRequest, ProxyResponse};
 use crate::server::{
     plain_response, BoxError, ConnectionMetadata, Handler, RequestLifetime, ResponseBody,
@@ -14,15 +15,101 @@ use http::{Request, Response, StatusCode, Version};
 use http_body_util::{BodyExt, Full, StreamBody};
 use hyper::body::{Body, Frame, Incoming};
 use hyper_util::rt::TokioIo;
+use rand::Rng as _;
 use std::convert::Infallible;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 use tokio_util::io::ReaderStream;
 use tokio_util::sync::CancellationToken;
+use tracing::Instrument as _;
 
 const MAX_WEB_BODY: usize = 16 << 10;
 const MAX_FEDERATION_BODY: usize = 2 << 20;
-const BODY_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+const BODY_READ_TIMEOUT: Duration = Duration::from_secs(15);
+const SLOW_HTTP_LOG_THRESHOLD: Duration = Duration::from_secs(1);
+
+fn new_request_id() -> String {
+    let mut raw = [0u8; 6];
+    rand::rng().fill_bytes(&mut raw);
+    hex::encode(raw)
+}
+
+fn sanitize_route_bucket(path: &str) -> &'static str {
+    if path == "/" {
+        "/"
+    } else if path.starts_with("/api/clients/") {
+        "/api/clients/:id"
+    } else if path.starts_with("/api/admins/") {
+        "/api/admins/:id"
+    } else if path.starts_with("/api/") {
+        "/api/*"
+    } else if path.starts_with("/portal/api/devices/") {
+        "/portal/api/devices/:id"
+    } else if path.starts_with("/portal/") {
+        "/portal/*"
+    } else if path.starts_with("/download/") {
+        "/download/:file"
+    } else if path.starts_with("/federation/") {
+        "/federation/*"
+    } else if path.starts_with("/auth/") {
+        "/auth/*"
+    } else if path.starts_with("/v1/") {
+        "/v1/*"
+    } else if path == "/access" || path == "/join" || path == "/join/redeem" {
+        "/access-flow"
+    } else if path == "/healthz" || path == "/readyz" || path == "/metrics" {
+        "/ops"
+    } else {
+        "/other"
+    }
+}
+
+fn attach_request_id(response: &mut Response<ResponseBody>, req_id: &str) {
+    if let Ok(val) = http::HeaderValue::from_str(req_id) {
+        response.headers_mut().insert("x-request-id", val);
+    }
+}
+
+struct HttpObservation<'a> {
+    surface: &'static str,
+    status: StatusCode,
+    elapsed: Duration,
+    req_id: &'a str,
+    method: &'a http::Method,
+    route: &'static str,
+    client_ip: IpAddr,
+}
+
+fn record_http_observation(metrics: Option<&Arc<Metrics>>, obs: HttpObservation<'_>) {
+    if let Some(m) = metrics {
+        m.http_request(obs.surface, obs.status.as_u16(), obs.elapsed);
+    }
+    let duration_ms = u64::try_from(obs.elapsed.as_millis()).unwrap_or(u64::MAX);
+    if obs.status.is_server_error() || obs.elapsed >= SLOW_HTTP_LOG_THRESHOLD {
+        tracing::warn!(
+            req_id = obs.req_id,
+            surface = obs.surface,
+            method = %obs.method,
+            route = obs.route,
+            status = obs.status.as_u16(),
+            duration_ms,
+            client_ip = %obs.client_ip,
+            "http request slow or failed"
+        );
+    } else if obs.status.is_client_error() {
+        tracing::debug!(
+            req_id = obs.req_id,
+            surface = obs.surface,
+            method = %obs.method,
+            route = obs.route,
+            status = obs.status.as_u16(),
+            duration_ms,
+            client_ip = %obs.client_ip,
+            "http request rejected"
+        );
+    }
+}
 
 #[derive(Clone, Copy)]
 pub struct EffectiveClientAddress(pub IpAddr);
@@ -33,6 +120,7 @@ pub struct PublicHttpHandler {
     portal: Arc<Portal>,
     landing: Arc<LandingSite>,
     transport: Arc<dyn Handler>,
+    metrics: Option<Arc<Metrics>>,
     ws_path: String,
     trusted_proxies: crate::config::TrustedProxies,
     shutdown: CancellationToken,
@@ -53,6 +141,7 @@ impl PublicHttpHandler {
             portal,
             landing,
             transport,
+            metrics: None,
             ws_path: porta_wire::ws::WS_TUNNEL_PATH.to_owned(),
             trusted_proxies: if trust_proxy_headers {
                 crate::config::TrustedProxies::loopback()
@@ -61,6 +150,11 @@ impl PublicHttpHandler {
             },
             shutdown,
         }
+    }
+
+    pub fn with_metrics(mut self, metrics: Arc<Metrics>) -> Self {
+        self.metrics = Some(metrics);
+        self
     }
 
     pub fn with_ws_path(mut self, ws_path: impl Into<String>) -> Self {
@@ -86,7 +180,11 @@ impl PublicHttpHandler {
         self: Arc<Self>,
         mut request: Request<Incoming>,
         peer: SocketAddr,
+        req_id: String,
+        route: &'static str,
     ) -> Result<Response<ResponseBody>> {
+        let started = Instant::now();
+        let method = request.method().clone();
         let client_ip = client_address(peer.ip(), request.headers(), &self.trusted_proxies);
         let camouflage_active = self.landing.has_camouflage();
         if request.method() == http::Method::CONNECT && is_masque_path(request.uri().path()) {
@@ -230,17 +328,94 @@ impl PublicHttpHandler {
                     .is_some_and(|token| !token.trim().is_empty());
             if allow_attestation {
                 if let Some(response) = attestation.handle(&context).await {
-                    return web_response(response).await;
+                    let mut resp = web_response(response).await?;
+                    if !camouflage_active {
+                        attach_request_id(&mut resp, &req_id);
+                    }
+                    record_http_observation(
+                        self.metrics.as_ref(),
+                        HttpObservation {
+                            surface: "attestation",
+                            status: resp.status(),
+                            elapsed: started.elapsed(),
+                            req_id: &req_id,
+                            method: &method,
+                            route,
+                            client_ip,
+                        },
+                    );
+                    return Ok(resp);
                 }
             }
         }
         if let Some(response) = self.portal.handle(&context).await {
-            return web_response(response).await;
+            let surface = if context
+                .path
+                .starts_with(crate::ops::federation::FEDERATION_PREFIX)
+            {
+                "federation"
+            } else if context.path.starts_with("/api/") || context.path == "/portal/admin" {
+                "admin"
+            } else {
+                "portal"
+            };
+            let mut resp = web_response(response).await?;
+            // Preserve camouflage stealth and keep CDN-cacheable public manifest
+            // responses free of per-request Porta headers.
+            let is_public_cacheable = resp
+                .headers()
+                .get(http::header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|v| v.contains("public"));
+            if !camouflage_active && !is_public_cacheable {
+                attach_request_id(&mut resp, &req_id);
+            }
+            record_http_observation(
+                self.metrics.as_ref(),
+                HttpObservation {
+                    surface,
+                    status: resp.status(),
+                    elapsed: started.elapsed(),
+                    req_id: &req_id,
+                    method: &method,
+                    route,
+                    client_ip,
+                },
+            );
+            return Ok(resp);
         }
         if let Some(response) = self.landing.handle_async(&context).await {
-            return web_response(response).await;
+            // Never attach X-Request-Id to landing/camouflage decoy responses so
+            // active probers see zero Porta-specific header fingerprints.
+            let resp = web_response(response).await?;
+            record_http_observation(
+                self.metrics.as_ref(),
+                HttpObservation {
+                    surface: "landing",
+                    status: resp.status(),
+                    elapsed: started.elapsed(),
+                    req_id: &req_id,
+                    method: &method,
+                    route,
+                    client_ip,
+                },
+            );
+            return Ok(resp);
         }
-        Ok(plain_response(StatusCode::NOT_FOUND, "not found\n"))
+        let resp = plain_response(StatusCode::NOT_FOUND, "not found\n");
+        record_http_observation(
+            self.metrics.as_ref(),
+            HttpObservation {
+                surface: "landing",
+                status: resp.status(),
+                elapsed: started.elapsed(),
+                req_id: &req_id,
+                method: &method,
+                route,
+                client_ip,
+            },
+        );
+        Ok(resp)
     }
 }
 
@@ -250,39 +425,94 @@ impl Handler for PublicHttpHandler {
         request: Request<Incoming>,
         peer: SocketAddr,
     ) -> BoxFuture<'static, Result<Response<ResponseBody>>> {
-        Box::pin(async move { self.handle(request, peer).await })
+        Box::pin(async move {
+            let req_id = new_request_id();
+            let route = sanitize_route_bucket(request.uri().path());
+            let method = request.method().clone();
+            let span = tracing::info_span!(
+                "http_request",
+                req_id = %req_id,
+                method = %method,
+                route,
+            );
+            self.handle(request, peer, req_id, route)
+                .instrument(span)
+                .await
+        })
     }
 }
 
 pub struct AdminHttpHandler {
     admin: Arc<AdminService>,
     operations: Arc<dyn Handler>,
+    metrics: Option<Arc<Metrics>>,
 }
 
 impl AdminHttpHandler {
     pub fn new(admin: Arc<AdminService>, operations: Arc<dyn Handler>) -> Self {
-        Self { admin, operations }
+        Self {
+            admin,
+            operations,
+            metrics: None,
+        }
+    }
+
+    pub fn with_metrics(mut self, metrics: Arc<Metrics>) -> Self {
+        self.metrics = Some(metrics);
+        self
     }
 
     async fn handle(
         &self,
         request: Request<Incoming>,
         peer: SocketAddr,
+        req_id: String,
+        route: &'static str,
     ) -> Result<Response<ResponseBody>> {
+        let started = Instant::now();
+        let method = request.method().clone();
         if matches!(request.uri().path(), "/healthz" | "/readyz" | "/metrics") {
-            return self.operations.clone().call(request, peer).await;
+            let mut resp = self.operations.clone().call(request, peer).await?;
+            attach_request_id(&mut resp, &req_id);
+            record_http_observation(
+                self.metrics.as_ref(),
+                HttpObservation {
+                    surface: "admin",
+                    status: resp.status(),
+                    elapsed: started.elapsed(),
+                    req_id: &req_id,
+                    method: &method,
+                    route,
+                    client_ip: peer.ip(),
+                },
+            );
+            return Ok(resp);
         }
         let context = match collect_request(request, peer.ip(), peer.ip()).await {
             Ok(context) => context,
             Err(response) => return Ok(*response),
         };
-        web_response(
+        let mut resp = web_response(
             self.admin
                 .handle(&context, None)
                 .await
                 .unwrap_or_else(WebResponse::not_found),
         )
-        .await
+        .await?;
+        attach_request_id(&mut resp, &req_id);
+        record_http_observation(
+            self.metrics.as_ref(),
+            HttpObservation {
+                surface: "admin",
+                status: resp.status(),
+                elapsed: started.elapsed(),
+                req_id: &req_id,
+                method: &method,
+                route,
+                client_ip: peer.ip(),
+            },
+        );
+        Ok(resp)
     }
 }
 
@@ -292,7 +522,20 @@ impl Handler for AdminHttpHandler {
         request: Request<Incoming>,
         peer: SocketAddr,
     ) -> BoxFuture<'static, Result<Response<ResponseBody>>> {
-        Box::pin(async move { self.handle(request, peer).await })
+        Box::pin(async move {
+            let req_id = new_request_id();
+            let route = sanitize_route_bucket(request.uri().path());
+            let method = request.method().clone();
+            let span = tracing::info_span!(
+                "admin_http_request",
+                req_id = %req_id,
+                method = %method,
+                route,
+            );
+            self.handle(request, peer, req_id, route)
+                .instrument(span)
+                .await
+        })
     }
 }
 

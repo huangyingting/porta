@@ -368,6 +368,13 @@ pub struct Config {
     pub metrics_token: String,
     #[arg(long, action = ArgAction::SetTrue)]
     pub json_logs: bool,
+    /// Optional HTTPS webhook URL for real-time operational & security alerts
+    /// (break-glass login, abuse spikes, cert expiry, replica sync loss, quota).
+    #[arg(long, default_value = "")]
+    pub alert_webhook_url: String,
+    /// Optional HMAC-SHA256 signing secret sent as `X-Porta-Signature: sha256=<hex>`.
+    #[arg(skip)]
+    pub alert_webhook_secret: String,
     #[arg(long, default_value = "")]
     pub egress_interface: String,
     #[arg(long, default_value = "3s", value_parser = parse_duration)]
@@ -733,6 +740,11 @@ impl fmt::Debug for Config {
             .field("token", &redacted(&self.token))
             .field("metrics_token", &redacted(&self.metrics_token))
             .field("json_logs", &self.json_logs)
+            .field("alert_webhook_url", &redacted(&self.alert_webhook_url))
+            .field(
+                "alert_webhook_secret",
+                &redacted(&self.alert_webhook_secret),
+            )
             .field("egress_interface", &self.egress_interface)
             .field("readiness_timeout", &self.readiness_timeout)
             .field("readiness_require_nat", &self.readiness_require_nat)
@@ -830,6 +842,14 @@ impl Config {
                 self.metrics_token = value;
             }
         }
+        if self.alert_webhook_url.trim().is_empty() {
+            if let Ok(value) = std::env::var("PORTA_ALERT_WEBHOOK_URL") {
+                if !value.trim().is_empty() {
+                    self.alert_webhook_url = value.trim().to_owned();
+                }
+            }
+        }
+        self.alert_webhook_secret = std::env::var("PORTA_ALERT_WEBHOOK_SECRET").unwrap_or_default();
         if self.tun_queues == 1 {
             if let Ok(value) = std::env::var("PORTA_TUN_QUEUES") {
                 if let Ok(parsed) = value.trim().parse::<usize>() {
@@ -1060,6 +1080,11 @@ impl Config {
         }
         if !self.metrics_token.is_empty() && self.metrics_token.len() < 16 {
             bail!("PORTA_METRICS_TOKEN must contain at least 16 characters");
+        }
+        if !self.alert_webhook_url.trim().is_empty() {
+            self.alert_webhook_url =
+                crate::ops::alerts::validate_webhook_url(&self.alert_webhook_url)
+                    .map_err(anyhow::Error::msg)?;
         }
         if !self.admin_token.is_empty() && self.admin_token.len() < 24 {
             bail!("PORTA_ADMIN_TOKEN must contain at least 24 characters");

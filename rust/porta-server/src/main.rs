@@ -17,6 +17,8 @@ use porta_server_rust::integration::{
 use porta_server_rust::ops::abuse::AbuseGuard;
 use porta_server_rust::ops::acme::{AutomaticCertificateConfig, AutomaticCertificateManager};
 use porta_server_rust::ops::admission::{ConnectionAdmission, RetryController};
+use porta_server_rust::ops::alerts::{AlertDispatcher, AlertSeverity};
+use porta_server_rust::ops::analytics::AnalyticsStore;
 use porta_server_rust::ops::audit::AuditLog;
 use porta_server_rust::ops::exits::ExitRules;
 use porta_server_rust::ops::federation::{
@@ -42,7 +44,7 @@ use porta_server_rust::transport::session::{Services, TunnelCapacity, TunnelRout
 use porta_server_rust::web::admin::FederationInfo;
 use porta_server_rust::web::admin::{
     AdminService, ClientRegistry as WebClientRegistry, GatewayStatus, GatewayStatusProvider,
-    UpstreamStatus,
+    OpsContext, UpstreamStatus,
 };
 use porta_server_rust::web::landing::{load_landing_template_set, LandingSite};
 use porta_server_rust::web::oidc::{OidcClient, OidcConfig};
@@ -287,7 +289,21 @@ async fn run() -> Result<Stop> {
     let federation_proxy_client = federation_client
         .clone()
         .filter(|_| config.federation_proxy_enrollment);
+    let analytics = Arc::new(AnalyticsStore::new());
+    metrics.set_analytics(analytics.clone());
+    let alert_dispatcher = if !config.alert_webhook_url.is_empty() {
+        let secret = (!config.alert_webhook_secret.is_empty())
+            .then(|| Zeroizing::new(std::mem::take(&mut config.alert_webhook_secret)));
+        let dispatcher =
+            AlertDispatcher::spawn(config.alert_webhook_url.clone(), secret, metrics.clone())
+                .map_err(anyhow::Error::msg)?;
+        tracing::info!("real-time HTTPS alert webhook enabled");
+        Some(dispatcher)
+    } else {
+        None
+    };
     let abuse = Arc::new(AbuseGuard::default_with_metrics(metrics.clone()));
+    abuse.set_alerts(alert_dispatcher.clone());
     let admins = Arc::new(
         AdminStore::open(
             config
@@ -307,6 +323,7 @@ async fn run() -> Result<Stop> {
         )
         .context("open the audit log")?,
     );
+    audit.set_metrics(metrics.clone());
     let oidc = if config.oidc_issuer.is_empty() {
         None
     } else {
@@ -651,11 +668,30 @@ async fn run() -> Result<Stop> {
         trust_proxy_headers,
     )
     .map_err(anyhow::Error::msg)?;
+    let tls_expiry_slot: Arc<
+        std::sync::OnceLock<Arc<porta_server_rust::ops::tls::CertificateExpiry>>,
+    > = Arc::new(std::sync::OnceLock::new());
+    let ops_context = {
+        let slot = tls_expiry_slot.clone();
+        OpsContext {
+            metrics: Some(metrics.clone()),
+            analytics: Some(analytics.clone()),
+            abuse: Some(abuse.clone()),
+            tls_days_remaining: Some(Arc::new(move || {
+                let not_after = slot.get()?.not_after()?;
+                let now = time::OffsetDateTime::now_utc().unix_timestamp();
+                Some((not_after - now) / 86_400)
+            })),
+            alert_webhook_configured: alert_dispatcher.is_some(),
+        }
+    };
     portal.set_trusted_proxies(trusted_proxies.clone());
     portal.set_abuse_guard(Some(abuse.clone()));
     portal.set_metrics(Some(metrics.clone()));
     portal.set_gateway_status(gateway_status.clone());
     portal.set_identity(Some(admins.clone()), Some(audit.clone()), oidc);
+    portal.set_ops(ops_context.clone());
+    portal.set_alerts(alert_dispatcher.clone());
     portal.set_federation_proxy(portal_federation_proxy);
     portal.set_download_base_url(config.download_base_url.clone());
     let self_origin = config.public_origin.clone().or_else(|| {
@@ -935,18 +971,23 @@ async fn run() -> Result<Stop> {
             trust_proxy_headers,
             drain.cancellation(),
         )
+        .with_metrics(metrics.clone())
         .with_ws_path(config.ws_path.clone())
         .with_trusted_proxies(trusted_proxies.clone())
         .with_attestation(attestation),
     );
-    let admin_handler: Arc<dyn Handler> = Arc::new(AdminHttpHandler::new(
-        Arc::new(
-            AdminService::new(web_registry, admin_token.as_bytes().to_vec())
-                .with_gateway_status(gateway_status)
-                .with_identity(Some(admins), Some(audit)),
-        ),
-        operations,
-    ));
+    let admin_handler: Arc<dyn Handler> = Arc::new(
+        AdminHttpHandler::new(
+            Arc::new(
+                AdminService::new(web_registry, admin_token.as_bytes().to_vec())
+                    .with_gateway_status(gateway_status)
+                    .with_identity(Some(admins), Some(audit))
+                    .with_ops(ops_context),
+            ),
+            operations,
+        )
+        .with_metrics(metrics.clone()),
+    );
     drop(admin_token);
     let connections = TaskTracker::new();
     let router_shutdown = tokio_util::sync::CancellationToken::new();
@@ -1020,6 +1061,7 @@ async fn run() -> Result<Stop> {
             config.allow_any_sni,
         )?;
         resolver.expiry().export(&metrics);
+        let _ = tls_expiry_slot.set(resolver.expiry());
         tls_reload_task = Some(resolver.spawn_reload(Duration::from_secs(1), drain.cancellation()));
         let quinn = resolver.quinn_server_config()?;
         (
@@ -1044,11 +1086,108 @@ async fn run() -> Result<Stop> {
         )
         .await?;
         manager.expiry().export(&metrics);
+        let _ = tls_expiry_slot.set(manager.expiry());
         let acceptor = TlsAcceptor::from(manager.tcp_server_config());
         let quinn = manager.quinn_server_config();
         acme_manager = Some(manager);
         (Some(acceptor), Some(quinn))
     };
+
+    if let Some(dispatcher) = alert_dispatcher.clone() {
+        let cert_slot = tls_expiry_slot.clone();
+        let usage_watch = usage.clone();
+        let metrics_watch = metrics.clone();
+        let hub_slot = federation_hub_slot.clone();
+        let max_monthly = config.max_monthly_bytes;
+        let has_upstream = config.has_default_upstream();
+        let cancel = drain.cancellation();
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(Duration::from_secs(300));
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            ticker.tick().await;
+            loop {
+                tokio::select! {
+                    _ = cancel.cancelled() => return,
+                    _ = ticker.tick() => {
+                        if let Some(not_after) = cert_slot.get().and_then(|e| e.not_after()) {
+                            let days = (not_after - time::OffsetDateTime::now_utc().unix_timestamp()) / 86_400;
+                            if days <= 7 {
+                                let sev = if days <= 3 { AlertSeverity::Critical } else { AlertSeverity::Warning };
+                                dispatcher.notify(
+                                    "tls-expiry",
+                                    Duration::from_secs(6 * 3600),
+                                    sev,
+                                    "ops.tls_expiry",
+                                    "TLS certificate expiring soon",
+                                    format!("Gateway TLS certificate expires in {days} day(s)."),
+                                    serde_json::json!({ "days_remaining": days }),
+                                );
+                            }
+                        }
+                        if let Some(limit) = max_monthly.filter(|&v| v > 0) {
+                            let used = usage_watch.monthly_transfer_bytes();
+                            let pct = (used.saturating_mul(100)) / limit;
+                            if pct >= 85 {
+                                let sev = if pct >= 100 { AlertSeverity::Critical } else { AlertSeverity::Warning };
+                                dispatcher.notify(
+                                    "monthly-bandwidth",
+                                    Duration::from_secs(6 * 3600),
+                                    sev,
+                                    "ops.monthly_bandwidth",
+                                    format!("Monthly bandwidth at {pct}%"),
+                                    format!("Node transferred {used} / {limit} bytes this UTC month."),
+                                    serde_json::json!({ "used_bytes": used, "limit_bytes": limit, "percent": pct }),
+                                );
+                            }
+                        }
+                        if let Some(hub) = hub_slot.get() {
+                            let stale = hub.stale_replica_count();
+                            if stale > 0 {
+                                dispatcher.notify(
+                                    "federation-stale",
+                                    Duration::from_secs(15 * 60),
+                                    AlertSeverity::Warning,
+                                    "ops.federation_stale",
+                                    format!("{stale} federated replica(s) stale"),
+                                    "One or more federated replicas missed live telemetry or reported unhealthy.",
+                                    serde_json::json!({ "stale_replicas": stale }),
+                                );
+                            }
+                        }
+                        if has_upstream && !metrics_watch.is_upstream_connected() {
+                            dispatcher.notify(
+                                "upstream-down",
+                                Duration::from_secs(10 * 60),
+                                AlertSeverity::Critical,
+                                "ops.upstream_disconnected",
+                                "Cascade relay upstream disconnected",
+                                "Next-hop relay tunnel is currently down; relayed client traffic is paused.",
+                                serde_json::Value::Null,
+                            );
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    // Periodically fold lock-free packet byte counters into rolling hourly/daily analytics buckets.
+    {
+        let analytics_tick = analytics.clone();
+        let metrics_tick = metrics.clone();
+        let cancel = drain.cancellation();
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(Duration::from_secs(10));
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            ticker.tick().await;
+            loop {
+                tokio::select! {
+                    _ = cancel.cancelled() => return,
+                    _ = ticker.tick() => analytics_tick.sync_from_metrics(&metrics_tick),
+                }
+            }
+        });
+    }
 
     let public_listener = listen_tcp(public_address)?;
     let mut public = tokio::spawn(serve_tcp(

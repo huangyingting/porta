@@ -1,0 +1,108 @@
+{
+  "title": "Porta VPN Gateway — Production Operations",
+  "uid": "porta-prod-ops",
+  "schemaVersion": 39,
+  "version": 1,
+  "refresh": "30s",
+  "timezone": "utc",
+  "tags": ["porta", "vpn", "production"],
+  "templating": {
+    "list": [
+      {
+        "name": "instance",
+        "type": "query",
+        "query": "label_values(porta_build_info, instance)",
+        "includeAll": true,
+        "multi": true,
+        "current": { "text": "All", "value": "$__all" }
+      }
+    ]
+  },
+  "panels": [
+    {
+      "id": 1,
+      "type": "stat",
+      "title": "Active Tunnels",
+      "gridPos": { "x": 0, "y": 0, "w": 6, "h": 4 },
+      "targets": [{ "expr": "sum(porta_active_tunnels{instance=~\"$instance\"})", "legendFormat": "Tunnels" }]
+    },
+    {
+      "id": 2,
+      "type": "stat",
+      "title": "Total Throughput (bit/s)",
+      "gridPos": { "x": 6, "y": 0, "w": 6, "h": 4 },
+      "targets": [{ "expr": "sum(rate(porta_traffic_bytes_total{instance=~\"$instance\"}[5m])) * 8", "legendFormat": "bps" }]
+    },
+    {
+      "id": 3,
+      "type": "stat",
+      "title": "Federated Replicas Stale",
+      "gridPos": { "x": 12, "y": 0, "w": 6, "h": 4 },
+      "targets": [{ "expr": "sum(porta_federation_replicas_stale{instance=~\"$instance\"})", "legendFormat": "Stale" }]
+    },
+    {
+      "id": 4,
+      "type": "stat",
+      "title": "TLS Cert Days Remaining",
+      "gridPos": { "x": 18, "y": 0, "w": 6, "h": 4 },
+      "targets": [{ "expr": "min(porta_tls_certificate_expiry_timestamp_seconds{instance=~\"$instance\"} - time()) / 86400", "legendFormat": "Days" }]
+    },
+    {
+      "id": 5,
+      "type": "timeseries",
+      "title": "Traffic Bandwidth by Direction",
+      "gridPos": { "x": 0, "y": 4, "w": 12, "h": 8 },
+      "targets": [
+        { "expr": "sum by (direction) (rate(porta_traffic_bytes_total{instance=~\"$instance\"}[5m])) * 8", "legendFormat": "{{direction}}" }
+      ]
+    },
+    {
+      "id": 6,
+      "type": "timeseries",
+      "title": "Active Tunnels by Transport (H3 / H2 / WS / Proxy)",
+      "gridPos": { "x": 12, "y": 4, "w": 12, "h": 8 },
+      "targets": [
+        { "expr": "sum by (transport) (porta_tunnel_active_by_transport{instance=~\"$instance\"})", "legendFormat": "{{transport}}" }
+      ]
+    },
+    {
+      "id": 7,
+      "type": "timeseries",
+      "title": "HTTP Request Latency p95 & 5xx Rate",
+      "gridPos": { "x": 0, "y": 12, "w": 12, "h": 8 },
+      "targets": [
+        { "expr": "histogram_quantile(0.95, sum by (le) (rate(porta_http_request_duration_seconds_bucket{instance=~\"$instance\"}[5m])))", "legendFormat": "p95 latency (s)" },
+        { "expr": "sum(rate(porta_http_requests_total{instance=~\"$instance\",status_class=\"5xx\"}[5m]))", "legendFormat": "5xx/s" }
+      ]
+    },
+    {
+      "id": 8,
+      "type": "timeseries",
+      "title": "Security: Auth Denials & AbuseGuard Throttles",
+      "gridPos": { "x": 12, "y": 12, "w": 12, "h": 8 },
+      "targets": [
+        { "expr": "sum by (reason) (rate(porta_auth_denials_total{instance=~\"$instance\"}[5m]))", "legendFormat": "deny:{{reason}}" },
+        { "expr": "sum by (surface) (rate(porta_abuse_rejections_total{instance=~\"$instance\"}[5m]))", "legendFormat": "abuse:{{surface}}" }
+      ]
+    },
+    {
+      "id": 9,
+      "type": "timeseries",
+      "title": "Safe-DNS Queries & Blocks",
+      "gridPos": { "x": 0, "y": 20, "w": 12, "h": 7 },
+      "targets": [
+        { "expr": "sum by (outcome) (rate(porta_dns_answers_total{instance=~\"$instance\"}[5m]))", "legendFormat": "{{outcome}}" }
+      ]
+    },
+    {
+      "id": 10,
+      "type": "timeseries",
+      "title": "Process Memory (RSS) & Open File Descriptors",
+      "gridPos": { "x": 12, "y": 20, "w": 12, "h": 7 },
+      "targets": [
+        { "expr": "porta_process_resident_memory_bytes{instance=~\"$instance\"}", "legendFormat": "{{instance}} RSS" },
+        { "expr": "porta_process_open_fds{instance=~\"$instance\"}", "legendFormat": "{{instance}} FDs" }
+      ]
+    }
+  ]
+}

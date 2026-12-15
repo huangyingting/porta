@@ -1,6 +1,8 @@
 pub mod abuse;
 pub mod acme;
 pub mod admission;
+pub mod alerts;
+pub mod analytics;
 pub mod audit;
 pub mod exits;
 pub mod federation;

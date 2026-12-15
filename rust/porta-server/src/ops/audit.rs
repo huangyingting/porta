@@ -1,17 +1,22 @@
-//! Append-only audit log of administrative changes, sign-ins and tunnel
-//! connections, as rotated JSON lines.
+//! Append-only, tamper-evident SHA-256 hash-chained audit log of administrative
+//! changes, sign-ins and tunnel connections, stored as rotated JSON lines.
 
 use parking_lot::Mutex;
 use serde::Serialize;
+use sha2::{Digest as _, Sha256};
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use time::OffsetDateTime;
+
+use crate::ops::metrics::Metrics;
 
 const MAX_BYTES: u64 = 10 << 20;
 const KEEP_ROTATED: usize = 5;
 const MAX_RECENT: usize = 1000;
+const GENESIS_HASH: &str = "0000000000000000000000000000000000000000000000000000000000000000";
 
 /// Who performed an audited action.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
@@ -80,35 +85,369 @@ impl AuditEvent {
     }
 }
 
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct AuditVerification {
+    pub valid: bool,
+    pub verified_events: u64,
+    pub legacy_events: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub first_seq: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_seq: Option<u64>,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub latest_hash: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+struct ChainWriter {
+    file: Option<File>,
+    next_seq: u64,
+    prev_hash: String,
+}
+
 pub struct AuditLog {
     path: PathBuf,
-    file: Mutex<Option<File>>,
+    writer: Mutex<ChainWriter>,
+    metrics: parking_lot::RwLock<Option<Arc<Metrics>>>,
+}
+
+fn compute_entry_hash(seq: u64, prev_hash: &str, payload_json: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(seq.to_string().as_bytes());
+    hasher.update(b"\n");
+    hasher.update(prev_hash.as_bytes());
+    hasher.update(b"\n");
+    hasher.update(payload_json.as_bytes());
+    hex::encode(hasher.finalize())
+}
+
+fn canonical_payload_for_hash(value: &serde_json::Value) -> Option<String> {
+    let mut map = value.as_object()?.clone();
+    map.remove("seq");
+    map.remove("prev_hash");
+    map.remove("entry_hash");
+    serde_json::to_string(&serde_json::Value::Object(map)).ok()
+}
+
+fn load_tail_chain_state(path: &Path) -> std::io::Result<(u64, String)> {
+    for candidate in
+        std::iter::once(path.to_path_buf()).chain((1..=KEEP_ROTATED).map(|idx| rotated(path, idx)))
+    {
+        let file = match File::open(&candidate) {
+            Ok(file) => file,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(err) => return Err(err),
+        };
+        let lines: Vec<String> = BufReader::new(file)
+            .lines()
+            .collect::<std::io::Result<Vec<_>>>()?
+            .into_iter()
+            .filter(|l| !l.trim().is_empty())
+            .collect();
+        for line in lines.iter().rev() {
+            if let Ok(val) = serde_json::from_str::<serde_json::Value>(line) {
+                if let (Some(seq), Some(hash)) = (
+                    val.get("seq").and_then(serde_json::Value::as_u64),
+                    val.get("entry_hash").and_then(serde_json::Value::as_str),
+                ) {
+                    if seq > 0 && hash.len() == 64 {
+                        return Ok((seq.saturating_add(1), hash.to_owned()));
+                    }
+                }
+            }
+        }
+    }
+    Ok((1, GENESIS_HASH.to_owned()))
 }
 
 impl AuditLog {
     pub fn open(path: impl Into<PathBuf>) -> std::io::Result<Self> {
         let path = path.into();
         let file = open_append(&path)?;
+        let (next_seq, prev_hash) = load_tail_chain_state(&path)?;
         Ok(Self {
             path,
-            file: Mutex::new(Some(file)),
+            writer: Mutex::new(ChainWriter {
+                file: Some(file),
+                next_seq,
+                prev_hash,
+            }),
+            metrics: parking_lot::RwLock::new(None),
         })
     }
 
-    /// Appends `event`. Failures are logged rather than failing the action
-    /// they describe.
+    pub fn set_metrics(&self, metrics: Arc<Metrics>) {
+        *self.metrics.write() = Some(metrics);
+    }
+
+    /// Appends `event` with a continuous SHA-256 hash chain (`seq`, `prev_hash`, `entry_hash`).
+    /// Failures are logged and counted in `porta_audit_write_failures_total`.
     pub fn record(&self, event: AuditEvent) {
-        let mut line = match serde_json::to_vec(&event) {
-            Ok(line) => line,
+        let base_value = match serde_json::to_value(&event) {
+            Ok(v) => v,
             Err(error) => {
                 tracing::error!(%error, "could not encode an audit event");
+                if let Some(m) = self.metrics.read().as_ref() {
+                    m.audit_write_failed();
+                }
+                return;
+            }
+        };
+        let Some(canonical) = canonical_payload_for_hash(&base_value) else {
+            return;
+        };
+        let mut writer = self.writer.lock();
+        let seq = writer.next_seq;
+        let prev_hash = writer.prev_hash.clone();
+        let entry_hash = compute_entry_hash(seq, &prev_hash, &canonical);
+
+        let mut obj = base_value.as_object().cloned().unwrap_or_default();
+        obj.insert("seq".into(), serde_json::json!(seq));
+        obj.insert("prev_hash".into(), serde_json::json!(prev_hash));
+        obj.insert("entry_hash".into(), serde_json::json!(entry_hash));
+        let mut line = match serde_json::to_vec(&serde_json::Value::Object(obj)) {
+            Ok(line) => line,
+            Err(error) => {
+                tracing::error!(%error, "could not serialize chained audit event");
+                if let Some(m) = self.metrics.read().as_ref() {
+                    m.audit_write_failed();
+                }
                 return;
             }
         };
         line.push(b'\n');
-        let mut file = self.file.lock();
-        if let Err(error) = self.append(&mut file, &line) {
-            tracing::error!(%error, path = %self.path.display(), "could not write the audit log");
+        match self.append(&mut writer.file, &line) {
+            Ok(()) => {
+                writer.next_seq = seq.saturating_add(1);
+                writer.prev_hash = entry_hash;
+            }
+            Err(error) => {
+                tracing::error!(%error, path = %self.path.display(), "could not write the audit log");
+                if let Some(m) = self.metrics.read().as_ref() {
+                    m.audit_write_failed();
+                }
+            }
+        }
+    }
+
+    /// Verifies the SHA-256 hash chain across all retained rotated and active audit
+    /// log files without holding the write lock across disk I/O.
+    /// Detects byte tampering, broken links, prefix-stripping downgrades, missing
+    /// genesis when unrotated, live tail truncation / forgery against the running
+    /// process head, and non-`NotFound` file access errors.
+    pub fn verify_chain(&self) -> AuditVerification {
+        let (expected_head_seq, expected_head_hash) = {
+            let guard = self.writer.lock();
+            (guard.next_seq.saturating_sub(1), guard.prev_hash.clone())
+        };
+        let rotated_eviction_possible = rotated(&self.path, KEEP_ROTATED).exists();
+
+        let mut verified_events = 0u64;
+        let mut legacy_events = 0u64;
+        let mut first_seq: Option<u64> = None;
+        let mut last_seq: Option<u64> = None;
+        let mut expected_prev: Option<String> = None;
+        let mut matched_live_head = expected_head_seq == 0;
+
+        for path in (1..=KEEP_ROTATED)
+            .rev()
+            .map(|index| rotated(&self.path, index))
+            .chain(std::iter::once(self.path.clone()))
+        {
+            let file = match File::open(&path) {
+                Ok(file) => file,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(err) => {
+                    return AuditVerification {
+                        valid: false,
+                        verified_events,
+                        legacy_events,
+                        first_seq,
+                        last_seq,
+                        latest_hash: expected_prev.unwrap_or_default(),
+                        error: Some(format!("could not open {}: {err}", path.display())),
+                    };
+                }
+            };
+            for (line_no, raw) in BufReader::new(file).lines().enumerate() {
+                let Ok(line) = raw else {
+                    return AuditVerification {
+                        valid: false,
+                        verified_events,
+                        legacy_events,
+                        first_seq,
+                        last_seq,
+                        latest_hash: expected_prev.unwrap_or_default(),
+                        error: Some(format!("I/O error reading audit log line {}", line_no + 1)),
+                    };
+                };
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let Ok(value) = serde_json::from_str::<serde_json::Value>(trimmed) else {
+                    return AuditVerification {
+                        valid: false,
+                        verified_events,
+                        legacy_events,
+                        first_seq,
+                        last_seq,
+                        latest_hash: expected_prev.unwrap_or_default(),
+                        error: Some(format!("malformed JSON at line {}", line_no + 1)),
+                    };
+                };
+                let seq = value.get("seq").and_then(serde_json::Value::as_u64);
+                let prev = value.get("prev_hash").and_then(serde_json::Value::as_str);
+                let hash = value.get("entry_hash").and_then(serde_json::Value::as_str);
+                match (seq, prev, hash) {
+                    (None, None, None) if verified_events == 0 => {
+                        legacy_events = legacy_events.saturating_add(1);
+                    }
+                    (Some(seq), Some(prev), Some(hash)) => {
+                        if seq == 0 {
+                            return AuditVerification {
+                                valid: false,
+                                verified_events,
+                                legacy_events,
+                                first_seq,
+                                last_seq,
+                                latest_hash: expected_prev.unwrap_or_default(),
+                                error: Some("invalid seq 0 in audit chain".into()),
+                            };
+                        }
+                        if first_seq.is_none() {
+                            if (legacy_events > 0 || !rotated_eviction_possible)
+                                && (seq != 1 || prev != GENESIS_HASH)
+                            {
+                                return AuditVerification {
+                                    valid: false,
+                                    verified_events,
+                                    legacy_events,
+                                    first_seq,
+                                    last_seq,
+                                    latest_hash: expected_prev.unwrap_or_default(),
+                                    error: Some(format!(
+                                        "audit chain prefix missing or stripped: expected seq 1 with genesis hash, found seq {seq}"
+                                    )),
+                                };
+                            }
+                            if seq == 1 && prev != GENESIS_HASH {
+                                return AuditVerification {
+                                    valid: false,
+                                    verified_events,
+                                    legacy_events,
+                                    first_seq,
+                                    last_seq,
+                                    latest_hash: expected_prev.unwrap_or_default(),
+                                    error: Some("seq 1 does not link to genesis hash".into()),
+                                };
+                            }
+                        }
+                        if let Some(prev_seq) = last_seq {
+                            if seq != prev_seq.saturating_add(1) {
+                                return AuditVerification {
+                                    valid: false,
+                                    verified_events,
+                                    legacy_events,
+                                    first_seq,
+                                    last_seq,
+                                    latest_hash: expected_prev.unwrap_or_default(),
+                                    error: Some(format!(
+                                        "sequence discontinuity: expected {}, found {seq}",
+                                        prev_seq.saturating_add(1)
+                                    )),
+                                };
+                            }
+                        }
+                        if let Some(exp) = &expected_prev {
+                            if prev != exp {
+                                return AuditVerification {
+                                    valid: false,
+                                    verified_events,
+                                    legacy_events,
+                                    first_seq,
+                                    last_seq,
+                                    latest_hash: exp.clone(),
+                                    error: Some(format!(
+                                        "broken hash link at seq {seq}: prev_hash mismatch"
+                                    )),
+                                };
+                            }
+                        }
+                        let Some(canonical) = canonical_payload_for_hash(&value) else {
+                            return AuditVerification {
+                                valid: false,
+                                verified_events,
+                                legacy_events,
+                                first_seq,
+                                last_seq,
+                                latest_hash: expected_prev.unwrap_or_default(),
+                                error: Some(format!("invalid object at seq {seq}")),
+                            };
+                        };
+                        let recomputed = compute_entry_hash(seq, prev, &canonical);
+                        if recomputed != hash {
+                            return AuditVerification {
+                                valid: false,
+                                verified_events,
+                                legacy_events,
+                                first_seq,
+                                last_seq,
+                                latest_hash: expected_prev.unwrap_or_default(),
+                                error: Some(format!("entry_hash tamper detected at seq {seq}")),
+                            };
+                        }
+                        if seq == expected_head_seq && hash == expected_head_hash {
+                            matched_live_head = true;
+                        }
+                        if first_seq.is_none() {
+                            first_seq = Some(seq);
+                        }
+                        last_seq = Some(seq);
+                        expected_prev = Some(hash.to_owned());
+                        verified_events = verified_events.saturating_add(1);
+                    }
+                    _ => {
+                        return AuditVerification {
+                            valid: false,
+                            verified_events,
+                            legacy_events,
+                            first_seq,
+                            last_seq,
+                            latest_hash: expected_prev.unwrap_or_default(),
+                            error: Some(format!(
+                                "missing or partial hash-chain fields at line {}",
+                                line_no + 1
+                            )),
+                        };
+                    }
+                }
+            }
+        }
+
+        if !matched_live_head {
+            return AuditVerification {
+                valid: false,
+                verified_events,
+                legacy_events,
+                first_seq,
+                last_seq,
+                latest_hash: expected_prev.unwrap_or_default(),
+                error: Some(format!(
+                    "live audit head seq {expected_head_seq} missing or replaced on disk (possible truncation or forgery)"
+                )),
+            };
+        }
+
+        AuditVerification {
+            valid: true,
+            verified_events,
+            legacy_events,
+            first_seq,
+            last_seq,
+            latest_hash: expected_prev.unwrap_or_default(),
+            error: None,
         }
     }
 
@@ -173,7 +512,7 @@ impl AuditLog {
 
     /// Every retained event, oldest first, as JSON lines.
     pub fn export(&self) -> Vec<u8> {
-        let _file = self.file.lock();
+        let _writer = self.writer.lock();
         let mut output = Vec::new();
         for index in (1..=KEEP_ROTATED).rev() {
             if let Ok(data) = std::fs::read(rotated(&self.path, index)) {
@@ -238,6 +577,37 @@ mod tests {
                 & 0o777,
             0o600
         );
+        let verification = log.verify_chain();
+        assert!(verification.valid, "{verification:?}");
+        assert_eq!(verification.verified_events, 2);
+        assert_eq!(verification.first_seq, Some(1));
+        assert_eq!(verification.last_seq, Some(2));
+
+        // Tampering with a single byte must fail verification.
+        let path = directory.path().join("audit.log");
+        let orig = std::fs::read_to_string(&path).unwrap();
+        let tampered = orig.replace("client.delete", "client.update");
+        std::fs::write(&path, tampered).unwrap();
+        let bad = log.verify_chain();
+        assert!(!bad.valid);
+        assert!(bad.error.unwrap().contains("tamper"));
+
+        // Stripping chain fields from seq 1 (prefix downgrade) must fail verification.
+        let lines: Vec<&str> = orig.lines().collect();
+        let mut first_val: serde_json::Value = serde_json::from_str(lines[0]).unwrap();
+        first_val.as_object_mut().unwrap().remove("seq");
+        first_val.as_object_mut().unwrap().remove("prev_hash");
+        first_val.as_object_mut().unwrap().remove("entry_hash");
+        std::fs::write(&path, format!("{}\n{}\n", first_val, lines[1])).unwrap();
+        let stripped = log.verify_chain();
+        assert!(!stripped.valid);
+        assert!(stripped.error.unwrap().contains("prefix"));
+
+        // Truncating the live head (dropping seq 2) must fail verification.
+        std::fs::write(&path, format!("{}\n", lines[0])).unwrap();
+        let truncated = log.verify_chain();
+        assert!(!truncated.valid);
+        assert!(truncated.error.unwrap().contains("truncation"));
     }
 
     use std::os::unix::fs::PermissionsExt;

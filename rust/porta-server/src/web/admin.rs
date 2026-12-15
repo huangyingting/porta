@@ -352,7 +352,7 @@ fn permitted(actor: &AdminActor, method: &str, path: &str) -> bool {
     if path == "/api/admins" || path.starts_with("/api/admins/") {
         return actor.role == AdminRole::Owner;
     }
-    if path.starts_with("/api/audit") {
+    if path.starts_with("/api/audit") || path == "/api/security" {
         return actor.role >= AdminRole::Operator;
     }
     matches!(method, "GET" | "HEAD") || actor.role >= AdminRole::Operator
@@ -491,12 +491,44 @@ pub struct UpstreamStatus {
 
 pub type GatewayStatusProvider = Arc<dyn Fn() -> GatewayStatus + Send + Sync>;
 
+#[derive(Clone, Debug, Serialize)]
+pub struct SecurityPosture {
+    pub audit_enabled: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub audit_chain: Option<crate::ops::audit::AuditVerification>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub abuse: Option<crate::ops::abuse::AbuseSnapshot>,
+    pub auth_denials: std::collections::BTreeMap<String, u64>,
+    pub admin_count: usize,
+    pub totp_admin_count: usize,
+    pub total_clients: usize,
+    pub hardware_enforced_clients: usize,
+    pub safe_dns_enabled: bool,
+    pub dns_blocklist_domains: u64,
+    pub dns_blocked_total: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tls_cert_days_remaining: Option<i64>,
+    pub alert_webhook_configured: bool,
+    pub hsts_enabled: bool,
+    pub strict_csp_enabled: bool,
+}
+
+#[derive(Clone, Default)]
+pub struct OpsContext {
+    pub metrics: Option<Arc<crate::ops::metrics::Metrics>>,
+    pub analytics: Option<Arc<crate::ops::analytics::AnalyticsStore>>,
+    pub abuse: Option<Arc<crate::ops::abuse::AbuseGuard>>,
+    pub tls_days_remaining: Option<Arc<dyn Fn() -> Option<i64> + Send + Sync>>,
+    pub alert_webhook_configured: bool,
+}
+
 pub struct AdminService {
     registry: Arc<dyn ClientRegistry>,
     admin_token: Zeroizing<Vec<u8>>,
     gateway: Option<GatewayStatusProvider>,
     admins: Option<Arc<AdminStore>>,
     audit: Option<Arc<AuditLog>>,
+    ops: OpsContext,
 }
 
 /// Who is using the admin API, and with which role.
@@ -536,11 +568,17 @@ impl AdminService {
             gateway: None,
             admins: None,
             audit: None,
+            ops: OpsContext::default(),
         }
     }
 
     pub fn with_gateway_status(mut self, provider: GatewayStatusProvider) -> Self {
         self.gateway = Some(provider);
+        self
+    }
+
+    pub fn with_ops(mut self, ops: OpsContext) -> Self {
+        self.ops = ops;
         self
     }
 
@@ -654,10 +692,15 @@ impl AdminService {
         if request.path == "/api/admins" || request.path.starts_with("/api/admins/") {
             return self.manage_admins(request);
         }
-        if request.path == "/api/audit" || request.path == "/api/audit/export" {
-            return self.audit_log(request);
+        if request.path == "/api/audit"
+            || request.path == "/api/audit/export"
+            || request.path == "/api/audit/verify"
+        {
+            return self.audit_log(request).await;
         }
         match (request.method.as_str(), request.path.as_str()) {
+            ("GET", "/api/analytics") => self.analytics_snapshot(),
+            ("GET", "/api/security") => self.security_posture().await,
             ("GET", "/api/gateway") => {
                 let status = self.gateway.as_ref().map_or_else(
                     || GatewayStatus {
@@ -833,15 +876,89 @@ impl AdminService {
         }
     }
 
-    fn audit_log(&self, request: &RequestContext) -> Response {
-        let Some(audit) = &self.audit else {
+    fn analytics_snapshot(&self) -> Response {
+        let clients = self.registry.list_clients().unwrap_or_default();
+        let default_metrics;
+        let metrics = match &self.ops.metrics {
+            Some(m) => m.as_ref(),
+            None => {
+                default_metrics = crate::ops::metrics::Metrics::default();
+                &default_metrics
+            }
+        };
+        let default_store;
+        let store = match &self.ops.analytics {
+            Some(s) => s.as_ref(),
+            None => {
+                default_store = crate::ops::analytics::AnalyticsStore::new();
+                &default_store
+            }
+        };
+        json_response(200, &store.snapshot(metrics, &clients))
+    }
+
+    async fn security_posture(&self) -> Response {
+        let clients = self.registry.list_clients().unwrap_or_default();
+        let hardware_enforced_clients = clients.iter().filter(|c| c.require_hardware).count();
+        let admin_list = self.admins.as_ref().map(|s| s.list()).unwrap_or_default();
+        let totp_admin_count = admin_list.iter().filter(|a| a.totp).count();
+        let gw = self.gateway.as_ref().map(|p| p());
+        let auth_denials = self
+            .ops
+            .metrics
+            .as_ref()
+            .map(|m| m.analytics_counters().auth_denials)
+            .unwrap_or_default();
+        let audit_chain = match self.audit.clone() {
+            Some(audit) => tokio::task::spawn_blocking(move || audit.verify_chain())
+                .await
+                .ok(),
+            None => None,
+        };
+        let posture = SecurityPosture {
+            audit_enabled: self.audit.is_some(),
+            audit_chain,
+            abuse: self.ops.abuse.as_ref().map(|a| a.snapshot()),
+            auth_denials,
+            admin_count: admin_list.len(),
+            totp_admin_count,
+            total_clients: clients.len(),
+            hardware_enforced_clients,
+            safe_dns_enabled: gw.as_ref().is_some_and(|g| g.dns_resolver),
+            dns_blocklist_domains: gw
+                .as_ref()
+                .and_then(|g| g.dns_blocklist_domains)
+                .unwrap_or(0),
+            dns_blocked_total: gw.as_ref().and_then(|g| g.dns_blocked_total).unwrap_or(0),
+            tls_cert_days_remaining: self.ops.tls_days_remaining.as_ref().and_then(|f| f()),
+            alert_webhook_configured: self.ops.alert_webhook_configured,
+            hsts_enabled: true,
+            strict_csp_enabled: true,
+        };
+        json_response(200, &posture)
+    }
+
+    async fn audit_log(&self, request: &RequestContext) -> Response {
+        let Some(audit) = self.audit.clone() else {
             return json_error(404, "The audit log is not enabled");
         };
         if !request.is_get_or_head() {
             return Response::not_found();
         }
+        if request.path == "/api/audit/verify" {
+            let verification = match tokio::task::spawn_blocking(move || audit.verify_chain()).await
+            {
+                Ok(v) => v,
+                Err(_) => return json_error(500, "Audit verification task failed"),
+            };
+            return json_response(200, &verification).without_body_for_head(request);
+        }
         if request.path == "/api/audit/export" {
-            let mut response = Response::text(200, "application/x-ndjson", audit.export());
+            let exported = match tokio::task::spawn_blocking(move || audit.export()).await {
+                Ok(bytes) => bytes,
+                Err(_) => return json_error(500, "Audit export task failed"),
+            };
+            let mut response = Response::text(200, "application/x-ndjson", exported);
             response.set_header(
                 "Content-Disposition",
                 "attachment; filename=\"porta-audit.jsonl\"",
@@ -855,8 +972,11 @@ impl AdminService {
             .find_map(|pair| pair.strip_prefix("limit="))
             .and_then(|value| value.parse().ok())
             .unwrap_or(200);
-        json_response(200, &serde_json::json!({ "events": audit.recent(limit) }))
-            .without_body_for_head(request)
+        let events = match tokio::task::spawn_blocking(move || audit.recent(limit)).await {
+            Ok(ev) => ev,
+            Err(_) => return json_error(500, "Audit read task failed"),
+        };
+        json_response(200, &serde_json::json!({ "events": events })).without_body_for_head(request)
     }
 
     async fn client_action(&self, request: &RequestContext) -> Response {
@@ -1551,5 +1671,127 @@ mod tests {
             .unwrap()
             .starts_with("data:image/png;base64,"));
         assert_eq!(payload["token"].as_str(), Some("client-token-0123456789"));
+    }
+
+    #[tokio::test]
+    async fn analytics_security_and_audit_verify_enforce_roles_and_report_posture() {
+        let dir = tempfile::tempdir().unwrap();
+        let audit = Arc::new(AuditLog::open(dir.path().join("audit.log")).unwrap());
+        let metrics = Arc::new(crate::ops::metrics::Metrics::default());
+        let analytics = Arc::new(crate::ops::analytics::AnalyticsStore::new());
+        metrics.set_analytics(analytics.clone());
+        metrics.tunnel_connected_transport("h3");
+        metrics.tunnel_connected_transport("masque-h2-capsule");
+        metrics.traffic(2048, 8192);
+        metrics.auth_denied_reason("quota_exceeded");
+        let abuse = Arc::new(crate::ops::abuse::AbuseGuard::default_with_metrics(
+            metrics.clone(),
+        ));
+        audit.record(AuditEvent::new(
+            AdminActor::break_glass().audit_actor(),
+            "admin.sign_in",
+            "",
+        ));
+
+        let service = AdminService::new(
+            Arc::new(MemoryRegistry::default()),
+            b"admin-token-0123456789".to_vec(),
+        )
+        .with_identity(None, Some(audit))
+        .with_ops(OpsContext {
+            metrics: Some(metrics.clone()),
+            analytics: Some(analytics),
+            abuse: Some(abuse),
+            tls_days_remaining: Some(Arc::new(|| Some(42))),
+            alert_webhook_configured: true,
+        });
+
+        let viewer = Some(AdminActor {
+            kind: "admin",
+            id: "v1".into(),
+            name: "viewer".into(),
+            role: AdminRole::Viewer,
+        });
+        let operator = Some(AdminActor {
+            kind: "admin",
+            id: "o1".into(),
+            name: "operator".into(),
+            role: AdminRole::Operator,
+        });
+
+        // Viewers can inspect Analytics, but /api/security & /api/audit/verify require Operator+.
+        let analytics_resp = service
+            .handle(
+                &RequestContext::new("GET", "/api/analytics"),
+                viewer.clone(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(analytics_resp.status, 200);
+        let ajson: serde_json::Value = serde_json::from_slice(&analytics_resp.body).unwrap();
+        assert_eq!(ajson["connections_by_transport"]["h3"], 1);
+        assert_eq!(ajson["connections_by_transport"]["h2"], 1);
+        assert_eq!(ajson["auth_denials"]["quota_exceeded"], 1);
+        assert_eq!(ajson["hourly"].as_array().unwrap().len(), 24);
+
+        assert_eq!(
+            service
+                .handle(&RequestContext::new("GET", "/api/security"), viewer.clone())
+                .await
+                .unwrap()
+                .status,
+            403
+        );
+        assert_eq!(
+            service
+                .handle(&RequestContext::new("GET", "/api/audit/verify"), viewer)
+                .await
+                .unwrap()
+                .status,
+            403
+        );
+
+        let sec_resp = service
+            .handle(
+                &RequestContext::new("GET", "/api/security"),
+                operator.clone(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(sec_resp.status, 200);
+        let sjson: serde_json::Value = serde_json::from_slice(&sec_resp.body).unwrap();
+        assert_eq!(sjson["audit_chain"]["valid"], true);
+        assert_eq!(sjson["audit_chain"]["verified_events"], 3);
+        assert_eq!(sjson["tls_cert_days_remaining"], 42);
+        assert_eq!(sjson["alert_webhook_configured"], true);
+        assert_eq!(sjson["hsts_enabled"], true);
+
+        let verify_resp = service
+            .handle(&RequestContext::new("GET", "/api/audit/verify"), operator)
+            .await
+            .unwrap();
+        assert_eq!(verify_resp.status, 200);
+        let vjson: serde_json::Value = serde_json::from_slice(&verify_resp.body).unwrap();
+        assert_eq!(vjson["valid"], true);
+        assert_eq!(vjson["verified_events"], 3);
+
+        // Verify Prometheus rendering includes every new production metric family.
+        let prom = metrics.render_prometheus();
+        for metric_name in [
+            "porta_http_requests_total",
+            "porta_http_request_duration_seconds",
+            "porta_tunnel_active_by_transport",
+            "porta_tunnel_connections_total",
+            "porta_tunnel_disconnects_total",
+            "porta_tunnel_session_duration_seconds",
+            "porta_auth_denials_total",
+            "porta_audit_write_failures_total",
+            "porta_alert_webhook_deliveries_total",
+            "porta_process_uptime_seconds",
+            "porta_process_resident_memory_bytes",
+            "porta_process_open_fds",
+        ] {
+            assert!(prom.contains(metric_name), "missing metric {metric_name}");
+        }
     }
 }

@@ -106,7 +106,16 @@ sudo --preserve-env=GH_TOKEN ./scripts/deploy.sh --release v0.1.80
 
 若新版本出现非预期行为，可用目标版本号运行 `deploy.sh --release vX.Y.Z` 回退二进制；如需连同状态一并回滚，使用 `sudo porta-backup restore /var/backups/porta/porta-*.tar.gz` 即可。
 
+## 生产可观测性、全链路追踪与实时告警
+
+- **请求级 Tracing（`X-Request-Id`）：** 所有门户、管理后台、联邦同步与硬件证明请求均自动生成唯一 `req_id` 并以 `X-Request-Id` 响应头回传（伪装落地页绝不添加该响应头以保持隐匿性）；慢请求（`>= 1s`）与 `5xx` 错误会以脱敏路由桶记录 `WARN` 结构化日志。
+- **零隐私泄露数据看板与安全态势：** 在 Porta Control 的 **数据看板（Analytics）**（`GET /api/analytics`）查看近 24 小时流量趋势、传输协议占比（`h3` / `h2` / `ws` / `proxy`）、断连与认证拒因、Top 10 客户端及进程内存/句柄状态；在 **安全与审计**（`GET /api/security`、`GET /api/audit/verify`）一键校验 SHA-256 防篡改审计哈希链、查看 AbuseGuard 限流、管理员 2FA 覆盖率与证书剩余天数。
+- **Prometheus & Grafana：** 直接导入 `deploy/grafana/porta-dashboard.json` 并加载 `deploy/prometheus/porta-alerts.yml`（覆盖 GFW UDP 降级预警 `PortaTransportFallbackSpike`、HTTP `5xx`、暴力破解峰值、文件句柄、内存与审计写入失败）。
+- **内置实时告警 Webhook：** 在 `/etc/porta/porta.env` 中配置 `PORTA_ALERT_WEBHOOK_URL`（及可选签名密钥 `PORTA_ALERT_WEBHOOK_SECRET`，发送 `X-Porta-Signature: sha256=...`），即可零外部依赖推送 Slack / Discord / 飞书 / 通用 JSON 告警（应急令牌登录、暴力破解、证书 `<7` 天到期、副本失联、上游中继断开、月流量 `>=85%`）。
+- **一键生产体检：** 在任意网关节点运行 `sudo ./scripts/porta-doctor.sh` 即可在 2 秒内完成服务状态、`/readyz`、证书、联邦、内存/FD、SHA-256 审计哈希链、磁盘与备份新鲜度全项检查。
+
 ## 日常巡检清单
 
-- **每周：** 巡检 Porta Control **Overview** 与 **Audit** 日志，核对异常鉴权失败峰值与出口流量趋势。
+- **每周：** 巡检 Porta Control **数据看板** 与 **安全与审计**，核对协议降级趋势、异常鉴权拒因与审计哈希链完整性。
 - **每月：** 抽检一次异地备份可恢复性；核对过期临时访客账户与闲置已淘汰设备；关注最新 Release 更新安全补丁与客户端最低版本基线。
+
