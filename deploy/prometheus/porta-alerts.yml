@@ -146,4 +146,56 @@ groups:
         annotations:
           summary: "{{ $labels.instance }} is shaping {{ $value | humanize }} packets/s at its --max-egress-mbps ceiling"
 
+      - alert: PortaHttpServerErrors
+        expr: sum by (instance) (rate(porta_http_requests_total{status_class="5xx"}[5m])) > 0.2
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $labels.instance }} is serving {{ $value | humanize }} HTTP 5xx errors/s"
+
+      - alert: PortaTransportFallbackSpike
+        expr: |
+          sum by (instance) (increase(porta_tunnel_connections_total{transport=~"h2|ws"}[15m]))
+            / clamp_min(sum by (instance) (increase(porta_tunnel_connections_total[15m])), 1) > 0.7
+          and sum by (instance) (increase(porta_tunnel_connections_total[15m])) >= 10
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $labels.instance }} has {{ $value | humanizePercentage }} of new tunnels falling back to TCP/WebSocket (possible UDP/QUIC throttling)"
+
+      - alert: PortaAbuseSpike
+        expr: sum by (instance) (rate(porta_abuse_rejections_total[5m])) > 0.5
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $labels.instance }} AbuseGuard is actively throttling {{ $value | humanize }} brute-force attempts/s"
+
+      - alert: PortaOpenFileDescriptorsHigh
+        expr: porta_process_open_fds > 32768
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $labels.instance }} has {{ $value }} open file descriptors (approaching LimitNOFILE=65536)"
+
+      - alert: PortaMemoryHigh
+        expr: porta_process_resident_memory_bytes > 536870912
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $labels.instance }} resident memory exceeded 512 MiB ({{ $value | humanize1024 }}B)"
+
+      - alert: PortaAuditWriteFailure
+        expr: increase(porta_audit_write_failures_total[5m]) > 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "{{ $labels.instance }} failed to persist {{ $value }} audit log event(s) to disk"
+
+
 

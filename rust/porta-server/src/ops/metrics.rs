@@ -1,5 +1,10 @@
+use std::collections::BTreeMap;
 use std::fmt::Write;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use crate::ops::analytics::AnalyticsStore;
 
 const PUBLIC_TRANSPORTS: usize = 2;
 const PUBLIC_REJECTIONS: usize = 5;
@@ -13,6 +18,75 @@ const DNS_OUTCOMES: [&str; 6] = [
     "failed",
     "invalid",
 ];
+const HTTP_SURFACES: [&str; 7] = [
+    "portal",
+    "admin",
+    "tunnel",
+    "proxy",
+    "attestation",
+    "federation",
+    "landing",
+];
+const HTTP_STATUS_CLASSES: [&str; 4] = ["2xx", "3xx", "4xx", "5xx"];
+const HTTP_LATENCY_BOUNDS_MS: [u64; 10] = [5, 10, 25, 50, 100, 250, 500, 1000, 2500, 5000];
+const TUNNEL_TRANSPORTS: [&str; 4] = ["h3", "h2", "ws", "proxy"];
+const DISCONNECT_REASONS: [&str; 7] = [
+    "closed",
+    "cancelled",
+    "timeout",
+    "error",
+    "policy",
+    "shutdown",
+    "other",
+];
+const SESSION_DURATION_BOUNDS_SECS: [u64; 7] = [10, 60, 300, 1800, 3600, 14400, 86400];
+const AUTH_DENIAL_REASONS: [&str; 9] = [
+    "invalid_token",
+    "disabled",
+    "expired",
+    "quota_exceeded",
+    "device_limit",
+    "pending_approval",
+    "hardware_required",
+    "min_version",
+    "other",
+];
+
+#[derive(Debug)]
+struct StartTime(Instant);
+
+impl Default for StartTime {
+    fn default() -> Self {
+        Self(Instant::now())
+    }
+}
+
+#[derive(Default)]
+struct AnalyticsHook(parking_lot::RwLock<Option<Arc<AnalyticsStore>>>);
+
+impl std::fmt::Debug for AnalyticsHook {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("AnalyticsHook")
+    }
+}
+
+/// Aggregated live counter snapshot consumed by `GET /api/analytics` and `GET /api/security`.
+#[derive(Clone, Debug, Default)]
+pub struct AnalyticsCounters {
+    pub uptime_seconds: u64,
+    pub active_tunnels: i64,
+    pub active_by_transport: BTreeMap<String, i64>,
+    pub connections_by_transport: BTreeMap<String, u64>,
+    pub disconnect_reasons: BTreeMap<String, u64>,
+    pub auth_denials: BTreeMap<String, u64>,
+    pub dns_total: u64,
+    pub dns_blocked: u64,
+    pub dns_blocklist_domains: u64,
+    pub http_requests_total: u64,
+    pub http_5xx_total: u64,
+    pub resident_memory_bytes: u64,
+    pub open_fds: u64,
+}
 
 /// Renders metrics owned by other components, such as the served TLS
 /// certificate or account federation, when `/metrics` is scraped.
@@ -29,6 +103,8 @@ impl std::fmt::Debug for Collectors {
 
 #[derive(Debug, Default)]
 pub struct Metrics {
+    started_at: StartTime,
+    analytics: AnalyticsHook,
     collectors: Collectors,
     bytes_from_client: AtomicU64,
     bytes_to_client: AtomicU64,
@@ -37,6 +113,19 @@ pub struct Metrics {
     active_tunnels: AtomicI64,
     connections_total: AtomicU64,
     auth_failures: AtomicU64,
+    auth_denials: [AtomicU64; AUTH_DENIAL_REASONS.len()],
+    tunnel_active_by_transport: [AtomicI64; TUNNEL_TRANSPORTS.len()],
+    tunnel_connections_by_transport: [AtomicU64; TUNNEL_TRANSPORTS.len()],
+    tunnel_disconnects: [[AtomicU64; DISCONNECT_REASONS.len()]; TUNNEL_TRANSPORTS.len()],
+    session_duration_buckets: [AtomicU64; SESSION_DURATION_BOUNDS_SECS.len() + 1],
+    session_duration_sum_ms: AtomicU64,
+    session_duration_count: AtomicU64,
+    http_requests: [[AtomicU64; HTTP_STATUS_CLASSES.len()]; HTTP_SURFACES.len()],
+    http_duration_buckets: [AtomicU64; HTTP_LATENCY_BOUNDS_MS.len() + 1],
+    http_duration_sum_us: AtomicU64,
+    http_duration_count: AtomicU64,
+    audit_write_failures: AtomicU64,
+    alert_webhook_deliveries: [AtomicU64; 2],
     public_connections: [AtomicI64; PUBLIC_TRANSPORTS],
     public_connections_total: [AtomicU64; PUBLIC_TRANSPORTS],
     public_connection_rejected: [AtomicU64; PUBLIC_REJECTIONS],
@@ -77,22 +166,42 @@ pub struct Metrics {
 }
 
 impl Metrics {
+    /// Attaches a rolling time-series `AnalyticsStore` so traffic, tunnel,
+    /// DNS block, and auth failure counters automatically populate `/api/analytics`.
+    pub fn set_analytics(&self, store: Arc<AnalyticsStore>) {
+        *self.analytics.0.write() = Some(store);
+    }
+
     /// Adds metrics rendered by `collector` on every scrape.
     pub fn register(&self, collector: Collector) {
         self.collectors.0.lock().push(collector);
     }
 
     /// IP bytes accounted to tunnel clients in each direction.
+    /// Strictly lock-free on the hot VPN packet path; `AnalyticsStore` folds
+    /// deltas asynchronously via `sync_traffic_from_metrics`.
     pub fn traffic(&self, from_client: u64, to_client: u64) {
         self.bytes_from_client
             .fetch_add(from_client, Ordering::Relaxed);
         self.bytes_to_client.fetch_add(to_client, Ordering::Relaxed);
     }
 
+    pub fn traffic_totals(&self) -> (u64, u64) {
+        (
+            self.bytes_from_client.load(Ordering::Relaxed),
+            self.bytes_to_client.load(Ordering::Relaxed),
+        )
+    }
+
     /// One DNS answer: `local`, `forwarded`, `blocked`, `failed` or `invalid`.
     pub fn dns_answer(&self, outcome: &str) {
         if let Some(index) = DNS_OUTCOMES.iter().position(|known| *known == outcome) {
             self.dns_answers[index].fetch_add(1, Ordering::Relaxed);
+            if outcome == "blocked" {
+                if let Some(store) = self.analytics.0.read().as_ref() {
+                    store.record_dns_blocked();
+                }
+            }
         }
     }
 
@@ -205,14 +314,169 @@ impl Metrics {
     pub fn connected(&self) {
         self.connections_total.fetch_add(1, Ordering::Relaxed);
         self.active_tunnels.fetch_add(1, Ordering::Relaxed);
+        if let Some(store) = self.analytics.0.read().as_ref() {
+            store.record_connection_opened();
+        }
     }
 
     pub fn disconnected(&self) {
         self.active_tunnels.fetch_sub(1, Ordering::Relaxed);
+        if let Some(store) = self.analytics.0.read().as_ref() {
+            store.record_connection_closed();
+        }
+    }
+
+    pub fn tunnel_connected_transport(&self, transport: &str) {
+        let idx = tunnel_transport_index(transport);
+        self.tunnel_connections_by_transport[idx].fetch_add(1, Ordering::Relaxed);
+        self.tunnel_active_by_transport[idx].fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn tunnel_disconnected_transport(&self, transport: &str, reason: &str, duration: Duration) {
+        let tidx = tunnel_transport_index(transport);
+        let ridx = disconnect_reason_index(reason);
+        self.tunnel_active_by_transport[tidx].fetch_sub(1, Ordering::Relaxed);
+        self.tunnel_disconnects[tidx][ridx].fetch_add(1, Ordering::Relaxed);
+        let secs = duration.as_secs();
+        let ms = u64::try_from(duration.as_millis()).unwrap_or(u64::MAX);
+        self.session_duration_sum_ms
+            .fetch_add(ms, Ordering::Relaxed);
+        self.session_duration_count.fetch_add(1, Ordering::Relaxed);
+        let bucket = SESSION_DURATION_BOUNDS_SECS
+            .iter()
+            .position(|&bound| secs <= bound)
+            .unwrap_or(SESSION_DURATION_BOUNDS_SECS.len());
+        self.session_duration_buckets[bucket].fetch_add(1, Ordering::Relaxed);
     }
 
     pub fn authentication_failed(&self) {
         self.auth_failures.fetch_add(1, Ordering::Relaxed);
+        if let Some(store) = self.analytics.0.read().as_ref() {
+            store.record_auth_failure();
+        }
+    }
+
+    pub fn auth_denied_reason(&self, reason: &str) {
+        let idx = auth_denial_index(reason);
+        self.auth_denials[idx].fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn http_request(&self, surface: &str, status: u16, duration: Duration) {
+        let Some(sidx) = HTTP_SURFACES.iter().position(|known| *known == surface) else {
+            return;
+        };
+        let cidx = match status {
+            200..=299 => 0,
+            300..=399 => 1,
+            400..=499 => 2,
+            _ => 3,
+        };
+        self.http_requests[sidx][cidx].fetch_add(1, Ordering::Relaxed);
+        let us = u64::try_from(duration.as_micros()).unwrap_or(u64::MAX);
+        let ms = u64::try_from(duration.as_millis()).unwrap_or(u64::MAX);
+        self.http_duration_sum_us.fetch_add(us, Ordering::Relaxed);
+        self.http_duration_count.fetch_add(1, Ordering::Relaxed);
+        let bucket = HTTP_LATENCY_BOUNDS_MS
+            .iter()
+            .position(|&bound| ms <= bound)
+            .unwrap_or(HTTP_LATENCY_BOUNDS_MS.len());
+        self.http_duration_buckets[bucket].fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn audit_write_failed(&self) {
+        self.audit_write_failures.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn alert_webhook_delivered(&self, ok: bool) {
+        self.alert_webhook_deliveries[usize::from(!ok)].fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn abuse_totals(&self) -> BTreeMap<String, u64> {
+        ["native", "proxy", "portal", "invitation"]
+            .into_iter()
+            .enumerate()
+            .map(|(idx, surface)| {
+                (
+                    surface.to_owned(),
+                    self.abuse_rejected[idx].load(Ordering::Relaxed),
+                )
+            })
+            .collect()
+    }
+
+    pub fn analytics_counters(&self) -> AnalyticsCounters {
+        let active_by_transport = TUNNEL_TRANSPORTS
+            .iter()
+            .enumerate()
+            .map(|(i, name)| {
+                (
+                    (*name).to_owned(),
+                    self.tunnel_active_by_transport[i]
+                        .load(Ordering::Relaxed)
+                        .max(0),
+                )
+            })
+            .collect();
+        let connections_by_transport = TUNNEL_TRANSPORTS
+            .iter()
+            .enumerate()
+            .map(|(i, name)| {
+                (
+                    (*name).to_owned(),
+                    self.tunnel_connections_by_transport[i].load(Ordering::Relaxed),
+                )
+            })
+            .collect();
+        let mut disconnect_reasons = BTreeMap::new();
+        for (ridx, reason) in DISCONNECT_REASONS.iter().enumerate() {
+            let sum: u64 = self
+                .tunnel_disconnects
+                .iter()
+                .map(|row| row[ridx].load(Ordering::Relaxed))
+                .sum();
+            if sum > 0 {
+                disconnect_reasons.insert((*reason).to_owned(), sum);
+            }
+        }
+        let mut auth_denials = BTreeMap::new();
+        for (i, reason) in AUTH_DENIAL_REASONS.iter().enumerate() {
+            let val = self.auth_denials[i].load(Ordering::Relaxed);
+            if val > 0 {
+                auth_denials.insert((*reason).to_owned(), val);
+            }
+        }
+        let dns_total: u64 = self
+            .dns_answers
+            .iter()
+            .map(|a| a.load(Ordering::Relaxed))
+            .sum();
+        let mut http_requests_total = 0u64;
+        let mut http_5xx_total = 0u64;
+        for row in &self.http_requests {
+            for (cidx, counter) in row.iter().enumerate() {
+                let v = counter.load(Ordering::Relaxed);
+                http_requests_total = http_requests_total.saturating_add(v);
+                if cidx == 3 {
+                    http_5xx_total = http_5xx_total.saturating_add(v);
+                }
+            }
+        }
+        let (rss, fds) = read_process_stats();
+        AnalyticsCounters {
+            uptime_seconds: self.started_at.0.elapsed().as_secs(),
+            active_tunnels: self.active_tunnels.load(Ordering::Relaxed).max(0),
+            active_by_transport,
+            connections_by_transport,
+            disconnect_reasons,
+            auth_denials,
+            dns_total,
+            dns_blocked: self.dns_blocked_total(),
+            dns_blocklist_domains: self.dns_blocklist_domains(),
+            http_requests_total,
+            http_5xx_total,
+            resident_memory_bytes: rss,
+            open_fds: fds,
+        }
     }
 
     pub fn received_from_client(&self) {
@@ -611,11 +875,244 @@ impl Metrics {
                 )
             }),
         );
+        family(
+            &mut output,
+            "porta_tunnel_active_by_transport",
+            "gauge",
+            "Current active tunnels broken down by transport protocol.",
+            TUNNEL_TRANSPORTS.iter().enumerate().map(|(i, transport)| {
+                (
+                    format!("transport={transport:?}"),
+                    self.tunnel_active_by_transport[i].load(Ordering::Relaxed),
+                )
+            }),
+        );
+        family(
+            &mut output,
+            "porta_tunnel_connections_total",
+            "counter",
+            "Authenticated tunnels established by transport protocol.",
+            TUNNEL_TRANSPORTS.iter().enumerate().map(|(i, transport)| {
+                (
+                    format!("transport={transport:?}"),
+                    self.tunnel_connections_by_transport[i].load(Ordering::Relaxed),
+                )
+            }),
+        );
+        family(
+            &mut output,
+            "porta_tunnel_disconnects_total",
+            "counter",
+            "Completed tunnel sessions by transport protocol and disconnect reason.",
+            TUNNEL_TRANSPORTS
+                .iter()
+                .enumerate()
+                .flat_map(|(tidx, transport)| {
+                    DISCONNECT_REASONS
+                        .iter()
+                        .enumerate()
+                        .map(move |(ridx, reason)| {
+                            (
+                                format!("transport={transport:?},reason={reason:?}"),
+                                self.tunnel_disconnects[tidx][ridx].load(Ordering::Relaxed),
+                            )
+                        })
+                }),
+        );
+        render_histogram(
+            &mut output,
+            "porta_tunnel_session_duration_seconds",
+            "Completed tunnel session duration in seconds.",
+            &SESSION_DURATION_BOUNDS_SECS
+                .iter()
+                .map(|&s| s as f64)
+                .collect::<Vec<_>>(),
+            &self.session_duration_buckets,
+            (self.session_duration_sum_ms.load(Ordering::Relaxed) as f64) / 1000.0,
+            self.session_duration_count.load(Ordering::Relaxed),
+        );
+        family(
+            &mut output,
+            "porta_auth_denials_total",
+            "counter",
+            "Rejected tunnel authentications by specific reason.",
+            AUTH_DENIAL_REASONS.iter().enumerate().map(|(i, reason)| {
+                (
+                    format!("reason={reason:?}"),
+                    self.auth_denials[i].load(Ordering::Relaxed),
+                )
+            }),
+        );
+        family(
+            &mut output,
+            "porta_http_requests_total",
+            "counter",
+            "HTTP requests served by surface and status class.",
+            HTTP_SURFACES
+                .iter()
+                .enumerate()
+                .flat_map(|(sidx, surface)| {
+                    HTTP_STATUS_CLASSES
+                        .iter()
+                        .enumerate()
+                        .map(move |(cidx, class)| {
+                            (
+                                format!("surface={surface:?},status_class={class:?}"),
+                                self.http_requests[sidx][cidx].load(Ordering::Relaxed),
+                            )
+                        })
+                }),
+        );
+        render_histogram(
+            &mut output,
+            "porta_http_request_duration_seconds",
+            "HTTP request latency distribution in seconds.",
+            &HTTP_LATENCY_BOUNDS_MS
+                .iter()
+                .map(|&ms| (ms as f64) / 1000.0)
+                .collect::<Vec<_>>(),
+            &self.http_duration_buckets,
+            (self.http_duration_sum_us.load(Ordering::Relaxed) as f64) / 1_000_000.0,
+            self.http_duration_count.load(Ordering::Relaxed),
+        );
+        metric(
+            &mut output,
+            "porta_audit_write_failures_total",
+            "counter",
+            "Audit log events that failed to persist to disk.",
+            self.audit_write_failures.load(Ordering::Relaxed),
+        );
+        family(
+            &mut output,
+            "porta_alert_webhook_deliveries_total",
+            "counter",
+            "Real-time alert webhook delivery attempts by outcome.",
+            ["ok", "failed"]
+                .into_iter()
+                .enumerate()
+                .map(|(i, outcome)| {
+                    (
+                        format!("outcome={outcome:?}"),
+                        self.alert_webhook_deliveries[i].load(Ordering::Relaxed),
+                    )
+                }),
+        );
+        let (rss_bytes, open_fds) = read_process_stats();
+        metric(
+            &mut output,
+            "porta_process_uptime_seconds",
+            "gauge",
+            "Seconds elapsed since the gateway process started.",
+            self.started_at.0.elapsed().as_secs(),
+        );
+        metric(
+            &mut output,
+            "porta_process_resident_memory_bytes",
+            "gauge",
+            "Resident set size (RSS) of the gateway process in bytes.",
+            rss_bytes,
+        );
+        metric(
+            &mut output,
+            "porta_process_open_fds",
+            "gauge",
+            "Number of currently open file descriptors in the gateway process.",
+            open_fds,
+        );
         for collector in self.collectors.0.lock().iter() {
             collector(&mut output);
         }
         output.push('\n');
         output
+    }
+}
+
+fn tunnel_transport_index(raw: &str) -> usize {
+    let lc = raw.to_ascii_lowercase();
+    if lc.contains("h3") || lc.contains("http3") {
+        0
+    } else if lc.contains("ws") || lc.contains("websocket") {
+        2
+    } else if lc.contains("proxy") {
+        3
+    } else {
+        // Includes HTTP/2 CONNECT-IP ("masque-h2-capsule") and legacy HTTP/2.
+        1
+    }
+}
+
+fn disconnect_reason_index(raw: &str) -> usize {
+    let lc = raw.to_ascii_lowercase();
+    if lc.contains("shutdown") || lc.contains("drain") {
+        5
+    } else if lc.contains("cancel") {
+        1
+    } else if lc.contains("timeout") || lc.contains("idle") || lc.contains("expired") {
+        2
+    } else if lc.contains("policy")
+        || lc.contains("quota")
+        || lc.contains("revok")
+        || lc.contains("disabled")
+    {
+        4
+    } else if lc.contains("error")
+        || lc.contains("fail")
+        || lc.contains("reset")
+        || lc.contains("io")
+    {
+        3
+    } else if lc.contains("close") || lc.contains("eof") || lc.contains("normal") {
+        0
+    } else {
+        6
+    }
+}
+
+fn auth_denial_index(raw: &str) -> usize {
+    AUTH_DENIAL_REASONS
+        .iter()
+        .position(|known| *known == raw)
+        .unwrap_or(AUTH_DENIAL_REASONS.len() - 1)
+}
+
+fn render_histogram(
+    output: &mut String,
+    name: &str,
+    help: &str,
+    bounds: &[f64],
+    buckets: &[AtomicU64],
+    sum: f64,
+    count: u64,
+) {
+    let _ = writeln!(output, "# HELP {name} {help}");
+    let _ = writeln!(output, "# TYPE {name} histogram");
+    let mut cumulative = 0u64;
+    for (idx, bound) in bounds.iter().enumerate() {
+        cumulative = cumulative.saturating_add(buckets[idx].load(Ordering::Relaxed));
+        let _ = writeln!(output, "{name}_bucket{{le=\"{bound}\"}} {cumulative}");
+    }
+    cumulative = cumulative.saturating_add(buckets[bounds.len()].load(Ordering::Relaxed));
+    let _ = writeln!(output, "{name}_bucket{{le=\"+Inf\"}} {cumulative}");
+    let _ = writeln!(output, "{name}_sum {sum:.6}");
+    let _ = writeln!(output, "{name}_count {count}");
+}
+
+fn read_process_stats() -> (u64, u64) {
+    #[cfg(target_os = "linux")]
+    {
+        let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(4096) as u64;
+        let rss = std::fs::read_to_string("/proc/self/statm")
+            .ok()
+            .and_then(|s| s.split_whitespace().nth(1)?.parse::<u64>().ok())
+            .map_or(0, |pages| pages.saturating_mul(page_size));
+        let fds = std::fs::read_dir("/proc/self/fd")
+            .map(|iter| iter.count() as u64)
+            .unwrap_or(0);
+        (rss, fds)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        (0, 0)
     }
 }
 

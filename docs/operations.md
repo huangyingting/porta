@@ -226,5 +226,38 @@ in the `restore-replaced-*` copy.
   ends at once, and with `--peer-to-peer` its peers drop their direct paths to
   it.
 - **Read the audit log:** `sudo tail -f /var/lib/porta/audit.log`. Each line
-  is a JSON event (including client self-service `portal.device.forget`
-  entries), and rotated files are `audit.log.1` and onward.
+  is a tamper-evident SHA-256 hash-chained JSON event (`seq`, `prev_hash`,
+  `entry_hash`, including client self-service `portal.device.forget` entries),
+  and rotated files are `audit.log.1` and onward. Verify full chain integrity
+  anytime via **Security & Audit → Verify chain** in Porta Control or
+  `GET /api/audit/verify`.
+
+## Production observability, tracing & real-time alerts
+
+- **Request tracing (`X-Request-Id`):** every portal, admin, federation, and
+  attestation HTTP request is traced under a structured `http_request` span
+  carrying a unique `req_id` echoed as `X-Request-Id` (never added to decoy /
+  camouflage landing pages). Slow requests (`>= 1s`) and `5xx` errors are
+  logged at `WARN` with redacted route buckets (never logging tokens or query
+  strings).
+- **Zero-knowledge Analytics & Security Posture:** inspect live 24-hour
+  traffic trends, transport mix (`h3` / `h2` / `ws` / `proxy`), disconnect
+  reasons, auth denial breakdowns, Top 10 clients, and process RAM/FD health in
+  **Porta Control → Analytics** (`GET /api/analytics`), and review AbuseGuard
+  throttles, admin 2FA coverage, TLS expiry, and audit hash-chain status under
+  **Security & Audit** (`GET /api/security`).
+- **Prometheus & Grafana:** import `deploy/grafana/porta-dashboard.json` and
+  load `deploy/prometheus/porta-alerts.yml` (includes GFW UDP-to-TCP fallback
+  detection `PortaTransportFallbackSpike`, HTTP `5xx`, AbuseGuard spikes,
+  open FDs, resident memory, and audit write failures).
+- **Real-time HTTPS Alert Webhooks:** configure `--alert-webhook-url` (or
+  `PORTA_ALERT_WEBHOOK_URL` in `/etc/porta/porta.env`) and optionally
+  `PORTA_ALERT_WEBHOOK_SECRET` (HMAC-SHA256 `X-Porta-Signature: sha256=...`)
+  to receive deduplicated real-time alerts (Slack / Discord / Feishu / generic
+  JSON) for break-glass logins, brute-force spikes, TLS expiry (`<= 7d`),
+  stale replicas, upstream disconnects, and monthly bandwidth (`>= 85%`).
+- **One-command node self-check:** run `sudo ./scripts/porta-doctor.sh` on any
+  gateway to verify `systemd`, `/healthz`, `/readyz`, TLS expiry, federation
+  metrics, process RSS/FDs, SHA-256 audit chain integrity, disk space, and
+  backup freshness.
+

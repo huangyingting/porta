@@ -105,8 +105,21 @@
     .modal-error{margin:8px 0 0;padding:8px 10px;border:1px solid var(--danger-line);border-radius:9px;background:var(--danger-bg);color:var(--red);font-size:12px;line-height:1.45}
     .button-link{display:inline-flex;align-items:center;text-decoration:none;color:inherit}
     .notice{position:fixed;right:22px;bottom:22px;z-index:30;max-width:360px;padding:12px 15px;border:1px solid var(--line);border-radius:11px;background:#1c1f2a;color:#fff;box-shadow:0 15px 45px rgba(10,12,24,.32);font-size:12px;opacity:0;translate:0 10px;pointer-events:none;transition:.2s ease}.notice.show{opacity:1;translate:0 0}
+    .analytics-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px;margin-bottom:14px}
+    .panel-card{padding:16px;border:1px solid var(--line);border-radius:13px;background:var(--surface);box-shadow:var(--shadow)}
+    .panel-card h3{margin:0 0 10px;font-size:13px;font-weight:760;color:var(--ink);display:flex;align-items:center;justify-content:space-between;gap:8px}
+    .chart-svg{width:100%;height:170px;display:block}
+    .bar-row{display:grid;grid-template-columns:110px minmax(0,1fr) 64px;align-items:center;gap:10px;margin:7px 0;font-size:12px}
+    .bar-track{height:8px;border-radius:999px;background:var(--soft);overflow:hidden}
+    .bar-fill{display:block;height:100%;border-radius:999px;background:var(--violet)}
+    .bar-fill.green{background:var(--green)}.bar-fill.amber{background:var(--amber)}.bar-fill.red{background:var(--red)}
+    .security-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:9px;margin:0 0 14px}
+    .sec-card{padding:12px 14px;border:1px solid var(--line);border-radius:12px;background:var(--surface)}
+    .sec-card small{display:block;color:var(--muted);font-size:10px;font-weight:750;letter-spacing:.07em;text-transform:uppercase}
+    .sec-card strong{display:block;margin-top:5px;font-size:16px}.sec-card span{display:block;margin-top:3px;color:var(--muted);font-size:11px}
+    .sec-ok{color:var(--green)}.sec-warn{color:var(--amber)}.sec-bad{color:var(--red)}
     .kbd-hint{display:inline-flex;align-items:center;gap:4px;color:var(--muted);font-size:11px}.kbd-hint kbd{padding:1px 5px;border:1px solid var(--line);border-radius:5px;background:var(--surface-2);font:10px ui-monospace,monospace}
-    @media(max-width:920px){.app{grid-template-columns:1fr}.sidebar{position:static;height:auto;padding:12px 16px;border-right:0;border-bottom:1px solid var(--line);display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:10px}.side-nav{display:flex;flex-wrap:wrap;gap:6px;margin-top:0}.side-nav .nav-item{width:auto;padding:7px 10px}.side-footer{display:none}}
+    @media(max-width:920px){.app{grid-template-columns:1fr}.sidebar{position:static;height:auto;padding:12px 16px;border-right:0;border-bottom:1px solid var(--line);display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:10px}.side-nav{display:flex;flex-wrap:wrap;gap:6px;margin-top:0}.side-nav .nav-item{width:auto;padding:7px 10px}.side-footer{display:none}.analytics-grid{grid-template-columns:1fr}}
     @media(max-width:740px){.content{padding:16px 12px 36px}.hero{align-items:stretch;flex-direction:column;gap:12px}.stats{grid-template-columns:repeat(2,1fr)}.limit-fields{grid-template-columns:1fr}.table-wrap{overflow-x:auto}.kbd-hint{display:none}}
   </style>
   <script defer src="/assets/web-prefs.js"></script>
@@ -118,8 +131,9 @@
       <div class="logo"><img class="logo-mark" src="/assets/porta-mark.svg" alt="">Porta Control</div>
       <nav class="side-nav">
         <button type="button" class="nav-item active" data-view="clients"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="3" width="7" height="7" rx="2"/><rect x="14" y="3" width="7" height="7" rx="2"/><rect x="3" y="14" width="7" height="7" rx="2"/><rect x="14" y="14" width="7" height="7" rx="2"/></svg><span data-i18n-en="Client access" data-i18n-zh="客户端管理">Client access</span></button>
+        <button type="button" class="nav-item" data-view="analytics"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M4 19V5"/><path d="M4 19h16"/><path d="M8 15v-4M13 15V8M18 15v-6"/></svg><span data-i18n-en="Analytics" data-i18n-zh="数据看板">Analytics</span></button>
         <button type="button" class="nav-item" data-view="admins" hidden><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="8" r="4"/><path d="M4 21c1.5-4 4.5-6 8-6s6.5 2 8 6"/></svg><span data-i18n-en="Administrators" data-i18n-zh="管理员">Administrators</span></button>
-        <button type="button" class="nav-item" data-view="audit" hidden><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M5 4h14v16H5z"/><path d="M8 8h8M8 12h8M8 16h5"/></svg><span data-i18n-en="Audit log" data-i18n-zh="审计日志">Audit log</span></button>
+        <button type="button" class="nav-item" data-view="audit" hidden><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M5 4h14v16H5z"/><path d="M8 8h8M8 12h8M8 16h5"/></svg><span data-i18n-en="Security & Audit" data-i18n-zh="安全与审计">Security &amp; Audit</span></button>
       </nav>
       <div class="side-footer"><div class="connection" data-i18n-en="Gateway available" data-i18n-zh="网关在线">Gateway available</div></div>
     </aside>
@@ -196,6 +210,35 @@
         </section>
         <section id="clients"></section>
       </div>
+      <div id="view-analytics" hidden>
+        <section class="hero">
+          <div>
+            <div class="eyebrow" data-i18n-en="Telemetry & Analytics" data-i18n-zh="运行埋点与分析">Telemetry &amp; Analytics</div>
+            <h1 data-i18n-en="Gateway analytics" data-i18n-zh="网关数据看板">Gateway analytics</h1>
+            <p data-i18n-en="Zero-knowledge operational telemetry: 24-hour traffic trends, transport protocol share, disconnect diagnostics, and process health." data-i18n-zh="零隐私泄露运维分析：24 小时流量趋势、传输协议占比（H3/H2/WS）、断连与认证拒因分布及进程健康状态。">Zero-knowledge operational telemetry: 24-hour traffic trends, transport protocol share, disconnect diagnostics, and process health.</p>
+          </div>
+          <div class="hero-actions">
+            <button id="refresh-analytics-btn" class="ghost" type="button" data-i18n-en="Refresh" data-i18n-zh="刷新">Refresh</button>
+          </div>
+        </section>
+        <section id="analytics-kpis" class="stats"></section>
+        <section class="analytics-grid">
+          <article class="panel-card">
+            <h3><span data-i18n-en="24-hour traffic trend (UTC)" data-i18n-zh="近 24 小时流量趋势（UTC）">24-hour traffic trend (UTC)</span><span id="analytics-peak-label" class="section-count"></span></h3>
+            <div id="analytics-chart"></div>
+          </article>
+          <article class="panel-card">
+            <h3 data-i18n-en="Transport protocol share" data-i18n-zh="传输协议占比（GFW 降级观测）">Transport protocol share</h3>
+            <div id="analytics-transports"></div>
+            <h3 style="margin-top:16px" data-i18n-en="Disconnect & auth denial reasons" data-i18n-zh="断连与认证拒因分布">Disconnect &amp; auth denial reasons</h3>
+            <div id="analytics-reasons"></div>
+          </article>
+        </section>
+        <article class="panel-card">
+          <h3 data-i18n-en="Top clients by traffic" data-i18n-zh="流量排行 Top 10 客户端">Top clients by traffic</h3>
+          <div id="analytics-top-clients"></div>
+        </article>
+      </div>
       <div id="view-admins" hidden>
         <section class="hero">
           <div>
@@ -210,15 +253,17 @@
       <div id="view-audit" hidden>
         <section class="hero">
           <div>
-            <div class="eyebrow" data-i18n-en="Accountability" data-i18n-zh="安全审计">Accountability</div>
-            <h1 data-i18n-en="Audit log" data-i18n-zh="审计日志">Audit log</h1>
-            <p data-i18n-en="Administrative changes, sign-ins and tunnel connections, newest first." data-i18n-zh="按时间倒序记录管理变更、登录鉴权与隧道连接事件。">Administrative changes, sign-ins and tunnel connections, newest first.</p>
+            <div class="eyebrow" data-i18n-en="Security & Accountability" data-i18n-zh="安全态势与审计">Security &amp; Accountability</div>
+            <h1 data-i18n-en="Security & Audit log" data-i18n-zh="安全态势与审计日志">Security &amp; Audit log</h1>
+            <p data-i18n-en="Live security posture, SHA-256 hash-chained audit verification, and searchable event history." data-i18n-zh="实时安全态势总览、SHA-256 防篡改审计哈希链校验与可检索审计流水。">Live security posture, SHA-256 hash-chained audit verification, and searchable event history.</p>
           </div>
           <div class="hero-actions">
+            <button id="verify-audit-btn" class="secondary" type="button" data-i18n-en="Verify chain" data-i18n-zh="校验哈希链">Verify chain</button>
             <button id="refresh-audit-btn" class="ghost" type="button" data-i18n-en="Refresh" data-i18n-zh="刷新">Refresh</button>
             <a class="ghost button-link" href="/api/audit/export" download data-i18n-en="Export JSON lines" data-i18n-zh="导出 JSONL">Export JSON lines</a>
           </div>
         </section>
+        <section id="security-posture" class="security-grid"></section>
         <section class="toolbar">
           <div class="toolbar-left">
             <div class="search-wrap"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg><input id="audit-search" class="search" placeholder="Search actor, action, target or IP" data-i18n-ph-en="Search actor, action, target or IP" data-i18n-ph-zh="搜索操作者、动作、目标或来源 IP"></div>

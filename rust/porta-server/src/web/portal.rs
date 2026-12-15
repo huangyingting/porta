@@ -98,6 +98,7 @@ pub struct Portal {
     manifest: Option<Arc<ManifestPublisher>>,
     mirrored_manifest: Option<(crate::ops::federation::MirroredManifest, String)>,
     metrics: Option<Arc<crate::ops::metrics::Metrics>>,
+    alerts: Option<crate::ops::alerts::AlertDispatcher>,
     profile_options: PortalProfileOptions,
     camouflage: bool,
     public_portal_disabled: bool,
@@ -742,6 +743,7 @@ impl Portal {
             manifest: None,
             mirrored_manifest: None,
             metrics: None,
+            alerts: None,
             profile_options: PortalProfileOptions::default(),
             camouflage: false,
             public_portal_disabled: false,
@@ -1077,6 +1079,20 @@ impl Portal {
             AdminService::new(Arc::clone(&self.registry), Vec::new()),
         );
         self.admin = admin.with_gateway_status(provider);
+    }
+
+    /// Attaches analytics, security-posture, and metrics providers to the embedded admin API.
+    pub fn set_ops(&mut self, ops: super::admin::OpsContext) {
+        let admin = std::mem::replace(
+            &mut self.admin,
+            AdminService::new(Arc::clone(&self.registry), Vec::new()),
+        );
+        self.admin = admin.with_ops(ops);
+    }
+
+    /// Attaches an optional real-time HTTPS alert webhook dispatcher.
+    pub fn set_alerts(&mut self, alerts: Option<crate::ops::alerts::AlertDispatcher>) {
+        self.alerts = alerts;
     }
 
     fn serve_mirrored_manifest(
@@ -1573,6 +1589,22 @@ impl Portal {
                 AuditEvent::new(AdminActor::break_glass().audit_actor(), "admin.sign_in", "")
                     .address(request.client_ip.or(request.peer_ip)),
             );
+            if let Some(dispatcher) = &self.alerts {
+                let source = request
+                    .client_ip
+                    .or(request.peer_ip)
+                    .map(|ip| ip.to_string())
+                    .unwrap_or_else(|| "unknown".to_owned());
+                dispatcher.notify(
+                    "break-glass-signin",
+                    std::time::Duration::from_secs(60),
+                    crate::ops::alerts::AlertSeverity::Warning,
+                    "security.break_glass_login",
+                    "Break-glass admin token sign-in",
+                    format!("An administrator signed in with the break-glass token from {source}."),
+                    serde_json::json!({ "source": source }),
+                );
+            }
             return self.start_session(PortalSession::admin(now), "/portal/admin", now);
         }
         let session = match self.client_session(token, now) {
@@ -3391,6 +3423,10 @@ fn set_portal_security_headers_without_referrer(response: &mut Response) {
     response.set_header(
         "Permissions-Policy",
         "camera=(), microphone=(), geolocation=()",
+    );
+    response.set_header(
+        "Strict-Transport-Security",
+        "max-age=31536000; includeSubDomains",
     );
     response.set_header("X-Content-Type-Options", "nosniff");
     response.set_header("X-Frame-Options", "DENY");

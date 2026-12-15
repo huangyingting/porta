@@ -2664,12 +2664,29 @@ impl Metrics for OperationalMetrics {
         OperationalMetrics::authentication_failed(self);
     }
 
+    fn auth_denied_reason(&self, reason: &str) {
+        OperationalMetrics::auth_denied_reason(self, reason);
+    }
+
     fn connected(&self) {
         OperationalMetrics::connected(self);
     }
 
     fn disconnected(&self) {
         OperationalMetrics::disconnected(self);
+    }
+
+    fn tunnel_connected_transport(&self, transport: &str) {
+        OperationalMetrics::tunnel_connected_transport(self, transport);
+    }
+
+    fn tunnel_disconnected_transport(
+        &self,
+        transport: &str,
+        reason: &str,
+        duration: std::time::Duration,
+    ) {
+        OperationalMetrics::tunnel_disconnected_transport(self, transport, reason, duration);
     }
 
     fn received_from_client(&self) {

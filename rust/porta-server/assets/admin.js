@@ -1502,18 +1502,159 @@
   }
 
   function setView(view) {
-    for (const name of ['clients', 'admins', 'audit']) {
-      document.getElementById('view-' + name).hidden = name !== view;
+    for (const name of ['clients', 'analytics', 'admins', 'audit']) {
+      const el = document.getElementById('view-' + name);
+      if (el) el.hidden = name !== view;
     }
     document.querySelectorAll('.nav-item').forEach(b => b.classList.toggle('active', b.dataset.view === view));
     const names = {
       clients: t('Clients', '客户端'),
+      analytics: t('Analytics', '数据看板'),
       admins: t('Administrators', '管理员'),
-      audit: t('Audit log', '审计日志'),
+      audit: t('Security & Audit', '安全与审计'),
     };
     document.getElementById('crumb-view').textContent = names[view] || view;
+    if (view === 'analytics') loadAnalytics().catch(e => show(e.message));
     if (view === 'admins') loadAdmins().catch(e => show(e.message));
-    if (view === 'audit') loadAudit().catch(e => show(e.message));
+    if (view === 'audit') {
+      loadSecurity().catch(() => {});
+      loadAudit().catch(e => show(e.message));
+    }
+  }
+
+  let latestAnalytics = null;
+  let latestSecurity = null;
+
+  function formatDurationShort(sec) {
+    const s = Math.max(0, Number(sec) || 0);
+    const d = Math.floor(s / 86400);
+    const h = Math.floor((s % 86400) / 3600);
+    const m = Math.floor((s % 3600) / 60);
+    if (d > 0) return d + 'd ' + h + 'h';
+    if (h > 0) return h + 'h ' + m + 'm';
+    return m + 'm';
+  }
+
+  function renderAnalytics() {
+    const a = latestAnalytics;
+    if (!a) return;
+    const kpiEl = document.getElementById('analytics-kpis');
+    const dnsPct = a.dns_total > 0 ? Math.round((a.dns_blocked * 100) / a.dns_total) : 0;
+    if (kpiEl) {
+      kpiEl.innerHTML =
+        '<article class="stat"><div class="stat-head"><span>' + esc(t('Uptime', '运行时长')) + '</span><span class="stat-icon">⏱</span></div><strong>' + esc(formatDurationShort(a.uptime_seconds)) + '</strong><small>' + esc(t('Active tunnels: ', '当前在线隧道：')) + a.active_tunnels + '</small></article>' +
+        '<article class="stat"><div class="stat-head"><span>' + esc(t('Process Health', '进程资源')) + '</span><span class="stat-icon">◈</span></div><strong>' + esc(bytes(a.resident_memory_bytes)) + '</strong><small>' + esc(t('Open FDs: ', '文件句柄：')) + a.open_fds + '</small></article>' +
+        '<article class="stat"><div class="stat-head"><span>' + esc(t('HTTP Requests', 'HTTP 请求数')) + '</span><span class="stat-icon">⇄</span></div><strong>' + a.http_requests_total + '</strong><small>' + esc(t('5xx errors: ', '5xx 错误：')) + a.http_5xx_total + '</small></article>' +
+        '<article class="stat"><div class="stat-head"><span>' + esc(t('Safe-DNS', 'Safe-DNS 拦截')) + '</span><span class="stat-icon">🛡</span></div><strong>' + a.dns_blocked + '</strong><small>' + dnsPct + '% ' + esc(t('of ', '占总解析 ')) + a.dns_total + ' (' + a.dns_blocklist_domains + ' ' + esc(t('rules', '规则')) + ')</small></article>';
+    }
+
+    const hourly = Array.isArray(a.hourly) ? a.hourly : [];
+    const maxBytes = Math.max(1, ...hourly.map(b => (b.uploaded_bytes || 0) + (b.downloaded_bytes || 0)));
+    const peakConns = Math.max(0, ...hourly.map(b => b.peak_active_tunnels || 0));
+    const peakLabel = document.getElementById('analytics-peak-label');
+    if (peakLabel) peakLabel.textContent = t('Peak: ' + peakConns + ' tunnels', '峰值并发：' + peakConns);
+    const chartEl = document.getElementById('analytics-chart');
+    if (chartEl) {
+      const w = 480, h = 155, padB = 22, usableH = h - padB - 8;
+      const colW = w / Math.max(1, hourly.length);
+      const bars = hourly.map((b, i) => {
+        const total = (b.uploaded_bytes || 0) + (b.downloaded_bytes || 0);
+        const bh = Math.max(total > 0 ? 3 : 0, Math.round((total / maxBytes) * usableH));
+        const x = (i * colW + 2).toFixed(1);
+        const bw = Math.max(4, colW - 4).toFixed(1);
+        const y = (h - padB - bh).toFixed(1);
+        const label = i % 4 === 0 ? '<text x="' + (i * colW + colW / 2).toFixed(1) + '" y="' + (h - 5) + '" text-anchor="middle" fill="var(--muted)" font-size="9">' + esc(b.label) + '</text>' : '';
+        return '<g><rect x="' + x + '" y="' + y + '" width="' + bw + '" height="' + bh + '" rx="3" fill="var(--violet)"><title>' + esc(b.label + ' UTC · ' + bytes(total) + ' · peak ' + (b.peak_active_tunnels || 0)) + '</title></rect>' + label + '</g>';
+      }).join('');
+      chartEl.innerHTML = '<svg class="chart-svg" viewBox="0 0 ' + w + ' ' + h + '" role="img" aria-label="24-hour traffic chart">' + bars + '</svg>';
+    }
+
+    const transEl = document.getElementById('analytics-transports');
+    if (transEl) {
+      const counts = a.connections_by_transport || {};
+      const total = Math.max(1, Object.values(counts).reduce((s, v) => s + (Number(v) || 0), 0));
+      const labels = { h3: 'HTTP/3 MASQUE', h2: 'HTTP/2', ws: 'WebSocket', proxy: 'HTTPS Proxy' };
+      const colors = { h3: 'green', h2: '', ws: 'amber', proxy: '' };
+      transEl.innerHTML = ['h3', 'h2', 'ws', 'proxy'].map(k => {
+        const val = Number(counts[k]) || 0;
+        const pct = Math.round((val * 100) / total);
+        return '<div class="bar-row"><span>' + esc(labels[k]) + '</span><div class="bar-track"><span class="bar-fill ' + colors[k] + '" style="width:' + pct + '%"></span></div><span class="mono">' + val + ' (' + pct + '%)</span></div>';
+      }).join('');
+    }
+
+    const reasonsEl = document.getElementById('analytics-reasons');
+    if (reasonsEl) {
+      const parts = [];
+      for (const [k, v] of Object.entries(a.disconnect_reasons || {})) {
+        parts.push('<span class="submetric inline"><strong>disconnect:' + esc(k) + '</strong> ' + v + '</span>');
+      }
+      for (const [k, v] of Object.entries(a.auth_denials || {})) {
+        parts.push('<span class="warning">deny:' + esc(k) + ' · ' + v + '</span>');
+      }
+      reasonsEl.innerHTML = parts.length ? parts.join(' ') : '<span class="submetric">' + esc(t('No disconnects or denials recorded yet.', '暂无断连或认证拒绝记录。')) + '</span>';
+    }
+
+    const topEl = document.getElementById('analytics-top-clients');
+    if (topEl) {
+      const top = Array.isArray(a.top_clients) ? a.top_clients : [];
+      if (!top.length) {
+        topEl.innerHTML = '<div class="submetric">' + esc(t('No client traffic recorded yet.', '暂无客户端流量记录。')) + '</div>';
+      } else {
+        topEl.innerHTML =
+          '<table class="device-table"><thead><tr><th>' + esc(t('Client', '客户端')) + '</th><th>' + esc(t('Online', '在线')) + '</th><th>' + esc(t('Upload', '上行')) + '</th><th>' + esc(t('Download', '下行')) + '</th><th>' + esc(t('Total', '合计')) + '</th></tr></thead><tbody>' +
+          top.map(c =>
+            '<tr><td><strong>' + esc(c.name) + '</strong></td><td>' + c.active_sessions + '</td><td class="up">' + esc(bytes(c.bytes_uploaded)) + '</td><td class="down">' + esc(bytes(c.bytes_downloaded)) + '</td><td><strong>' + esc(bytes(c.total_bytes)) + '</strong></td></tr>'
+          ).join('') + '</tbody></table>';
+      }
+    }
+  }
+
+  async function loadAnalytics() {
+    latestAnalytics = await api('/api/analytics');
+    renderAnalytics();
+  }
+
+  function renderSecurity() {
+    const el = document.getElementById('security-posture');
+    const s = latestSecurity;
+    if (!el || !s) return;
+    const chain = s.audit_chain;
+    const chainCls = !chain ? 'sec-warn' : chain.valid ? 'sec-ok' : 'sec-bad';
+    const chainTxt = !chain
+      ? t('Unavailable', '未启用')
+      : chain.valid
+        ? t('Intact (' + chain.verified_events + ')', '完整（' + chain.verified_events + ' 条）')
+        : t('TAMPERED', '检测到篡改');
+    const abuse = s.abuse;
+    const throttled = abuse ? abuse.actively_throttled : 0;
+    const totpPct = s.admin_count > 0 ? Math.round((s.totp_admin_count * 100) / s.admin_count) : 0;
+    const certDays = s.tls_cert_days_remaining;
+    const certCls = certDays == null ? '' : certDays <= 7 ? 'sec-bad' : certDays <= 14 ? 'sec-warn' : 'sec-ok';
+    el.innerHTML =
+      '<article class="sec-card"><small>' + esc(t('Audit Hash Chain', '审计防篡改哈希链')) + '</small><strong class="' + chainCls + '">' + esc(chainTxt) + '</strong><span>' + esc(chain && chain.error ? chain.error : (chain && chain.latest_hash ? 'SHA-256 · ' + chain.latest_hash.slice(0, 12) + '…' : t('SHA-256 chained JSONL', 'SHA-256 链式防篡改'))) + '</span></article>' +
+      '<article class="sec-card"><small>' + esc(t('AbuseGuard Limiter', '暴力破解防护')) + '</small><strong class="' + (throttled > 0 ? 'sec-warn' : 'sec-ok') + '">' + throttled + ' ' + esc(t('throttled', '限流中')) + '</strong><span>' + esc(t('Tracked buckets: ', '活跃桶：')) + (abuse ? abuse.tracked_entries : 0) + '</span></article>' +
+      '<article class="sec-card"><small>' + esc(t('Admin 2FA Coverage', '管理员 2FA 覆盖率')) + '</small><strong class="' + (s.admin_count > 0 && s.totp_admin_count === s.admin_count ? 'sec-ok' : 'sec-warn') + '">' + s.totp_admin_count + ' / ' + s.admin_count + ' (' + totpPct + '%)</strong><span>' + esc(t('Hardware-key clients: ', '硬件密钥客户：')) + s.hardware_enforced_clients + '/' + s.total_clients + '</span></article>' +
+      '<article class="sec-card"><small>' + esc(t('TLS & Web Headers', 'TLS 与 Web 安全头')) + '</small><strong class="' + certCls + '">' + esc(certDays != null ? certDays + t('d remaining', ' 天到期') : t('HSTS + CSP Self', 'HSTS + 严格 CSP')) + '</strong><span>' + esc(s.alert_webhook_configured ? t('Alert webhook: Active', '实时告警 Webhook：已启用') : t('Alert webhook: Not set', '实时告警 Webhook：未配置')) + '</span></article>';
+  }
+
+  async function loadSecurity() {
+    latestSecurity = await api('/api/security');
+    renderSecurity();
+  }
+
+  async function verifyAuditChainNow() {
+    try {
+      const res = await api('/api/audit/verify');
+      if (latestSecurity) {
+        latestSecurity.audit_chain = res;
+        renderSecurity();
+      }
+      show(res.valid
+        ? t('Audit hash chain verified: ' + res.verified_events + ' chained event(s) intact.', '审计哈希链校验通过：' + res.verified_events + ' 条链式记录完整无篡改。')
+        : t('Audit chain verification FAILED: ' + (res.error || 'unknown'), '审计哈希链校验失败：' + (res.error || '未知错误')));
+    } catch (e) {
+      show(e.message);
+    }
   }
 
   async function loadMe() {
@@ -1701,7 +1842,12 @@
   document.getElementById('search').addEventListener('input', render);
   document.getElementById('sort').addEventListener('change', render);
   document.getElementById('new-admin-btn').addEventListener('click', () => openAdmin());
-  document.getElementById('refresh-audit-btn').addEventListener('click', () => loadAudit().catch(e => show(e.message)));
+  document.getElementById('refresh-analytics-btn')?.addEventListener('click', () => loadAnalytics().catch(e => show(e.message)));
+  document.getElementById('verify-audit-btn')?.addEventListener('click', verifyAuditChainNow);
+  document.getElementById('refresh-audit-btn').addEventListener('click', () => {
+    loadSecurity().catch(() => {});
+    loadAudit().catch(e => show(e.message));
+  });
   document.getElementById('audit-search').addEventListener('input', renderAudit);
   document.getElementById('audit-outcome').addEventListener('change', renderAudit);
   document.getElementById('audit-category').addEventListener('change', renderAudit);
@@ -1918,7 +2064,11 @@
       renderFederation(gatewayInfo);
     }
     render();
-    if (!document.getElementById('view-audit').hidden) renderAudit();
+    if (!document.getElementById('view-analytics').hidden) renderAnalytics();
+    if (!document.getElementById('view-audit').hidden) {
+      renderSecurity();
+      renderAudit();
+    }
     if (!document.getElementById('view-admins').hidden && admins.length) loadAdmins().catch(() => {});
   });
 

@@ -1,10 +1,20 @@
+use crate::ops::alerts::{AlertDispatcher, AlertSeverity};
 use crate::ops::metrics::Metrics;
 use parking_lot::Mutex;
-use std::collections::HashMap;
+use serde::Serialize;
+use std::collections::{BTreeMap, HashMap};
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize)]
+pub struct AbuseSnapshot {
+    pub tracked_entries: usize,
+    pub max_entries: usize,
+    pub actively_throttled: usize,
+    pub rejections_by_surface: BTreeMap<String, u64>,
+}
 
 const SHARDS: usize = 64;
 const SURFACES: usize = 4;
@@ -56,6 +66,7 @@ pub struct AbuseGuard {
     max_entries: usize,
     idle_expiry: Duration,
     metrics: Arc<Metrics>,
+    alerts: parking_lot::RwLock<Option<AlertDispatcher>>,
 }
 
 pub struct Reservation<'a> {
@@ -123,6 +134,33 @@ impl AbuseGuard {
             max_entries,
             idle_expiry,
             metrics,
+            alerts: parking_lot::RwLock::new(None),
+        }
+    }
+
+    pub fn set_alerts(&self, alerts: Option<AlertDispatcher>) {
+        *self.alerts.write() = alerts;
+    }
+
+    /// Privacy-safe summary of current AbuseGuard rate-limiting posture for Admin UI.
+    pub fn snapshot(&self) -> AbuseSnapshot {
+        let now = Instant::now();
+        let mut actively_throttled = 0usize;
+        for shard_lock in self.shards.iter() {
+            let shard = shard_lock.lock();
+            for (&(surface, _), bucket) in &shard.entries {
+                let mut copy = *bucket;
+                refill(&mut copy, self.policies[surface as usize], now);
+                if copy.tokens < 1.0 {
+                    actively_throttled += 1;
+                }
+            }
+        }
+        AbuseSnapshot {
+            tracked_entries: self.entries.load(Ordering::Relaxed),
+            max_entries: self.max_entries,
+            actively_throttled,
+            rejections_by_surface: self.metrics.abuse_totals(),
         }
     }
 
@@ -220,6 +258,17 @@ impl AbuseGuard {
         if bucket.tokens < 1.0 {
             drop(shard);
             self.metrics.abuse_rejected(surface.as_str());
+            if let Some(dispatcher) = self.alerts.read().as_ref() {
+                dispatcher.notify(
+                    &format!("abuse-{}", surface.as_str()),
+                    Duration::from_secs(300),
+                    AlertSeverity::Warning,
+                    "security.abuse_throttled",
+                    format!("Rate limiter triggered on {} surface", surface.as_str()),
+                    format!("Repeated authentication failures from {address} were throttled."),
+                    serde_json::json!({ "surface": surface.as_str(), "source": address.to_string() }),
+                );
+            }
             return None;
         }
         bucket.tokens -= 1.0;
