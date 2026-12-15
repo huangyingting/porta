@@ -1703,7 +1703,7 @@ async fn run_connection(
             let packet_len = packet.len() as u64;
             let result = tokio::select! {
                 _ = upload_cancellation.cancelled() => return,
-                result = upload_connection.send_bytes(packet) => result,
+                result = upload_connection.send_bytes_pipelined(packet) => result,
             };
             if let Err(error) = result {
                 let _ = upload_errors.send(PumpError::Tunnel(error)).await;

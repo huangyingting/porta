@@ -4,6 +4,35 @@ All notable production milestones of **Porta** are documented here.
 Every release is signed with Porta's pinned offline signing certificate and
 verified via `SHA256SUMS.sig`.
 
+## [0.1.89] — Platform-Native Zero-Duplication Client UI, Deep Mobile Battery/Perf & Authenticated Updates
+
+- **Zero-Duplication Platform-Native Client UI (#186):** Eliminated the
+  duplicated profile list between Overview and Profiles tabs and cleared mobile
+  AppBar clutter. Mobile apps now use clean 3-tab navigation (**Connect** /
+  **Profiles** / **Settings**) with native **iOS Cupertino** chrome
+  (`CupertinoNavigationBar`, `CupertinoTabBar`, `CupertinoListSection.insetGrouped`,
+  `CupertinoSwitch`, `CupertinoAlertDialog`, `CupertinoPageRoute`) and **Android
+  Material 3** (Edge-to-Edge system bars, `NavigationBar`, `FloatingActionButton`,
+  draggable `ModalBottomSheet`). Desktop uses a unified **Home** / **Activity**
+  / **Settings** rail workspace.
+- **Android & iOS Deep Battery + Data-Plane Performance (#187):** Disabled
+  unconditional server-side 20s QUIC PINGs (`keep_alive_interval(None)`,
+  `max_idle_timeout=180s`, H2 keepalive `120s`), coordinated mobile keepalives
+  (25–35s active, 120s power-save floor, 3-lane mobile H2), added **Smart Idle
+  Standby** on both Android (`Os.pipe` + `Os.poll(-1)`) and iOS (`sleep()`/`wake()`
+  + `packetFlow.readPackets` unicast wake), eliminated background 1s stats IPC &
+  iOS 1s `receiveBatch` polling, paused Android 30-min manifest fetches while
+  screen-off, added in-memory caches for `VpnProfileStore` (avoiding repeated
+  AndroidKeyStore TEE decryption) and `ClientLogStore`, introduced zero-`oneshot`
+  pipelined `send_bytes_pipelined` + 32-packet Android TUN batching + single-alloc
+  iOS `porta_send_batch`, isolated Flutter 1s updates to `ValueNotifier` +
+  `RepaintBoundary`, and added `scripts/profile-android-battery.sh`.
+- **One-Tap Authenticated In-App Update Downloads (#188):** Added `POST /v1/portal-ticket`
+  on `porta-server` (Bearer client-token authenticated, AbuseGuard-protected,
+  15-minute expiring `/join#invite=<ticket>` URL) and wired all 5 platforms
+  (including privileged Linux/Windows daemon IPC) to open `/portal/downloads`
+  already signed in on tap.
+
 ## [0.1.88] — `dev → main` Promotion Flow & Unified 4-Workflow Release Pipeline
 
 - **Branch & Workflow Consolidation:** Renamed the development branch from

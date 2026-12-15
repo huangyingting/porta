@@ -47,10 +47,10 @@ const MTU_ATTEMPT_MIN: Duration = Duration::from_millis(250);
 const MTU_ATTEMPT_MAX: Duration = Duration::from_millis(750);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 const PER_CANDIDATE_QUIC_BUDGET: Duration = Duration::from_secs(4);
-const QUIC_KEEPALIVE_MIN_MS: u64 = 9_000;
-const QUIC_KEEPALIVE_MAX_MS: u64 = 15_000;
-const QUIC_POWER_SAVE_FLOOR_KEEPALIVE: Duration = Duration::from_secs(45);
-const QUIC_IDLE_TIMEOUT: Duration = Duration::from_secs(55);
+const QUIC_KEEPALIVE_MIN_MS: u64 = 25_000;
+const QUIC_KEEPALIVE_MAX_MS: u64 = 35_000;
+const QUIC_POWER_SAVE_FLOOR_KEEPALIVE: Duration = Duration::from_secs(120);
+const QUIC_IDLE_TIMEOUT: Duration = Duration::from_secs(180);
 const QUIC_MIGRATION_PROBE_TIMEOUT: Duration = Duration::from_millis(1_500);
 const DATAGRAM_RACE_RETRIES: usize = 2;
 const REQUEST_ID: u64 = 1;
@@ -1734,6 +1734,30 @@ async fn run_writer(
                 let failed = sent.as_ref().err().cloned();
                 let _ = result.send(sent);
                 failed
+            }
+            Outbound::PacketNoAck { packet } => {
+                let sent = bounded_write(&signals, async {
+                    if packets.is_none() {
+                        let (lease, datagram_mtu) =
+                            (&mut lease).await.map_err(|_| ClientError::Closed)?;
+                        packets = Some(PacketWriter::with_subnets(
+                            lease,
+                            subnets.clone(),
+                            datagram_mtu,
+                            use_datagrams,
+                        ));
+                    }
+                    packets
+                        .as_mut()
+                        .expect("writer lease initialized")
+                        .send(&mut transport, packet, &signals)
+                        .await
+                })
+                .await;
+                match sent {
+                    Ok(()) | Err(ClientError::Permanent(_)) => None,
+                    Err(err) => Some(err),
+                }
             }
             Outbound::Datagram { payload, result } => {
                 let sent = match transport.send_datagram(payload) {

@@ -1,3 +1,4 @@
+import 'package:cupertino_ui/cupertino_ui.dart';
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
@@ -14,6 +15,7 @@ import '../widgets/diagnostics_dialog.dart';
 import '../widgets/profile_card.dart';
 import '../widgets/profile_editor_sheet.dart';
 import '../widgets/security_backup_dialog.dart';
+import '../widgets/settings_view.dart';
 import '../widgets/share_profile_dialog.dart';
 import '../widgets/status_hero_card.dart';
 import '../widgets/traffic_card.dart';
@@ -35,9 +37,10 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
 
   PortaController get _ctrl => widget.controller;
 
+  bool get _isIOS => _ctrl.backend.platformName == 'ios';
+
   bool get _isMobilePlatform =>
-      _ctrl.backend.platformName == 'android' ||
-      _ctrl.backend.platformName == 'ios';
+      _ctrl.backend.platformName == 'android' || _isIOS;
 
   void _hapticImpact() {
     if (_isMobilePlatform) {
@@ -61,6 +64,8 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
+    final isForeground = state == AppLifecycleState.resumed;
+    _ctrl.setAppForeground(isForeground);
     if (state == AppLifecycleState.paused ||
         state == AppLifecycleState.hidden) {
       _ctrl.lockAppIfEnabled();
@@ -173,34 +178,108 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
 
   Future<void> _confirmDelete(PortaProfile profile) async {
     final s = _ctrl.strings;
-    final confirmed = await showDialog<bool>(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        title: Text(s.deleteProfile),
-        content: Text(
-          s.t(
-            'Delete profile "${profile.name}"? This removes its saved access token.',
-            '确定删除配置“${profile.name}”吗？保存的访问令牌将被移除。',
-          ),
-        ),
-        actions: <Widget>[
-          TextButton(
-            onPressed: () => Navigator.of(ctx).pop(false),
-            child: Text(s.cancel),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.of(ctx).pop(true),
-            style: FilledButton.styleFrom(
-              backgroundColor: PortaPalette.of(ctx).danger,
-              foregroundColor: Colors.white,
-            ),
-            child: Text(s.deleteProfile),
-          ),
-        ],
-      ),
+    final bodyText = s.t(
+      'Delete profile "${profile.name}"? This removes its saved access token.',
+      '确定删除配置“${profile.name}”吗？保存的访问令牌将被移除。',
     );
+    final bool? confirmed;
+    if (_isIOS) {
+      confirmed = await showCupertinoDialog<bool>(
+        context: context,
+        builder: (ctx) => CupertinoAlertDialog(
+          title: Text(s.deleteProfile),
+          content: Text(bodyText),
+          actions: <Widget>[
+            CupertinoDialogAction(
+              onPressed: () => Navigator.of(ctx).pop(false),
+              child: Text(s.cancel),
+            ),
+            CupertinoDialogAction(
+              isDestructiveAction: true,
+              onPressed: () => Navigator.of(ctx).pop(true),
+              child: Text(s.deleteProfile),
+            ),
+          ],
+        ),
+      );
+    } else {
+      confirmed = await showDialog<bool>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          title: Text(s.deleteProfile),
+          content: Text(bodyText),
+          actions: <Widget>[
+            TextButton(
+              onPressed: () => Navigator.of(ctx).pop(false),
+              child: Text(s.cancel),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.of(ctx).pop(true),
+              style: FilledButton.styleFrom(
+                backgroundColor: PortaPalette.of(ctx).danger,
+                foregroundColor: Colors.white,
+              ),
+              child: Text(s.deleteProfile),
+            ),
+          ],
+        ),
+      );
+    }
     if (confirmed == true) {
       await _ctrl.deleteProfile(profile.id);
+    }
+  }
+
+  Future<void> _handleUpdateDownload() async {
+    final s = _ctrl.strings;
+    final res = await _ctrl.openAuthenticatedUpdateDownload();
+    if (!mounted) return;
+    if (res.opened && res.authenticated) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text(s.openingDownloads)),
+      );
+      return;
+    }
+    if (!res.authenticated &&
+        res.fallbackToken != null &&
+        res.fallbackToken!.isNotEmpty) {
+      await Clipboard.setData(ClipboardData(text: res.fallbackToken!));
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text(s.fallbackTokenCopied)),
+      );
+      return;
+    }
+    if (res.url != null && res.url!.isNotEmpty) {
+      await Clipboard.setData(ClipboardData(text: res.url!));
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text(s.downloadLinkCopied)),
+      );
+    }
+  }
+
+  void _openActivityLogPage() {
+    Widget routeBuilder(BuildContext _) => _ActivityLogPage(
+          controller: _ctrl,
+          useCupertino: _isIOS,
+          onDiagnose: _openDiagnostics,
+        );
+    Navigator.of(context).push<void>(
+      _isIOS
+          ? CupertinoPageRoute<void>(builder: routeBuilder)
+          : MaterialPageRoute<void>(builder: routeBuilder),
+    );
+  }
+
+  String _compactTitle(PortaStrings s) {
+    switch (_tabIndex) {
+      case 0:
+        return s.appTitle;
+      case 1:
+        return s.navProfiles;
+      default:
+        return s.navSettings;
     }
   }
 
@@ -222,7 +301,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
           PortaLayoutClass.expanded => 1200.0,
         };
         final contentPadding = switch (layout) {
-          PortaLayoutClass.compact => const EdgeInsets.fromLTRB(16, 4, 16, 12),
+          PortaLayoutClass.compact => const EdgeInsets.fromLTRB(16, 8, 16, 12),
           PortaLayoutClass.medium => const EdgeInsets.fromLTRB(20, 12, 20, 16),
           PortaLayoutClass.expanded => const EdgeInsets.fromLTRB(24, 14, 24, 20),
         };
@@ -248,16 +327,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                       update: _ctrl.availableUpdate!,
                       strings: s,
                       palette: palette,
-                      onCopyLink: () async {
-                        await Clipboard.setData(
-                          ClipboardData(text: _ctrl.availableUpdate!.downloadUrl),
-                        );
-                        if (context.mounted) {
-                          ScaffoldMessenger.of(context).showSnackBar(
-                            SnackBar(content: Text(s.downloadLinkCopied)),
-                          );
-                        }
-                      },
+                      onDownload: _handleUpdateDownload,
                       onDismiss: _ctrl.dismissUpdate,
                     ),
                   if (_ctrl.latestNotice != null)
@@ -267,7 +337,9 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                       onDismiss: _ctrl.dismissNotice,
                     ),
                   Expanded(
-                    child: _buildTabContent(snap, palette),
+                    child: useRail
+                        ? _buildDesktopTabs(snap, palette)
+                        : _buildMobileTabs(snap, palette),
                   ),
                 ],
               ),
@@ -275,99 +347,169 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
           ),
         );
 
-        return Scaffold(
-          appBar: AppBar(
+        final PreferredSizeWidget appBar;
+        if (!useRail && _isIOS) {
+          appBar = CupertinoNavigationBar(
+            // Opaque surface avoids per-frame BackdropFilter GPU blur passes while scrolling.
+            backgroundColor: palette.surface,
+            border: Border(bottom: BorderSide(color: palette.border, width: 0.5)),
+            middle: Text(
+              _compactTitle(s),
+              style: TextStyle(
+                fontSize: 17,
+                fontWeight: FontWeight.w600,
+                color: palette.textPrimary,
+              ),
+            ),
+            trailing: _tabIndex == 1
+                ? CupertinoButton(
+                    padding: EdgeInsets.zero,
+                    minimumSize: const Size(32, 32),
+                    onPressed: () => _openEditor(),
+                    child: Icon(
+                      CupertinoIcons.add,
+                      size: 24,
+                      color: palette.accent,
+                    ),
+                  )
+                : null,
+          );
+        } else {
+          appBar = AppBar(
             titleSpacing: 18,
             title: Row(
               children: <Widget>[
-                Container(
-                  width: 30,
-                  height: 30,
-                  decoration: BoxDecoration(
-                    color: palette.accentSoft,
-                    borderRadius: BorderRadius.circular(9),
-                    border: Border.all(
-                      color: palette.accent.withValues(alpha: 0.45),
+                if (useRail || _tabIndex == 0) ...<Widget>[
+                  Container(
+                    width: 28,
+                    height: 28,
+                    decoration: BoxDecoration(
+                      color: palette.accentSoft,
+                      borderRadius: BorderRadius.circular(8),
+                      border: Border.all(
+                        color: palette.accent.withValues(alpha: 0.45),
+                      ),
+                    ),
+                    child: Icon(
+                      Icons.shield_rounded,
+                      size: 16,
+                      color: palette.accent,
                     ),
                   ),
-                  child: Icon(
-                    Icons.shield_rounded,
-                    size: 18,
-                    color: palette.accent,
-                  ),
-                ),
-                const SizedBox(width: 10),
+                  const SizedBox(width: 10),
+                ],
                 Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: <Widget>[
                     Text(
-                      s.appTitle,
+                      useRail ? s.appTitle : _compactTitle(s),
                       style: TextStyle(
-                        fontSize: 16,
+                        fontSize: 16.5,
                         fontWeight: FontWeight.w700,
                         color: palette.textPrimary,
                       ),
                     ),
-                    Text(
-                      s.subtitle,
-                      style: TextStyle(fontSize: 11, color: palette.textMuted),
-                    ),
+                    if (useRail || _tabIndex == 0)
+                      Text(
+                        s.subtitle,
+                        style: TextStyle(fontSize: 11, color: palette.textMuted),
+                      ),
                   ],
                 ),
               ],
             ),
-            actions: <Widget>[
-              IconButton(
-                tooltip: s.langTooltip,
-                onPressed: _ctrl.toggleLocale,
-                icon: Text(
-                  s.isZh ? 'EN' : '中',
-                  style: TextStyle(
-                    fontSize: 12.5,
-                    fontWeight: FontWeight.w700,
-                    color: palette.textSecondary,
-                  ),
-                ),
+            actions: useRail
+                ? <Widget>[
+                    IconButton(
+                      tooltip: s.addProfile,
+                      onPressed: () => _openEditor(),
+                      icon: Icon(
+                        Icons.add_circle_outline_rounded,
+                        color: palette.accent,
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                  ]
+                : null,
+          );
+        }
+
+        final Widget? bottomBar;
+        if (useRail) {
+          bottomBar = null;
+        } else if (_isIOS) {
+          bottomBar = CupertinoTabBar(
+            currentIndex: _tabIndex,
+            backgroundColor: palette.surface,
+            activeColor: palette.accent,
+            inactiveColor: palette.textMuted,
+            border: Border(top: BorderSide(color: palette.border, width: 0.5)),
+            onTap: (i) {
+              _hapticSelection();
+              setState(() => _tabIndex = i);
+            },
+            items: <BottomNavigationBarItem>[
+              BottomNavigationBarItem(
+                icon: const Icon(CupertinoIcons.shield),
+                activeIcon: const Icon(CupertinoIcons.shield_fill),
+                label: s.navConnect,
               ),
-              IconButton(
-                tooltip: s.themeTooltip,
-                onPressed: _ctrl.toggleTheme,
-                icon: Icon(
-                  palette.isDark
-                      ? Icons.light_mode_rounded
-                      : Icons.dark_mode_rounded,
-                  size: 19,
-                  color: palette.textSecondary,
-                ),
+              BottomNavigationBarItem(
+                icon: const Icon(CupertinoIcons.globe),
+                activeIcon: const Icon(CupertinoIcons.globe),
+                label: s.navProfiles,
               ),
-              IconButton(
-                tooltip: s.diagnosticsTitle,
-                onPressed: _openDiagnostics,
-                icon: Icon(
-                  Icons.health_and_safety_outlined,
-                  size: 19,
-                  color: palette.textSecondary,
-                ),
+              BottomNavigationBarItem(
+                icon: const Icon(CupertinoIcons.settings),
+                activeIcon: const Icon(CupertinoIcons.settings_solid),
+                label: s.navSettings,
               ),
-              IconButton(
-                tooltip: s.toolsTitle,
-                onPressed: _openSecurityBackup,
-                icon: Icon(
-                  Icons.lock_outline_rounded,
-                  size: 19,
-                  color: _ctrl.appLockEnabled
-                      ? palette.accent
-                      : palette.textSecondary,
-                ),
-              ),
-              IconButton(
-                tooltip: s.addProfile,
-                onPressed: () => _openEditor(),
-                icon: Icon(Icons.add_circle_outline_rounded, color: palette.accent),
-              ),
-              const SizedBox(width: 6),
             ],
-          ),
+          );
+        } else {
+          bottomBar = NavigationBar(
+            selectedIndex: _tabIndex,
+            backgroundColor: palette.surface,
+            indicatorColor: palette.accentSoft,
+            height: 66,
+            onDestinationSelected: (i) {
+              _hapticSelection();
+              setState(() => _tabIndex = i);
+            },
+            destinations: <NavigationDestination>[
+              NavigationDestination(
+                icon: const Icon(Icons.shield_outlined),
+                selectedIcon: Icon(Icons.shield_rounded, color: palette.accent),
+                label: s.navConnect,
+              ),
+              NavigationDestination(
+                icon: const Icon(Icons.dns_outlined),
+                selectedIcon: Icon(Icons.dns_rounded, color: palette.accent),
+                label: s.navProfiles,
+              ),
+              NavigationDestination(
+                icon: const Icon(Icons.settings_outlined),
+                selectedIcon: Icon(Icons.settings_rounded, color: palette.accent),
+                label: s.navSettings,
+              ),
+            ],
+          );
+        }
+
+        // Material 3 FAB on Android Profiles tab (standard M3 primary creation affordance).
+        final Widget? fab = (!useRail && !_isIOS && _tabIndex == 1)
+            ? FloatingActionButton.extended(
+                onPressed: () => _openEditor(),
+                backgroundColor: palette.accent,
+                foregroundColor: Colors.white,
+                icon: const Icon(Icons.add_rounded),
+                label: Text(s.addProfile),
+              )
+            : null;
+
+        return Scaffold(
+          appBar: appBar,
+          floatingActionButton: fab,
           body: SafeArea(
             child: useRail
                 ? Row(
@@ -394,20 +536,20 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                             label: Text(s.navHome),
                           ),
                           NavigationRailDestination(
-                            icon: const Icon(Icons.dns_outlined),
-                            selectedIcon: Icon(
-                              Icons.dns_rounded,
-                              color: palette.accent,
-                            ),
-                            label: Text(s.navProfiles),
-                          ),
-                          NavigationRailDestination(
                             icon: const Icon(Icons.receipt_long_outlined),
                             selectedIcon: Icon(
                               Icons.receipt_long_rounded,
                               color: palette.accent,
                             ),
                             label: Text(s.navLogs),
+                          ),
+                          NavigationRailDestination(
+                            icon: const Icon(Icons.settings_outlined),
+                            selectedIcon: Icon(
+                              Icons.settings_rounded,
+                              color: palette.accent,
+                            ),
+                            label: Text(s.navSettings),
                           ),
                         ],
                       ),
@@ -421,37 +563,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                   )
                 : mainContent,
           ),
-          bottomNavigationBar: useRail
-              ? null
-              : NavigationBar(
-                  selectedIndex: _tabIndex,
-                  backgroundColor: palette.surface,
-                  indicatorColor: palette.accentSoft,
-                  height: 64,
-                  onDestinationSelected: (i) => setState(() => _tabIndex = i),
-                  destinations: <NavigationDestination>[
-                    NavigationDestination(
-                      icon: const Icon(Icons.dashboard_outlined),
-                      selectedIcon:
-                          Icon(Icons.dashboard_rounded, color: palette.accent),
-                      label: s.navHome,
-                    ),
-                    NavigationDestination(
-                      icon: const Icon(Icons.dns_outlined),
-                      selectedIcon:
-                          Icon(Icons.dns_rounded, color: palette.accent),
-                      label: s.navProfiles,
-                    ),
-                    NavigationDestination(
-                      icon: const Icon(Icons.receipt_long_outlined),
-                      selectedIcon: Icon(
-                        Icons.receipt_long_rounded,
-                        color: palette.accent,
-                      ),
-                      label: s.navLogs,
-                    ),
-                  ],
-                ),
+          bottomNavigationBar: bottomBar,
         );
       },
     );
@@ -781,380 +893,665 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     );
   }
 
-  Widget _buildProfilesHeader(PortaPalette palette) {
+  Future<void> _openMobileNodeSheet(PortaSnapshot snap) async {
     final s = _ctrl.strings;
-    return Row(
-      children: <Widget>[
-        Text(
-          s.profilesTitle,
-          style: TextStyle(
-            fontSize: 14,
-            fontWeight: FontWeight.w600,
-            color: palette.textSecondary,
-          ),
-        ),
-        const Spacer(),
-        TextButton.icon(
-          onPressed: _ctrl.probingGateways ? null : _ctrl.probeAllGateways,
-          icon: const Icon(Icons.speed_rounded, size: 16),
-          label: Text(_ctrl.probingGateways ? s.testingLatency : s.testLatency),
-        ),
-        TextButton.icon(
-          onPressed: () => _openEditor(),
-          icon: const Icon(Icons.add_rounded, size: 16),
-          label: Text(s.addProfile),
-        ),
-      ],
+    if (_ctrl.gatewayProbes.isEmpty && !_ctrl.probingGateways) {
+      _ctrl.probeAllGateways();
+    }
+    await showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      showDragHandle: !_isIOS,
+      backgroundColor: PortaPalette.of(context).surface,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(22)),
+      ),
+      builder: (ctx) => AnimatedBuilder(
+        animation: _ctrl,
+        builder: (ctx, _) {
+          final palette = PortaPalette.of(ctx);
+          final latestSnap = _ctrl.snapshot;
+          final hero = latestSnap.activeProfile ?? latestSnap.selectedProfile;
+          return SafeArea(
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(18, 12, 18, 18),
+              child: ConstrainedBox(
+                constraints: BoxConstraints(
+                  maxHeight: MediaQuery.sizeOf(ctx).height * 0.65,
+                ),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: <Widget>[
+                    Row(
+                      children: <Widget>[
+                        Expanded(
+                          child: Text(
+                            s.switchNode,
+                            style: TextStyle(
+                              fontSize: 17,
+                              fontWeight: FontWeight.w700,
+                              color: palette.textPrimary,
+                            ),
+                          ),
+                        ),
+                        TextButton.icon(
+                          onPressed: _ctrl.probingGateways
+                              ? null
+                              : _ctrl.probeAllGateways,
+                          icon: const Icon(Icons.speed_rounded, size: 16),
+                          label: Text(
+                            _ctrl.probingGateways
+                                ? s.testingLatency
+                                : s.testLatency,
+                          ),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 6),
+                    Flexible(
+                      child: ListView.separated(
+                        shrinkWrap: true,
+                        itemCount: latestSnap.profiles.length,
+                        separatorBuilder: (_, _) => Divider(
+                          height: 1,
+                          color: palette.border,
+                        ),
+                        itemBuilder: (ctx, idx) {
+                          final p = latestSnap.profiles[idx];
+                          final isSelected = p.selected ||
+                              p.active ||
+                              p.id == latestSnap.selectedProfileId;
+                          final probe = p.serverUrl.isNotEmpty
+                              ? _ctrl.gatewayProbes[p.serverUrl]
+                              : null;
+                          final region = p.serverUrl.isNotEmpty
+                              ? inferGatewayRegion(p.serverUrl)
+                              : null;
+                          final rtt = probe == null
+                              ? ''
+                              : probe.reachable && probe.latencyMs != null
+                                  ? '${probe.latencyMs} ms'
+                                  : s.unreachable;
+                          return ListTile(
+                            contentPadding: const EdgeInsets.symmetric(
+                              horizontal: 4,
+                            ),
+                            leading: Icon(
+                              p.active
+                                  ? Icons.radio_button_checked_rounded
+                                  : isSelected
+                                      ? Icons.check_circle_rounded
+                                      : Icons.radio_button_unchecked_rounded,
+                              color: p.active || isSelected
+                                  ? palette.accent
+                                  : palette.textMuted,
+                            ),
+                            title: Text(
+                              region != null ? '${region.code} · ${p.name}' : p.name,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(
+                                fontWeight: isSelected
+                                    ? FontWeight.w700
+                                    : FontWeight.w500,
+                                color: palette.textPrimary,
+                              ),
+                            ),
+                            subtitle: p.displayEndpoint.isNotEmpty
+                                ? Text(
+                                    p.displayEndpoint,
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: TextStyle(
+                                      fontSize: 12,
+                                      color: palette.textMuted,
+                                    ),
+                                  )
+                                : null,
+                            trailing: rtt.isNotEmpty
+                                ? Text(
+                                    rtt,
+                                    style: TextStyle(
+                                      fontSize: 12,
+                                      fontWeight: FontWeight.w600,
+                                      color: probe != null && !probe.reachable
+                                          ? palette.danger
+                                          : palette.accent,
+                                    ),
+                                  )
+                                : null,
+                            onTap: _ctrl.busy
+                                ? null
+                                : () async {
+                                    _hapticSelection();
+                                    Navigator.of(ctx).pop();
+                                    await _ctrl.selectProfile(p.id);
+                                  },
+                          );
+                        },
+                      ),
+                    ),
+                    if (hero != null && hero.backupServers.isNotEmpty) ...<Widget>[
+                      const SizedBox(height: 10),
+                      SizedBox(
+                        width: double.infinity,
+                        child: OutlinedButton.icon(
+                          onPressed: _ctrl.busy
+                              ? null
+                              : () {
+                                  Navigator.of(ctx).pop();
+                                  _openGatewayPicker(hero);
+                                },
+                          icon: const Icon(Icons.auto_awesome_rounded, size: 16),
+                          label: Text(s.exitNodesTitle),
+                        ),
+                      ),
+                    ],
+                  ],
+                ),
+              ),
+            ),
+          );
+        },
+      ),
     );
   }
 
-  Widget _buildQuickProfileSwitcher(PortaSnapshot snap, PortaPalette palette) {
-    if (snap.profiles.length < 2) return const SizedBox.shrink();
-    return Padding(
-      padding: const EdgeInsets.only(bottom: 12),
-      child: SizedBox(
-        height: 36,
-        child: ListView.separated(
-          scrollDirection: Axis.horizontal,
-          itemCount: snap.profiles.length,
-          separatorBuilder: (_, _) => const SizedBox(width: 8),
-          itemBuilder: (context, index) {
-            final p = snap.profiles[index];
-            final active = p.active || p.id == snap.activeProfileId;
-            final selected = p.selected || p.id == snap.selectedProfileId;
-            final region = p.serverUrl.isNotEmpty
-                ? inferGatewayRegion(p.serverUrl)
-                : null;
-            final label = region != null ? '${region.code} · ${p.name}' : p.name;
-            return ChoiceChip(
-              label: Text(
-                label,
-                style: TextStyle(
-                  fontSize: 12,
-                  fontWeight: FontWeight.w600,
-                  color: active
-                      ? palette.accent
-                      : selected
-                          ? palette.textPrimary
-                          : palette.textSecondary,
+  Widget _buildActiveNodeSelectorTile(
+    PortaSnapshot snap,
+    PortaProfile profile,
+    PortaPalette palette,
+  ) {
+    final s = _ctrl.strings;
+    final activeUrl = snap.connectedServer.isNotEmpty
+        ? snap.connectedServer
+        : profile.serverUrl;
+    final probe = activeUrl.isNotEmpty ? _ctrl.gatewayProbes[activeUrl] : null;
+    final region =
+        activeUrl.isNotEmpty ? inferGatewayRegion(activeUrl) : null;
+    final rttLabel = probe == null
+        ? null
+        : (probe.reachable && probe.latencyMs != null
+            ? '${probe.latencyMs} ms'
+            : s.unreachable);
+
+    return Material(
+      color: palette.surface,
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(16),
+        side: BorderSide(color: palette.border, width: 1.1),
+      ),
+      child: InkWell(
+        borderRadius: BorderRadius.circular(16),
+        onTap: () => _openMobileNodeSheet(snap),
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 13),
+          child: Row(
+            children: <Widget>[
+              Icon(Icons.public_rounded, size: 20, color: palette.accent),
+              const SizedBox(width: 12),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: <Widget>[
+                    Text(
+                      s.activeNode,
+                      style: TextStyle(fontSize: 11.5, color: palette.textMuted),
+                    ),
+                    const SizedBox(height: 2),
+                    Text(
+                      region != null
+                          ? '${region.code} · ${profile.name}'
+                          : profile.name,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontSize: 14.5,
+                        fontWeight: FontWeight.w600,
+                        color: palette.textPrimary,
+                      ),
+                    ),
+                  ],
                 ),
               ),
-              selected: selected || active,
-              selectedColor: active
-                  ? palette.accentSoft
-                  : palette.surfaceElevated,
-              backgroundColor: palette.surface,
-              side: BorderSide(
-                color: active
-                    ? palette.accent.withValues(alpha: 0.6)
-                    : selected
-                        ? palette.borderStrong
-                        : palette.border,
+              if (rttLabel != null) ...<Widget>[
+                Text(
+                  rttLabel,
+                  style: TextStyle(
+                    fontSize: 12.5,
+                    fontWeight: FontWeight.w600,
+                    color: probe != null && !probe.reachable
+                        ? palette.danger
+                        : palette.accent,
+                  ),
+                ),
+                const SizedBox(width: 4),
+              ],
+              Icon(
+                _isIOS
+                    ? CupertinoIcons.chevron_forward
+                    : Icons.chevron_right_rounded,
+                size: 18,
+                color: palette.textMuted,
               ),
-              visualDensity: VisualDensity.compact,
-              onSelected: _ctrl.busy
-                  ? null
-                  : (_) {
-                      if (!selected) {
-                        _hapticSelection();
-                        _ctrl.selectProfile(p.id);
-                      }
-                    },
-            );
-          },
+            ],
+          ),
         ),
       ),
     );
   }
 
-  Widget _buildTabContent(PortaSnapshot snap, PortaPalette palette) {
+  Widget _buildStatusHero(
+    PortaSnapshot snap,
+    PortaPalette palette, {
+    required bool compactMobile,
+  }) {
     final s = _ctrl.strings;
-    if (_tabIndex == 0) {
-      return LayoutBuilder(
-        builder: (context, constraints) {
-          final quickSwitcher = _buildQuickProfileSwitcher(snap, palette);
-          final heroProfile = snap.activeProfile ?? snap.selectedProfile;
-          final activeExitUrl = snap.connectedServer.isNotEmpty
-              ? snap.connectedServer
-              : (heroProfile?.serverUrl ?? '');
-          final activeProbe = activeExitUrl.isNotEmpty
-              ? _ctrl.gatewayProbes[activeExitUrl]
-              : null;
-          final statusCard = StatusHeroCard(
-            snapshot: snap,
-            strings: s,
-            sessionDuration: _ctrl.sessionDuration,
-            busy: _ctrl.busy,
-            activeExitProbe: activeProbe,
-            onToggleBypassChina: heroProfile != null
-                ? () {
-                    _hapticSelection();
-                    _ctrl.toggleBypassChina(heroProfile);
-                  }
-                : null,
-            onFastestExit: (heroProfile != null &&
-                    heroProfile.backupServers.isNotEmpty)
-                ? () async {
-                    _hapticSelection();
-                    final chosen =
-                        await _ctrl.selectFastestGateway(heroProfile);
-                    if (!context.mounted) return;
-                    final host = chosen
-                        ?.replaceFirst(RegExp(r'^https?://'), '')
-                        .replaceAll(RegExp(r'/$'), '');
-                    ScaffoldMessenger.of(context).showSnackBar(
-                      SnackBar(
-                        content: Text(
-                          host != null
-                              ? s.t('Fastest exit: $host', '已切换至最快节点：$host')
-                              : s.t(
-                                  'No reachable gateway responded.',
-                                  '暂无可达网关响应。',
-                                ),
-                        ),
-                      ),
-                    );
-                  }
-                : null,
-            onCopyProxyEnv:
-                (heroProfile != null && heroProfile.localProxy.isNotEmpty)
-                    ? () => _copyProxyEnv(heroProfile)
-                    : null,
-            onOpenAccount: heroProfile != null
-                ? () => _openAccountDialog(heroProfile)
-                : null,
-            onOpenCaptivePortal: () => _ctrl.openCaptivePortalBrowser(),
-            onToggleConnect: () {
-              _hapticImpact();
-              _ctrl.togglePrimaryConnection();
-            },
-            onRestoreNetwork: _ctrl.restoreNetwork,
-            onSignInNetwork: _ctrl.signInNetwork,
-            onAddProfile: () => _openEditor(),
-          );
-          final trafficCard = TrafficCard(
-            snapshot: snap,
-            samples: _ctrl.trafficHistory,
-            peakRate: _ctrl.peakRate,
-            strings: s,
-          );
-
-          if (PortaLayout.useTwoPaneOverview(constraints.maxWidth)) {
-            return Row(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: <Widget>[
-                Expanded(
-                  flex: 11,
-                  child: ListView(
-                    children: <Widget>[
-                      quickSwitcher,
-                      statusCard,
-                      const SizedBox(height: 14),
-                      trafficCard,
-                    ],
+    final heroProfile = snap.activeProfile ?? snap.selectedProfile;
+    final activeExitUrl = snap.connectedServer.isNotEmpty
+        ? snap.connectedServer
+        : (heroProfile?.serverUrl ?? '');
+    final activeProbe =
+        activeExitUrl.isNotEmpty ? _ctrl.gatewayProbes[activeExitUrl] : null;
+    return StatusHeroCard(
+      snapshot: snap,
+      strings: s,
+      sessionDuration: _ctrl.sessionDuration,
+      clockTick: _ctrl.clockTick,
+      sessionDurationBuilder: () => _ctrl.sessionDuration,
+      busy: _ctrl.busy,
+      activeExitProbe: activeProbe,
+      onToggleBypassChina: heroProfile != null
+          ? () {
+              _hapticSelection();
+              _ctrl.toggleBypassChina(heroProfile);
+            }
+          : null,
+      onFastestExit: (!compactMobile &&
+              heroProfile != null &&
+              heroProfile.backupServers.isNotEmpty)
+          ? () async {
+              _hapticSelection();
+              final chosen = await _ctrl.selectFastestGateway(heroProfile);
+              if (!mounted) return;
+              final host = chosen
+                  ?.replaceFirst(RegExp(r'^https?://'), '')
+                  .replaceAll(RegExp(r'/$'), '');
+              ScaffoldMessenger.of(context).showSnackBar(
+                SnackBar(
+                  content: Text(
+                    host != null
+                        ? s.t('Fastest exit: $host', '已切换至最快节点：$host')
+                        : s.t(
+                            'No reachable gateway responded.',
+                            '暂无可达网关响应。',
+                          ),
                   ),
                 ),
-                const SizedBox(width: 18),
-                Expanded(
-                  flex: 10,
-                  child: snap.profiles.isEmpty
-                      ? _buildEmptyProfilesCard(palette)
-                      : ListView(
+              );
+            }
+          : null,
+      onCopyProxyEnv:
+          (heroProfile != null && heroProfile.localProxy.isNotEmpty)
+              ? () => _copyProxyEnv(heroProfile)
+              : null,
+      onOpenAccount: (!compactMobile && heroProfile != null)
+          ? () => _openAccountDialog(heroProfile)
+          : null,
+      onOpenCaptivePortal: () => _ctrl.openCaptivePortalBrowser(),
+      onToggleConnect: () {
+        _hapticImpact();
+        _ctrl.togglePrimaryConnection();
+      },
+      onRestoreNetwork: _ctrl.restoreNetwork,
+      onSignInNetwork: _ctrl.signInNetwork,
+      onAddProfile: () => _openEditor(),
+    );
+  }
+
+  Widget _buildLiveTrafficCard({required bool active}) {
+    if (!active) {
+      // Tab is off-screen inside IndexedStack: avoid subscribing to 1s traffic
+      // ticks or re-rasterizing the CustomPaint sparkline while hidden.
+      return TrafficCard(
+        snapshot: _ctrl.snapshot,
+        samples: _ctrl.trafficHistory,
+        peakRate: _ctrl.peakRate,
+        strings: _ctrl.strings,
+        revision: _ctrl.trafficTick.value,
+      );
+    }
+    return ValueListenableBuilder<int>(
+      valueListenable: _ctrl.trafficTick,
+      builder: (_, tick, _) => TrafficCard(
+        snapshot: _ctrl.snapshot,
+        samples: _ctrl.trafficHistory,
+        peakRate: _ctrl.peakRate,
+        strings: _ctrl.strings,
+        revision: tick,
+      ),
+    );
+  }
+
+  Widget _buildProfilesListPane(
+    PortaSnapshot snap,
+    PortaPalette palette, {
+    required bool showHeader,
+    bool showAddInHeader = true,
+    double bottomPadding = 16,
+  }) {
+    final s = _ctrl.strings;
+    if (snap.profiles.isEmpty) {
+      return _buildEmptyProfilesCard(palette);
+    }
+    final q = _profileSearchQuery.trim().toLowerCase();
+    final visibleProfiles = q.isEmpty
+        ? snap.profiles
+        : snap.profiles.where((p) {
+            final region =
+                p.serverUrl.isNotEmpty ? inferGatewayRegion(p.serverUrl) : null;
+            return p.name.toLowerCase().contains(q) ||
+                p.serverUrl.toLowerCase().contains(q) ||
+                (region?.code.toLowerCase().contains(q) ?? false) ||
+                (region?.enName.toLowerCase().contains(q) ?? false) ||
+                (region?.zhName.toLowerCase().contains(q) ?? false);
+          }).toList(growable: false);
+
+    return Column(
+      children: <Widget>[
+        if (showHeader) ...<Widget>[
+          Row(
+            children: <Widget>[
+              Text(
+                s.profilesTitle,
+                style: TextStyle(
+                  fontSize: 14,
+                  fontWeight: FontWeight.w600,
+                  color: palette.textSecondary,
+                ),
+              ),
+              const Spacer(),
+              TextButton.icon(
+                onPressed: _ctrl.probingGateways ? null : _ctrl.probeAllGateways,
+                icon: const Icon(Icons.speed_rounded, size: 16),
+                label: Text(
+                  _ctrl.probingGateways ? s.testingLatency : s.testLatency,
+                ),
+              ),
+              if (showAddInHeader)
+                TextButton.icon(
+                  onPressed: () => _openEditor(),
+                  icon: const Icon(Icons.add_rounded, size: 16),
+                  label: Text(s.addProfile),
+                ),
+            ],
+          ),
+          const SizedBox(height: 6),
+        ],
+        if (snap.profiles.length >= 4 ||
+            _profileSearchQuery.isNotEmpty) ...<Widget>[
+          TextField(
+            controller: _profileSearchCtrl,
+            decoration: InputDecoration(
+              hintText: s.t(
+                'Search profiles by name, host or region',
+                '按名称、网关或地区搜索配置',
+              ),
+              prefixIcon: const Icon(Icons.search_rounded, size: 18),
+              suffixIcon: _profileSearchQuery.isNotEmpty
+                  ? IconButton(
+                      onPressed: () {
+                        _profileSearchCtrl.clear();
+                        setState(() => _profileSearchQuery = '');
+                      },
+                      icon: const Icon(Icons.close_rounded, size: 16),
+                    )
+                  : null,
+              isDense: true,
+            ),
+            onChanged: (v) => setState(() => _profileSearchQuery = v),
+          ),
+          const SizedBox(height: 12),
+        ],
+        Expanded(
+          child: visibleProfiles.isEmpty
+              ? Center(
+                  child: Text(
+                    s.t('No profiles match your search.', '没有匹配的配置。'),
+                    style: TextStyle(fontSize: 13, color: palette.textMuted),
+                  ),
+                )
+              : LayoutBuilder(
+                  builder: (context, constraints) {
+                    final columns =
+                        PortaLayout.profileGridColumns(constraints.maxWidth);
+                    if (columns <= 1) {
+                      return ListView.separated(
+                        padding: EdgeInsets.only(bottom: bottomPadding),
+                        itemCount: visibleProfiles.length,
+                        separatorBuilder: (_, _) => const SizedBox(height: 10),
+                        itemBuilder: (context, index) => _buildProfileCard(
+                          visibleProfiles[index],
+                          snap,
+                        ),
+                      );
+                    }
+                    final rowCount =
+                        (visibleProfiles.length + columns - 1) ~/ columns;
+                    return ListView.separated(
+                      padding: EdgeInsets.only(bottom: bottomPadding),
+                      itemCount: rowCount,
+                      separatorBuilder: (_, _) => const SizedBox(height: 12),
+                      itemBuilder: (context, rowIndex) {
+                        final start = rowIndex * columns;
+                        return Row(
+                          crossAxisAlignment: CrossAxisAlignment.start,
                           children: <Widget>[
-                            _buildProfilesHeader(palette),
-                            const SizedBox(height: 6),
-                            for (final profile in snap.profiles) ...<Widget>[
-                              _buildProfileCard(profile, snap),
-                              const SizedBox(height: 10),
+                            for (var col = 0; col < columns; col++) ...<Widget>[
+                              if (col > 0) const SizedBox(width: 12),
+                              Expanded(
+                                child: start + col < visibleProfiles.length
+                                    ? _buildProfileCard(
+                                        visibleProfiles[start + col],
+                                        snap,
+                                      )
+                                    : const SizedBox.shrink(),
+                              ),
                             ],
                           ],
-                        ),
+                        );
+                      },
+                    );
+                  },
+                ),
+        ),
+      ],
+    );
+  }
+
+  /// Mobile 3-tab structure (zero duplication):
+  /// - Tab 0: Connect (focused hero + single active-node sheet trigger + live traffic)
+  /// - Tab 1: Profiles (single authoritative profile manager)
+  /// - Tab 2: Settings (Account, Updates, Power, Security & Backup, Appearance, Diagnostics & Logs)
+  Widget _buildMobileTabs(PortaSnapshot snap, PortaPalette palette) {
+    final heroProfile = snap.activeProfile ?? snap.selectedProfile;
+    return IndexedStack(
+      index: _tabIndex.clamp(0, 2),
+      children: <Widget>[
+        ListView(
+          padding: const EdgeInsets.only(bottom: 16),
+          children: <Widget>[
+            _buildStatusHero(snap, palette, compactMobile: true),
+            if (heroProfile != null) ...<Widget>[
+              const SizedBox(height: 12),
+              _buildActiveNodeSelectorTile(snap, heroProfile, palette),
+            ],
+            const SizedBox(height: 12),
+            _buildLiveTrafficCard(active: _tabIndex == 0),
+          ],
+        ),
+        _buildProfilesListPane(
+          snap,
+          palette,
+          showHeader: true,
+          showAddInHeader: false,
+          bottomPadding: _isIOS ? 24 : 84,
+        ),
+        SettingsView(
+          controller: _ctrl,
+          useCupertino: _isIOS,
+          onOpenAccount: _openAccountDialog,
+          onOpenSecurityBackup: _openSecurityBackup,
+          onOpenDiagnostics: _openDiagnostics,
+          onOpenActivityLog: _openActivityLogPage,
+          onDownloadUpdate: _handleUpdateDownload,
+          showActivityLogEntry: true,
+        ),
+      ],
+    );
+  }
+
+  /// Desktop / Tablet unified 3-tab structure (zero Overview/Profiles duplication):
+  /// - Tab 0: Home (two-pane workspace: status + traffic | profiles list)
+  /// - Tab 1: Activity (connection log + network diagnostics)
+  /// - Tab 2: Settings (Account, Updates, Security & Backup, Appearance & Language)
+  Widget _buildDesktopTabs(PortaSnapshot snap, PortaPalette palette) {
+    final s = _ctrl.strings;
+    return IndexedStack(
+      index: _tabIndex.clamp(0, 2),
+      children: <Widget>[
+        LayoutBuilder(
+          builder: (context, constraints) {
+            final statusCard =
+                _buildStatusHero(snap, palette, compactMobile: false);
+            final trafficCard = _buildLiveTrafficCard(active: _tabIndex == 0);
+            if (PortaLayout.useTwoPaneOverview(constraints.maxWidth)) {
+              return Row(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: <Widget>[
+                  Expanded(
+                    flex: 11,
+                    child: ListView(
+                      children: <Widget>[
+                        statusCard,
+                        const SizedBox(height: 14),
+                        trafficCard,
+                      ],
+                    ),
+                  ),
+                  const SizedBox(width: 18),
+                  Expanded(
+                    flex: 10,
+                    child: _buildProfilesListPane(
+                      snap,
+                      palette,
+                      showHeader: true,
+                      showAddInHeader: true,
+                    ),
+                  ),
+                ],
+              );
+            }
+            return ListView(
+              children: <Widget>[
+                statusCard,
+                const SizedBox(height: 14),
+                trafficCard,
+                const SizedBox(height: 18),
+                SizedBox(
+                  height: 360,
+                  child: _buildProfilesListPane(
+                    snap,
+                    palette,
+                    showHeader: true,
+                    showAddInHeader: true,
+                  ),
                 ),
               ],
             );
-          }
-
-          final columns = PortaLayout.profileGridColumns(constraints.maxWidth);
-          return ListView(
-            children: <Widget>[
-              quickSwitcher,
-              statusCard,
-              const SizedBox(height: 14),
-              trafficCard,
-              if (snap.profiles.isNotEmpty) ...<Widget>[
-                const SizedBox(height: 18),
-                _buildProfilesHeader(palette),
-                const SizedBox(height: 6),
-                _ResponsiveProfileRows(
-                  profiles: snap.profiles,
-                  columns: columns,
-                  itemBuilder: (profile) => _buildProfileCard(profile, snap),
-                ),
-              ],
-            ],
-          );
-        },
-      );
-    }
-
-    if (_tabIndex == 1) {
-      if (snap.profiles.isEmpty) {
-        return _buildEmptyProfilesCard(palette);
-      }
-      final q = _profileSearchQuery.trim().toLowerCase();
-      final visibleProfiles = q.isEmpty
-          ? snap.profiles
-          : snap.profiles.where((p) {
-              final region =
-                  p.serverUrl.isNotEmpty ? inferGatewayRegion(p.serverUrl) : null;
-              return p.name.toLowerCase().contains(q) ||
-                  p.serverUrl.toLowerCase().contains(q) ||
-                  (region?.code.toLowerCase().contains(q) ?? false) ||
-                  (region?.enName.toLowerCase().contains(q) ?? false) ||
-                  (region?.zhName.toLowerCase().contains(q) ?? false);
-            }).toList(growable: false);
-
-      return Column(
-        children: <Widget>[
-          if (snap.profiles.length >= 4 ||
-              _profileSearchQuery.isNotEmpty) ...<Widget>[
-            TextField(
-              controller: _profileSearchCtrl,
-              decoration: InputDecoration(
-                hintText: s.t(
-                  'Search profiles by name, host or region',
-                  '按名称、网关或地区搜索配置',
-                ),
-                prefixIcon: const Icon(Icons.search_rounded, size: 18),
-                suffixIcon: _profileSearchQuery.isNotEmpty
-                    ? IconButton(
-                        onPressed: () {
-                          _profileSearchCtrl.clear();
-                          setState(() => _profileSearchQuery = '');
-                        },
-                        icon: const Icon(Icons.close_rounded, size: 16),
-                      )
-                    : null,
-                isDense: true,
-              ),
-              onChanged: (v) => setState(() => _profileSearchQuery = v),
-            ),
-            const SizedBox(height: 12),
-          ],
-          Expanded(
-            child: visibleProfiles.isEmpty
-                ? Center(
-                    child: Text(
-                      s.t('No profiles match your search.', '没有匹配的配置。'),
-                      style: TextStyle(fontSize: 13, color: palette.textMuted),
-                    ),
-                  )
-                : LayoutBuilder(
-                    builder: (context, constraints) {
-                      final columns =
-                          PortaLayout.profileGridColumns(constraints.maxWidth);
-                      if (columns <= 1) {
-                        return ListView.separated(
-                          itemCount: visibleProfiles.length,
-                          separatorBuilder: (_, _) =>
-                              const SizedBox(height: 10),
-                          itemBuilder: (context, index) => _buildProfileCard(
-                            visibleProfiles[index],
-                            snap,
-                          ),
-                        );
-                      }
-                      final rowCount =
-                          (visibleProfiles.length + columns - 1) ~/ columns;
-                      return ListView.separated(
-                        itemCount: rowCount,
-                        separatorBuilder: (_, _) => const SizedBox(height: 12),
-                        itemBuilder: (context, rowIndex) {
-                          final start = rowIndex * columns;
-                          return Row(
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            children: <Widget>[
-                              for (var col = 0; col < columns; col++) ...<Widget>[
-                                if (col > 0) const SizedBox(width: 12),
-                                Expanded(
-                                  child: start + col < visibleProfiles.length
-                                      ? _buildProfileCard(
-                                          visibleProfiles[start + col],
-                                          snap,
-                                        )
-                                      : const SizedBox.shrink(),
-                                ),
-                              ],
-                            ],
-                          );
-                        },
-                      );
-                    },
-                  ),
-          ),
-        ],
-      );
-    }
-
-    return ActivityLogView(
-      lines: _ctrl.filteredActivity,
-      filter: _ctrl.logFilter,
-      strings: s,
-      version: snap.version,
-      platform: snap.platform,
-      confirmClearArmed: _ctrl.confirmClearArmed,
-      onFilterChanged: _ctrl.setLogFilter,
-      onExport: _ctrl.exportActivityLog,
-      onClear: _ctrl.requestClearActivity,
-      onRestoreNetwork: _ctrl.restoreNetwork,
-      onDiagnose: _openDiagnostics,
+          },
+        ),
+        ActivityLogView(
+          lines: _ctrl.filteredActivity,
+          filter: _ctrl.logFilter,
+          strings: s,
+          version: snap.version,
+          platform: snap.platform,
+          confirmClearArmed: _ctrl.confirmClearArmed,
+          onFilterChanged: _ctrl.setLogFilter,
+          onExport: _ctrl.exportActivityLog,
+          onClear: _ctrl.requestClearActivity,
+          onRestoreNetwork: _ctrl.restoreNetwork,
+          onDiagnose: _openDiagnostics,
+        ),
+        SettingsView(
+          controller: _ctrl,
+          useCupertino: false,
+          onOpenAccount: _openAccountDialog,
+          onOpenSecurityBackup: _openSecurityBackup,
+          onOpenDiagnostics: _openDiagnostics,
+          onOpenActivityLog: _openActivityLogPage,
+          onDownloadUpdate: _handleUpdateDownload,
+          showActivityLogEntry: false,
+        ),
+      ],
     );
   }
 }
 
-class _ResponsiveProfileRows extends StatelessWidget {
-  const _ResponsiveProfileRows({
-    required this.profiles,
-    required this.columns,
-    required this.itemBuilder,
+class _ActivityLogPage extends StatelessWidget {
+  const _ActivityLogPage({
+    required this.controller,
+    required this.useCupertino,
+    required this.onDiagnose,
   });
 
-  final List<PortaProfile> profiles;
-  final int columns;
-  final Widget Function(PortaProfile profile) itemBuilder;
+  final PortaController controller;
+  final bool useCupertino;
+  final VoidCallback onDiagnose;
 
   @override
   Widget build(BuildContext context) {
-    if (columns <= 1) {
-      return Column(
-        children: <Widget>[
-          for (final profile in profiles) ...<Widget>[
-            itemBuilder(profile),
-            const SizedBox(height: 10),
-          ],
-        ],
-      );
-    }
-    final rowCount = (profiles.length + columns - 1) ~/ columns;
-    return Column(
-      children: <Widget>[
-        for (var row = 0; row < rowCount; row++) ...<Widget>[
-          Row(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: <Widget>[
-              for (var col = 0; col < columns; col++) ...<Widget>[
-                if (col > 0) const SizedBox(width: 12),
-                Expanded(
-                  child: row * columns + col < profiles.length
-                      ? itemBuilder(profiles[row * columns + col])
-                      : const SizedBox.shrink(),
-                ),
-              ],
-            ],
+    return AnimatedBuilder(
+      animation: controller,
+      builder: (context, _) {
+        final palette = PortaPalette.of(context);
+        final s = controller.strings;
+        final snap = controller.snapshot;
+        return Scaffold(
+          appBar: useCupertino
+              ? CupertinoNavigationBar(
+                  backgroundColor: palette.surface.withValues(alpha: 0.94),
+                  border: Border(
+                    bottom: BorderSide(color: palette.border, width: 0.5),
+                  ),
+                  middle: Text(
+                    s.activityTitle,
+                    style: TextStyle(color: palette.textPrimary),
+                  ),
+                )
+              : AppBar(title: Text(s.activityTitle)),
+          body: SafeArea(
+            child: Padding(
+              padding: const EdgeInsets.all(16),
+              child: ActivityLogView(
+                lines: controller.filteredActivity,
+                filter: controller.logFilter,
+                strings: s,
+                version: snap.version,
+                platform: snap.platform,
+                confirmClearArmed: controller.confirmClearArmed,
+                onFilterChanged: controller.setLogFilter,
+                onExport: controller.exportActivityLog,
+                onClear: controller.requestClearActivity,
+                onRestoreNetwork: controller.restoreNetwork,
+                onDiagnose: onDiagnose,
+              ),
+            ),
           ),
-          const SizedBox(height: 12),
-        ],
-      ],
+        );
+      },
     );
   }
 }
@@ -1231,14 +1628,14 @@ class _UpdateBanner extends StatelessWidget {
     required this.update,
     required this.strings,
     required this.palette,
-    required this.onCopyLink,
+    required this.onDownload,
     required this.onDismiss,
   });
 
   final UpdateInfo update;
   final PortaStrings strings;
   final PortaPalette palette;
-  final VoidCallback onCopyLink;
+  final VoidCallback onDownload;
   final VoidCallback onDismiss;
 
   @override
@@ -1265,9 +1662,14 @@ class _UpdateBanner extends StatelessWidget {
               ),
             ),
           ),
-          TextButton(
-            onPressed: onCopyLink,
-            child: Text(strings.copyDownloadLink),
+          FilledButton.tonal(
+            onPressed: onDownload,
+            style: FilledButton.styleFrom(
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+              minimumSize: Size.zero,
+              tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+            ),
+            child: Text(strings.downloadUpdate),
           ),
           IconButton(
             onPressed: onDismiss,

@@ -208,9 +208,12 @@ enum Request {
         id: String,
         device_id: String,
     },
+    PortalTicket {
+        id: String,
+    },
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Default, Serialize)]
 struct Response {
     #[serde(skip_serializing_if = "Option::is_none")]
     snapshot: Option<Snapshot>,
@@ -218,6 +221,8 @@ struct Response {
     backup: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     account: Option<serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    url: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     error: Option<String>,
 }
@@ -431,87 +436,75 @@ impl Daemon {
                 Ok(Request::ExportEncryptedBackup { passphrase }) => {
                     if self.lock_status().shutting_down {
                         Response {
-                            snapshot: None,
-                            backup: None,
-                            account: None,
                             error: Some("Porta daemon is shutting down".to_owned()),
+                            ..Response::default()
                         }
                     } else if peer_uid != Some(0) {
                         Response {
-                            snapshot: None,
-                            backup: None,
-                            account: None,
                             error: Some(
                                 "Encrypted backup export requires root privileges so daemon-stored credentials stay isolated from unprivileged local processes."
                                     .to_owned(),
                             ),
+                            ..Response::default()
                         }
                     } else {
                         match self.export_encrypted_backup(&passphrase) {
                             Ok(encoded) => Response {
-                                snapshot: None,
                                 backup: Some(encoded),
-                                account: None,
-                                error: None,
+                                ..Response::default()
                             },
                             Err(error) => Response {
-                                snapshot: None,
-                                backup: None,
-                                account: None,
                                 error: Some(error),
+                                ..Response::default()
                             },
                         }
                     }
                 }
                 Ok(Request::AccountOverview { id }) => match self.account_overview(&id).await {
                     Ok(account) => Response {
-                        snapshot: None,
-                        backup: None,
                         account: Some(account),
-                        error: None,
+                        ..Response::default()
                     },
                     Err(error) => Response {
-                        snapshot: None,
-                        backup: None,
-                        account: None,
                         error: Some(error),
+                        ..Response::default()
                     },
                 },
                 Ok(Request::ForgetDevice { id, device_id }) => {
                     match self.forget_device(&id, &device_id).await {
                         Ok(()) => Response {
                             snapshot: Some(self.snapshot()),
-                            backup: None,
-                            account: None,
-                            error: None,
+                            ..Response::default()
                         },
                         Err(error) => Response {
-                            snapshot: None,
-                            backup: None,
-                            account: None,
                             error: Some(error),
+                            ..Response::default()
                         },
                     }
                 }
+                Ok(Request::PortalTicket { id }) => match self.portal_ticket(&id).await {
+                    Ok(url) => Response {
+                        url: Some(url),
+                        ..Response::default()
+                    },
+                    Err(error) => Response {
+                        error: Some(error),
+                        ..Response::default()
+                    },
+                },
                 Ok(request) => match self.handle(request) {
                     Ok(snapshot) => Response {
                         snapshot: Some(snapshot),
-                        backup: None,
-                        account: None,
-                        error: None,
+                        ..Response::default()
                     },
                     Err(error) => Response {
-                        snapshot: None,
-                        backup: None,
-                        account: None,
                         error: Some(error),
+                        ..Response::default()
                     },
                 },
                 Err(error) => Response {
-                    snapshot: None,
-                    backup: None,
-                    account: None,
                     error: Some(format!("invalid request: {error}")),
+                    ..Response::default()
                 },
             };
             let mut encoded = serde_json::to_vec(&response).unwrap_or_default();
@@ -539,7 +532,8 @@ impl Daemon {
             Request::ClearActivity => self.lock_status().activity.clear(),
             Request::ExportEncryptedBackup { .. }
             | Request::AccountOverview { .. }
-            | Request::ForgetDevice { .. } => {}
+            | Request::ForgetDevice { .. }
+            | Request::PortalTicket { .. } => {}
         }
         Ok(self.snapshot())
     }
@@ -597,6 +591,14 @@ impl Daemon {
         let (origin, token, thumbprint) = self.resolve_portal_target(id)?;
         crate::portal_account::forget_device(&origin, &token, device_id, thumbprint.as_deref())
             .await
+    }
+
+    async fn portal_ticket(&self, id: &str) -> Result<String, String> {
+        if self.lock_status().shutting_down {
+            return Err("Porta daemon is shutting down".to_owned());
+        }
+        let (origin, token, thumbprint) = self.resolve_portal_target(id)?;
+        crate::portal_account::request_portal_ticket(&origin, &token, thumbprint.as_deref()).await
     }
 
     fn export_encrypted_backup(&self, passphrase: &str) -> Result<String, String> {

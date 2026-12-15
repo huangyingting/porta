@@ -57,6 +57,9 @@ class MainActivity : FlutterActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            window.setDecorFitsSystemWindows(false)
+        }
         store = VpnProfileStore(this)
         logStore = ClientLogStore(this)
         captureIncomingLink(intent)
@@ -118,10 +121,12 @@ class MainActivity : FlutterActivity() {
             @Suppress("UnspecifiedRegisterReceiverFlag")
             registerReceiver(tunnelReceiver, filter, STATUS_PERMISSION, null)
         }
+        TunnelService.setUiStatsActive(true)
         emitSnapshot()
     }
 
     override fun onStop() {
+        TunnelService.setUiStatsActive(false)
         try {
             unregisterReceiver(tunnelReceiver)
         } catch (_: IllegalArgumentException) {
@@ -307,6 +312,14 @@ class MainActivity : FlutterActivity() {
                 "isIgnoringBatteryOptimizations" -> {
                     val pm = getSystemService(PowerManager::class.java)
                     result.success(pm?.isIgnoringBatteryOptimizations(packageName) ?: true)
+                }
+                "getSmartStandby" -> {
+                    result.success(TunnelService.isSmartStandbyEnabled(this))
+                }
+                "setSmartStandby" -> {
+                    val enabled = call.argument<Boolean>("enabled") ?: true
+                    TunnelService.setSmartStandbyEnabled(this, enabled)
+                    result.success(enabled)
                 }
                 "requestIgnoreBatteryOptimizations" -> {
                     val pm = getSystemService(PowerManager::class.java)
@@ -847,7 +860,7 @@ class MainActivity : FlutterActivity() {
         val versionName = try {
             packageManager.getPackageInfo(packageName, 0).versionName.orEmpty()
         } catch (_: Exception) {
-            "0.1.88"
+            "0.1.89"
         }
 
         val evasionTelemetry = runCatching { JSONObject(Portamobile.evasionTelemetry()) }.getOrNull()

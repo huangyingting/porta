@@ -41,6 +41,14 @@ class PortaController extends ChangeNotifier {
         _locale = initialLocale;
 
   static const int maxTrafficSamples = 60;
+  static final RegExp _errorLogRegex = RegExp(
+    r'error|fail|denied|expired|quota|timeout|block|warn|recovery',
+    caseSensitive: false,
+  );
+  static final RegExp _routingLogRegex = RegExp(
+    r'route|dns|china|split|manifest|fleet|relay|peer|direct|quic|h2|h3|ws|transport',
+    caseSensitive: false,
+  );
 
   final PortaBackend backend;
   final GatewayProber gatewayProber;
@@ -81,6 +89,15 @@ class PortaController extends ChangeNotifier {
   DesktopTrayBridge? _trayBridge;
   Timer? _clockTimer;
   Timer? _clearConfirmTimer;
+  bool _appForeground = true;
+
+  /// Lightweight per-second ticker notifier so live session duration & signing-in
+  /// countdown widgets repaint locally without rebuilding the entire MaterialApp.
+  final ValueNotifier<int> clockTick = ValueNotifier<int>(0);
+
+  /// Lightweight live traffic notifier so speed/sparkline widgets repaint locally
+  /// without triggering whole-app rebuilds on every 1-second traffic sample.
+  final ValueNotifier<int> trafficTick = ValueNotifier<int>(0);
 
   ThemeMode get themeMode => _themeMode;
   PortaLocale get locale => _locale;
@@ -155,23 +172,9 @@ class PortaController extends ChangeNotifier {
       case LogFilter.all:
         return all;
       case LogFilter.errors:
-        return all
-            .where(
-              (line) => RegExp(
-                r'error|fail|denied|expired|quota|timeout|block|warn|recovery',
-                caseSensitive: false,
-              ).hasMatch(line),
-            )
-            .toList(growable: false);
+        return all.where(_errorLogRegex.hasMatch).toList(growable: false);
       case LogFilter.routing:
-        return all
-            .where(
-              (line) => RegExp(
-                r'route|dns|china|split|manifest|fleet|relay|peer|direct|quic|h2|h3|ws|transport',
-                caseSensitive: false,
-              ).hasMatch(line),
-            )
-            .toList(growable: false);
+        return all.where(_routingLogRegex.hasMatch).toList(growable: false);
     }
   }
 
@@ -271,10 +274,36 @@ class PortaController extends ChangeNotifier {
     }
 
     if (_disposed) return;
-    _clockTimer?.cancel();
+    _syncClockTimer();
+  }
+
+  /// Pauses the 1-second UI clock timer whenever the app leaves the foreground
+  /// (Android/iOS background or screen-off) to eliminate idle Dart VM wakeups.
+  void setAppForeground(bool foreground) {
+    if (_disposed || _appForeground == foreground) return;
+    _appForeground = foreground;
+    _syncClockTimer();
+    if (foreground && (_snapshot.connected || _snapshot.isSigningIn)) {
+      clockTick.value++;
+    }
+  }
+
+  void _syncClockTimer() {
+    final shouldTick = _appForeground &&
+        _initialized &&
+        (_snapshot.connected || _snapshot.isSigningIn);
+    if (!shouldTick) {
+      _clockTimer?.cancel();
+      _clockTimer = null;
+      return;
+    }
+    if (_clockTimer != null) return;
     _clockTimer = Timer.periodic(const Duration(seconds: 1), (_) {
-      if (_disposed) return;
+      if (_disposed || !_appForeground) return;
       if (_snapshot.connected || _snapshot.isSigningIn) {
+        clockTick.value++;
+      } else {
+        _syncClockTimer();
         _notify();
       }
     });
@@ -306,6 +335,7 @@ class PortaController extends ChangeNotifier {
         activity: _snapshot.activity,
       );
       _notify();
+      _syncClockTimer();
     }
   }
 
@@ -338,6 +368,8 @@ class PortaController extends ChangeNotifier {
         !_checkingForUpdates) {
       unawaited(checkForUpdates());
     }
+    _syncClockTimer();
+    trafficTick.value++;
     _notify();
   }
 
@@ -348,7 +380,8 @@ class PortaController extends ChangeNotifier {
     while (_trafficHistory.length > maxTrafficSamples) {
       _trafficHistory.removeFirst();
     }
-    _notify();
+    // Notify only lightweight traffic listeners instead of rebuilding the whole app.
+    trafficTick.value++;
   }
 
   Future<void> refresh() async {
@@ -462,6 +495,71 @@ class PortaController extends ChangeNotifier {
     if (_availableUpdate == null) return;
     _dismissedUpdateVersion = _availableUpdate!.latestVersion;
     _notify();
+  }
+
+  /// Resolves an authenticated portal download URL for the active/selected
+  /// profile by requesting a short-lived `/join#invite=<ticket>` via
+  /// `POST /v1/portal-ticket` with the client's saved access token.
+  ///
+  /// Returns `(url, authenticated, fallbackToken)` where:
+  /// - `authenticated == true`: `url` is a ready-to-open `/join#invite=...` link
+  ///   that signs straight into `/portal/downloads` without typing a token.
+  /// - `authenticated == false`: older gateway lacking `/v1/portal-ticket`;
+  ///   `url` points to `/access` and `fallbackToken` (if available on in-sandbox
+  ///   platforms) can be copied for quick sign-in.
+  Future<({String url, bool authenticated, String? fallbackToken})?>
+      resolveAuthenticatedUpdateDownload() async {
+    final profile = _snapshot.activeProfile ?? _snapshot.selectedProfile;
+    final origin = _resolveUpdateOrigin();
+    if (origin.isEmpty) return null;
+    final base = Uri.tryParse(origin.replaceFirst(RegExp(r'/+$'), ''));
+    if (base == null || base.scheme.toLowerCase() != 'https' || base.host.isEmpty) {
+      return null;
+    }
+    final accessUrl = Uri(
+      scheme: base.scheme,
+      host: base.host,
+      port: base.hasPort ? base.port : null,
+      path: '/access',
+    ).toString();
+
+    if (profile != null) {
+      try {
+        final proxied = await backend.requestPortalDownloadUrl(profile.id);
+        if (proxied != null && proxied.isNotEmpty) {
+          return (url: proxied, authenticated: true, fallbackToken: null);
+        }
+      } catch (_) {}
+      try {
+        final creds = await _resolvePortalCredentials(profile);
+        final ticketUrl = await updateChecker.requestPortalDownloadUrl(
+          gatewayOrigin: creds.origin,
+          token: creds.token,
+        );
+        if (ticketUrl != null && ticketUrl.isNotEmpty) {
+          return (url: ticketUrl, authenticated: true, fallbackToken: null);
+        }
+        return (url: accessUrl, authenticated: false, fallbackToken: creds.token);
+      } catch (_) {}
+    }
+    return (url: accessUrl, authenticated: false, fallbackToken: null);
+  }
+
+  /// Opens the authenticated portal downloads page directly in the system
+  /// browser using the active profile's client token.
+  Future<({bool opened, bool authenticated, String? url, String? fallbackToken})>
+      openAuthenticatedUpdateDownload() async {
+    final resolved = await resolveAuthenticatedUpdateDownload();
+    if (resolved == null) {
+      return (opened: false, authenticated: false, url: null, fallbackToken: null);
+    }
+    final opened = await backend.openExternalUrl(resolved.url);
+    return (
+      opened: opened,
+      authenticated: resolved.authenticated,
+      url: resolved.url,
+      fallbackToken: resolved.fallbackToken,
+    );
   }
 
   void dismissNotice() {
@@ -1114,6 +1212,8 @@ class PortaController extends ChangeNotifier {
     _snapSub?.cancel();
     _trafficSub?.cancel();
     _linkSub?.cancel();
+    clockTick.dispose();
+    trafficTick.dispose();
     backend.dispose();
     super.dispose();
   }

@@ -1174,6 +1174,9 @@ impl Portal {
         }
         match request.path.as_str() {
             "/v1/version" if request.is_get_or_head() => Some(self.serve_version(request)),
+            "/v1/portal-ticket" if request.method == "POST" => {
+                Some(self.serve_portal_ticket(request, now))
+            }
             PORTAL_JOIN_SCRIPT_PATH if request.is_get_or_head() => {
                 Some(serve_portal_script(request, PORTAL_JOIN_SCRIPT))
             }
@@ -1260,6 +1263,75 @@ impl Portal {
         response.set_header("Cache-Control", "no-store");
         response.set_header("X-Content-Type-Options", "nosniff");
         response.without_body_for_head(request)
+    }
+
+    /// Mints a short-lived (15-minute) `/join#invite=<ticket>` URL for an
+    /// authenticated client presenting `Authorization: Bearer <client_token>`,
+    /// allowing native apps to open `/portal/downloads` directly in the user's
+    /// browser without embedding raw tokens in URLs or requiring manual paste.
+    fn serve_portal_ticket(&self, request: &RequestContext, now: u64) -> Response {
+        const PORTAL_TICKET_TTL_SECS: u64 = 15 * 60;
+        let Some(auth) = request.header("authorization") else {
+            return error_json(401, "Missing client authorization");
+        };
+        let token = auth
+            .strip_prefix("Bearer ")
+            .or_else(|| auth.strip_prefix("bearer "))
+            .map(str::trim)
+            .unwrap_or_default();
+        if !(16..=512).contains(&token.len()) {
+            return error_json(401, "Invalid client token");
+        }
+        let origin = match client_access_origin(&format!(
+            "https://{}",
+            portal_request_host_with_proxies(request, &self.trusted_proxies)
+        )) {
+            Ok(origin) => origin,
+            Err(_) => return error_json(400, "A valid public HTTPS host is required"),
+        };
+        let reservation = match self.reserve_authentication(request, Surface::Portal) {
+            Ok(reservation) => reservation,
+            Err(_) => {
+                let mut resp = error_json(429, "Too many authentication attempts");
+                resp.set_header("Retry-After", "5");
+                return resp;
+            }
+        };
+        let identity = match self.registry.authenticate_portal(token) {
+            Ok(identity) => identity,
+            Err(RegistryError::Unauthorized | RegistryError::Disabled) => {
+                return error_json(401, "Client access is not available for this token");
+            }
+            Err(_) => return error_json(503, "Service unavailable"),
+        };
+        let expires_at =
+            i64::try_from(now.saturating_add(PORTAL_TICKET_TTL_SECS)).unwrap_or(i64::MAX);
+        let ticket = match seal_client_access(
+            &self.admin_token,
+            &origin,
+            &ClientAccessClaim {
+                client_id: identity.id,
+                token: token.to_owned(),
+                expires_at: Some(expires_at),
+            },
+        ) {
+            Ok(ticket) => ticket,
+            Err(_) => return error_json(500, "Unable to create portal ticket"),
+        };
+        if let Some(reservation) = reservation {
+            reservation.refund();
+        }
+        let url = format!("{origin}/join#invite={ticket}");
+        let mut response = json_response(
+            200,
+            &serde_json::json!({
+                "url": url,
+                "expires_in": PORTAL_TICKET_TTL_SECS,
+            }),
+        );
+        response.set_header("Cache-Control", "private, no-store");
+        response.set_header("X-Content-Type-Options", "nosniff");
+        response
     }
 
     fn build_download_profile(
@@ -2648,6 +2720,12 @@ impl Portal {
             Ok(claim) => claim,
             Err(_) => return join_response(request, CLIENT_ACCESS_ERROR, 401),
         };
+        if claim
+            .expires_at
+            .is_some_and(|exp| exp <= 0 || now > exp as u64)
+        {
+            return join_response(request, CLIENT_ACCESS_ERROR, 401);
+        }
         let session = match self.client_session(&claim.token, now) {
             Ok(session) if session.client_id == claim.client_id => session,
             Ok(_) | Err(RegistryError::Unauthorized | RegistryError::Disabled) => {
@@ -5299,12 +5377,87 @@ mod tests {
         let staged_body: serde_json::Value = serde_json::from_slice(&staged_resp.body).unwrap();
         assert_eq!(staged_body["version"], "9.8.7");
 
-        let mut stealth = Portal::new(registry, "admin-token-0123456789", "", false).unwrap();
+        let mut stealth =
+            Portal::new(registry.clone(), "admin-token-0123456789", "", false).unwrap();
         stealth.set_public_portal_disabled(true);
         assert!(stealth
             .handle(&RequestContext::new("GET", "/v1/version").with_host("gw.example"))
             .await
             .is_none());
+        assert!(stealth
+            .handle(
+                &RequestContext::new("POST", "/v1/portal-ticket")
+                    .with_host("gw.example")
+                    .with_header(
+                        "Authorization",
+                        "Bearer client-token-0123456789abcdef0123456789abcdef",
+                    )
+            )
+            .await
+            .is_none());
+    }
+
+    #[tokio::test]
+    async fn portal_ticket_mints_expiring_invite_and_enforces_auth_and_expiry() {
+        let token = "client-token-0123456789abcdef0123456789abcdef";
+        let registry: Arc<dyn ClientRegistry> = Arc::new(Registry::new(token));
+        let portal =
+            Portal::new(Arc::clone(&registry), "admin-token-0123456789", "", false).unwrap();
+
+        // Missing or wrong bearer token is rejected.
+        let unauth = portal
+            .handle(&RequestContext::new("POST", "/v1/portal-ticket").with_host("gw.example:8443"))
+            .await
+            .unwrap();
+        assert_eq!(unauth.status, 401);
+
+        let wrong = portal
+            .handle(
+                &RequestContext::new("POST", "/v1/portal-ticket")
+                    .with_host("gw.example:8443")
+                    .with_header("Authorization", "Bearer wrong-token-0123456789abcdef"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(wrong.status, 401);
+
+        // Valid bearer token mints a 15-minute /join#invite= URL without exposing raw token.
+        let resp = portal
+            .handle(
+                &RequestContext::new("POST", "/v1/portal-ticket")
+                    .with_host("gw.example:8443")
+                    .with_header("Authorization", format!("Bearer {token}")),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status, 200);
+        assert_eq!(resp.header("Cache-Control"), Some("private, no-store"));
+        let body: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
+        let url = body["url"].as_str().unwrap();
+        assert!(url.starts_with("https://gw.example:8443/join#invite="));
+        assert!(!url.contains(token));
+        assert_eq!(body["expires_in"], 900);
+
+        // Ticket redeems cleanly into a /portal/downloads session before expiry.
+        let ticket = url.split("#invite=").nth(1).unwrap();
+        let redeem = RequestContext::new("POST", "/join/redeem")
+            .with_host("gw.example:8443")
+            .with_header("Origin", "https://gw.example:8443")
+            .with_body(format!("ticket={ticket}").into_bytes());
+        let ok = portal.handle(&redeem).await.unwrap();
+        assert_eq!(ok.status, 303);
+        assert_eq!(ok.header("Location"), Some("/portal/downloads"));
+        assert!(ok.header("Set-Cookie").is_some());
+
+        // Expired ticket is rejected by redeem_client_access.
+        let expired_now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            .saturating_add(1000);
+        let expired = portal.redeem_client_access(&redeem, expired_now);
+        assert_eq!(expired.status, 401);
+        assert!(expired.header("Set-Cookie").is_none());
     }
 
     #[tokio::test]

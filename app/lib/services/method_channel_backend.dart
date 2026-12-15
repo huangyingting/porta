@@ -273,6 +273,31 @@ class MethodChannelBackend extends PortaBackend {
   }
 
   @override
+  Future<bool> getSmartStandby() async {
+    if (!supportsBatteryOptimization) return true;
+    try {
+      return (await _methodChannel.invokeMethod<bool>('getSmartStandby')) ??
+          true;
+    } catch (_) {
+      return true;
+    }
+  }
+
+  @override
+  Future<bool> setSmartStandby(bool enabled) async {
+    if (!supportsBatteryOptimization) return enabled;
+    try {
+      return (await _methodChannel.invokeMethod<bool>(
+            'setSmartStandby',
+            <String, dynamic>{'enabled': enabled},
+          )) ??
+          enabled;
+    } catch (_) {
+      return enabled;
+    }
+  }
+
+  @override
   Future<bool> canAuthenticateBiometrics() async {
     try {
       return (await _methodChannel.invokeMethod<bool>(

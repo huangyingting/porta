@@ -434,9 +434,11 @@ pub fn high_bdp_quic_transport_config() -> quinn::TransportConfig {
     transport.send_window(16 << 20);
     transport.datagram_receive_buffer_size(Some(4 << 20));
     transport.datagram_send_buffer_size(4 << 20);
-    transport.keep_alive_interval(Some(Duration::from_secs(20)));
+    // Let clients drive NAT keepalives according to their active/power-save state
+    // rather than waking sleeping mobile cellular modems every 20s from the server.
+    transport.keep_alive_interval(None);
     transport.tolerate_initial_ack_prefix(true);
-    if let Ok(idle) = quinn::IdleTimeout::try_from(Duration::from_secs(60)) {
+    if let Ok(idle) = quinn::IdleTimeout::try_from(Duration::from_secs(180)) {
         transport.max_idle_timeout(Some(idle));
     }
     transport

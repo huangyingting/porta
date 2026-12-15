@@ -415,6 +415,10 @@ private final class PortaAppleBridge: NSObject, FlutterStreamHandler {
   private var lastAccountDenial: String = ""
   private var reportTimer: Timer?
   private var observer: NSObjectProtocol?
+  private var backgroundObserver: NSObjectProtocol?
+  private var foregroundObserver: NSObjectProtocol?
+  private var appInForeground: Bool = true
+  private var lastWidgetSignature: String = ""
   private let logTimeFormatter: DateFormatter = {
     let f = DateFormatter()
     f.locale = Locale(identifier: "en_US_POSIX")
@@ -460,11 +464,31 @@ private final class PortaAppleBridge: NSObject, FlutterStreamHandler {
       }
       self.emitSnapshot()
     }
+    backgroundObserver = NotificationCenter.default.addObserver(
+      forName: UIApplication.didEnterBackgroundNotification,
+      object: nil,
+      queue: .main
+    ) { [weak self] _ in
+      guard let self else { return }
+      self.appInForeground = false
+      self.syncReportTimer(connected: false)
+    }
+    foregroundObserver = NotificationCenter.default.addObserver(
+      forName: UIApplication.willEnterForegroundNotification,
+      object: nil,
+      queue: .main
+    ) { [weak self] _ in
+      guard let self else { return }
+      self.appInForeground = true
+      self.emitSnapshot()
+    }
   }
 
   deinit {
     reportTimer?.invalidate()
     if let observer { NotificationCenter.default.removeObserver(observer) }
+    if let backgroundObserver { NotificationCenter.default.removeObserver(backgroundObserver) }
+    if let foregroundObserver { NotificationCenter.default.removeObserver(foregroundObserver) }
   }
 
   func register(messenger: FlutterBinaryMessenger) {
@@ -1343,7 +1367,7 @@ private final class PortaAppleBridge: NSObject, FlutterStreamHandler {
   }
 
   private func syncReportTimer(connected: Bool) {
-    if connected && eventSink != nil {
+    if connected && appInForeground && eventSink != nil {
       if reportTimer == nil {
         reportTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
           self?.refreshActiveReport { self?.sendSnapshotNow() }
@@ -1491,7 +1515,21 @@ private final class PortaAppleBridge: NSObject, FlutterStreamHandler {
 
   private func sendSnapshotNow() {
     let snap = snapshotDictionary()
-    PortaWidgetSnapshotStore.save(snapshot: snap)
+    // Persist App Group widget snapshot whenever any field displayed by the
+    // widget changes (status, connected, running, active/selected profile name,
+    // server, or transport), avoiding 3,600 redundant disk writes/hour during 1s ticks.
+    let profiles = snap["profiles"] as? [[String: Any]] ?? []
+    let activeId = snap["activeProfileId"] as? String ?? ""
+    let selectedId = snap["selectedProfileId"] as? String ?? ""
+    let chosen = profiles.first(where: { ($0["id"] as? String) == activeId && !activeId.isEmpty })
+      ?? profiles.first(where: { ($0["id"] as? String) == selectedId && !selectedId.isEmpty })
+      ?? profiles.first
+    let profileName = (chosen?["name"] as? String) ?? ""
+    let sig = "\(snap["status"] ?? "")|\(snap["connected"] ?? false)|\(snap["running"] ?? false)|\(activeId)|\(selectedId)|\(profileName)|\(snap["connectedServer"] ?? "")|\(snap["transport"] ?? "")"
+    if sig != lastWidgetSignature {
+      lastWidgetSignature = sig
+      PortaWidgetSnapshotStore.save(snapshot: snap)
+    }
     guard let sink = eventSink else { return }
     let payload: [String: Any] = [
       "event": "snapshot",
@@ -1560,7 +1598,7 @@ private final class PortaAppleBridge: NSObject, FlutterStreamHandler {
     let disconnecting = activeStatus == .disconnecting
     let hasError = !connected && !running && !disconnecting && (!lastDisconnectDetail.isEmpty || !lastAccountDenial.isEmpty)
     let tone = connected ? "connected" : (hasError ? "danger" : (running || disconnecting ? "working" : "offline"))
-    let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.1.88"
+    let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.1.89"
     let connectedAt = (connected ? activeConnectedDate : nil).map { isoFormatter.string(from: $0) } ?? ""
     let reportInfo = connected ? latestReportInfo : nil
     let accountInfo = reportInfo?["account"] as? [String: Any]

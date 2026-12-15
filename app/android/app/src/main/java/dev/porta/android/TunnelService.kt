@@ -59,6 +59,9 @@ class TunnelService : VpnService() {
     private val failClosed = AtomicBoolean(false)
     private val powerSaveMode = AtomicBoolean(false)
     private val migratingNetwork = AtomicBoolean(false)
+    private val idleMonitorLock = Object()
+    private val standbyPipeLock = Object()
+    private var standbyWakeWriteFd: FileDescriptor? = null
     private var powerReceiverRegistered = false
     @Volatile private var activeBaseVpnConfig: VpnConfiguration? = null
     private val selectedNetwork = AtomicReference<Network?>()
@@ -128,6 +131,22 @@ class TunnelService : VpnService() {
         val lowPower = pm != null && (!pm.isInteractive || pm.isDeviceIdleMode)
         if (powerSaveMode.getAndSet(lowPower) != lowPower) {
             nativeSession.get()?.setPowerSave(lowPower)
+            wakeStatsWorker()
+            synchronized(idleMonitorLock) {
+                idleMonitorLock.notifyAll()
+            }
+            if (!lowPower) {
+                // Screen turned back on: pre-warm immediately out of idle standby
+                // before the user finishes unlocking the device.
+                wakeIdleStandby()
+            }
+        }
+    }
+
+    private fun wakeIdleStandby() {
+        synchronized(standbyPipeLock) {
+            val fd = standbyWakeWriteFd ?: return
+            runCatching { Os.write(fd, byteArrayOf(1), 0, 1) }
         }
     }
 
@@ -143,8 +162,14 @@ class TunnelService : VpnService() {
             if (running.get()) {
                 logEvent("Re-probing gateways for fastest exit")
                 runCatching { Portamobile.notifyNetworkChange() }
+                wakeIdleStandby()
                 cancelCurrentTransportAttempt()
             }
+            return START_STICKY
+        }
+        if (intent?.action == ACTION_WAKE_STANDBY) {
+            wakeIdleStandby()
+            synchronized(idleMonitorLock) { idleMonitorLock.notifyAll() }
             return START_STICKY
         }
         val effectiveIntent = when {
@@ -405,6 +430,15 @@ class TunnelService : VpnService() {
                 } catch (_: DrainMigrationRequested) {
                     if (!isRunActive(runGeneration)) break
                     clearConnectionDetails(attemptToken)
+                    backoff.reset()
+                    continue
+                } catch (_: IdleStandbyRequested) {
+                    if (!isRunActive(runGeneration)) break
+                    // Keep the TUN interface alive (zero IP leak) while suspending
+                    // the transport with 0 keepalives / 0 radio wakeups until
+                    // ACTION_SCREEN_ON or a real unicast IP packet arrives on TUN.
+                    waitInIdleStandby(runGeneration)
+                    if (!isRunActive(runGeneration)) break
                     backoff.reset()
                     continue
                 } catch (error: Exception) {
@@ -955,6 +989,23 @@ class TunnelService : VpnService() {
                             break
                         }
                         if (!isRunActive(runGeneration) || !attemptActive.get()) break
+                        // Pause background manifest HTTP fetches while screen is off / Doze
+                        // so sleeping mobile devices never wake cellular radio every 30 min.
+                        if (powerSaveMode.get()) {
+                            synchronized(idleMonitorLock) {
+                                while (isRunActive(runGeneration) &&
+                                    attemptActive.get() &&
+                                    powerSaveMode.get()
+                                ) {
+                                    try {
+                                        idleMonitorLock.wait()
+                                    } catch (_: InterruptedException) {
+                                        return@Thread
+                                    }
+                                }
+                            }
+                            if (!isRunActive(runGeneration) || !attemptActive.get()) break
+                        }
                         val refreshDialer = Portamobile.newDialer()
                         val migrate = try {
                             // Porta's UID is excluded from the VPN so X.509/OCSP checks do not
@@ -988,26 +1039,87 @@ class TunnelService : VpnService() {
                     start()
                 }
             }
+            val idleStandby = AtomicBoolean(false)
+            val idleWatchdog = Thread({
+                var lastBytes = -1L
+                var idleSinceMs = 0L
+                while (isRunActive(runGeneration) && attemptActive.get()) {
+                    val lowPower = powerSaveMode.get() && isSmartStandbyEnabled(this)
+                    if (!lowPower) {
+                        lastBytes = -1L
+                        idleSinceMs = 0L
+                        synchronized(idleMonitorLock) {
+                            if (!isRunActive(runGeneration) || !attemptActive.get()) break
+                            if (!powerSaveMode.get() || !isSmartStandbyEnabled(this)) {
+                                try {
+                                    idleMonitorLock.wait()
+                                } catch (_: InterruptedException) {
+                                    break
+                                }
+                            }
+                        }
+                        continue
+                    }
+                    val currentBytes = activeSession.stats()?.let { (u, d) -> u + d } ?: lastBytes
+                    val nowMs = System.currentTimeMillis()
+                    if (lastBytes < 0L || currentBytes != lastBytes) {
+                        lastBytes = currentBytes
+                        idleSinceMs = nowMs
+                    } else if (nowMs - idleSinceMs >= IDLE_STANDBY_TIMEOUT_MILLIS) {
+                        logEvent("Screen off & idle for 90s; entering zero-heartbeat power-save standby")
+                        idleStandby.set(true)
+                        attemptActive.set(false)
+                        runCatching { activeSession.close() }
+                        break
+                    }
+                    val remainingMs = (IDLE_STANDBY_TIMEOUT_MILLIS - (nowMs - idleSinceMs))
+                        .coerceIn(5_000L, 30_000L)
+                    synchronized(idleMonitorLock) {
+                        if (!isRunActive(runGeneration) || !attemptActive.get()) break
+                        if (powerSaveMode.get() && isSmartStandbyEnabled(this)) {
+                            try {
+                                idleMonitorLock.wait(remainingMs)
+                            } catch (_: InterruptedException) {
+                                break
+                            }
+                        }
+                    }
+                }
+            }, "porta-idle-standby").apply {
+                isDaemon = true
+                start()
+            }
             try {
                 try {
                     activeSession.runTun(vpnPfd.fd, currentExcludeDomains)
                 } catch (error: Exception) {
+                    if (idleStandby.get() && isRunActive(runGeneration)) {
+                        throw IdleStandbyRequested()
+                    }
                     if (drainMigrating.get() && isRunActive(runGeneration)) {
                         throw DrainMigrationRequested()
                     }
                     throw classifyNativeSessionFailure(error, "Native tunnel stopped")
+                }
+                if (idleStandby.get() && isRunActive(runGeneration)) {
+                    throw IdleStandbyRequested()
                 }
                 if (drainMigrating.get() && isRunActive(runGeneration)) {
                     throw DrainMigrationRequested()
                 }
                 if (isRunActive(runGeneration)) throw IOException("Gateway closed the native tunnel")
             } finally {
+                attemptActive.set(false)
                 activeSession.stats()?.let { (sessionUp, sessionDown) ->
                     uploadedBytes.updateAndGet { cur -> maxOf(cur, previousUploadBase + sessionUp) }
                     downloadedBytes.updateAndGet { cur -> maxOf(cur, previousDownloadBase + sessionDown) }
                 }
+                idleWatchdog.interrupt()
+                synchronized(idleMonitorLock) { idleMonitorLock.notifyAll() }
                 manifestRefresher?.interrupt()
             }
+        } catch (error: IdleStandbyRequested) {
+            if (isRunActive(runGeneration)) throw error
         } catch (error: DrainMigrationRequested) {
             if (isRunActive(runGeneration)) throw error
         } catch (error: Exception) {
@@ -1436,22 +1548,6 @@ class TunnelService : VpnService() {
                     invalidate("Underlying network was lost")
                 }
             }
-
-            override fun onCapabilitiesChanged(
-                changed: Network,
-                capabilities: NetworkCapabilities,
-            ) {
-                if (changed == attemptNetwork.get() &&
-                    (!capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) ||
-                        capabilities.hasTransport(NetworkCapabilities.TRANSPORT_VPN))
-                ) {
-                    if (migratingNetwork.get()) {
-                        lostDuringMigration.set(true)
-                        return
-                    }
-                    invalidate("Underlying network is no longer usable")
-                }
-            }
         }
         connectivity.registerDefaultNetworkCallback(defaultCallback)
         try {
@@ -1514,6 +1610,8 @@ class TunnelService : VpnService() {
     private fun stopTunnel(message: String) {
         if (!running.getAndSet(false) && descriptor.get() == null) return
         generation.incrementAndGet()
+        wakeIdleStandby()
+        synchronized(idleMonitorLock) { idleMonitorLock.notifyAll() }
         closeNativeDialer()
         closeNativeSession()
         worker?.interrupt()
@@ -1701,12 +1799,58 @@ class TunnelService : VpnService() {
             var directPeers = ""
             var tickCount = 0L
             while (isRunActive(runGeneration)) {
+                val uiVisible = uiStatsActive.get() && !powerSaveMode.get()
+                val hasDynamicDomains = currentExcludeDomains.isNotEmpty()
+                if (!uiVisible) {
+                    // Event-driven standby: zero 1-second CPU wakeups and zero Binder
+                    // ACTION_STATS broadcasts while the app is backgrounded or screen-off.
+                    synchronized(statsWaitLock) {
+                        if (!isRunActive(runGeneration)) break
+                        if (!uiStatsActive.get() || powerSaveMode.get()) {
+                            try {
+                                if (hasDynamicDomains) {
+                                    statsWaitLock.wait(STANDBY_DYNAMIC_POLL_MILLIS)
+                                } else {
+                                    statsWaitLock.wait()
+                                }
+                            } catch (_: InterruptedException) {
+                                break
+                            }
+                        }
+                    }
+                    if (!isRunActive(runGeneration)) break
+                    if (!uiStatsActive.get() || powerSaveMode.get()) {
+                        if (hasDynamicDomains) {
+                            val active = nativeSession.get()
+                            if (active != null) {
+                                val polled = active.pollDynamicExcludes(lastDynamicVersion)
+                                if (polled != null) {
+                                    lastDynamicVersion = polled.first
+                                    applyDynamicDomainExcludes(polled.second, runGeneration)
+                                }
+                            }
+                        }
+                        continue
+                    }
+                    // Resuming foreground stats: reset rate baseline to avoid stale delta spike.
+                    val active = nativeSession.get()
+                    active?.stats()?.let { (sessionUp, sessionDown) ->
+                        val upBase = sessionUploadedBase.get()
+                        val downBase = sessionDownloadedBase.get()
+                        uploadedBytes.updateAndGet { cur -> maxOf(cur, upBase + sessionUp) }
+                        downloadedBytes.updateAndGet { cur -> maxOf(cur, downBase + sessionDown) }
+                    }
+                    previousDownload = downloadedBytes.get()
+                    previousUpload = uploadedBytes.get()
+                    previousTime = System.nanoTime()
+                }
                 try {
                     Thread.sleep(STATS_INTERVAL_MILLIS)
                 } catch (_: InterruptedException) {
                     break
                 }
                 if (!isRunActive(runGeneration)) break
+                if (!uiStatsActive.get() || powerSaveMode.get()) continue
                 tickCount++
                 val active = nativeSession.get()
                 if (active != null) {
@@ -1716,7 +1860,7 @@ class TunnelService : VpnService() {
                         uploadedBytes.updateAndGet { cur -> maxOf(cur, upBase + sessionUp) }
                         downloadedBytes.updateAndGet { cur -> maxOf(cur, downBase + sessionDown) }
                     }
-                    if (tickCount % 2L == 0L) {
+                    if (hasDynamicDomains && tickCount % 2L == 0L) {
                         val polled = active.pollDynamicExcludes(lastDynamicVersion)
                         if (polled != null) {
                             lastDynamicVersion = polled.first
@@ -1782,6 +1926,7 @@ class TunnelService : VpnService() {
         val stats = statsWorker
         statsWorker = null
         stats?.interrupt()
+        wakeStatsWorker()
         if (stats != null && stats !== Thread.currentThread()) {
             try {
                 stats.join(STATS_STOP_TIMEOUT_MILLIS)
@@ -1891,12 +2036,149 @@ class TunnelService : VpnService() {
         else -> value
     }
 
+    private fun waitInIdleStandby(runGeneration: Long) {
+        val tunPfd = descriptor.get() ?: return
+        val cfg = vpnConfiguration
+        val assignedV4 = cfg?.let { parseIPv4Address(it.address) }
+        val assignedV6 = cfg?.address6?.takeIf { it.isNotEmpty() }?.let(::parseIPv6Address)
+        updateConnectionStatus("Connected (Power Save)", runGeneration)
+        val pipe = try {
+            Os.pipe()
+        } catch (_: ErrnoException) {
+            return
+        }
+        val readPipe = pipe[0]
+        val writePipe = pipe[1]
+        synchronized(standbyPipeLock) {
+            standbyWakeWriteFd = writePipe
+        }
+        val scratch = ByteArray(MAX_VPN_PACKET_SIZE)
+        try {
+            val pollFds = arrayOf(
+                StructPollfd().apply {
+                    fd = tunPfd.fileDescriptor
+                    events = OsConstants.POLLIN.toShort()
+                },
+                StructPollfd().apply {
+                    fd = readPipe
+                    events = OsConstants.POLLIN.toShort()
+                },
+            )
+            while (isRunActive(runGeneration) &&
+                powerSaveMode.get() &&
+                isSmartStandbyEnabled(this) &&
+                descriptor.get() === tunPfd
+            ) {
+                pollFds[0].revents = 0
+                pollFds[1].revents = 0
+                val ready = try {
+                    // Infinite kernel wait (-1): literally 0 CPU/radio wakeups while idle.
+                    Os.poll(pollFds, -1)
+                } catch (err: ErrnoException) {
+                    if (err.errno == OsConstants.EINTR) continue
+                    break
+                }
+                if (ready <= 0) continue
+                if (pollFds[1].revents.toInt() != 0) {
+                    // Woken explicitly by screen-on, disconnect, or preference toggle.
+                    logEvent("Waking tunnel from power-save standby")
+                    break
+                }
+                val tunEvents = pollFds[0].revents.toInt()
+                if ((tunEvents and (OsConstants.POLLERR or OsConstants.POLLHUP or OsConstants.POLLNVAL)) != 0) {
+                    break
+                }
+                if ((tunEvents and OsConstants.POLLIN) != 0) {
+                    var shouldWake = false
+                    while (isRunActive(runGeneration) && descriptor.get() === tunPfd) {
+                        val count = try {
+                            Os.read(tunPfd.fileDescriptor, scratch, 0, scratch.size)
+                        } catch (err: ErrnoException) {
+                            if (err.errno == OsConstants.EAGAIN || err.errno == OsConstants.EINTR) break
+                            shouldWake = true
+                            break
+                        }
+                        if (count <= 0) break
+                        if (isWakeWorthyUnicastPacket(scratch, count, assignedV4, assignedV6)) {
+                            shouldWake = true
+                            break
+                        }
+                    }
+                    if (shouldWake) {
+                        logEvent("Outbound app traffic detected; resuming tunnel from power-save standby")
+                        break
+                    }
+                }
+            }
+        } finally {
+            synchronized(standbyPipeLock) {
+                if (standbyWakeWriteFd === writePipe) {
+                    standbyWakeWriteFd = null
+                }
+                runCatching { Os.close(writePipe) }
+            }
+            runCatching { Os.close(readPipe) }
+        }
+    }
+
+    private fun isWakeWorthyUnicastPacket(
+        packet: ByteArray,
+        length: Int,
+        assignedV4: ByteArray?,
+        assignedV6: ByteArray?,
+    ): Boolean {
+        if (length < 20) return false
+        val version = (packet[0].toInt() ushr 4) and 0x0F
+        if (version == 4) {
+            if (assignedV4 != null && !isAssignedIPv4Packet(packet, length, assignedV4)) {
+                return false
+            }
+            val dst0 = packet[16].toInt() and 0xFF
+            // Ignore multicast (224.0.0.0/4), broadcast (255.x), loopback (127.x), 0.x.
+            if (dst0 == 0 || dst0 == 127 || dst0 >= 224) return false
+            return true
+        }
+        if (version == 6 && length >= 40) {
+            if (assignedV6 != null && !isAssignedIPv6Packet(packet, length, assignedV6)) {
+                return false
+            }
+            val dst0 = packet[24].toInt() and 0xFF
+            val dst1 = packet[25].toInt() and 0xFF
+            // Ignore IPv6 multicast (ff00::/8) and link-local (fe80::/10).
+            if (dst0 == 0xFF || (dst0 == 0xFE && (dst1 and 0xC0) == 0x80)) return false
+            return true
+        }
+        return false
+    }
+
     companion object {
         const val ACTION_START = "dev.porta.android.START"
         const val ACTION_STOP = "dev.porta.android.STOP"
         const val ACTION_SWITCH_FASTEST = "dev.porta.android.SWITCH_FASTEST"
+        const val ACTION_WAKE_STANDBY = "dev.porta.android.WAKE_STANDBY"
         const val ACTION_STATUS = "dev.porta.android.STATUS"
         const val ACTION_STATS = "dev.porta.android.STATS"
+        private const val POWER_PREFERENCES = "porta-power-prefs"
+        private const val KEY_SMART_STANDBY = "smart_standby_enabled"
+        private const val IDLE_STANDBY_TIMEOUT_MILLIS = 90_000L
+
+        internal fun isSmartStandbyEnabled(context: Context): Boolean =
+            context.getSharedPreferences(POWER_PREFERENCES, MODE_PRIVATE)
+                .getBoolean(KEY_SMART_STANDBY, true)
+
+        internal fun setSmartStandbyEnabled(context: Context, enabled: Boolean) {
+            context.getSharedPreferences(POWER_PREFERENCES, MODE_PRIVATE)
+                .edit()
+                .putBoolean(KEY_SMART_STANDBY, enabled)
+                .apply()
+            if (!enabled && isRunning()) {
+                runCatching {
+                    context.startService(
+                        Intent(context, TunnelService::class.java).setAction(ACTION_WAKE_STANDBY),
+                    )
+                }
+            }
+        }
         const val EXTRA_SERVER = "server"
         const val EXTRA_BACKUP_SERVERS = "backupServers"
         const val EXTRA_ALLOW_LAN = "allowLan"
@@ -1920,6 +2202,21 @@ class TunnelService : VpnService() {
         const val EXTRA_ECH_CONFIG = "echConfig"
         private const val ATTESTATION_PREFERENCES = "porta-attestation"
         private const val MANIFEST_REFRESH_INTERVAL_MILLIS = 30L * 60L * 1000L
+        private const val STANDBY_DYNAMIC_POLL_MILLIS = 15_000L
+        private val uiStatsActive = AtomicBoolean(false)
+        private val statsWaitLock = Object()
+
+        internal fun setUiStatsActive(active: Boolean) {
+            if (uiStatsActive.getAndSet(active) != active) {
+                wakeStatsWorker()
+            }
+        }
+
+        private fun wakeStatsWorker() {
+            synchronized(statsWaitLock) {
+                statsWaitLock.notifyAll()
+            }
+        }
 
         /** Multicast and broadcast that local discovery (mDNS, SSDP) uses. */
         private val LOCAL_DISCOVERY = listOf(
@@ -2059,6 +2356,8 @@ class TunnelService : VpnService() {
     ) : Exception(message, cause)
 
     private class DrainMigrationRequested : Exception("Active gateway is draining")
+
+    private class IdleStandbyRequested : Exception("Entering zero-heartbeat power-save standby")
 }
 
 internal data class TrafficSnapshot(

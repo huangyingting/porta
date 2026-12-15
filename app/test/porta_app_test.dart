@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:io';
 
+import 'package:cupertino_ui/cupertino_ui.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter_test/flutter_test.dart';
 
@@ -29,7 +30,7 @@ class _FakeBackend extends PortaBackend {
 
   PortaSnapshot state = const PortaSnapshot(
     platform: 'linux',
-    version: '0.1.88',
+    version: '0.1.89',
     selectedProfileId: 'p1',
     status: 'Disconnected',
     detail: 'Choose a profile to connect securely.',
@@ -331,6 +332,8 @@ void main() {
     expect(find.textContaining('Tokyo Edge'), findsWidgets);
     expect(find.text('Fleet Auto'), findsWidgets);
     expect(find.text('China Direct'), findsWidgets);
+    // Connect tab must NOT duplicate the full ProfileCard list (zero redundancy).
+    expect(find.byType(ProfileCard), findsNothing);
 
     // Connect via primary hero button.
     await tester.tap(find.widgetWithText(FilledButton, 'Connect'));
@@ -339,13 +342,13 @@ void main() {
     expect(find.text('10.200.0.2'), findsOneWidget);
     expect(find.text('MTU 1280'), findsOneWidget);
 
-    // Stream live traffic samples.
+    // Stream live traffic samples via local ValueNotifier without rebuilding whole app.
     backend.emitTraffic(512 * 1024, 128 * 1024);
     backend.emitTraffic(1024 * 1024, 256 * 1024);
     await tester.pumpAndSettle();
     expect(find.text('1.0 MB/s'), findsOneWidget);
 
-    // Verify Profiles tab shows uniform rounded ProfileCard.
+    // Verify Profiles tab is the single authoritative home for ProfileCard.
     await tester.tap(
       find.descendant(
         of: find.byType(NavigationBar),
@@ -353,17 +356,26 @@ void main() {
       ),
     );
     await tester.pumpAndSettle();
+    expect(find.byType(ProfileCard), findsOneWidget);
     expect(find.text('Tokyo Edge'), findsOneWidget);
 
-    // Toggle to Chinese UI.
+    // Open Settings tab, toggle language to Chinese and back to English.
+    await tester.tap(
+      find.descendant(
+        of: find.byType(NavigationBar),
+        matching: find.text('Settings'),
+      ),
+    );
+    await tester.pumpAndSettle();
     await tester.tap(find.text('中'));
     await tester.pumpAndSettle();
-    expect(find.text('安全隧道'), findsOneWidget);
+    expect(find.text('设置'), findsWidgets);
 
-    // Toggle back to English and inspect Activity tab with filter + 2-step clear.
     await tester.tap(find.text('EN'));
     await tester.pumpAndSettle();
-    await tester.tap(find.text('Activity'));
+    // Open secondary Connection Log screen from Settings and verify filter + 2-step clear.
+    await tester.ensureVisible(find.text('Connection Log'));
+    await tester.tap(find.text('Connection Log'));
     await tester.pumpAndSettle();
 
     expect(find.textContaining('Loaded manifest fleet'), findsOneWidget);
@@ -830,15 +842,14 @@ void main() {
     final rail = tester.widget<NavigationRail>(find.byType(NavigationRail));
     expect(rail.extended, isFalse);
 
-    // Switch to Profiles tab via NavigationRail and verify 2-column layout.
-    await tester.tap(
+    // Unified Home workspace shows 2-column ProfileCard grid directly with no duplicate Profiles tab.
+    expect(
       find.descendant(
         of: find.byType(NavigationRail),
         matching: find.text('Profiles'),
       ),
+      findsNothing,
     );
-    await tester.pumpAndSettle();
-
     final cards = find.byType(ProfileCard);
     expect(cards, findsNWidgets(2));
     final firstPos = tester.getTopLeft(cards.at(0));
@@ -847,7 +858,7 @@ void main() {
     expect((secondPos.dy - firstPos.dy).abs(), lessThan(2.0));
 
     // Opening Add Profile on tablet uses a centered Dialog instead of a bottom sheet.
-    await tester.tap(find.byTooltip('Add Profile'));
+    await tester.tap(find.byTooltip('Add Profile').first);
     await tester.pumpAndSettle();
     expect(find.byType(Dialog), findsOneWidget);
     expect(
@@ -1182,7 +1193,7 @@ void main() {
     await tester.pumpAndSettle();
 
     expect(find.text('Update available: v9.9.9'), findsOneWidget);
-    expect(find.text('Copy Portal URL'), findsOneWidget);
+    expect(find.text('Download Update'), findsOneWidget);
 
     await tester.tap(find.byIcon(Icons.close_rounded));
     await tester.pumpAndSettle();
@@ -1220,10 +1231,24 @@ void main() {
     await tester.pumpWidget(PortaApp(controller: controller));
     await tester.pumpAndSettle();
 
-    await tester.tap(find.byTooltip('Network Diagnostics'));
+    await tester.tap(
+      find.descendant(
+        of: find.byType(NavigationRail),
+        matching: find.text('Settings'),
+      ),
+    );
+    await tester.pumpAndSettle();
+    await tester.ensureVisible(find.text('Network Diagnostics'));
+    await tester.tap(find.text('Network Diagnostics'));
     await tester.pumpAndSettle();
 
-    expect(find.text('Network Diagnostics'), findsOneWidget);
+    expect(
+      find.descendant(
+        of: find.byType(Dialog),
+        matching: find.text('Network Diagnostics'),
+      ),
+      findsOneWidget,
+    );
     expect(find.text('Profile configuration'), findsOneWidget);
     expect(find.text('Gateway reachability'), findsOneWidget);
     expect(find.textContaining('42 ms'), findsOneWidget);
@@ -1981,6 +2006,100 @@ void main() {
     expect(ctrl.snapshot.profiles.first.bypassChina, isTrue);
     ctrl.dispose();
   });
+
+  test('Authenticated update download mints /v1/portal-ticket URL and falls back cleanly on 404',
+      () async {
+    final openedUrls = <String>[];
+    final backend = _UpdateTicketFakeBackend(openedUrls: openedUrls);
+    var requestedToken = '';
+    final ctrl = PortaController(
+      backend: backend,
+      updateChecker: UpdateChecker(
+        fetchVersion: (_, _) async => '9.9.9',
+        fetchPortalTicket: (uri, token, _) async {
+          expect(uri.host, 'porta-sg.i-csu.org');
+          expect(uri.port, 443);
+          expect(uri.path, '/v1/portal-ticket');
+          requestedToken = token;
+          return 'https://porta-sg.i-csu.org/join#invite=signed-ticket-xyz';
+        },
+      ),
+    );
+    await ctrl.start();
+    final res = await ctrl.openAuthenticatedUpdateDownload();
+    expect(requestedToken, 'tok_live_abc');
+    expect(res.opened, isTrue);
+    expect(res.authenticated, isTrue);
+    expect(res.url, 'https://porta-sg.i-csu.org/join#invite=signed-ticket-xyz');
+    expect(openedUrls, <String>['https://porta-sg.i-csu.org/join#invite=signed-ticket-xyz']);
+    ctrl.dispose();
+
+    // Older server lacking /v1/portal-ticket falls back to /access + saved token.
+    final fallbackUrls = <String>[];
+    final fallbackBackend = _UpdateTicketFakeBackend(openedUrls: fallbackUrls);
+    final ctrlFallback = PortaController(
+      backend: fallbackBackend,
+      updateChecker: UpdateChecker(
+        fetchVersion: (_, _) async => '9.9.9',
+        fetchPortalTicket: (_, _, _) async => null,
+      ),
+    );
+    await ctrlFallback.start();
+    final fb = await ctrlFallback.openAuthenticatedUpdateDownload();
+    expect(fb.authenticated, isFalse);
+    expect(fb.url, 'https://porta-sg.i-csu.org/access');
+    expect(fb.fallbackToken, 'tok_live_abc');
+    expect(fallbackUrls, <String>['https://porta-sg.i-csu.org/access']);
+    ctrlFallback.dispose();
+  });
+
+  testWidgets('iOS phone layout uses native CupertinoNavigationBar, CupertinoTabBar and CupertinoListSection',
+      (WidgetTester tester) async {
+    tester.view.physicalSize = const Size(390, 844);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(() {
+      tester.view.resetPhysicalSize();
+      tester.view.resetDevicePixelRatio();
+    });
+
+    final backend = _IosFakeBackend();
+    final ctrl = PortaController(backend: backend);
+    await tester.pumpWidget(PortaApp(controller: ctrl));
+    await tester.pumpAndSettle();
+
+    expect(find.byType(CupertinoNavigationBar), findsOneWidget);
+    expect(find.byType(CupertinoTabBar), findsOneWidget);
+    expect(find.byType(NavigationBar), findsNothing);
+    expect(find.byType(ProfileCard), findsNothing);
+
+    await tester.tap(
+      find.descendant(
+        of: find.byType(CupertinoTabBar),
+        matching: find.text('Settings'),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(find.byType(CupertinoListSection), findsWidgets);
+    expect(find.byType(CupertinoSwitch), findsOneWidget);
+
+    ctrl.dispose();
+  });
+}
+
+class _UpdateTicketFakeBackend extends _AccountShareFakeBackend {
+  _UpdateTicketFakeBackend({required this.openedUrls});
+  final List<String> openedUrls;
+
+  @override
+  Future<bool> openExternalUrl(String url) async {
+    openedUrls.add(url);
+    return true;
+  }
+}
+
+class _IosFakeBackend extends _FakeBackend {
+  @override
+  String get platformName => 'ios';
 }
 
 class _AccountShareFakeBackend extends _FakeBackend {
