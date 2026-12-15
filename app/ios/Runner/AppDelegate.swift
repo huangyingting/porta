@@ -646,7 +646,14 @@ private final class PortaAppleBridge: NSObject, FlutterStreamHandler {
       result(true)
     case "openExternalUrl":
       let raw = (args["url"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-      if let url = URL(string: raw), let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https" {
+      let hasControl = raw.unicodeScalars.contains { $0.value < 0x20 || $0.value == 0x7F }
+      if !hasControl,
+         let comps = URLComponents(string: raw),
+         let scheme = comps.scheme?.lowercased(),
+         (scheme == "http" || scheme == "https"),
+         let host = comps.host, !host.isEmpty,
+         comps.user == nil, comps.password == nil,
+         let url = comps.url {
         DispatchQueue.main.async {
           UIApplication.shared.open(url, options: [:]) { ok in
             result(ok)

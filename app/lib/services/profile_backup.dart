@@ -307,9 +307,14 @@ class ProfileBackupCodec {
         'thumbprint=${Uri.encodeQueryComponent(thumbprint)}',
       if (profile.relay.isNotEmpty)
         'relay=${Uri.encodeQueryComponent(profile.relay)}',
-      for (final r in relays) 'relays=${Uri.encodeQueryComponent(r)}',
+      for (final r in relays) 'relay=${Uri.encodeQueryComponent(r)}',
       if (profile.transport.isNotEmpty)
         'transport=${Uri.encodeQueryComponent(profile.transport)}',
+      ...appendEvasionQueryParams(
+        evasion: profile.evasion,
+        tlsEch: profile.tlsEch,
+        echConfig: profile.echConfig,
+      ),
       if (profile.bypassChina) 'bypass_china=1',
       if (profile.allowLan) 'allow_lan=1',
       for (final r in profile.excludeRoutes)
@@ -318,6 +323,54 @@ class ProfileBackupCodec {
         'exclude_domain=${Uri.encodeQueryComponent(d)}',
     ];
     return 'porta://profile?${params.join('&')}';
+  }
+
+  /// Encodes DPI evasion (`off`/`auto`/`aggressive` or fine-grained JSON) and
+  /// RFC 9849 ECH parameters into canonical `porta://profile?...` query items.
+  static List<String> appendEvasionQueryParams({
+    required String evasion,
+    required String tlsEch,
+    required String echConfig,
+  }) {
+    final params = <String>[];
+    final trimmedEvasion = evasion.trim();
+    if (trimmedEvasion.startsWith('{')) {
+      try {
+        final decoded = jsonDecode(trimmedEvasion);
+        if (decoded is Map) {
+          final frag = (decoded['tls_fragment'] ?? '').toString().trim();
+          final sni = (decoded['tls_sni_mode'] ?? '').toString().trim();
+          final pad = decoded['tls_padding'];
+          final quic = (decoded['quic_evasion'] ?? '').toString().trim();
+          if (frag.isNotEmpty && frag != 'off') {
+            params.add('tls_fragment=${Uri.encodeQueryComponent(frag)}');
+          }
+          if (sni.isNotEmpty && sni != 'normal') {
+            params.add('tls_sni_mode=${Uri.encodeQueryComponent(sni)}');
+          }
+          if (pad is num && pad.toInt() > 0) {
+            params.add('tls_padding=${pad.toInt()}');
+          }
+          if (quic.isNotEmpty && quic != 'off') {
+            params.add('quic_evasion=${Uri.encodeQueryComponent(quic)}');
+          }
+        }
+      } catch (_) {}
+    } else if (trimmedEvasion.isNotEmpty &&
+        trimmedEvasion != 'off' &&
+        trimmedEvasion != 'custom') {
+      params.add('evasion=${Uri.encodeQueryComponent(trimmedEvasion)}');
+    }
+    final trimmedEch = tlsEch.trim();
+    final trimmedEchConfig = echConfig.trim();
+    if (trimmedEch.isNotEmpty &&
+        (trimmedEch != 'off' || trimmedEchConfig.isNotEmpty)) {
+      params.add('tls_ech=${Uri.encodeQueryComponent(trimmedEch)}');
+    }
+    if (trimmedEchConfig.isNotEmpty) {
+      params.add('ech_config=${Uri.encodeQueryComponent(trimmedEchConfig)}');
+    }
+    return params;
   }
 
   /// Decrypts and authenticates a `.porta-backup` JSON string using [passphrase]
@@ -433,7 +486,9 @@ class ProfileBackupCodec {
           trustedWifiSsids: profile.trustedWifiSsids,
           strictLeakGuard: profile.strictLeakGuard,
           onDemandMode: profile.onDemandMode,
-          localProxy: profile.localProxy,
+          localProxy: isValidLocalProxyAddr(profile.localProxy)
+              ? profile.localProxy
+              : '',
           appMode: profile.appMode,
           apps: profile.apps,
         ),

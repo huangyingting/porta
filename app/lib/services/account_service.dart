@@ -175,11 +175,30 @@ class PortaAccountService {
     }
     for (final raw in cookies) {
       final pair = raw.split(';').first.trim();
-      if (pair.startsWith('porta_portal=')) {
+      if (pair.startsWith('porta_session=')) {
         return pair;
       }
     }
-    return cookies.first.split(';').first.trim();
+    throw const AccountServiceException(
+      'Gateway did not return a porta_session cookie.',
+    );
+  }
+
+  static Future<void> _signOutCookie(
+    HttpClient client,
+    Uri origin,
+    String cookie,
+  ) async {
+    try {
+      final req = await client
+          .postUrl(origin.resolve('/portal/logout'))
+          .timeout(_timeout);
+      req.followRedirects = false;
+      req.headers.set('Origin', origin.toString());
+      req.headers.set(HttpHeaders.cookieHeader, cookie);
+      final resp = await req.close().timeout(_timeout);
+      await resp.drain<void>();
+    } catch (_) {}
   }
 
   Future<AccountOverview> fetchAccount({
@@ -196,8 +215,9 @@ class PortaAccountService {
     }
     final origin = _canonicalOrigin(gatewayOrigin);
     final client = HttpClient()..connectionTimeout = _timeout;
+    String? cookie;
     try {
-      final cookie = await _signInCookie(client, origin, token.trim());
+      cookie = await _signInCookie(client, origin, token.trim());
       final req = await client
           .getUrl(origin.resolve('/portal/api/account'))
           .timeout(_timeout);
@@ -220,6 +240,9 @@ class PortaAccountService {
     } catch (e) {
       throw AccountServiceException('Could not reach gateway portal: $e');
     } finally {
+      if (cookie != null) {
+        await _signOutCookie(client, origin, cookie);
+      }
       client.close(force: true);
     }
   }
@@ -237,8 +260,9 @@ class PortaAccountService {
     }
     final origin = _canonicalOrigin(gatewayOrigin);
     final client = HttpClient()..connectionTimeout = _timeout;
+    String? cookie;
     try {
-      final cookie = await _signInCookie(client, origin, token.trim());
+      cookie = await _signInCookie(client, origin, token.trim());
       final encodedId = Uri.encodeComponent(deviceId.trim());
       final req = await client
           .deleteUrl(origin.resolve('/portal/api/devices/$encodedId'))
@@ -263,6 +287,9 @@ class PortaAccountService {
     } catch (e) {
       throw AccountServiceException('Could not remove device: $e');
     } finally {
+      if (cookie != null) {
+        await _signOutCookie(client, origin, cookie);
+      }
       client.close(force: true);
     }
   }

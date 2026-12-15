@@ -213,10 +213,13 @@ class PortaController extends ChangeNotifier {
         submitIncomingProfileUri(launchedLink);
       }
       _trayBridge ??= DesktopTrayBridge(
-        onToggleConnection: togglePrimaryConnection,
+        onToggleConnection: () async {
+          if (_disposed || appLocked) return;
+          await togglePrimaryConnection();
+        },
         onDeepLink: submitIncomingProfileUri,
         onSelectProfile: (id) async {
-          if (_disposed) return;
+          if (_disposed || appLocked) return;
           final wasRunning = _snapshot.running || _snapshot.connected;
           if (wasRunning && id != _snapshot.activeProfileId) {
             await disconnect();
@@ -229,7 +232,7 @@ class PortaController extends ChangeNotifier {
           }
         },
         onFastestExit: () async {
-          if (_disposed) return;
+          if (_disposed || appLocked) return;
           final target = _snapshot.activeProfile ?? _snapshot.selectedProfile;
           if (target != null && target.backupServers.isNotEmpty) {
             await selectFastestGateway(target);
@@ -241,6 +244,7 @@ class PortaController extends ChangeNotifier {
           unawaited(probeAllGateways());
         },
       )..attach();
+      _syncLockAndTray();
       unawaited(
         _trayBridge!.consumeInitialLink().then((trayLaunchLink) {
           if (trayLaunchLink != null && !_disposed) {
@@ -319,7 +323,7 @@ class PortaController extends ChangeNotifier {
     if (resetHistory) {
       _trafficHistory.clear();
     }
-    _trayBridge?.syncSnapshot(_snapshot);
+    _trayBridge?.syncSnapshot(_snapshot, locked: appLocked);
     final notices = _noticeTracker.evaluate(_snapshot, strings);
     if (notices.isNotEmpty) {
       _latestNotice = notices.last;
@@ -694,19 +698,27 @@ class PortaController extends ChangeNotifier {
     }
   }
 
+  void _syncLockAndTray() {
+    _trayBridge?.syncSnapshot(_snapshot, locked: appLocked);
+    unawaited(backend.setAppLocked(appLocked));
+  }
+
   Future<void> enableAppLock({String? pin, bool useBiometrics = true}) async {
     await _appLock.enable(pin: pin, useBiometrics: useBiometrics);
+    _syncLockAndTray();
     _notify();
   }
 
   Future<void> disableAppLock() async {
     await _appLock.disable();
+    _syncLockAndTray();
     _notify();
   }
 
   void lockAppIfEnabled() {
     if (_appLock.enabled && !_appLock.locked) {
       _appLock.lockIfEnabled();
+      _syncLockAndTray();
       _notify();
     }
   }
@@ -715,6 +727,7 @@ class PortaController extends ChangeNotifier {
     final ok = await backend.authenticateBiometric(strings.unlockPorta);
     if (ok) {
       _appLock.markUnlocked();
+      _syncLockAndTray();
       _notify();
     }
     return ok;
@@ -723,6 +736,7 @@ class PortaController extends ChangeNotifier {
   bool unlockWithPin(String pin) {
     final ok = _appLock.verifyPin(pin);
     if (ok) {
+      _syncLockAndTray();
       _notify();
     }
     return ok;
@@ -731,25 +745,34 @@ class PortaController extends ChangeNotifier {
   Future<bool> unlockWithPinAsync(String pin) async {
     final ok = await _appLock.verifyPinAsync(pin);
     if (ok) {
+      _syncLockAndTray();
       _notify();
     }
     return ok;
   }
 
-  /// Builds a passphrase-encrypted `.porta-backup` payload in a background
-  /// isolate (including Keychain/Keystore tokens & fleet metadata when the
-  /// native bridge supplies them) and saves it to a `.porta-backup` file.
+  /// Builds a passphrase-encrypted `.porta-backup` payload (either inside the
+  /// privileged desktop daemon/service when running elevated, or in a background
+  /// isolate from in-sandbox Keychain/Keystore profiles) and saves it to disk.
   Future<({String encoded, String? filePath, bool includesSecrets})>
       exportEncryptedBackup(String passphrase) async {
-    final nativeProfiles = await backend.exportBackupProfiles();
-    final includesSecrets = nativeProfiles != null && nativeProfiles.isNotEmpty;
-    final rawProfiles = includesSecrets
-        ? nativeProfiles
-        : _snapshot.profiles.map((p) => p.toJson()).toList(growable: false);
-    final encoded = await ProfileBackupCodec.encryptRawProfilesAsync(
-      rawProfiles: rawProfiles,
-      passphrase: passphrase,
-    );
+    final privilegedEncoded = await backend.exportEncryptedBackup(passphrase);
+    final String encoded;
+    final bool includesSecrets;
+    if (privilegedEncoded != null && privilegedEncoded.isNotEmpty) {
+      encoded = privilegedEncoded;
+      includesSecrets = true;
+    } else {
+      final nativeProfiles = await backend.exportBackupProfiles();
+      includesSecrets = nativeProfiles != null && nativeProfiles.isNotEmpty;
+      final rawProfiles = includesSecrets
+          ? nativeProfiles
+          : _snapshot.profiles.map((p) => p.toJson()).toList(growable: false);
+      encoded = await ProfileBackupCodec.encryptRawProfilesAsync(
+        rawProfiles: rawProfiles,
+        passphrase: passphrase,
+      );
+    }
     String? path;
     try {
       final p = await backend.exportBackupFile(encoded);
@@ -782,17 +805,17 @@ class PortaController extends ChangeNotifier {
   }
 
   /// Toggles `bypassChina` ("China Direct" vs "Global") directly from the
-  /// Overview card, performing a clean stop -> save -> reconnect cycle on
-  /// active desktop profiles where live edits are disallowed.
+  /// Overview card, performing a clean stop -> save -> reconnect cycle whenever
+  /// the target profile is active so live routing stays in sync across every
+  /// platform (Linux, Windows, macOS, Android, and iOS).
   Future<bool> toggleBypassChina(PortaProfile profile) async {
     final nextBypass = !profile.bypassChina;
-    final wasActiveDesktop = profile.active &&
-        (_snapshot.running || _snapshot.connected) &&
-        (_snapshot.platform == 'linux' || _snapshot.platform == 'windows');
+    final wasActive = profile.active &&
+        (_snapshot.running || _snapshot.connected);
     _busyCount++;
     _notify();
     try {
-      if (wasActiveDesktop) {
+      if (wasActive) {
         await disconnect();
         if (_disposed) return false;
         final stopped = await _waitUntilTunnelStopped();
@@ -836,7 +859,7 @@ class PortaController extends ChangeNotifier {
           apps: backend.supportsPerAppSplitTunnel ? profile.apps : null,
         ),
       );
-      if (wasActiveDesktop && ok && !_disposed) {
+      if (wasActive && ok && !_disposed) {
         await connectProfile(profile.id);
       }
       return ok;
@@ -846,8 +869,9 @@ class PortaController extends ChangeNotifier {
     }
   }
 
-  /// Resolves the active profile's stored access token and gateway origin to
-  /// query self-service account quota and enrolled devices.
+  /// Resolves a profile's stored access token and its OWN gateway origin to
+  /// query self-service account quota and enrolled devices (never sending one
+  /// profile's token to a different active profile's gateway).
   Future<({String origin, String token})> _resolvePortalCredentials(
     PortaProfile profile,
   ) async {
@@ -857,7 +881,10 @@ class PortaController extends ChangeNotifier {
           orElse: () => null,
         );
     final token = (match?['token'] ?? '').toString().trim();
-    final origin = _snapshot.connectedServer.isNotEmpty
+    final useConnectedOrigin = _snapshot.connected &&
+        _snapshot.activeProfileId == profile.id &&
+        _snapshot.connectedServer.isNotEmpty;
+    final origin = useConnectedOrigin
         ? _snapshot.connectedServer
         : (profile.serverUrl.isNotEmpty
             ? profile.serverUrl
@@ -876,6 +903,14 @@ class PortaController extends ChangeNotifier {
   }
 
   Future<AccountOverview> fetchAccountOverview(PortaProfile profile) async {
+    try {
+      final proxied = await backend.fetchProfileAccount(profile.id);
+      if (proxied != null) {
+        return AccountOverview.fromJson(proxied);
+      }
+    } on PortaBackendException catch (e) {
+      throw AccountServiceException(e.message);
+    }
     final creds = await _resolvePortalCredentials(profile);
     return accountService.fetchAccount(
       gatewayOrigin: creds.origin,
@@ -884,6 +919,12 @@ class PortaController extends ChangeNotifier {
   }
 
   Future<void> forgetEnrolledDevice(PortaProfile profile, String deviceId) async {
+    try {
+      final proxied = await backend.forgetProfileDevice(profile.id, deviceId);
+      if (proxied != null) return;
+    } on PortaBackendException catch (e) {
+      throw AccountServiceException(e.message);
+    }
     final creds = await _resolvePortalCredentials(profile);
     await accountService.forgetDevice(
       gatewayOrigin: creds.origin,
@@ -945,9 +986,14 @@ class PortaController extends ChangeNotifier {
       if (thumbprint.isNotEmpty)
         'thumbprint=${Uri.encodeQueryComponent(thumbprint)}',
       if (p.relay.isNotEmpty) 'relay=${Uri.encodeQueryComponent(p.relay)}',
-      for (final r in relays) 'relays=${Uri.encodeQueryComponent(r)}',
+      for (final r in relays) 'relay=${Uri.encodeQueryComponent(r)}',
       if (p.transport.isNotEmpty)
         'transport=${Uri.encodeQueryComponent(p.transport)}',
+      ...ProfileBackupCodec.appendEvasionQueryParams(
+        evasion: p.evasion,
+        tlsEch: p.tlsEch,
+        echConfig: p.echConfig,
+      ),
       if (p.bypassChina) 'bypass_china=1',
       if (p.allowLan) 'allow_lan=1',
       for (final r in p.excludeRoutes) 'exclude=${Uri.encodeQueryComponent(r)}',
@@ -967,9 +1013,10 @@ class PortaController extends ChangeNotifier {
   }
 
   /// Formats a ready-to-paste shell environment command for [localProxySpec].
+  /// Strictly rejects malformed or injected specs to prevent shell command injection.
   static String formatProxyEnvCommand(String localProxySpec, String platform) {
     final trimmed = localProxySpec.trim();
-    if (trimmed.isEmpty) return '';
+    if (trimmed.isEmpty || !isValidLocalProxyAddr(trimmed)) return '';
     final barePort = int.tryParse(trimmed);
     var hostPort = barePort != null ? '127.0.0.1:$barePort' : trimmed;
     if (hostPort.startsWith('0.0.0.0:')) {

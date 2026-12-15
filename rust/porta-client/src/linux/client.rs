@@ -1770,7 +1770,7 @@ async fn run_connection(
         Duration::from_secs(1),
     );
     progress.set_missed_tick_behavior(MissedTickBehavior::Skip);
-    let mut sleep_watch = crate::sleep_watch::SleepWakeDetector::default();
+    let mut wake_rx = crate::sleep_watch::spawn_wake_watcher(pumps.clone());
     let mut direct = connection.direct_peers();
     let result = loop {
         tokio::select! {
@@ -1836,28 +1836,30 @@ async fn run_connection(
                     }
                 }
             }
-            _ = progress.tick() => {
-                if let Some(gap) = sleep_watch.poll_wake_gap() {
-                    crate::notify_network_change();
-                    if connection.transport == Transport::Http3
-                        && connection.migrate_network(None).await.is_ok()
-                    {
-                        observer(runtime.event(
-                            State::Connected,
-                            format!(
-                                "System resumed after {}s sleep; migrated HTTP/3 session seamlessly",
-                                gap.as_secs()
-                            ),
-                        ));
-                    } else {
-                        break SessionExit::Run(RunError::Tunnel(ClientError::retryable(
-                            format!(
-                                "system resumed after {}s sleep; refreshing tunnel",
-                                gap.as_secs()
-                            ),
-                        )));
-                    }
+            Some(gap) = wake_rx.recv() => {
+                crate::notify_network_change();
+                if connection.transport == Transport::Http3
+                    && connection.migrate_network(None).await.is_ok()
+                {
+                    // Drain any wake event queued while migration was running.
+                    while wake_rx.try_recv().is_ok() {}
+                    observer(runtime.event(
+                        State::Connected,
+                        format!(
+                            "System resumed after {}s sleep; migrated HTTP/3 session seamlessly",
+                            gap.as_secs()
+                        ),
+                    ));
+                } else {
+                    break SessionExit::Run(RunError::Tunnel(ClientError::retryable(
+                        format!(
+                            "system resumed after {}s sleep; refreshing tunnel",
+                            gap.as_secs()
+                        ),
+                    )));
                 }
+            }
+            _ = progress.tick() => {
                 runtime.account = connection.account();
                 observer(runtime.event(State::Connected, "Connected"));
             }

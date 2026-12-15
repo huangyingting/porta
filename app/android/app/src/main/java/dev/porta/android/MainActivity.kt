@@ -369,9 +369,12 @@ class MainActivity : FlutterActivity() {
                 }
                 "openExternalUrl" -> {
                     val raw = call.argument<String>("url")?.trim().orEmpty()
-                    val uri = runCatching { Uri.parse(raw) }.getOrNull()
+                    val hasControl = raw.any { it.code < 0x20 || it.code == 0x7F }
+                    val uri = if (hasControl) null else runCatching { Uri.parse(raw) }.getOrNull()
                     val scheme = uri?.scheme?.lowercase(Locale.ROOT)
-                    if (uri == null || (scheme != "http" && scheme != "https")) {
+                    val host = uri?.host.orEmpty()
+                    val userInfo = uri?.userInfo.orEmpty()
+                    if (uri == null || (scheme != "http" && scheme != "https") || host.isEmpty() || userInfo.isNotEmpty()) {
                         result.success(false)
                         return
                     }

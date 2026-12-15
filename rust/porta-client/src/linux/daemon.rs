@@ -198,7 +198,16 @@ enum Request {
     /// Lift protection for a while so the user can sign in to the network.
     SignInNetwork,
     ClearActivity,
-    ExportBackupProfiles,
+    ExportEncryptedBackup {
+        passphrase: String,
+    },
+    AccountOverview {
+        id: String,
+    },
+    ForgetDevice {
+        id: String,
+        device_id: String,
+    },
 }
 
 #[derive(Debug, Serialize)]
@@ -206,7 +215,9 @@ struct Response {
     #[serde(skip_serializing_if = "Option::is_none")]
     snapshot: Option<Snapshot>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    profiles: Option<Vec<serde_json::Value>>,
+    backup: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    account: Option<serde_json::Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     error: Option<String>,
 }
@@ -407,6 +418,7 @@ pub async fn run(config: DaemonConfig, cancellation: &CancellationToken) -> Resu
 impl Daemon {
     /// Answers one request per connection.
     async fn serve(self: Arc<Self>, stream: UnixStream) {
+        let peer_uid = stream.peer_cred().ok().map(|cred| cred.uid());
         let (reader, mut writer) = stream.into_split();
         let mut reader = BufReader::new(reader.take(MAX_REQUEST as u64));
         let mut line = String::new();
@@ -416,36 +428,89 @@ impl Daemon {
                 _ => return,
             }
             let response = match serde_json::from_str::<Request>(line.trim()) {
-                Ok(Request::ExportBackupProfiles) => {
+                Ok(Request::ExportEncryptedBackup { passphrase }) => {
                     if self.lock_status().shutting_down {
                         Response {
                             snapshot: None,
-                            profiles: None,
+                            backup: None,
+                            account: None,
                             error: Some("Porta daemon is shutting down".to_owned()),
                         }
-                    } else {
+                    } else if peer_uid != Some(0) {
                         Response {
                             snapshot: None,
-                            profiles: Some(self.export_backup_profiles()),
-                            error: None,
+                            backup: None,
+                            account: None,
+                            error: Some(
+                                "Encrypted backup export requires root privileges so daemon-stored credentials stay isolated from unprivileged local processes."
+                                    .to_owned(),
+                            ),
                         }
+                    } else {
+                        match self.export_encrypted_backup(&passphrase) {
+                            Ok(encoded) => Response {
+                                snapshot: None,
+                                backup: Some(encoded),
+                                account: None,
+                                error: None,
+                            },
+                            Err(error) => Response {
+                                snapshot: None,
+                                backup: None,
+                                account: None,
+                                error: Some(error),
+                            },
+                        }
+                    }
+                }
+                Ok(Request::AccountOverview { id }) => match self.account_overview(&id).await {
+                    Ok(account) => Response {
+                        snapshot: None,
+                        backup: None,
+                        account: Some(account),
+                        error: None,
+                    },
+                    Err(error) => Response {
+                        snapshot: None,
+                        backup: None,
+                        account: None,
+                        error: Some(error),
+                    },
+                },
+                Ok(Request::ForgetDevice { id, device_id }) => {
+                    match self.forget_device(&id, &device_id).await {
+                        Ok(()) => Response {
+                            snapshot: Some(self.snapshot()),
+                            backup: None,
+                            account: None,
+                            error: None,
+                        },
+                        Err(error) => Response {
+                            snapshot: None,
+                            backup: None,
+                            account: None,
+                            error: Some(error),
+                        },
                     }
                 }
                 Ok(request) => match self.handle(request) {
                     Ok(snapshot) => Response {
                         snapshot: Some(snapshot),
-                        profiles: None,
+                        backup: None,
+                        account: None,
                         error: None,
                     },
                     Err(error) => Response {
                         snapshot: None,
-                        profiles: None,
+                        backup: None,
+                        account: None,
                         error: Some(error),
                     },
                 },
                 Err(error) => Response {
                     snapshot: None,
-                    profiles: None,
+                    backup: None,
+                    account: None,
                     error: Some(format!("invalid request: {error}")),
                 },
             };
@@ -472,46 +537,118 @@ impl Daemon {
             Request::RestoreNetwork => self.restore_network()?,
             Request::SignInNetwork => self.sign_in_network()?,
             Request::ClearActivity => self.lock_status().activity.clear(),
-            Request::ExportBackupProfiles => {}
+            Request::ExportEncryptedBackup { .. }
+            | Request::AccountOverview { .. }
+            | Request::ForgetDevice { .. } => {}
         }
         Ok(self.snapshot())
     }
 
-    fn export_backup_profiles(&self) -> Vec<serde_json::Value> {
-        let store = self.lock_store();
-        store
-            .profiles
-            .iter()
-            .map(|p| {
-                serde_json::json!({
-                    "id": p.id,
-                    "name": p.name,
-                    "serverUrl": p.server_url,
-                    "token": p.token,
-                    "backupServers": p.backup_servers,
-                    "manifestSources": p.manifest_sources,
-                    "manifestKey": p.manifest_key,
-                    "manifestSecret": p.manifest_secret,
-                    "dohUrls": p.doh_urls,
-                    "wsPath": p.ws_path,
-                    "tlsSni": p.tls_sni,
-                    "thumbprint": p.thumbprint,
-                    "relays": p.relays,
-                    "bypassChina": p.bypass_china,
-                    "transport": p.transport,
-                    "allowLan": p.allow_lan,
-                    "connectAtLogin": p.connect_at_login,
-                    "relay": p.relay,
-                    "browser": if p.browser.is_empty() { "auto" } else { &p.browser },
-                    "evasion": p.evasion.preset_label(),
-                    "tlsEch": p.evasion.tls_ech.as_str(),
-                    "echConfig": p.ech_config,
-                    "excludeRoutes": p.exclude_routes,
-                    "excludeDomains": p.exclude_domains,
-                    "localProxy": p.local_proxy,
+    fn resolve_portal_target(&self, id: &str) -> Result<(String, String, Option<String>), String> {
+        let trimmed_id = id.trim();
+        let (server_url, backup_servers, token, thumbprint) = {
+            let store = self.lock_store();
+            let profile = store
+                .profiles
+                .iter()
+                .find(|p| p.id == trimmed_id)
+                .ok_or_else(|| format!("profile {trimmed_id} was not found"))?;
+            (
+                profile.server_url.clone(),
+                profile.backup_servers.clone(),
+                profile.token.clone(),
+                profile.thumbprint.clone(),
+            )
+        };
+        let active_origin = {
+            let status = self.lock_status();
+            if status.connected
+                && status.active_id == trimmed_id
+                && !status.connected_server.trim().is_empty()
+            {
+                Some(status.connected_server.clone())
+            } else {
+                None
+            }
+        };
+        let origin = active_origin
+            .or_else(|| (!server_url.trim().is_empty()).then_some(server_url))
+            .or_else(|| backup_servers.into_iter().find(|s| !s.trim().is_empty()))
+            .ok_or_else(|| "Profile has no configured gateway URL.".to_owned())?;
+        Ok((
+            origin,
+            token,
+            (!thumbprint.trim().is_empty()).then_some(thumbprint),
+        ))
+    }
+
+    async fn account_overview(&self, id: &str) -> Result<serde_json::Value, String> {
+        if self.lock_status().shutting_down {
+            return Err("Porta daemon is shutting down".to_owned());
+        }
+        let (origin, token, thumbprint) = self.resolve_portal_target(id)?;
+        crate::portal_account::fetch_account(&origin, &token, thumbprint.as_deref()).await
+    }
+
+    async fn forget_device(&self, id: &str, device_id: &str) -> Result<(), String> {
+        if self.lock_status().shutting_down {
+            return Err("Porta daemon is shutting down".to_owned());
+        }
+        let (origin, token, thumbprint) = self.resolve_portal_target(id)?;
+        crate::portal_account::forget_device(&origin, &token, device_id, thumbprint.as_deref())
+            .await
+    }
+
+    fn export_encrypted_backup(&self, passphrase: &str) -> Result<String, String> {
+        let raw_profiles: Vec<serde_json::Value> = {
+            let store = self.lock_store();
+            store
+                .profiles
+                .iter()
+                .map(|p| {
+                    let evasion_value = if p.evasion.preset_label() == "custom" {
+                        serde_json::to_string(&p.evasion)
+                            .unwrap_or_else(|_| p.evasion.preset_label().to_owned())
+                    } else {
+                        p.evasion.preset_label().to_owned()
+                    };
+                    serde_json::json!({
+                        "id": p.id,
+                        "name": p.name,
+                        "serverUrl": p.server_url,
+                        "token": p.token,
+                        "backupServers": p.backup_servers,
+                        "manifestSources": p.manifest_sources,
+                        "manifestKey": p.manifest_key,
+                        "manifestSecret": p.manifest_secret,
+                        "dohUrls": p.doh_urls,
+                        "wsPath": p.ws_path,
+                        "tlsSni": p.tls_sni,
+                        "thumbprint": p.thumbprint,
+                        "relays": p.relays,
+                        "bypassChina": p.bypass_china,
+                        "transport": p.transport,
+                        "allowLan": p.allow_lan,
+                        "connectAtLogin": p.connect_at_login,
+                        "relay": p.relay,
+                        "browser": if p.browser.is_empty() { "auto" } else { &p.browser },
+                        "evasion": evasion_value,
+                        "tlsEch": p.evasion.tls_ech.as_str(),
+                        "echConfig": p.ech_config,
+                        "tcpEvasion": p.tcp_evasion,
+                        "tcpEvasionQueue": p.tcp_evasion_queue,
+                        "excludeRoutes": p.exclude_routes,
+                        "excludeDomains": p.exclude_domains,
+                        "localProxy": p.local_proxy,
+                    })
                 })
-            })
-            .collect()
+                .collect()
+        };
+        crate::backup::encrypt_profiles_backup(
+            &raw_profiles,
+            passphrase,
+            crate::backup::DEFAULT_ITERATIONS,
+        )
     }
 
     fn lock_status(&self) -> std::sync::MutexGuard<'_, Status> {
@@ -881,8 +1018,13 @@ impl Daemon {
                 && !raw_evasion.eq_ignore_ascii_case("custom")
                 && !preserve_uri_evasion
             {
-                let mut parsed = porta_wire::evasion::EvasionConfig::from_preset(raw_evasion)
-                    .map_err(|error| error.to_string())?;
+                let mut parsed = if raw_evasion.starts_with('{') {
+                    serde_json::from_str::<porta_wire::evasion::EvasionConfig>(raw_evasion)
+                        .map_err(|error| format!("invalid custom evasion JSON: {error}"))?
+                } else {
+                    porta_wire::evasion::EvasionConfig::from_preset(raw_evasion)
+                        .map_err(|error| error.to_string())?
+                };
                 parsed.tls_ech = evasion.tls_ech;
                 evasion = parsed;
             }

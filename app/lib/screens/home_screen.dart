@@ -1016,7 +1016,8 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
 
       return Column(
         children: <Widget>[
-          if (snap.profiles.length >= 4) ...<Widget>[
+          if (snap.profiles.length >= 4 ||
+              _profileSearchQuery.isNotEmpty) ...<Widget>[
             TextField(
               controller: _profileSearchCtrl,
               decoration: InputDecoration(

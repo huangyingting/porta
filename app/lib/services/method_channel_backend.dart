@@ -341,11 +341,20 @@ class MethodChannelBackend extends PortaBackend {
   }
 
   @override
+  Future<void> setAppLocked(bool locked) async {
+    if (platformName != 'macos') return;
+    try {
+      await _methodChannel.invokeMethod<bool>(
+        'setAppLocked',
+        <String, dynamic>{'locked': locked},
+      );
+    } catch (_) {}
+  }
+
+  @override
   Future<bool> openExternalUrl(String url) async {
-    final uri = Uri.tryParse(url.trim());
-    if (uri == null || (uri.scheme != 'http' && uri.scheme != 'https')) {
-      return false;
-    }
+    final uri = PortaBackend.parseSafeExternalHttpUri(url);
+    if (uri == null) return false;
     try {
       return (await _methodChannel.invokeMethod<bool>(
             'openExternalUrl',

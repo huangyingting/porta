@@ -1332,7 +1332,8 @@ async fn run_session(
     let mut progress = tokio::time::interval(Duration::from_secs(1));
     progress.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     progress.tick().await;
-    let mut sleep_watch = crate::sleep_watch::SleepWakeDetector::default();
+    let wake_cancel = cancellation.child_token();
+    let mut wake_rx = crate::sleep_watch::spawn_wake_watcher(wake_cancel.clone());
     let mut direct = connection.direct_peers();
 
     // Offload Windows dynamic route/WFP updates to a coalesced background task
@@ -1430,18 +1431,20 @@ async fn run_session(
                     Err(error) => break SessionEnd::Terminal(Box::new(error)),
                 }
             }
-            _ = progress.tick() => {
-                if let Some(gap) = sleep_watch.poll_wake_gap() {
-                    crate::notify_network_change();
-                    let migrated = connection.transport == Transport::Http3
-                        && connection.migrate_network(None).await.is_ok();
-                    if !migrated {
-                        break SessionEnd::Retry(format!(
-                            "system resumed after {}s sleep; refreshing tunnel",
-                            gap.as_secs()
-                        ));
-                    }
+            Some(gap) = wake_rx.recv() => {
+                crate::notify_network_change();
+                let migrated = connection.transport == Transport::Http3
+                    && connection.migrate_network(None).await.is_ok();
+                if migrated {
+                    while wake_rx.try_recv().is_ok() {}
+                } else {
+                    break SessionEnd::Retry(format!(
+                        "system resumed after {}s sleep; refreshing tunnel",
+                        gap.as_secs()
+                    ));
                 }
+            }
+            _ = progress.tick() => {
                 observer.event(Event::Progress {
                     uploaded_bytes,
                     downloaded_bytes,
@@ -1450,6 +1453,7 @@ async fn run_session(
             }
         }
     };
+    wake_cancel.cancel();
     route_worker_cancel.cancel();
     let _ = route_worker.await;
     *network = shared_network.lock().await.take();

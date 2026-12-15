@@ -343,6 +343,7 @@ void FlutterWindow::ShowTrayContextMenu() {
   if (!menu) {
     return;
   }
+  const auto profiles_snapshot = tray_profiles_;
   std::wstring header = L"Porta · " + tray_status_;
   AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, header.c_str());
   if (tray_connected_ && !tray_exit_.empty()) {
@@ -355,15 +356,15 @@ void FlutterWindow::ShowTrayContextMenu() {
   if (tray_has_multi_gateway_) {
     AppendMenuW(menu, MF_STRING, kMenuFastestExitId, L"Switch to Fastest Exit");
   }
-  if (!tray_profiles_.empty()) {
+  if (!profiles_snapshot.empty()) {
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-    for (size_t i = 0; i < tray_profiles_.size(); ++i) {
+    for (size_t i = 0; i < profiles_snapshot.size(); ++i) {
       UINT flags = MF_STRING;
-      if (tray_profiles_[i].active || tray_profiles_[i].selected) {
+      if (profiles_snapshot[i].active || profiles_snapshot[i].selected) {
         flags |= MF_CHECKED;
       }
       AppendMenuW(menu, flags, kMenuProfileBaseId + i,
-                  tray_profiles_[i].label.c_str());
+                  profiles_snapshot[i].label.c_str());
     }
   }
   AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
@@ -375,10 +376,51 @@ void FlutterWindow::ShowTrayContextMenu() {
   POINT cursor{};
   GetCursorPos(&cursor);
   SetForegroundWindow(GetHandle());
-  TrackPopupMenu(menu, TPM_RIGHTBUTTON | TPM_BOTTOMALIGN | TPM_LEFTALIGN,
-                 cursor.x, cursor.y, 0, GetHandle(), nullptr);
+  // Use TPM_RETURNCMD | TPM_NONOTIFY and dispatch against the local
+  // profiles_snapshot so concurrent updateTray() calls never shift indices.
+  const UINT selected = static_cast<UINT>(TrackPopupMenu(
+      menu,
+      TPM_RIGHTBUTTON | TPM_BOTTOMALIGN | TPM_LEFTALIGN | TPM_RETURNCMD |
+          TPM_NONOTIFY,
+      cursor.x, cursor.y, 0, GetHandle(), nullptr));
   PostMessage(GetHandle(), WM_NULL, 0, 0);
   DestroyMenu(menu);
+
+  if (selected >= kMenuProfileBaseId &&
+      selected < kMenuProfileBaseId + profiles_snapshot.size()) {
+    const size_t idx = static_cast<size_t>(selected - kMenuProfileBaseId);
+    if (tray_channel_) {
+      tray_channel_->InvokeMethod(
+          "selectProfile",
+          std::make_unique<flutter::EncodableValue>(profiles_snapshot[idx].id));
+    }
+    return;
+  }
+  switch (selected) {
+    case kMenuShowId:
+      ShowWindow(GetHandle(), SW_SHOW);
+      ShowWindow(GetHandle(), SW_RESTORE);
+      SetForegroundWindow(GetHandle());
+      break;
+    case kMenuHideId:
+      ShowWindow(GetHandle(), SW_HIDE);
+      break;
+    case kMenuToggleId:
+      if (tray_channel_) {
+        tray_channel_->InvokeMethod("toggleConnection", nullptr);
+      }
+      break;
+    case kMenuFastestExitId:
+      if (tray_channel_) {
+        tray_channel_->InvokeMethod("fastestExit", nullptr);
+      }
+      break;
+    case kMenuQuitId:
+      PostMessage(GetHandle(), WM_CLOSE, 0, 0);
+      break;
+    default:
+      break;
+  }
 }
 
 LRESULT

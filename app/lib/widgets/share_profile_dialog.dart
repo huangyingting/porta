@@ -47,8 +47,8 @@ class _ShareProfileDialogState extends State<ShareProfileDialog> {
         _loading = false;
         if (uri == null || uri.isEmpty) {
           _error = _s.t(
-            'Could not read the saved access token for this profile.',
-            '无法读取此配置已保存的访问令牌。',
+            'Access tokens stay isolated inside the privileged desktop service. Share from a mobile/macOS device or your gateway portal.',
+            '桌面端访问令牌受系统服务隔离保护，无法直接导出明文链接。请在移动端/macOS 或网关自助页面分享。',
           );
         }
       });

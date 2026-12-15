@@ -189,20 +189,40 @@ class LinuxSocketBackend extends PortaBackend {
       _request(<String, dynamic>{'command': 'clear_activity'});
 
   @override
-  Future<List<Map<String, dynamic>>?> exportBackupProfiles() async {
+  Future<String?> exportEncryptedBackup(String passphrase) async {
     try {
-      final res = await _requestRaw(
-        <String, dynamic>{'command': 'export_backup_profiles'},
-      );
-      final list = res['profiles'];
-      if (list is! List) return null;
-      return list
-          .whereType<Map<dynamic, dynamic>>()
-          .map((e) => Map<String, dynamic>.from(e))
-          .toList(growable: false);
+      final res = await _requestRaw(<String, dynamic>{
+        'command': 'export_encrypted_backup',
+        'passphrase': passphrase,
+      });
+      final encoded = res['backup'];
+      return encoded is String && encoded.trim().isNotEmpty ? encoded : null;
     } catch (_) {
       return null;
     }
+  }
+
+  @override
+  Future<Map<String, dynamic>?> fetchProfileAccount(String profileId) async {
+    final res = await _requestRaw(<String, dynamic>{
+      'command': 'account_overview',
+      'id': profileId,
+    });
+    final account = res['account'];
+    if (account is! Map) {
+      throw const PortaBackendException('Daemon returned invalid account data.');
+    }
+    return Map<String, dynamic>.from(account);
+  }
+
+  @override
+  Future<bool?> forgetProfileDevice(String profileId, String deviceId) async {
+    await _requestRaw(<String, dynamic>{
+      'command': 'forget_device',
+      'id': profileId,
+      'device_id': deviceId,
+    });
+    return true;
   }
 
   @override

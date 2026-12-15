@@ -368,7 +368,7 @@ private func normalizeMacPortaTlsEch(_ raw: String) -> String {
   }
 }
 
-private final class PortaMacBridge: NSObject, FlutterStreamHandler {
+private final class PortaMacBridge: NSObject, FlutterStreamHandler, NSMenuDelegate {
   private var eventSink: FlutterEventSink?
   private var managers: [String: NETunnelProviderManager] = [:]
   private var selectedProfileID: String = ""
@@ -389,8 +389,8 @@ private final class PortaMacBridge: NSObject, FlutterStreamHandler {
   private var wakeObserver: NSObjectProtocol?
   private weak var mainWindow: NSWindow?
   private var statusItem: NSStatusItem?
-  private var statusMenuItem: NSMenuItem?
-  private var toggleMenuItem: NSMenuItem?
+  private var statusMenu: NSMenu?
+  private var appLocked: Bool = false
   private var pendingInitialLink: String?
   private var localProxy: PortaMacLocalProxy?
   private var localProxyBindSpec: String = ""
@@ -496,28 +496,101 @@ private final class PortaMacBridge: NSObject, FlutterStreamHandler {
       button.toolTip = "Porta — Disconnected"
     }
     let menu = NSMenu()
-    let header = NSMenuItem(title: "Porta · Disconnected", action: nil, keyEquivalent: "")
+    menu.delegate = self
+    item.menu = menu
+    self.statusItem = item
+    self.statusMenu = menu
+    if let url = appLockFileURL(),
+       let data = try? Data(contentsOf: url),
+       let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+       (json["enabled"] as? Bool) == true {
+      self.appLocked = true
+    }
+    populateStatusMenu(menu)
+  }
+
+  func menuNeedsUpdate(_ menu: NSMenu) {
+    populateStatusMenu(menu)
+  }
+
+  private func populateStatusMenu(_ menu: NSMenu) {
+    menu.removeAllItems()
+    let activeManager = managers.values.first(where: {
+      [.connecting, .connected, .reasserting].contains($0.connection.status)
+    })
+    let connected = activeManager?.connection.status == .connected
+    let running = activeManager != nil
+    let statusText = connected ? "Connected" : (running ? "Connecting" : "Disconnected")
+
+    if appLocked {
+      let header = NSMenuItem(title: "Porta · Locked (\(statusText))", action: nil, keyEquivalent: "")
+      header.isEnabled = false
+      menu.addItem(header)
+      menu.addItem(NSMenuItem.separator())
+      let unlock = NSMenuItem(title: "Unlock Porta…", action: #selector(handleMenuShow(_:)), keyEquivalent: "")
+      unlock.target = self
+      menu.addItem(unlock)
+      menu.addItem(NSMenuItem.separator())
+      let quit = NSMenuItem(title: "Quit Porta", action: #selector(handleMenuQuit(_:)), keyEquivalent: "q")
+      quit.target = self
+      menu.addItem(quit)
+      return
+    }
+
+    let profileName = activeManager?.localizedDescription
+      ?? managers[selectedProfileID]?.localizedDescription
+      ?? ""
+    let header = NSMenuItem(
+      title: profileName.isEmpty ? "Porta · \(statusText)" : "Porta · \(statusText) (\(profileName))",
+      action: nil,
+      keyEquivalent: ""
+    )
     header.isEnabled = false
     menu.addItem(header)
+    if connected, let exitOrigin = latestConnectedServer, !exitOrigin.isEmpty {
+      let host = exitOrigin.replacingOccurrences(of: "https://", with: "")
+      let exitItem = NSMenuItem(title: "Exit: \(host)", action: nil, keyEquivalent: "")
+      exitItem.isEnabled = false
+      menu.addItem(exitItem)
+    }
     menu.addItem(NSMenuItem.separator())
 
-    let toggle = NSMenuItem(title: "Connect", action: #selector(handleMenuToggle(_:)), keyEquivalent: "")
+    let toggle = NSMenuItem(
+      title: running ? "Disconnect" : "Connect",
+      action: #selector(handleMenuToggle(_:)),
+      keyEquivalent: ""
+    )
     toggle.target = self
+    toggle.isEnabled = running || !managers.isEmpty
     menu.addItem(toggle)
 
+    let sortedIDs = managers.keys.sorted()
+    if !sortedIDs.isEmpty {
+      menu.addItem(NSMenuItem.separator())
+      for id in sortedIDs.prefix(16) {
+        guard let mgr = managers[id] else { continue }
+        let title = mgr.localizedDescription ?? "Porta"
+        let pItem = NSMenuItem(
+          title: title,
+          action: #selector(handleMenuSelectProfile(_:)),
+          keyEquivalent: ""
+        )
+        pItem.target = self
+        pItem.representedObject = id
+        let isMgrActive = [.connecting, .connected, .reasserting].contains(mgr.connection.status)
+        pItem.state = (isMgrActive || id == selectedProfileID) ? .on : .off
+        menu.addItem(pItem)
+      }
+    }
+
+    menu.addItem(NSMenuItem.separator())
     let show = NSMenuItem(title: "Show Porta", action: #selector(handleMenuShow(_:)), keyEquivalent: "")
     show.target = self
     menu.addItem(show)
 
-    menu.addItem(NSMenuItem.separator())
     let quit = NSMenuItem(title: "Quit Porta", action: #selector(handleMenuQuit(_:)), keyEquivalent: "q")
     quit.target = self
     menu.addItem(quit)
-
-    item.menu = menu
-    self.statusItem = item
-    self.statusMenuItem = header
-    self.toggleMenuItem = toggle
   }
 
   private func updateStatusBarItem() {
@@ -529,85 +602,37 @@ private final class PortaMacBridge: NSObject, FlutterStreamHandler {
       let connected = activeManager?.connection.status == .connected
       let running = activeManager != nil
       let statusText = connected ? "Connected" : (running ? "Connecting" : "Disconnected")
-      let profileName = activeManager?.localizedDescription
-        ?? self.managers[self.selectedProfileID]?.localizedDescription
-        ?? ""
+      let profileName = self.appLocked ? "" : (
+        activeManager?.localizedDescription
+          ?? self.managers[self.selectedProfileID]?.localizedDescription
+          ?? ""
+      )
 
       if let button = item.button, #available(macOS 11.0, *) {
         let symbol = connected ? "shield.fill" : (running ? "shield.lefthalf.filled" : "shield")
         button.image = NSImage(systemSymbolName: symbol, accessibilityDescription: "Porta \(statusText)")
         button.image?.isTemplate = true
-        button.toolTip = profileName.isEmpty ? "Porta — \(statusText)" : "Porta — \(statusText) (\(profileName))"
+        button.toolTip = self.appLocked
+          ? "Porta — Locked (\(statusText))"
+          : (profileName.isEmpty ? "Porta — \(statusText)" : "Porta — \(statusText) (\(profileName))")
       }
-      self.statusMenuItem?.title = profileName.isEmpty
-        ? "Porta · \(statusText)"
-        : "Porta · \(statusText) (\(profileName))"
-      self.toggleMenuItem?.title = running ? "Disconnect" : "Connect"
-      self.toggleMenuItem?.isEnabled = running || !self.managers.isEmpty
-
-      // Rebuild dynamic menu bar entries (active exit & profile quick switcher).
-      let menu = NSMenu()
-      let header = NSMenuItem(
-        title: profileName.isEmpty ? "Porta · \(statusText)" : "Porta · \(statusText) (\(profileName))",
-        action: nil,
-        keyEquivalent: ""
-      )
-      header.isEnabled = false
-      menu.addItem(header)
-      if connected, let exitOrigin = self.latestConnectedServer, !exitOrigin.isEmpty {
-        let host = exitOrigin.replacingOccurrences(of: "https://", with: "")
-        let exitItem = NSMenuItem(title: "Exit: \(host)", action: nil, keyEquivalent: "")
-        exitItem.isEnabled = false
-        menu.addItem(exitItem)
-      }
-      menu.addItem(NSMenuItem.separator())
-
-      let toggle = NSMenuItem(
-        title: running ? "Disconnect" : "Connect",
-        action: #selector(self.handleMenuToggle(_:)),
-        keyEquivalent: ""
-      )
-      toggle.target = self
-      toggle.isEnabled = running || !self.managers.isEmpty
-      menu.addItem(toggle)
-
-      let sortedIDs = self.managers.keys.sorted()
-      if !sortedIDs.isEmpty {
-        menu.addItem(NSMenuItem.separator())
-        for id in sortedIDs.prefix(16) {
-          guard let mgr = self.managers[id] else { continue }
-          let title = mgr.localizedDescription ?? "Porta"
-          let pItem = NSMenuItem(
-            title: title,
-            action: #selector(self.handleMenuSelectProfile(_:)),
-            keyEquivalent: ""
-          )
-          pItem.target = self
-          pItem.representedObject = id
-          let isMgrActive = [.connecting, .connected, .reasserting].contains(mgr.connection.status)
-          pItem.state = (isMgrActive || id == self.selectedProfileID) ? .on : .off
-          menu.addItem(pItem)
-        }
-      }
-
-      menu.addItem(NSMenuItem.separator())
-      let show = NSMenuItem(title: "Show Porta", action: #selector(self.handleMenuShow(_:)), keyEquivalent: "")
-      show.target = self
-      menu.addItem(show)
-
-      let quit = NSMenuItem(title: "Quit Porta", action: #selector(self.handleMenuQuit(_:)), keyEquivalent: "q")
-      quit.target = self
-      menu.addItem(quit)
-
-      item.menu = menu
-      self.statusMenuItem = header
-      self.toggleMenuItem = toggle
     }
   }
 
   @objc private func handleMenuSelectProfile(_ sender: NSMenuItem) {
+    if appLocked {
+      handleMenuShow(sender)
+      return
+    }
     guard let id = sender.representedObject as? String, !id.isEmpty else { return }
+    let alreadyActive = managers[id].map {
+      [.connecting, .connected, .reasserting].contains($0.connection.status)
+    } ?? false
     selectedProfileID = id
+    if alreadyActive {
+      emitSnapshot()
+      return
+    }
     let wasRunning = managers.values.contains {
       [.connecting, .connected, .reasserting].contains($0.connection.status)
     }
@@ -621,6 +646,10 @@ private final class PortaMacBridge: NSObject, FlutterStreamHandler {
   }
 
   @objc private func handleMenuToggle(_ sender: Any?) {
+    if appLocked {
+      handleMenuShow(sender)
+      return
+    }
     let activeManagers = managers.values.filter {
       [.connecting, .connected, .reasserting].contains($0.connection.status)
     }
@@ -804,9 +833,20 @@ private final class PortaMacBridge: NSObject, FlutterStreamHandler {
         try? content.write(to: url, atomically: true, encoding: .utf8)
       }
       result(true)
+    case "setAppLocked":
+      self.appLocked = (args["locked"] as? Bool) ?? false
+      self.updateStatusBarItem()
+      result(true)
     case "openExternalUrl":
       let raw = (args["url"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-      if let url = URL(string: raw), let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https" {
+      let hasControl = raw.unicodeScalars.contains { $0.value < 0x20 || $0.value == 0x7F }
+      if !hasControl,
+         let comps = URLComponents(string: raw),
+         let scheme = comps.scheme?.lowercased(),
+         (scheme == "http" || scheme == "https"),
+         let host = comps.host, !host.isEmpty,
+         comps.user == nil, comps.password == nil,
+         let url = comps.url {
         DispatchQueue.main.async {
           result(NSWorkspace.shared.open(url))
         }
@@ -1193,7 +1233,12 @@ private final class PortaMacBridge: NSObject, FlutterStreamHandler {
     }
     let localProxySpec: String
     if let explicitProxy = args["localProxy"] as? String {
-      localProxySpec = explicitProxy.trimmingCharacters(in: .whitespacesAndNewlines)
+      let trimmedProxy = explicitProxy.trimmingCharacters(in: .whitespacesAndNewlines)
+      if !trimmedProxy.isEmpty && PortaMacLocalProxy.parseBindSpec(trimmedProxy) == nil {
+        result(FlutterError(code: "INVALID_LOCAL_PROXY", message: "Local proxy address must be a valid host:port.", details: nil))
+        return
+      }
+      localProxySpec = trimmedProxy
     } else {
       localProxySpec = (prevOpts["localProxy"] as? String) ?? ""
     }
@@ -1772,7 +1817,7 @@ private final class PortaMacLocalProxy {
     return instance
   }
 
-  private static func parseBindSpec(_ raw: String) -> (host: String?, port: Network.NWEndpoint.Port)? {
+  static func parseBindSpec(_ raw: String) -> (host: String?, port: Network.NWEndpoint.Port)? {
     let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !trimmed.isEmpty else { return nil }
     if let bare = UInt16(trimmed), bare > 0, let port = Network.NWEndpoint.Port(rawValue: bare) {

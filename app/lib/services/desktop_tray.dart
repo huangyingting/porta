@@ -69,8 +69,22 @@ class DesktopTrayBridge {
     return null;
   }
 
-  void syncSnapshot(PortaSnapshot snapshot) {
+  void syncSnapshot(PortaSnapshot snapshot, {bool locked = false}) {
     if (!_attached || !_supported) return;
+    if (locked) {
+      _channel
+          .invokeMethod<void>('updateTray', <String, dynamic>{
+            'status': 'Locked (${snapshot.status})',
+            'connected': snapshot.connected,
+            'running': snapshot.running || snapshot.connected,
+            'profile': '',
+            'exit': '',
+            'hasMultiGateway': false,
+            'profiles': const <Map<String, dynamic>>[],
+          })
+          .catchError((_) {});
+      return;
+    }
     final profile = snapshot.activeProfile ?? snapshot.selectedProfile;
     final activeOrigin = snapshot.connectedServer.isNotEmpty
         ? snapshot.connectedServer

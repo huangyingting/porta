@@ -113,17 +113,22 @@ class _SecurityBackupDialogState extends State<SecurityBackupDialog> {
     try {
       final result = await _ctrl.exportEncryptedBackup(pass);
       await Clipboard.setData(ClipboardData(text: result.encoded));
-      _setFeedback(
-        result.filePath != null
-            ? _s.t(
-                'Encrypted backup copied & saved to ${result.filePath}',
-                '加密备份已复制到剪贴板并保存至 ${result.filePath}',
-              )
-            : _s.t(
-                'Encrypted backup copied to clipboard.',
-                '加密备份已复制到剪贴板。',
-              ),
-      );
+      final baseMsg = result.filePath != null
+          ? _s.t(
+              'Encrypted backup copied & saved to ${result.filePath}',
+              '加密备份已复制到剪贴板并保存至 ${result.filePath}',
+            )
+          : _s.t(
+              'Encrypted backup copied to clipboard.',
+              '加密备份已复制到剪贴板。',
+            );
+      final note = result.includesSecrets
+          ? ''
+          : _s.t(
+              ' (Metadata only — run elevated to include desktop service tokens.)',
+              '（仅含配置元数据 — 请以管理员权限运行以包含桌面服务访问令牌。）',
+            );
+      _setFeedback('$baseMsg$note');
     } on ProfileBackupException catch (e) {
       _setFeedback(e.message, error: true);
     } finally {

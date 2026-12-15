@@ -1,3 +1,4 @@
+pub mod backup;
 pub mod captive;
 pub mod device;
 pub mod doh;
@@ -10,6 +11,7 @@ pub mod identity;
 pub mod linux;
 pub mod local_proxy;
 pub mod manifest;
+pub mod portal_account;
 pub mod sleep_watch;
 pub mod tcp_evasion;
 pub mod tls;

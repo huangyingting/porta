@@ -1885,6 +1885,26 @@ void main() {
       PortaController.formatProxyEnvCommand('1080', 'windows'),
       '\$env:HTTP_PROXY="http://127.0.0.1:1080"; \$env:HTTPS_PROXY="http://127.0.0.1:1080"; \$env:ALL_PROXY="socks5h://127.0.0.1:1080"',
     );
+    // Reject shell / PowerShell command injection payloads.
+    expect(
+      PortaController.formatProxyEnvCommand('127.0.0.1:1080"; rm -rf /; #', 'linux'),
+      '',
+    );
+    expect(
+      PortaController.formatProxyEnvCommand('127.0.0.1:1080"; calc.exe', 'windows'),
+      '',
+    );
+    // Strict external URL validation rejects authority-less and userInfo URIs.
+    expect(PortaBackend.parseSafeExternalHttpUri('http:calc.exe'), isNull);
+    expect(PortaBackend.parseSafeExternalHttpUri('http://'), isNull);
+    expect(PortaBackend.parseSafeExternalHttpUri('https://user:pass@example.com'), isNull);
+    expect(PortaBackend.parseSafeExternalHttpUri('https://example.com\r\nfoo'), isNull);
+    expect(
+      PortaBackend.parseSafeExternalHttpUri(
+        'http://connectivitycheck.gstatic.com/generate_204',
+      )?.host,
+      'connectivitycheck.gstatic.com',
+    );
 
     final backend = _AccountShareFakeBackend();
     var forgottenId = '';
@@ -1921,6 +1941,21 @@ void main() {
     await ctrl.start();
     final p = ctrl.snapshot.profiles.first;
 
+    // Cross-gateway safety: even if another profile is connected to a different
+    // server, querying Profile p must ONLY send p's token to p's own serverUrl.
+    backend.state = PortaSnapshot(
+      platform: 'macos',
+      version: '1.0.0',
+      connected: true,
+      running: true,
+      activeProfileId: 'other-profile',
+      connectedServer: 'https://evil-other-gateway.example:443',
+      selectedProfileId: 'p1',
+      profiles: backend.state.profiles,
+    );
+    backend._snapCtrl.add(backend.state);
+    await Future<void>.delayed(const Duration(milliseconds: 10));
+
     final overview = await ctrl.fetchAccountOverview(p);
     expect(overview.name, 'Alice');
     expect(overview.canForgetDevices, isTrue);
@@ -1930,7 +1965,12 @@ void main() {
 
     final shareUri = await ctrl.buildShareableProfileUri(p.id, overrideName: 'SG Copy');
     expect(shareUri, isNotNull);
-    final parsed = ParsedProfileUri.tryParse(shareUri!);
+    // Must emit repeated singular `relay=` (never `relays=`) and preserve evasion/ECH.
+    expect(shareUri!, isNot(contains('relays=')));
+    expect(shareUri, contains('relay=https%3A%2F%2Fporta-jp.i-csu.org%3D203.0.113.8%3A443'));
+    expect(shareUri, contains('evasion=aggressive'));
+    expect(shareUri, contains('tls_ech=auto'));
+    final parsed = ParsedProfileUri.tryParse(shareUri);
     expect(parsed, isNotNull);
     expect(parsed!.name, 'SG Copy');
     expect(parsed.token, 'tok_live_abc');
@@ -1946,7 +1986,7 @@ void main() {
 class _AccountShareFakeBackend extends _FakeBackend {
   _AccountShareFakeBackend() {
     state = const PortaSnapshot(
-      platform: 'linux',
+      platform: 'macos',
       version: '1.0.0',
       selectedProfileId: 'p1',
       status: 'Disconnected',
@@ -1970,6 +2010,9 @@ class _AccountShareFakeBackend extends _FakeBackend {
           'name': 'SG',
           'serverUrl': 'https://porta-sg.i-csu.org:443',
           'token': 'tok_live_abc',
+          'relays': <String>['https://porta-jp.i-csu.org=203.0.113.8:443'],
+          'evasion': 'aggressive',
+          'tlsEch': 'auto',
           'bypassChina': false,
           'transport': 'auto',
         },

@@ -82,17 +82,41 @@ abstract class PortaBackend {
   Future<String?> readUiPrefs() async => null;
   Future<void> writeUiPrefs(String content) async {}
 
+  /// Syncs App Lock state to native menu bar / tray bridges (e.g. macOS).
+  Future<void> setAppLocked(bool locked) async {}
+
+  /// Validates that [raw] is a strict `http://` or `https://` URL with a
+  /// non-empty host, no embedded credentials (`userInfo`), and no control chars.
+  static Uri? parseSafeExternalHttpUri(String raw) {
+    final trimmed = raw.trim();
+    if (trimmed.isEmpty) return null;
+    for (final code in trimmed.codeUnits) {
+      if (code < 0x20 || code == 0x7F) return null;
+    }
+    final uri = Uri.tryParse(trimmed);
+    if (uri == null ||
+        (uri.scheme != 'http' && uri.scheme != 'https') ||
+        !uri.hasAuthority ||
+        uri.host.isEmpty ||
+        uri.userInfo.isNotEmpty) {
+      return null;
+    }
+    return uri;
+  }
+
   /// Launches a strictly validated `http://` or `https://` URL (e.g. a Wi-Fi
   /// captive-portal trigger page) in the system web browser.
   Future<bool> openExternalUrl(String url) async {
-    final uri = Uri.tryParse(url.trim());
-    if (uri == null || (uri.scheme != 'http' && uri.scheme != 'https')) {
-      return false;
-    }
+    final uri = parseSafeExternalHttpUri(url);
+    if (uri == null) return false;
     try {
       if (Platform.isLinux) {
-        final res = await Process.run('xdg-open', <String>[uri.toString()]);
-        return res.exitCode == 0;
+        await Process.start(
+          'xdg-open',
+          <String>[uri.toString()],
+          mode: ProcessStartMode.detached,
+        );
+        return true;
       }
       if (Platform.isWindows) {
         final res = await Process.run(
@@ -106,8 +130,27 @@ abstract class PortaBackend {
   }
 
   /// Exports full stored profiles (including access tokens and manifest
-  /// metadata) for passphrase-encrypted `.porta-backup` creation.
+  /// metadata) for passphrase-encrypted `.porta-backup` creation on in-sandbox
+  /// platforms (Android, iOS, macOS). Privileged daemon/service backends return
+  /// `null` and perform encryption inside the privileged process instead.
   Future<List<Map<String, dynamic>>?> exportBackupProfiles() async => null;
+
+  /// Requests a privileged daemon/service to generate an already-encrypted
+  /// `.porta-backup` envelope without exposing plaintext tokens over IPC.
+  /// Returns `null` when unsupported by the backend.
+  Future<String?> exportEncryptedBackup(String passphrase) async => null;
+
+  /// Queries self-service portal account & devices inside a privileged
+  /// daemon/service without exposing stored access tokens over local IPC.
+  /// Returns `null` when the backend does not proxy portal calls.
+  Future<Map<String, dynamic>?> fetchProfileAccount(String profileId) async =>
+      null;
+
+  /// Forgets an enrolled device via the privileged daemon/service without
+  /// exposing stored access tokens over local IPC.
+  /// Returns `null` when the backend does not proxy portal calls.
+  Future<bool?> forgetProfileDevice(String profileId, String deviceId) async =>
+      null;
 
   /// Writes a `.porta-backup` file to user-accessible storage and returns its path.
   Future<String> exportBackupFile(String content) async {

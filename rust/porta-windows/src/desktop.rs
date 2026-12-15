@@ -618,8 +618,13 @@ impl Controller {
                 profile.evasion = porta_wire::evasion::EvasionConfig::default();
                 profile.evasion.tls_ech = preserved_ech;
             } else {
-                let mut next = porta_wire::evasion::EvasionConfig::from_preset(raw_evasion)
-                    .map_err(|error| error.to_string())?;
+                let mut next = if raw_evasion.starts_with('{') {
+                    serde_json::from_str::<porta_wire::evasion::EvasionConfig>(raw_evasion)
+                        .map_err(|error| format!("invalid custom evasion JSON: {error}"))?
+                } else {
+                    porta_wire::evasion::EvasionConfig::from_preset(raw_evasion)
+                        .map_err(|error| error.to_string())?
+                };
                 next.tls_ech = preserved_ech;
                 profile.evasion = next;
             }
@@ -1610,11 +1615,81 @@ impl Controller {
         self.snapshot()
     }
 
-    fn export_backup_profiles(&self) -> Result<Vec<Value>, String> {
+    fn resolve_portal_target(&self, id: &str) -> Result<(String, String, Option<String>), String> {
+        let trimmed_id = id.trim();
+        let profile = self
+            .store
+            .list()
+            .map_err(|error| error.to_string())?
+            .into_iter()
+            .find(|p| p.id == trimmed_id)
+            .ok_or_else(|| format!("profile {trimmed_id} was not found"))?;
+        let token = self
+            .store
+            .token(&profile.id)
+            .map_err(|error| error.to_string())?;
+        let active_origin = {
+            let state = self.lock_state()?;
+            if state.connected
+                && state.active_id == trimmed_id
+                && !state.connected_server.trim().is_empty()
+            {
+                Some(state.connected_server.clone())
+            } else {
+                None
+            }
+        };
+        let origin = active_origin
+            .or_else(|| (!profile.server_url.trim().is_empty()).then_some(profile.server_url))
+            .or_else(|| {
+                profile
+                    .backup_servers
+                    .into_iter()
+                    .find(|s| !s.trim().is_empty())
+            })
+            .ok_or_else(|| "Profile has no configured gateway URL.".to_owned())?;
+        Ok((
+            origin,
+            token.as_str().to_owned(),
+            (!profile.thumbprint.trim().is_empty()).then_some(profile.thumbprint),
+        ))
+    }
+
+    fn account_overview(&self, rt: &tokio::runtime::Handle, id: &str) -> Result<Value, String> {
+        let (origin, token, thumbprint) = self.resolve_portal_target(id)?;
+        rt.block_on(porta_client::portal_account::fetch_account(
+            &origin,
+            &token,
+            thumbprint.as_deref(),
+        ))
+    }
+
+    fn forget_device(
+        &self,
+        rt: &tokio::runtime::Handle,
+        id: &str,
+        device_id: &str,
+    ) -> Result<(), String> {
+        let (origin, token, thumbprint) = self.resolve_portal_target(id)?;
+        rt.block_on(porta_client::portal_account::forget_device(
+            &origin,
+            &token,
+            device_id,
+            thumbprint.as_deref(),
+        ))
+    }
+
+    fn export_encrypted_backup(&self, passphrase: &str) -> Result<String, String> {
         let profiles = self.store.list().map_err(|error| error.to_string())?;
         let mut out = Vec::with_capacity(profiles.len());
         for p in profiles {
             let token = self.store.token(&p.id).unwrap_or_default();
+            let evasion_value = if p.evasion.preset_label() == "custom" {
+                serde_json::to_string(&p.evasion)
+                    .unwrap_or_else(|_| p.evasion.preset_label().to_owned())
+            } else {
+                p.evasion.preset_label().to_owned()
+            };
             out.push(json!({
                 "id": p.id,
                 "name": p.name,
@@ -1635,7 +1710,7 @@ impl Controller {
                 "connectAtLogin": p.connect_at_login,
                 "relay": p.relay,
                 "browser": if p.browser.is_empty() { "auto" } else { &p.browser },
-                "evasion": p.evasion.preset_label(),
+                "evasion": evasion_value,
                 "tlsEch": p.evasion.tls_ech.as_str(),
                 "echConfig": p.ech_config,
                 "excludeRoutes": p.exclude_routes,
@@ -1643,7 +1718,11 @@ impl Controller {
                 "localProxy": p.local_proxy,
             }));
         }
-        Ok(out)
+        porta_client::backup::encrypt_profiles_backup(
+            &out,
+            passphrase,
+            porta_client::backup::DEFAULT_ITERATIONS,
+        )
     }
 
     fn save_activity_log(&self) -> Result<String, String> {
@@ -1801,10 +1880,40 @@ impl Controller {
                 Ok(path) => json!({"path": path}),
                 Err(error) => json!({"error": error}),
             },
-            "export_backup_profiles" => match self.export_backup_profiles() {
-                Ok(profiles) => json!({"profiles": profiles}),
-                Err(error) => json!({"error": error}),
-            },
+            "export_encrypted_backup" => {
+                let passphrase = request
+                    .get("passphrase")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                match self.export_encrypted_backup(passphrase) {
+                    Ok(backup) => json!({"backup": backup}),
+                    Err(error) => json!({"error": error}),
+                }
+            }
+            "account_overview" => {
+                let id = request
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                match self.account_overview(rt, id) {
+                    Ok(account) => json!({"account": account}),
+                    Err(error) => json!({"error": error}),
+                }
+            }
+            "forget_device" => {
+                let id = request
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let device_id = request
+                    .get("device_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                match self.forget_device(rt, id, device_id) {
+                    Ok(()) => json!({"ok": true}),
+                    Err(error) => json!({"error": error}),
+                }
+            }
             "connect_at_login" => match self.connect_at_login(rt) {
                 Ok(snapshot) => json!({"snapshot": snapshot}),
                 Err(error) => json!({"error": error}),
