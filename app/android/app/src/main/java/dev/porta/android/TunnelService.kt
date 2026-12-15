@@ -62,6 +62,8 @@ class TunnelService : VpnService() {
     private val idleMonitorLock = Object()
     private val standbyPipeLock = Object()
     private var standbyWakeWriteFd: FileDescriptor? = null
+    private val lastConnectedEndpoint = AtomicReference<ResolvedEndpoint?>()
+    private val standbyFastWake = AtomicBoolean(false)
     private var powerReceiverRegistered = false
     @Volatile private var activeBaseVpnConfig: VpnConfiguration? = null
     private val selectedNetwork = AtomicReference<Network?>()
@@ -161,6 +163,8 @@ class TunnelService : VpnService() {
         if (intent?.action == ACTION_SWITCH_FASTEST) {
             if (running.get()) {
                 logEvent("Re-probing gateways for fastest exit")
+                lastConnectedEndpoint.set(null)
+                standbyFastWake.set(false)
                 runCatching { Portamobile.notifyNetworkChange() }
                 wakeIdleStandby()
                 cancelCurrentTransportAttempt()
@@ -346,6 +350,8 @@ class TunnelService : VpnService() {
                 }
                 if (lastAttemptNetwork != null && lastAttemptNetwork != network) {
                     runCatching { Portamobile.notifyNetworkChange() }
+                    lastConnectedEndpoint.set(null)
+                    standbyFastWake.set(false)
                     backoff.reset()
                 }
                 lastAttemptNetwork = network
@@ -429,6 +435,8 @@ class TunnelService : VpnService() {
                     break
                 } catch (_: DrainMigrationRequested) {
                     if (!isRunActive(runGeneration)) break
+                    lastConnectedEndpoint.set(null)
+                    standbyFastWake.set(false)
                     clearConnectionDetails(attemptToken)
                     backoff.reset()
                     continue
@@ -439,6 +447,7 @@ class TunnelService : VpnService() {
                     // ACTION_SCREEN_ON or a real unicast IP packet arrives on TUN.
                     waitInIdleStandby(runGeneration)
                     if (!isRunActive(runGeneration)) break
+                    standbyFastWake.set(true)
                     backoff.reset()
                     continue
                 } catch (error: Exception) {
@@ -588,6 +597,9 @@ class TunnelService : VpnService() {
         var connectedServerUrl = ""
         var manifestRefreshBuilder: ((String) -> String)? = null
         var manifestCacheWasEmpty = false
+        val isFastWake = standbyFastWake.getAndSet(false)
+        val fastWakeCandidate = if (isFastWake) lastConnectedEndpoint.get() else null
+        var didFullResolve = fastWakeCandidate == null
         try {
             val relay = currentRelay
             val useNativeResolver = currentManifestUrls.isNotEmpty() ||
@@ -618,143 +630,177 @@ class TunnelService : VpnService() {
                     .put("cacheDir", rescueCacheDir.absolutePath)
                     .toString()
             }
-            val endpoints: List<ResolvedEndpoint> = if (useNativeResolver) {
-                val combinedRelays = buildList {
-                    if (relay.isNotEmpty()) {
-                        for (srv in servers) {
-                            add("$srv=$relay")
+            val combinedRelays = buildList {
+                if (relay.isNotEmpty()) {
+                    for (srv in servers) {
+                        add("$srv=$relay")
+                    }
+                }
+                addAll(currentRelays)
+            }
+            val resolveFullEndpoints: () -> List<ResolvedEndpoint> = {
+                if (useNativeResolver) {
+                    val cacheDir = filesDir.resolve("manifests").apply { mkdirs() }
+                    manifestCacheWasEmpty = cacheDir.listFiles().isNullOrEmpty()
+                    val resolveConfig = JSONObject()
+                        .put("serverUrls", JSONArray(servers))
+                        .put("relays", JSONArray(combinedRelays))
+                        .put("manifestSources", JSONArray(currentManifestUrls))
+                        .put("manifestKey", currentManifestKey)
+                        .put("manifestSecret", currentManifestSecret)
+                        .put("dohUrls", JSONArray(currentDohUrls))
+                        .put("thumbprint", currentThumbprint)
+                        .put("tlsSni", currentTlsSni)
+                        .put("wsPath", currentWsPath)
+                        .put("transport", currentTransport)
+                        .put("evasion", currentEvasion)
+                        .put("tlsEch", currentTlsEch)
+                        .put("echConfig", currentEchConfig)
+                        .put("cacheDir", cacheDir.absolutePath)
+                        .toString()
+                    if (currentManifestUrls.isNotEmpty() && currentManifestKey.isNotBlank()) {
+                        manifestRefreshBuilder = { activeServer ->
+                            val gossipSources = manifestSourcesWithActiveGatewayGossip(
+                                currentManifestUrls,
+                                activeServer,
+                            )
+                            JSONObject(resolveConfig)
+                                .put("manifestSources", JSONArray(gossipSources))
+                                .put("skipProbes", true)
+                                .toString()
                         }
                     }
-                    addAll(currentRelays)
+                    dialer.resolveCandidates(resolveConfig, protector).also { ordered ->
+                        if (ordered.size > 1) {
+                            logEvent("Gateway order: " + ordered.joinToString { endpoint ->
+                                "${gatewayHost(endpoint.server) ?: endpoint.server} (${endpoint.remoteAddress})"
+                            })
+                        }
+                    }
+                } else {
+                    var resolveFailure: Exception? = null
+                    var poisonedSystemDns = false
+                    val resolved = if (relay.isNotEmpty()) {
+                        logEvent("Dialing relay $relay for ${gatewayHost(servers.first())}")
+                        listOf(GatewayCandidate(servers.first(), relay))
+                    } else servers.flatMap { server ->
+                        val host = gatewayHost(server)
+                            ?: throw PermanentTunnelException("Gateway URL has no hostname")
+                        try {
+                            val raw = network.getAllByName(host)
+                            val usable = raw
+                                .filter { addr -> isUsableResolvedEndpoint(addr, host) }
+                                .mapNotNull { it.hostAddress }
+                                .distinct()
+                            if (raw.isNotEmpty() && usable.isEmpty()) {
+                                poisonedSystemDns = true
+                            }
+                            usable.map { GatewayCandidate(server, it) }
+                        } catch (error: UnknownHostException) {
+                            resolveFailure = error
+                            emptyList()
+                        }
+                    }
+                    if (resolved.isEmpty() && relay.isEmpty()) {
+                        didDohRescue = true
+                        try {
+                            dialer.resolveCandidates(buildRescueConfig(), protector)
+                        } catch (rescueError: Exception) {
+                            if (!poisonedSystemDns && resolveFailure != null) {
+                                throw IOException("Could not resolve the gateway on the underlying network", resolveFailure)
+                            }
+                            throw rescueError
+                        }
+                    } else {
+                        if (resolved.isEmpty()) {
+                            throw IOException("Could not resolve the gateway on the underlying network", resolveFailure)
+                        }
+                        val latencies: List<Long?>? = if (resolved.size > 1) {
+                            probeCandidates(resolved) { candidate ->
+                                Portamobile.probe(candidate.server, candidate.address, GATEWAY_PROBE_TIMEOUT_MILLIS, protector)
+                            }
+                        } else {
+                            null
+                        }
+                        val rescuedAfterProbe = if (latencies != null && latencies.all { it == null } && relay.isEmpty()) {
+                            didDohRescue = true
+                            runCatching { dialer.resolveCandidates(buildRescueConfig(), protector) }.getOrNull()
+                        } else {
+                            null
+                        }
+                        if (!rescuedAfterProbe.isNullOrEmpty()) {
+                            rescuedAfterProbe
+                        } else {
+                            val ordered = if (latencies != null) {
+                                orderCandidates(resolved, latencies).also { sorted ->
+                                    logEvent("Gateway order: " + sorted.joinToString { candidate ->
+                                        val latency = latencies[resolved.indexOf(candidate)]
+                                        "${gatewayHost(candidate.server)} " + (latency?.let { "$it ms" } ?: "no answer")
+                                    })
+                                }
+                            } else {
+                                resolved
+                            }
+                            ordered.map { item ->
+                                ResolvedEndpoint(
+                                    server = item.server,
+                                    remoteAddress = item.address,
+                                    transport = currentTransport,
+                                    thumbprint = currentThumbprint,
+                                    sni = currentTlsSni,
+                                    wsPath = currentWsPath,
+                                    echConfig = currentEchConfig,
+                                )
+                            }
+                        }
+                    }
                 }
-                val cacheDir = filesDir.resolve("manifests").apply { mkdirs() }
-                manifestCacheWasEmpty = cacheDir.listFiles().isNullOrEmpty()
-                val resolveConfig = JSONObject()
-                    .put("serverUrls", JSONArray(servers))
-                    .put("relays", JSONArray(combinedRelays))
-                    .put("manifestSources", JSONArray(currentManifestUrls))
-                    .put("manifestKey", currentManifestKey)
-                    .put("manifestSecret", currentManifestSecret)
-                    .put("dohUrls", JSONArray(currentDohUrls))
-                    .put("thumbprint", currentThumbprint)
-                    .put("tlsSni", currentTlsSni)
-                    .put("wsPath", currentWsPath)
-                    .put("transport", currentTransport)
-                    .put("evasion", currentEvasion)
-                    .put("tlsEch", currentTlsEch)
-                    .put("echConfig", currentEchConfig)
-                    .put("cacheDir", cacheDir.absolutePath)
-                    .toString()
+            }
+            val endpoints: List<ResolvedEndpoint> = if (fastWakeCandidate != null) {
+                // Zero-probe fast wake from Smart Idle Standby: reuse the last verified
+                // gateway IP + TLS 1.3 ClientSessionMemoryCache resumption (0 probes).
                 if (currentManifestUrls.isNotEmpty() && currentManifestKey.isNotBlank()) {
+                    val cacheDir = filesDir.resolve("manifests").apply { mkdirs() }
+                    val baseRefresh = JSONObject()
+                        .put("serverUrls", JSONArray(servers))
+                        .put("relays", JSONArray(combinedRelays))
+                        .put("manifestSources", JSONArray(currentManifestUrls))
+                        .put("manifestKey", currentManifestKey)
+                        .put("manifestSecret", currentManifestSecret)
+                        .put("dohUrls", JSONArray(currentDohUrls))
+                        .put("thumbprint", currentThumbprint)
+                        .put("tlsSni", currentTlsSni)
+                        .put("wsPath", currentWsPath)
+                        .put("transport", currentTransport)
+                        .put("evasion", currentEvasion)
+                        .put("tlsEch", currentTlsEch)
+                        .put("echConfig", currentEchConfig)
+                        .put("cacheDir", cacheDir.absolutePath)
                     manifestRefreshBuilder = { activeServer ->
                         val gossipSources = manifestSourcesWithActiveGatewayGossip(
                             currentManifestUrls,
                             activeServer,
                         )
-                        JSONObject(resolveConfig)
+                        JSONObject(baseRefresh.toString())
                             .put("manifestSources", JSONArray(gossipSources))
                             .put("skipProbes", true)
                             .toString()
                     }
                 }
-                dialer.resolveCandidates(resolveConfig, protector).also { ordered ->
-                    if (ordered.size > 1) {
-                        logEvent("Gateway order: " + ordered.joinToString { endpoint ->
-                            "${gatewayHost(endpoint.server) ?: endpoint.server} (${endpoint.remoteAddress})"
-                        })
-                    }
-                }
+                listOf(fastWakeCandidate)
             } else {
-                var resolveFailure: Exception? = null
-                var poisonedSystemDns = false
-                // A relay forwards to the profile's only gateway; every attempt
-                // dials it, never the gateway directly.
-                val resolved = if (relay.isNotEmpty()) {
-                    logEvent("Dialing relay $relay for ${gatewayHost(servers.first())}")
-                    listOf(GatewayCandidate(servers.first(), relay))
-                } else servers.flatMap { server ->
-                    val host = gatewayHost(server)
-                        ?: throw PermanentTunnelException("Gateway URL has no hostname")
-                    try {
-                        val raw = network.getAllByName(host)
-                        val usable = raw
-                            .filter { addr -> isUsableResolvedEndpoint(addr, host) }
-                            .mapNotNull { it.hostAddress }
-                            .distinct()
-                        if (raw.isNotEmpty() && usable.isEmpty()) {
-                            poisonedSystemDns = true
-                        }
-                        usable.map { GatewayCandidate(server, it) }
-                    } catch (error: UnknownHostException) {
-                        // Another gateway of the profile may still resolve.
-                        resolveFailure = error
-                        emptyList()
-                    }
-                }
-                if (resolved.isEmpty() && relay.isEmpty()) {
-                    didDohRescue = true
-                    try {
-                        dialer.resolveCandidates(buildRescueConfig(), protector)
-                    } catch (rescueError: Exception) {
-                        if (!poisonedSystemDns && resolveFailure != null) {
-                            throw IOException("Could not resolve the gateway on the underlying network", resolveFailure)
-                        }
-                        throw rescueError
-                    }
-                } else {
-                    if (resolved.isEmpty()) {
-                        throw IOException("Could not resolve the gateway on the underlying network", resolveFailure)
-                    }
-                    // Try the fastest gateway first; this app's sockets bypass the VPN.
-                    // Each measurement completes a browser's TLS handshake, as the tunnel does.
-                    val latencies: List<Long?>? = if (resolved.size > 1) {
-                        probeCandidates(resolved) { candidate ->
-                            Portamobile.probe(candidate.server, candidate.address, GATEWAY_PROBE_TIMEOUT_MILLIS, protector)
-                        }
-                    } else {
-                        null
-                    }
-                    val rescuedAfterProbe = if (latencies != null && latencies.all { it == null } && relay.isEmpty()) {
-                        didDohRescue = true
-                        runCatching { dialer.resolveCandidates(buildRescueConfig(), protector) }.getOrNull()
-                    } else {
-                        null
-                    }
-                    if (!rescuedAfterProbe.isNullOrEmpty()) {
-                        rescuedAfterProbe
-                    } else {
-                        val ordered = if (latencies != null) {
-                            orderCandidates(resolved, latencies).also { sorted ->
-                                logEvent("Gateway order: " + sorted.joinToString { candidate ->
-                                    val latency = latencies[resolved.indexOf(candidate)]
-                                    "${gatewayHost(candidate.server)} " + (latency?.let { "$it ms" } ?: "no answer")
-                                })
-                            }
-                        } else {
-                            resolved
-                        }
-                        ordered.map { item ->
-                            ResolvedEndpoint(
-                                server = item.server,
-                                remoteAddress = item.address,
-                                transport = currentTransport,
-                                thumbprint = currentThumbprint,
-                                sni = currentTlsSni,
-                                wsPath = currentWsPath,
-                                echConfig = currentEchConfig,
-                            )
-                        }
-                    }
-                }
+                resolveFullEndpoints()
             }
 
             val effectiveExcludeRoutes =
                 buildEffectiveExcludeRoutes(network, runGeneration, attemptActive)
+            fun endpointIdentityKey(e: ResolvedEndpoint): String =
+                "${e.server}|${e.remoteAddress}|${e.transport}|${e.thumbprint}|${e.sni}|${e.wsPath}|${e.echConfig}|${e.evasion}"
             val candidateQueue = ArrayDeque(endpoints)
             val attemptedEndpoints = HashSet<String>()
             while (candidateQueue.isNotEmpty()) {
                 val candidate = candidateQueue.removeFirst()
-                val endpointKey = "${candidate.server}|${candidate.remoteAddress}"
+                val endpointKey = endpointIdentityKey(candidate)
                 if (!attemptedEndpoints.add(endpointKey)) continue
                 val server = candidate.server
                 val remoteAddress = candidate.remoteAddress
@@ -834,6 +880,7 @@ class TunnelService : VpnService() {
                     connected = true
                     connectedServerUrl = server
                     currentConnectedServer = server
+                    lastConnectedEndpoint.set(candidate)
                     if (deviceIdentity.attestation.isNotEmpty() && !attested(server, deviceIdentity.id)) {
                         when (
                             val att = attestDevice(
@@ -871,6 +918,7 @@ class TunnelService : VpnService() {
                         throw IOException("VPN packet reader stopped", error)
                     }
                     val message = error.message.orEmpty()
+                    var nonRetryableFailure = false
                     when {
                         Portamobile.isTransportUnavailable(message) -> unavailable = error
                         // TLS interception (e.g., captive portal) may affect one gateway or the
@@ -878,7 +926,28 @@ class TunnelService : VpnService() {
                         Portamobile.isIntercepted(message) -> intercepted = error
                         // Fail over to the next gateway or endpoint.
                         Portamobile.isRetryable(message) -> retryable = error
+                        !didFullResolve && accountDenialIn(message) == null -> {
+                            // Fast-wake cached endpoint may have stale manifest params (wsPath,
+                            // echConfig, thumbprint, reassigned IP); refresh before failing closed.
+                            nonRetryableFailure = true
+                        }
                         else -> throw PermanentTunnelException(message.ifBlank { "Native tunnel rejected" })
+                    }
+                    if (candidateQueue.isEmpty() && !didFullResolve) {
+                        didFullResolve = true
+                        lastConnectedEndpoint.set(null)
+                        val resolvedFallback = runCatching { resolveFullEndpoints() }.getOrNull().orEmpty()
+                        for (next in resolvedFallback) {
+                            if (endpointIdentityKey(next) !in attemptedEndpoints) {
+                                candidateQueue.addLast(next)
+                            }
+                        }
+                    }
+                    if (nonRetryableFailure) {
+                        if (candidateQueue.isEmpty()) {
+                            throw PermanentTunnelException(message.ifBlank { "Native tunnel rejected" })
+                        }
+                        continue
                     }
                     if (candidateQueue.isEmpty() && !didDohRescue) {
                         didDohRescue = true
@@ -886,7 +955,7 @@ class TunnelService : VpnService() {
                             dialer.resolveCandidates(buildRescueConfig(), protector)
                         }.getOrNull().orEmpty()
                         for (next in rescued) {
-                            if ("${next.server}|${next.remoteAddress}" !in attemptedEndpoints) {
+                            if (endpointIdentityKey(next) !in attemptedEndpoints) {
                                 candidateQueue.addLast(next)
                             }
                         }
@@ -1619,6 +1688,8 @@ class TunnelService : VpnService() {
         closeVpn()
         selectedNetwork.set(null)
         preferredNetwork.set(null)
+        lastConnectedEndpoint.set(null)
+        standbyFastWake.set(false)
         currentProfileId = null
         currentProfileName = null
         currentConnectedServer = ""
@@ -1659,6 +1730,8 @@ class TunnelService : VpnService() {
         closeVpn()
         selectedNetwork.set(null)
         preferredNetwork.set(null)
+        lastConnectedEndpoint.set(null)
+        standbyFastWake.set(false)
         worker = null
         currentProfileId = null
         currentProfileName = null

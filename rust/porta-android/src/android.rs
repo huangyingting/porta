@@ -1589,7 +1589,6 @@ pub extern "system" fn Java_portamobile_Portamobile_nativeSessionRunTun(
 
             let connection = session.connection.clone();
             let lease = connection.lease;
-            let routing = connection.routing.clone();
             let cancellation = session.cancellation.child_token();
             let fail_closed = session.fail_closed.clone();
             let bytes_uploaded = session.bytes_uploaded.clone();
@@ -1702,13 +1701,9 @@ pub extern "system" fn Java_portamobile_Portamobile_nativeSessionRunTun(
                         continue;
                     }
                     for packet in batch.drain(..) {
-                        let Ok(info) = porta_wire::ip::parse_ip(&packet) else {
-                            continue;
-                        };
-                        if !lease.owns(info.source) && !routing.serves(info.source) {
-                            continue;
-                        }
                         let packet_len = packet.len() as u64;
+                        // `send_bytes_pipelined` already parses & validates IP lease/routing
+                        // ownership, returning `ClientError::Permanent` for foreign packets.
                         let send_res = tokio::select! {
                             biased;
                             _ = up_cancel.cancelled() => return Ok(()),
@@ -1728,12 +1723,15 @@ pub extern "system" fn Java_portamobile_Portamobile_nativeSessionRunTun(
             let down_conn = connection.clone();
             let down_cancel = cancellation.clone();
             let downlink = tokio::spawn(async move {
+                const DOWNLINK_BATCH_MAX: usize = 32;
                 let mut current_fd = downlink_tun_rx.borrow().clone();
                 let mut cache = porta_client::domain_router::DynamicDomainCache::new();
                 let mut last_snapshot: Vec<String> = Vec::new();
                 let mut last_prune = Instant::now();
+                let mut down_batch: Vec<bytes::Bytes> = Vec::with_capacity(DOWNLINK_BATCH_MAX);
                 loop {
-                    let packet = tokio::select! {
+                    down_batch.clear();
+                    let first_packet = tokio::select! {
                         biased;
                         _ = down_cancel.cancelled() => return Ok::<(), BridgeError>(()),
                         changed = downlink_tun_rx.changed() => {
@@ -1748,19 +1746,36 @@ pub extern "system" fn Java_portamobile_Portamobile_nativeSessionRunTun(
                             Err(err) => return Err(BridgeError::from(err)),
                         },
                     };
+                    down_batch.push(first_packet);
+                    // Greedily drain up to 31 more already-queued inbound packets so one
+                    // `fd.writable()` readiness writes an entire burst without per-packet
+                    // epoll / Tokio task scheduling overhead.
+                    let mut deferred_err: Option<ClientError> = None;
+                    while down_batch.len() < DOWNLINK_BATCH_MAX {
+                        match down_conn.try_receive() {
+                            Some(Ok(pkt)) => down_batch.push(pkt),
+                            Some(Err(err)) => {
+                                deferred_err = Some(err);
+                                break;
+                            }
+                            None => break,
+                        }
+                    }
                     if !matcher.is_empty() {
                         if let Some(dns_ip) = trusted_dns {
                             let now = Instant::now();
                             let mut changed = false;
-                            if let Some((_domain, resolved)) =
-                                porta_client::domain_router::extract_dns_bypass_ips(
-                                    &packet,
-                                    dns_ip,
-                                    &matcher,
-                                )
-                            {
-                                if !cache.record(&resolved, &protected_ips, now).is_empty() {
-                                    changed = true;
+                            for pkt in &down_batch {
+                                if let Some((_domain, resolved)) =
+                                    porta_client::domain_router::extract_dns_bypass_ips(
+                                        pkt,
+                                        dns_ip,
+                                        &matcher,
+                                    )
+                                {
+                                    if !cache.record(&resolved, &protected_ips, now).is_empty() {
+                                        changed = true;
+                                    }
                                 }
                             }
                             if changed || now.duration_since(last_prune) >= Duration::from_secs(5) {
@@ -1784,11 +1799,12 @@ pub extern "system" fn Java_portamobile_Portamobile_nativeSessionRunTun(
                     if downlink_tun_rx.has_changed().unwrap_or(false) {
                         current_fd = downlink_tun_rx.borrow_and_update().clone();
                     }
-                    loop {
+                    let mut idx = 0usize;
+                    while idx < down_batch.len() {
                         let Some(fd) = current_fd.as_ref() else {
                             return Ok(());
                         };
-                        let write_outcome = tokio::select! {
+                        let write_res = tokio::select! {
                             biased;
                             _ = down_cancel.cancelled() => return Ok(()),
                             changed = downlink_tun_rx.changed() => {
@@ -1811,44 +1827,55 @@ pub extern "system" fn Java_portamobile_Portamobile_nativeSessionRunTun(
                                         )));
                                     }
                                 };
-                                guard.try_io(|inner| {
-                                    let res = unsafe {
-                                        libc::write(
-                                            inner.get_ref().as_raw_fd(),
-                                            packet.as_ptr().cast::<libc::c_void>(),
-                                            packet.len(),
-                                        )
-                                    };
-                                    if res < 0 {
-                                        Err(io::Error::last_os_error())
-                                    } else {
-                                        Ok(res as usize)
+                                let mut batch_bytes = 0u64;
+                                let mut fatal_err: Option<io::Error> = None;
+                                while idx < down_batch.len() {
+                                    let pkt = &down_batch[idx];
+                                    match guard.try_io(|inner| {
+                                        let res = unsafe {
+                                            libc::write(
+                                                inner.get_ref().as_raw_fd(),
+                                                pkt.as_ptr().cast::<libc::c_void>(),
+                                                pkt.len(),
+                                            )
+                                        };
+                                        if res < 0 {
+                                            Err(io::Error::last_os_error())
+                                        } else {
+                                            Ok(res as usize)
+                                        }
+                                    }) {
+                                        Ok(Ok(_)) => {
+                                            batch_bytes += pkt.len() as u64;
+                                            idx += 1;
+                                        }
+                                        Ok(Err(err)) if err.kind() == io::ErrorKind::Interrupted => continue,
+                                        Ok(Err(err)) => {
+                                            fatal_err = Some(err);
+                                            break;
+                                        }
+                                        // WouldBlock (EAGAIN): epoll readiness cleared; re-await writable.
+                                        Err(_) => break,
                                     }
-                                })
+                                }
+                                if batch_bytes > 0 {
+                                    bytes_downloaded.fetch_add(batch_bytes, Ordering::Relaxed);
+                                }
+                                fatal_err
                             }
                         };
-                        match write_outcome {
-                            Ok(Ok(_)) => {
-                                bytes_downloaded
-                                    .fetch_add(packet.len() as u64, Ordering::Relaxed);
-                                break;
-                            }
-                            Ok(Err(err)) if err.kind() == io::ErrorKind::Interrupted => continue,
-                            Ok(Err(err)) => {
-                                if downlink_tun_rx.has_changed().unwrap_or(false) {
-                                    current_fd = downlink_tun_rx.borrow_and_update().clone();
-                                    continue;
-                                }
-                                return Err(BridgeError::Message(format!(
-                                    "retryable: VPN packet write failed: {err}"
-                                )));
-                            }
-                            Err(_) => {
-                                // `try_io` cleared Tokio's edge-triggered readiness on EAGAIN;
-                                // re-loop to genuinely await epoll writable notification.
+                        if let Some(err) = write_res {
+                            if downlink_tun_rx.has_changed().unwrap_or(false) {
+                                current_fd = downlink_tun_rx.borrow_and_update().clone();
                                 continue;
                             }
+                            return Err(BridgeError::Message(format!(
+                                "retryable: VPN packet write failed: {err}"
+                            )));
                         }
+                    }
+                    if let Some(err) = deferred_err {
+                        return Err(BridgeError::from(err));
                     }
                 }
             });

@@ -38,7 +38,10 @@ class PortaController extends ChangeNotifier {
             ),
         _preferences = preferencesService,
         _themeMode = initialThemeMode,
-        _locale = initialLocale;
+        _locale = initialLocale {
+    themeModeNotifier.value = initialThemeMode;
+    appLockedNotifier.value = _appLock.locked;
+  }
 
   static const int maxTrafficSamples = 60;
   static final RegExp _errorLogRegex = RegExp(
@@ -77,7 +80,9 @@ class PortaController extends ChangeNotifier {
   UpdateInfo? _availableUpdate;
   String? _dismissedUpdateVersion;
   String? _checkedUpdateOrigin;
+  DateTime? _lastAutoUpdateCheckAt;
   bool _checkingForUpdates = false;
+  static const Duration _autoUpdateCheckInterval = Duration(hours: 6);
   final PortaNotificationTracker _noticeTracker = PortaNotificationTracker();
   PortaNotice? _latestNotice;
   LogFilter _logFilter = LogFilter.all;
@@ -90,6 +95,12 @@ class PortaController extends ChangeNotifier {
   Timer? _clockTimer;
   Timer? _clearConfirmTimer;
   bool _appForeground = true;
+
+  /// Dedicated notifiers so `MaterialApp` only rebuilds on theme or lock-gate
+  /// changes, eliminating whole-app rebuilds on profile/probe/status updates.
+  final ValueNotifier<ThemeMode> themeModeNotifier =
+      ValueNotifier<ThemeMode>(ThemeMode.dark);
+  final ValueNotifier<bool> appLockedNotifier = ValueNotifier<bool>(false);
 
   /// Lightweight per-second ticker notifier so live session duration & signing-in
   /// countdown widgets repaint locally without rebuilding the entire MaterialApp.
@@ -195,10 +206,14 @@ class PortaController extends ChangeNotifier {
         final saved = await _preferences.load();
         if (saved != null && !_disposed) {
           _themeMode = saved.themeMode;
+          themeModeNotifier.value = _themeMode;
           _locale = saved.locale;
         }
       }
       await _appLock.load();
+      if (!_disposed) {
+        appLockedNotifier.value = appLocked;
+      }
       await backend.initialize();
       if (_disposed) return;
       _snapSub?.cancel();
@@ -362,9 +377,12 @@ class PortaController extends ChangeNotifier {
       }
     }
     final updateOrigin = _resolveUpdateOrigin();
+    final now = DateTime.now().toUtc();
+    final updateWindowElapsed = _lastAutoUpdateCheckAt == null ||
+        now.difference(_lastAutoUpdateCheckAt!) >= _autoUpdateCheckInterval;
     if (updateOrigin.isNotEmpty &&
         _snapshot.version.isNotEmpty &&
-        _checkedUpdateOrigin != updateOrigin &&
+        (_checkedUpdateOrigin != updateOrigin || updateWindowElapsed) &&
         !_checkingForUpdates) {
       unawaited(checkForUpdates());
     }
@@ -578,10 +596,17 @@ class PortaController extends ChangeNotifier {
     return _snapshot.selectedProfile?.serverUrl ?? '';
   }
 
-  Future<UpdateInfo?> checkForUpdates() async {
+  Future<UpdateInfo?> checkForUpdates({bool force = false}) async {
     if (_disposed || _checkingForUpdates) return null;
     final requestedOrigin = _resolveUpdateOrigin();
     if (requestedOrigin.isEmpty || _snapshot.version.isEmpty) return null;
+    if (!force &&
+        _lastAutoUpdateCheckAt != null &&
+        _checkedUpdateOrigin == requestedOrigin &&
+        DateTime.now().toUtc().difference(_lastAutoUpdateCheckAt!) <
+            _autoUpdateCheckInterval) {
+      return _availableUpdate;
+    }
     _checkingForUpdates = true;
     var needsRecheck = false;
     try {
@@ -597,6 +622,7 @@ class PortaController extends ChangeNotifier {
         return null;
       }
       _checkedUpdateOrigin = requestedOrigin;
+      _lastAutoUpdateCheckAt = DateTime.now().toUtc();
       if (_availableUpdate != info) {
         _availableUpdate = info;
         _notify();
@@ -605,7 +631,7 @@ class PortaController extends ChangeNotifier {
     } finally {
       _checkingForUpdates = false;
       if (needsRecheck && !_disposed) {
-        unawaited(checkForUpdates());
+        unawaited(checkForUpdates(force: true));
       }
     }
   }
@@ -797,6 +823,7 @@ class PortaController extends ChangeNotifier {
   }
 
   void _syncLockAndTray() {
+    appLockedNotifier.value = appLocked;
     _trayBridge?.syncSnapshot(_snapshot, locked: appLocked);
     unawaited(backend.setAppLocked(appLocked));
   }
@@ -1141,6 +1168,7 @@ class PortaController extends ChangeNotifier {
   void toggleTheme() {
     _themeMode =
         _themeMode == ThemeMode.dark ? ThemeMode.light : ThemeMode.dark;
+    themeModeNotifier.value = _themeMode;
     _persistUiPreferences();
     _notify();
   }
@@ -1214,6 +1242,8 @@ class PortaController extends ChangeNotifier {
     _linkSub?.cancel();
     clockTick.dispose();
     trafficTick.dispose();
+    themeModeNotifier.dispose();
+    appLockedNotifier.dispose();
     backend.dispose();
     super.dispose();
   }

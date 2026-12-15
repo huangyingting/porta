@@ -102,17 +102,20 @@ class _PortaAppState extends State<PortaApp> with WidgetsBindingObserver {
   @override
   Widget build(BuildContext context) {
     return AnimatedBuilder(
-      animation: _controller,
+      animation: Listenable.merge(<Listenable>[
+        _controller.themeModeNotifier,
+        _controller.appLockedNotifier,
+      ]),
       builder: (context, _) {
         return MaterialApp(
           title: 'Porta',
           debugShowCheckedModeBanner: false,
-          themeMode: _controller.themeMode,
+          themeMode: _controller.themeModeNotifier.value,
           theme: _lightTheme,
           darkTheme: _darkTheme,
           builder: (ctx, child) {
             final content = child ?? const SizedBox.shrink();
-            if (!_controller.appLocked) return content;
+            if (!_controller.appLockedNotifier.value) return content;
             return Stack(
               children: <Widget>[
                 content,

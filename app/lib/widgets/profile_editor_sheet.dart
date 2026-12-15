@@ -1,3 +1,4 @@
+import 'package:cupertino_ui/cupertino_ui.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 
@@ -18,6 +19,7 @@ class ProfileEditorSheet extends StatefulWidget {
     this.supportsBrowserFingerprint = true,
     this.supportsLocalProxy = false,
     this.asDialog = false,
+    this.asPage = false,
     this.initialProfileUri,
     required this.onScanQr,
     this.onListInstalledApps,
@@ -36,6 +38,7 @@ class ProfileEditorSheet extends StatefulWidget {
   final bool supportsBrowserFingerprint;
   final bool supportsLocalProxy;
   final bool asDialog;
+  final bool asPage;
   final String? initialProfileUri;
   final Future<String?> Function() onScanQr;
   final Future<List<InstalledAppInfo>> Function()? onListInstalledApps;
@@ -283,20 +286,37 @@ class _ProfileEditorSheetState extends State<ProfileEditorSheet> {
         ? await loader()
         : const <InstalledAppInfo>[];
     if (!mounted) return;
-    final picked = await showDialog<Set<String>>(
-      context: context,
-      builder: (ctx) => _AppPickerDialog(
-        strings: widget.strings,
-        installedApps: installed,
-        initialSelected: _selectedApps,
-        appMode: _appMode,
-      ),
-    );
+    final Set<String>? picked;
+    if (widget.asPage) {
+      Widget pageBuilder(BuildContext _) => _AppPickerDialog(
+            strings: widget.strings,
+            installedApps: installed,
+            initialSelected: _selectedApps,
+            appMode: _appMode,
+            asPage: true,
+            useCupertino: widget.isIOS,
+          );
+      picked = await Navigator.of(context).push<Set<String>>(
+        widget.isIOS
+            ? CupertinoPageRoute<Set<String>>(builder: pageBuilder)
+            : MaterialPageRoute<Set<String>>(builder: pageBuilder),
+      );
+    } else {
+      picked = await showDialog<Set<String>>(
+        context: context,
+        builder: (ctx) => _AppPickerDialog(
+          strings: widget.strings,
+          installedApps: installed,
+          initialSelected: _selectedApps,
+          appMode: _appMode,
+        ),
+      );
+    }
     if (picked != null && mounted) {
       setState(() {
         _selectedApps
           ..clear()
-          ..addAll(picked);
+          ..addAll(picked!);
       });
     }
   }
@@ -408,44 +428,34 @@ class _ProfileEditorSheetState extends State<ProfileEditorSheet> {
   Widget build(BuildContext context) {
     final palette = PortaPalette.of(context);
     final s = widget.strings;
-    final bottomInset =
-        widget.asDialog ? 0.0 : MediaQuery.of(context).viewInsets.bottom;
+    final bottomInset = (widget.asDialog || widget.asPage)
+        ? 0.0
+        : MediaQuery.of(context).viewInsets.bottom;
 
-    return Container(
-      decoration: BoxDecoration(
-        color: palette.surface,
-        borderRadius: widget.asDialog
-            ? BorderRadius.circular(24)
-            : const BorderRadius.vertical(top: Radius.circular(24)),
-        border: widget.asDialog
-            ? Border.all(color: palette.borderStrong)
-            : Border(top: BorderSide(color: palette.borderStrong)),
-      ),
-      padding: widget.asDialog
-          ? const EdgeInsets.fromLTRB(24, 20, 24, 24)
-          : EdgeInsets.fromLTRB(20, 14, 20, 20 + bottomInset),
-      child: Material(
-        type: MaterialType.transparency,
-        child: SingleChildScrollView(
-        child: Form(
-          key: _formKey,
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: <Widget>[
-              if (!widget.asDialog) ...<Widget>[
-                Center(
-                  child: Container(
-                    width: 36,
-                    height: 4,
-                    decoration: BoxDecoration(
-                      color: palette.borderStrong,
-                      borderRadius: BorderRadius.circular(999),
-                    ),
+    final formBody = SingleChildScrollView(
+      padding: widget.asPage
+          ? const EdgeInsets.fromLTRB(16, 12, 16, 24)
+          : EdgeInsets.zero,
+      child: Form(
+        key: _formKey,
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: <Widget>[
+            if (!widget.asDialog && !widget.asPage) ...<Widget>[
+              Center(
+                child: Container(
+                  width: 36,
+                  height: 4,
+                  decoration: BoxDecoration(
+                    color: palette.borderStrong,
+                    borderRadius: BorderRadius.circular(999),
                   ),
                 ),
-                const SizedBox(height: 14),
-              ],
+              ),
+              const SizedBox(height: 14),
+            ],
+            if (!widget.asPage)
               Row(
                 children: <Widget>[
                   Expanded(
@@ -962,7 +972,65 @@ class _ProfileEditorSheetState extends State<ProfileEditorSheet> {
             ],
           ),
         ),
-        ),
+      );
+
+    if (widget.asPage) {
+      final titleText = _isEdit ? s.editProfile : s.addProfile;
+      return Scaffold(
+        appBar: widget.isIOS
+            ? CupertinoNavigationBar(
+                backgroundColor: palette.surface,
+                border: Border(
+                  bottom: BorderSide(color: palette.border, width: 0.5),
+                ),
+                middle: Text(
+                  titleText,
+                  style: TextStyle(color: palette.textPrimary),
+                ),
+                trailing: widget.supportsQrScan
+                    ? CupertinoButton(
+                        padding: EdgeInsets.zero,
+                        minimumSize: Size.zero,
+                        onPressed: _handleScanQr,
+                        child: Icon(
+                          CupertinoIcons.qrcode_viewfinder,
+                          size: 22,
+                          color: palette.accent,
+                        ),
+                      )
+                    : null,
+              )
+            : AppBar(
+                title: Text(titleText),
+                actions: <Widget>[
+                  if (widget.supportsQrScan)
+                    TextButton.icon(
+                      onPressed: _handleScanQr,
+                      icon: const Icon(Icons.qr_code_scanner_rounded, size: 18),
+                      label: Text(s.scanQr),
+                    ),
+                ],
+              ),
+        body: SafeArea(child: formBody),
+      );
+    }
+
+    return Container(
+      decoration: BoxDecoration(
+        color: palette.surface,
+        borderRadius: widget.asDialog
+            ? BorderRadius.circular(24)
+            : const BorderRadius.vertical(top: Radius.circular(24)),
+        border: widget.asDialog
+            ? Border.all(color: palette.borderStrong)
+            : Border(top: BorderSide(color: palette.borderStrong)),
+      ),
+      padding: widget.asDialog
+          ? const EdgeInsets.fromLTRB(24, 20, 24, 24)
+          : EdgeInsets.fromLTRB(20, 14, 20, 20 + bottomInset),
+      child: Material(
+        type: MaterialType.transparency,
+        child: formBody,
       ),
     );
   }
@@ -974,12 +1042,16 @@ class _AppPickerDialog extends StatefulWidget {
     required this.installedApps,
     required this.initialSelected,
     this.appMode = 'except',
+    this.asPage = false,
+    this.useCupertino = false,
   });
 
   final PortaStrings strings;
   final List<InstalledAppInfo> installedApps;
   final Set<String> initialSelected;
   final String appMode;
+  final bool asPage;
+  final bool useCupertino;
 
   @override
   State<_AppPickerDialog> createState() => _AppPickerDialogState();
@@ -1045,109 +1117,162 @@ class _AppPickerDialogState extends State<_AppPickerDialog> {
             )
             .toList(growable: false);
 
+    final pickerBody = Column(
+      children: <Widget>[
+        TextField(
+          controller: _searchCtrl,
+          decoration: InputDecoration(
+            hintText: s.searchAppsHint,
+            prefixIcon: const Icon(Icons.search_rounded, size: 18),
+            isDense: true,
+          ),
+          onChanged: (v) => setState(() => _query = v),
+        ),
+        const SizedBox(height: 8),
+        Wrap(
+          spacing: 8,
+          runSpacing: 6,
+          crossAxisAlignment: WrapCrossAlignment.center,
+          children: <Widget>[
+            FilterChip(
+              label: Text(
+                s.showSystemApps,
+                style: const TextStyle(fontSize: 12),
+              ),
+              selected: _showSystemApps,
+              onSelected: (v) => setState(() => _showSystemApps = v),
+              visualDensity: VisualDensity.compact,
+            ),
+            if (widget.appMode == 'except')
+              ActionChip(
+                avatar: Icon(Icons.public_rounded, size: 15, color: palette.accent),
+                label: Text(
+                  s.excludeChinaApps,
+                  style: const TextStyle(fontSize: 12),
+                ),
+                onPressed: _applyChinaAppsPreset,
+                visualDensity: VisualDensity.compact,
+              ),
+          ],
+        ),
+        if (_presetNote != null) ...<Widget>[
+          const SizedBox(height: 6),
+          Align(
+            alignment: Alignment.centerLeft,
+            child: Text(
+              _presetNote!,
+              style: TextStyle(fontSize: 11.5, color: palette.accent),
+            ),
+          ),
+        ],
+        const SizedBox(height: 8),
+        Expanded(
+          child: visible.isEmpty
+              ? Center(
+                  child: Text(
+                    s.noAppsMatch,
+                    style: TextStyle(fontSize: 13, color: palette.textMuted),
+                  ),
+                )
+              : ListView.builder(
+                  itemCount: visible.length,
+                  itemExtent: 56,
+                  itemBuilder: (context, index) {
+                    final app = visible[index];
+                    final checked = _selected.contains(app.packageName);
+                    return CheckboxListTile(
+                      dense: true,
+                      contentPadding: EdgeInsets.zero,
+                      value: checked,
+                      activeColor: palette.accent,
+                      title: Text(
+                        app.label,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(fontSize: 13.5),
+                      ),
+                      subtitle: Text(
+                        app.packageName,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          fontSize: 11.5,
+                          color: palette.textMuted,
+                        ),
+                      ),
+                      onChanged: (val) {
+                        setState(() {
+                          if (val == true) {
+                            _selected.add(app.packageName);
+                          } else {
+                            _selected.remove(app.packageName);
+                          }
+                        });
+                      },
+                    );
+                  },
+                ),
+        ),
+      ],
+    );
+
+    if (widget.asPage) {
+      return Scaffold(
+        appBar: widget.useCupertino
+            ? CupertinoNavigationBar(
+                backgroundColor: palette.surface,
+                border: Border(
+                  bottom: BorderSide(color: palette.border, width: 0.5),
+                ),
+                middle: Text(
+                  s.selectApps,
+                  style: TextStyle(color: palette.textPrimary),
+                ),
+                trailing: CupertinoButton(
+                  padding: EdgeInsets.zero,
+                  minimumSize: Size.zero,
+                  onPressed: () => Navigator.of(context).pop(_selected),
+                  child: Text(
+                    '${s.done} (${_selected.length})',
+                    style: TextStyle(
+                      fontSize: 15,
+                      fontWeight: FontWeight.w600,
+                      color: palette.accent,
+                    ),
+                  ),
+                ),
+              )
+            : AppBar(
+                title: Text(s.selectApps),
+                actions: <Widget>[
+                  Padding(
+                    padding: const EdgeInsets.only(right: 8),
+                    child: FilledButton(
+                      onPressed: () => Navigator.of(context).pop(_selected),
+                      style: FilledButton.styleFrom(
+                        backgroundColor: palette.accent,
+                        foregroundColor: Colors.white,
+                      ),
+                      child: Text('${s.done} (${_selected.length})'),
+                    ),
+                  ),
+                ],
+              ),
+        body: SafeArea(
+          child: Padding(
+            padding: const EdgeInsets.fromLTRB(16, 12, 16, 16),
+            child: pickerBody,
+          ),
+        ),
+      );
+    }
+
     return AlertDialog(
       title: Text(s.selectApps),
       content: SizedBox(
         width: 420,
         height: 460,
-        child: Column(
-          children: <Widget>[
-            TextField(
-              controller: _searchCtrl,
-              decoration: InputDecoration(
-                hintText: s.searchAppsHint,
-                prefixIcon: const Icon(Icons.search_rounded, size: 18),
-                isDense: true,
-              ),
-              onChanged: (v) => setState(() => _query = v),
-            ),
-            const SizedBox(height: 8),
-            Wrap(
-              spacing: 8,
-              runSpacing: 6,
-              crossAxisAlignment: WrapCrossAlignment.center,
-              children: <Widget>[
-                FilterChip(
-                  label: Text(
-                    s.showSystemApps,
-                    style: const TextStyle(fontSize: 12),
-                  ),
-                  selected: _showSystemApps,
-                  onSelected: (v) => setState(() => _showSystemApps = v),
-                  visualDensity: VisualDensity.compact,
-                ),
-                if (widget.appMode == 'except')
-                  ActionChip(
-                    avatar: Icon(Icons.public_rounded, size: 15, color: palette.accent),
-                    label: Text(
-                      s.excludeChinaApps,
-                      style: const TextStyle(fontSize: 12),
-                    ),
-                    onPressed: _applyChinaAppsPreset,
-                    visualDensity: VisualDensity.compact,
-                  ),
-              ],
-            ),
-            if (_presetNote != null) ...<Widget>[
-              const SizedBox(height: 6),
-              Align(
-                alignment: Alignment.centerLeft,
-                child: Text(
-                  _presetNote!,
-                  style: TextStyle(fontSize: 11.5, color: palette.accent),
-                ),
-              ),
-            ],
-            const SizedBox(height: 8),
-            Expanded(
-              child: visible.isEmpty
-                  ? Center(
-                      child: Text(
-                        s.noAppsMatch,
-                        style: TextStyle(fontSize: 13, color: palette.textMuted),
-                      ),
-                    )
-                  : ListView.builder(
-                      itemCount: visible.length,
-                      itemExtent: 56,
-                      itemBuilder: (context, index) {
-                        final app = visible[index];
-                        final checked = _selected.contains(app.packageName);
-                        return CheckboxListTile(
-                          dense: true,
-                          contentPadding: EdgeInsets.zero,
-                          value: checked,
-                          activeColor: palette.accent,
-                          title: Text(
-                            app.label,
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: const TextStyle(fontSize: 13.5),
-                          ),
-                          subtitle: Text(
-                            app.packageName,
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: TextStyle(
-                              fontSize: 11.5,
-                              color: palette.textMuted,
-                            ),
-                          ),
-                          onChanged: (val) {
-                            setState(() {
-                              if (val == true) {
-                                _selected.add(app.packageName);
-                              } else {
-                                _selected.remove(app.packageName);
-                              }
-                            });
-                          },
-                        );
-                      },
-                    ),
-            ),
-          ],
-        ),
+        child: pickerBody,
       ),
       actions: <Widget>[
         TextButton(

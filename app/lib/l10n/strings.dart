@@ -178,9 +178,15 @@ class PortaStrings {
       );
   String updateAvailableTitle(String version) =>
       t('Update available: v$version', '发现新版本：v$version');
-  String get copyDownloadLink => t('Copy Portal URL', '复制下载链接');
-  String get downloadLinkCopied =>
-      t('Portal download URL copied to clipboard.', '已复制客户端下载页链接。');
+  String get copyDownloadLink => t('Copy Download Link', '复制免密下载链接');
+  String get downloadLinkCopied => t(
+        'Authenticated download link copied — opens downloads directly.',
+        '已复制免密下载链接，粘贴到浏览器即可直接进入下载页。',
+      );
+  String get portalLoginLinkCopied => t(
+        'Portal sign-in link copied (gateway does not support ticket auto-login).',
+        '已复制门户登录页链接（当前网关不支持免密票据自动登录）。',
+      );
   String get diagnosticsTitle => t('Network Diagnostics', '网络诊断');
   String get runDiagnostics => t('Diagnose', '网络诊断');
   String get rerunDiagnostics => t('Run again', '重新检测');

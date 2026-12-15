@@ -1,3 +1,4 @@
+import 'package:cupertino_ui/cupertino_ui.dart';
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
@@ -6,15 +7,19 @@ import '../services/porta_controller.dart';
 import '../services/profile_backup.dart';
 import '../theme/porta_theme.dart';
 
-/// Custom dialog housing App Lock (Biometrics / PIN), passphrase-encrypted
-/// `.porta-backup` export/restore, and Android battery optimization guidance.
+/// Custom view housing App Lock (Biometrics / PIN), passphrase-encrypted
+/// `.porta-backup` export/restore, and desktop/dialog battery guidance.
 class SecurityBackupDialog extends StatefulWidget {
   const SecurityBackupDialog({
     super.key,
     required this.controller,
+    this.asPage = false,
+    this.useCupertino = false,
   });
 
   final PortaController controller;
+  final bool asPage;
+  final bool useCupertino;
 
   @override
   State<SecurityBackupDialog> createState() => _SecurityBackupDialogState();
@@ -167,11 +172,217 @@ class _SecurityBackupDialogState extends State<SecurityBackupDialog> {
     }
   }
 
+  Widget _buildContent(PortaPalette palette, PortaStrings s, bool lockEnabled) {
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: <Widget>[
+        if (!widget.asPage && _ctrl.backend.supportsBatteryOptimization) ...<Widget>[
+          _SectionCard(
+            palette: palette,
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: <Widget>[
+                Row(
+                  children: <Widget>[
+                    Icon(
+                      _batteryExempt
+                          ? Icons.battery_charging_full_rounded
+                          : Icons.battery_alert_rounded,
+                      size: 18,
+                      color: _batteryExempt ? palette.accent : palette.warning,
+                    ),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: Text(
+                        s.batteryOptTitle,
+                        style: TextStyle(
+                          fontSize: 13.5,
+                          fontWeight: FontWeight.w600,
+                          color: palette.textPrimary,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 6),
+                Text(
+                  _batteryExempt
+                      ? s.batteryOptExempt
+                      : s.batteryOptRestricted,
+                  style: TextStyle(
+                    fontSize: 12,
+                    color: palette.textSecondary,
+                  ),
+                ),
+                if (!_batteryExempt) ...<Widget>[
+                  const SizedBox(height: 8),
+                  OutlinedButton.icon(
+                    onPressed: _busy
+                        ? null
+                        : () async {
+                            await _ctrl.backend
+                                .requestIgnoreBatteryOptimizations();
+                            await _loadCapabilities();
+                          },
+                    icon: const Icon(Icons.bolt_rounded, size: 16),
+                    label: Text(s.allowUnrestricted),
+                  ),
+                ],
+              ],
+            ),
+          ),
+          const SizedBox(height: 12),
+        ],
+        _SectionCard(
+          palette: palette,
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: <Widget>[
+              SwitchListTile.adaptive(
+                contentPadding: EdgeInsets.zero,
+                title: Text(
+                  s.appLockTitle,
+                  style: const TextStyle(
+                    fontSize: 13.5,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+                subtitle: Text(
+                  s.appLockSubtitle,
+                  style: TextStyle(
+                    fontSize: 11.5,
+                    color: palette.textMuted,
+                  ),
+                ),
+                value: lockEnabled,
+                activeTrackColor: palette.accent,
+                onChanged: _busy ? null : _toggleAppLock,
+              ),
+              if (!lockEnabled) ...<Widget>[
+                const SizedBox(height: 6),
+                TextField(
+                  controller: _pinCtrl,
+                  obscureText: true,
+                  keyboardType: TextInputType.number,
+                  decoration: InputDecoration(
+                    labelText: s.enterPinHint,
+                    isDense: true,
+                  ),
+                ),
+              ],
+            ],
+          ),
+        ),
+        const SizedBox(height: 12),
+        _SectionCard(
+          palette: palette,
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: <Widget>[
+              Text(
+                s.backupTitle,
+                style: TextStyle(
+                  fontSize: 13.5,
+                  fontWeight: FontWeight.w600,
+                  color: palette.textPrimary,
+                ),
+              ),
+              const SizedBox(height: 4),
+              Text(
+                s.backupSubtitle,
+                style: TextStyle(
+                  fontSize: 11.5,
+                  color: palette.textSecondary,
+                ),
+              ),
+              const SizedBox(height: 10),
+              TextField(
+                controller: _passphraseCtrl,
+                obscureText: true,
+                decoration: InputDecoration(
+                  labelText: s.passphraseLabel,
+                  isDense: true,
+                ),
+              ),
+              const SizedBox(height: 8),
+              TextField(
+                controller: _importPayloadCtrl,
+                maxLines: 3,
+                minLines: 2,
+                decoration: InputDecoration(
+                  labelText: s.backupDataLabel,
+                  hintText: '{"format":"porta-backup", ...}',
+                  isDense: true,
+                ),
+              ),
+              const SizedBox(height: 10),
+              Wrap(
+                spacing: 8,
+                runSpacing: 8,
+                children: <Widget>[
+                  OutlinedButton.icon(
+                    onPressed: _busy ? null : _exportBackup,
+                    icon: const Icon(Icons.upload_rounded, size: 16),
+                    label: Text(s.exportBackup),
+                  ),
+                  FilledButton.icon(
+                    onPressed: _busy ? null : _importBackup,
+                    style: FilledButton.styleFrom(
+                      backgroundColor: palette.accent,
+                      foregroundColor: Colors.white,
+                    ),
+                    icon: const Icon(Icons.download_rounded, size: 16),
+                    label: Text(s.importBackup),
+                  ),
+                ],
+              ),
+            ],
+          ),
+        ),
+        if (_statusMessage != null) ...<Widget>[
+          const SizedBox(height: 10),
+          Text(
+            _statusMessage!,
+            style: TextStyle(
+              fontSize: 12,
+              color: _statusIsError ? palette.danger : palette.accent,
+              fontWeight: FontWeight.w500,
+            ),
+          ),
+        ],
+      ],
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final palette = PortaPalette.of(context);
     final s = _s;
     final lockEnabled = _ctrl.appLockEnabled;
+
+    if (widget.asPage) {
+      return Scaffold(
+        appBar: widget.useCupertino
+            ? CupertinoNavigationBar(
+                backgroundColor: palette.surface,
+                border: Border(
+                  bottom: BorderSide(color: palette.border, width: 0.5),
+                ),
+                middle: Text(
+                  s.toolsTitle,
+                  style: TextStyle(color: palette.textPrimary),
+                ),
+              )
+            : AppBar(title: Text(s.toolsTitle)),
+        body: SafeArea(
+          child: SingleChildScrollView(
+            padding: const EdgeInsets.all(16),
+            child: _buildContent(palette, s, lockEnabled),
+          ),
+        ),
+      );
+    }
 
     return AlertDialog(
       title: Row(
@@ -184,188 +395,7 @@ class _SecurityBackupDialogState extends State<SecurityBackupDialog> {
       content: SizedBox(
         width: 480,
         child: SingleChildScrollView(
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: <Widget>[
-              if (_ctrl.backend.supportsBatteryOptimization) ...<Widget>[
-                _SectionCard(
-                  palette: palette,
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: <Widget>[
-                      Row(
-                        children: <Widget>[
-                          Icon(
-                            _batteryExempt
-                                ? Icons.battery_charging_full_rounded
-                                : Icons.battery_alert_rounded,
-                            size: 18,
-                            color: _batteryExempt
-                                ? palette.accent
-                                : palette.warning,
-                          ),
-                          const SizedBox(width: 8),
-                          Expanded(
-                            child: Text(
-                              s.batteryOptTitle,
-                              style: TextStyle(
-                                fontSize: 13.5,
-                                fontWeight: FontWeight.w600,
-                                color: palette.textPrimary,
-                              ),
-                            ),
-                          ),
-                        ],
-                      ),
-                      const SizedBox(height: 6),
-                      Text(
-                        _batteryExempt
-                            ? s.batteryOptExempt
-                            : s.batteryOptRestricted,
-                        style: TextStyle(
-                          fontSize: 12,
-                          color: palette.textSecondary,
-                        ),
-                      ),
-                      if (!_batteryExempt) ...<Widget>[
-                        const SizedBox(height: 8),
-                        OutlinedButton.icon(
-                          onPressed: _busy
-                              ? null
-                              : () async {
-                                  await _ctrl.backend
-                                      .requestIgnoreBatteryOptimizations();
-                                  await _loadCapabilities();
-                                },
-                          icon: const Icon(Icons.bolt_rounded, size: 16),
-                          label: Text(s.allowUnrestricted),
-                        ),
-                      ],
-                    ],
-                  ),
-                ),
-                const SizedBox(height: 12),
-              ],
-              _SectionCard(
-                palette: palette,
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: <Widget>[
-                    SwitchListTile.adaptive(
-                      contentPadding: EdgeInsets.zero,
-                      title: Text(
-                        s.appLockTitle,
-                        style: const TextStyle(
-                          fontSize: 13.5,
-                          fontWeight: FontWeight.w600,
-                        ),
-                      ),
-                      subtitle: Text(
-                        s.appLockSubtitle,
-                        style: TextStyle(
-                          fontSize: 11.5,
-                          color: palette.textMuted,
-                        ),
-                      ),
-                      value: lockEnabled,
-                      activeTrackColor: palette.accent,
-                      onChanged: _busy ? null : _toggleAppLock,
-                    ),
-                    if (!lockEnabled) ...<Widget>[
-                      const SizedBox(height: 6),
-                      TextField(
-                        controller: _pinCtrl,
-                        obscureText: true,
-                        keyboardType: TextInputType.number,
-                        decoration: InputDecoration(
-                          labelText: s.enterPinHint,
-                          isDense: true,
-                        ),
-                      ),
-                    ],
-                  ],
-                ),
-              ),
-              const SizedBox(height: 12),
-              _SectionCard(
-                palette: palette,
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: <Widget>[
-                    Text(
-                      s.backupTitle,
-                      style: TextStyle(
-                        fontSize: 13.5,
-                        fontWeight: FontWeight.w600,
-                        color: palette.textPrimary,
-                      ),
-                    ),
-                    const SizedBox(height: 4),
-                    Text(
-                      s.backupSubtitle,
-                      style: TextStyle(
-                        fontSize: 11.5,
-                        color: palette.textSecondary,
-                      ),
-                    ),
-                    const SizedBox(height: 10),
-                    TextField(
-                      controller: _passphraseCtrl,
-                      obscureText: true,
-                      decoration: InputDecoration(
-                        labelText: s.passphraseLabel,
-                        isDense: true,
-                      ),
-                    ),
-                    const SizedBox(height: 8),
-                    TextField(
-                      controller: _importPayloadCtrl,
-                      maxLines: 3,
-                      minLines: 2,
-                      decoration: InputDecoration(
-                        labelText: s.backupDataLabel,
-                        hintText: '{"format":"porta-backup", ...}',
-                        isDense: true,
-                      ),
-                    ),
-                    const SizedBox(height: 10),
-                    Wrap(
-                      spacing: 8,
-                      runSpacing: 8,
-                      children: <Widget>[
-                        OutlinedButton.icon(
-                          onPressed: _busy ? null : _exportBackup,
-                          icon: const Icon(Icons.upload_rounded, size: 16),
-                          label: Text(s.exportBackup),
-                        ),
-                        FilledButton.icon(
-                          onPressed: _busy ? null : _importBackup,
-                          style: FilledButton.styleFrom(
-                            backgroundColor: palette.accent,
-                            foregroundColor: Colors.white,
-                          ),
-                          icon: const Icon(Icons.download_rounded, size: 16),
-                          label: Text(s.importBackup),
-                        ),
-                      ],
-                    ),
-                  ],
-                ),
-              ),
-              if (_statusMessage != null) ...<Widget>[
-                const SizedBox(height: 10),
-                Text(
-                  _statusMessage!,
-                  style: TextStyle(
-                    fontSize: 12,
-                    color: _statusIsError ? palette.danger : palette.accent,
-                    fontWeight: FontWeight.w500,
-                  ),
-                ),
-              ],
-            ],
-          ),
+          child: _buildContent(palette, s, lockEnabled),
         ),
       ),
       actions: <Widget>[
@@ -390,15 +420,16 @@ class _SectionCard extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return Container(
-      width: double.infinity,
-      padding: const EdgeInsets.all(12),
-      decoration: BoxDecoration(
-        color: palette.surfaceElevated,
+    return Material(
+      color: palette.surfaceElevated,
+      shape: RoundedRectangleBorder(
         borderRadius: BorderRadius.circular(12),
-        border: Border.all(color: palette.border),
+        side: BorderSide(color: palette.border),
       ),
-      child: child,
+      child: Padding(
+        padding: const EdgeInsets.all(12),
+        child: child,
+      ),
     );
   }
 }
