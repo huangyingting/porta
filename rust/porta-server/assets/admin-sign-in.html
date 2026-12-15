@@ -3,53 +3,74 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="theme-color" content="#f5f6fa">
   <link rel="icon" href="/assets/porta-mark.svg" type="image/svg+xml">
   <title>Administrator sign-in · Porta</title>
   <style>
     @font-face{font-family:"Mona Sans";src:url("/assets/mona-sans.woff2") format("woff2-variations");font-weight:200 900;font-display:swap}
-    :root{font-family:"Mona Sans",sans-serif;color:#171923;background:#f5f6fa}
+    :root{color-scheme:light;font-family:"Mona Sans",-apple-system,BlinkMacSystemFont,sans-serif;--bg:#f5f6fa;--card:rgba(255,255,255,.9);--ink:#171923;--muted:#6d7382;--line:#dfe1e8;--input:#fff;--violet:#6558ed;--violet-soft:rgba(101,88,237,.12);--red:#c43c4e}
+    :root[data-theme="dark"]{color-scheme:dark;--bg:#0f111a;--card:rgba(23,26,38,.94);--ink:#f1f3f9;--muted:#9aa1b4;--line:#2a2f42;--input:#1d2130;--violet:#8378ff;--violet-soft:rgba(131,120,255,.18);--red:#f87171}
     *{box-sizing:border-box}
-    body{margin:0;min-height:100vh;display:grid;place-items:center;padding:24px;background:radial-gradient(circle at 75% 15%,rgba(115,217,208,.3),transparent 24rem),radial-gradient(circle at 10% 90%,rgba(102,92,246,.16),transparent 28rem),#f5f6fa}
-    .card{width:min(430px,100%);padding:30px;border:1px solid rgba(255,255,255,.9);border-radius:22px;background:rgba(255,255,255,.86);box-shadow:0 28px 80px rgba(35,40,68,.12)}
+    body{margin:0;min-height:100vh;display:grid;place-items:center;padding:24px;background:radial-gradient(circle at 75% 15%,rgba(115,217,208,.22),transparent 24rem),radial-gradient(circle at 10% 90%,rgba(102,92,246,.16),transparent 28rem),var(--bg);color:var(--ink)}
+    .card{width:min(430px,100%);padding:30px;border:1px solid var(--line);border-radius:22px;background:var(--card);box-shadow:0 28px 80px rgba(15,20,38,.14)}
+    .head{display:flex;align-items:center;justify-content:space-between;gap:10px}
     .brand{display:flex;align-items:center;gap:10px;color:inherit;text-decoration:none;font-size:15px;font-weight:800}
     .brand img{width:32px}
-    h1{margin:44px 0 10px;font-size:38px;letter-spacing:-.05em}
-    p{color:#747987;font-size:14px;line-height:1.6}
-    .field{display:grid;gap:7px;margin-top:24px}
-    .field label{font-size:11px;font-weight:750;letter-spacing:.09em;text-transform:uppercase}
-    .field input{width:100%;border:1px solid #dfe1e8;border-radius:11px;background:white;padding:13px 14px;outline:none;font:inherit;font-size:14px}
-    .field input:focus{border-color:#8f86ef;box-shadow:0 0 0 3px rgba(102,92,246,.1)}
-    button{width:100%;margin-top:12px;border:0;border-radius:11px;background:#171923;color:white;padding:13px;font:inherit;font-size:13px;font-weight:750;cursor:pointer}
-    .note{margin:14px 0 0;font-size:11px}
-    .error{margin:14px 0 0;color:#b44858;font-weight:650}
-    .sso{display:block;margin-top:12px;border:1px solid #dfe1e8;border-radius:11px;padding:12px;text-align:center;color:#171923;font-size:13px;font-weight:750;text-decoration:none;background:white}
-    .note a{color:#5a52d8}
-    @media(max-width:430px){body{place-items:start center;padding:14px}.card{margin-top:8vh;padding:23px;border-radius:18px}h1{margin-top:32px;font-size:34px}.field{margin-top:20px}}
+    .prefs{display:flex;gap:6px}.pref-btn{border:1px solid var(--line);border-radius:8px;background:var(--input);color:var(--ink);padding:5px 9px;font:650 11px inherit;cursor:pointer}
+    h1{margin:34px 0 8px;font-size:34px;letter-spacing:-.045em}
+    p{color:var(--muted);font-size:14px;line-height:1.6}
+    .field{display:grid;gap:7px;margin-top:18px}
+    .field label{font-size:11px;font-weight:750;letter-spacing:.09em;text-transform:uppercase;color:var(--muted)}
+    .input-wrap{position:relative;display:flex;align-items:center}
+    .field input{width:100%;border:1px solid var(--line);border-radius:11px;background:var(--input);color:var(--ink);padding:12px 14px;outline:none;font:inherit;font-size:14px}
+    .input-wrap input{padding-right:62px}
+    .field input:focus{border-color:var(--violet);box-shadow:0 0 0 3px var(--violet-soft)}
+    .pw-btn{position:absolute;right:8px;border:0;border-radius:7px;background:transparent;color:var(--violet);padding:5px 8px;font:650 12px inherit;cursor:pointer}
+    .totp-link{margin-top:12px;border:0;background:none;padding:0;color:var(--violet);font:650 12px inherit;cursor:pointer;text-align:left}
+    .submit-btn{width:100%;margin-top:16px;border:0;border-radius:11px;background:var(--ink);color:var(--bg);padding:13px;font:inherit;font-size:13px;font-weight:750;cursor:pointer}
+    :root[data-theme="dark"] .submit-btn{background:var(--violet);color:#fff}
+    .note{margin:14px 0 0;font-size:12px}
+    .error{margin:14px 0 0;color:var(--red);font-weight:650}
+    .sso{display:block;margin-top:12px;border:1px solid var(--line);border-radius:11px;padding:12px;text-align:center;color:var(--ink);font-size:13px;font-weight:750;text-decoration:none;background:var(--input)}
+    .note a{color:var(--violet)}
+    [hidden]{display:none!important}
+    @media(max-width:430px){body{place-items:start center;padding:14px}.card{margin-top:6vh;padding:22px;border-radius:18px}h1{margin-top:26px;font-size:30px}}
   </style>
+  <script defer src="/assets/web-prefs.js"></script>
 </head>
 <body>
   <main class="card">
-    <a class="brand" href="/"><img src="/assets/porta-mark.svg" alt="">Porta</a>
-    <h1>Administrators.</h1>
-    <p>Sign in with your administrator account.</p>
+    <div class="head">
+      <a class="brand" href="/"><img src="/assets/porta-mark.svg" alt="">Porta</a>
+      <div class="prefs">
+        <button type="button" class="pref-btn" data-lang-toggle>中文</button>
+        <button type="button" class="pref-btn" data-theme-toggle>☾</button>
+      </div>
+    </div>
+    <h1 data-i18n-en="Administrators." data-i18n-zh="管理员登录">Administrators.</h1>
+    <p data-i18n-en="Sign in with your administrator account." data-i18n-zh="使用您的管理员账号与密码登录控制台。">Sign in with your administrator account.</p>
     <form method="post" action="/admin/sign-in">
       <div class="field">
-        <label for="username">Username</label>
+        <label for="username" data-i18n-en="Username" data-i18n-zh="用户名">Username</label>
         <input id="username" name="username" autocomplete="username" value="%%PORTA_ADMIN_USERNAME%%" required autofocus>
       </div>
       <div class="field">
-        <label for="password">Password</label>
-        <input id="password" name="password" type="password" autocomplete="current-password" required>
+        <label for="password" data-i18n-en="Password" data-i18n-zh="密码">Password</label>
+        <div class="input-wrap">
+          <input id="password" name="password" type="password" autocomplete="current-password" required>
+          <button type="button" class="pw-btn" data-pw-toggle="password" aria-pressed="false">Show</button>
+        </div>
       </div>
-      <div class="field">
-        <label for="code">Authenticator code</label>
-        <input id="code" name="code" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9 ]{6,7}" placeholder="Only if two-factor authentication is on">
+      <button type="button" class="totp-link" data-totp-toggle="totp-field-wrap" data-i18n-en="Have a 2FA authenticator code?" data-i18n-zh="输入两步验证动态码（如已开启 2FA）">Have a 2FA authenticator code?</button>
+      <div id="totp-field-wrap" class="field" hidden>
+        <label for="code" data-i18n-en="Authenticator code" data-i18n-zh="两步验证码">Authenticator code</label>
+        <input id="code" name="code" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9 ]{6,7}" placeholder="6-digit code" data-i18n-ph-en="6-digit code" data-i18n-ph-zh="6 位动态验证码">
       </div>
-      <button type="submit">Sign in</button>
+      <button class="submit-btn" type="submit" data-i18n-en="Sign in" data-i18n-zh="登录控制台">Sign in</button>
     </form>
     %%PORTA_ADMIN_SSO%%
     %%PORTA_ADMIN_MESSAGE%%
-    <p class="note"><a href="/access">Use an access token instead</a></p>
+    <p class="note"><a href="/access" data-i18n-en="Use an access token instead" data-i18n-zh="改用访问令牌登录">Use an access token instead</a></p>
   </main>
 </body>
 </html>

@@ -1136,6 +1136,11 @@ impl WebRegistry for WebRegistryAdapter {
         let usage = self.usage.clone();
         let owned_id = id.to_owned();
         Box::pin(async move {
+            if registry.is_replica() {
+                return Err(WebRegistryError::Invalid(
+                    "accounts are mirrored read-only from the primary gateway".into(),
+                ));
+            }
             join_web_mutation(tokio::spawn(async move {
                 let period = UsagePeriod {
                     month: usage_month(time::OffsetDateTime::now_utc()),

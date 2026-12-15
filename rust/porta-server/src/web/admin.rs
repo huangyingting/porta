@@ -9,6 +9,10 @@ use std::sync::Arc;
 use zeroize::Zeroizing;
 
 const ADMIN_HTML: &str = include_str!("../../assets/admin.html");
+pub const ADMIN_SCRIPT_PATH: &str = "/assets/admin.js";
+pub const WEB_PREFS_SCRIPT_PATH: &str = "/assets/web-prefs.js";
+pub(crate) const ADMIN_SCRIPT: &str = include_str!("../../assets/admin.js");
+pub(crate) const WEB_PREFS_SCRIPT: &str = include_str!("../../assets/web-prefs.js");
 
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 pub struct DeviceSummary {
@@ -456,6 +460,9 @@ pub struct GatewayStatus {
     /// Configured `--max-monthly-bytes` ceiling, if set.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_monthly_bytes: Option<u64>,
+    /// Live health & load snapshot for federated replica gateways (primary only).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub replicas: Vec<crate::ops::federation::ReplicaHealthSummary>,
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize)]
@@ -562,6 +569,23 @@ impl AdminService {
         if let Some(mut response) = serve_asset(request) {
             set_admin_security_headers(&mut response);
             return Some(response);
+        }
+        if request.is_get_or_head() {
+            let script = match request.path.as_str() {
+                ADMIN_SCRIPT_PATH => Some(ADMIN_SCRIPT),
+                WEB_PREFS_SCRIPT_PATH => Some(WEB_PREFS_SCRIPT),
+                _ => None,
+            };
+            if let Some(script) = script {
+                let mut response = Response::text(
+                    200,
+                    "text/javascript; charset=utf-8",
+                    script.as_bytes().to_vec(),
+                );
+                response.set_header("Cache-Control", "no-cache");
+                set_admin_security_headers(&mut response);
+                return Some(response.without_body_for_head(request));
+            }
         }
         if request.method == "GET" && is_operational_path(&request.path) {
             return None;
@@ -931,6 +955,12 @@ impl AdminService {
                 }
             }
             ("POST", [_, "usage", "reset"]) => {
+                if self.registry.is_read_only() {
+                    return json_error(
+                        400,
+                        "accounts are mirrored read-only from the primary gateway",
+                    );
+                }
                 match self.registry.reset_client_usage(&client_id).await {
                     Ok(client) => json_response(200, &serde_json::json!({ "client": client })),
                     Err(error) => registry_error(error),
@@ -1068,7 +1098,11 @@ pub fn set_admin_security_headers(response: &mut Response) {
     set_crawler_policy(response);
     response.set_header(
         "Content-Security-Policy",
-        "default-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; font-src 'self'; img-src 'self' data:; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'",
+        "default-src 'self'; style-src 'unsafe-inline'; script-src 'self'; font-src 'self'; img-src 'self' data:; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'",
+    );
+    response.set_header(
+        "Permissions-Policy",
+        "camera=(), microphone=(), geolocation=()",
     );
     response.set_header("Referrer-Policy", "no-referrer");
     response.set_header("X-Content-Type-Options", "nosniff");
@@ -1274,21 +1308,48 @@ mod tests {
             "id=\"subnets-dialog\"",
             "id=\"password-dialog\"",
             "id=\"access-qr\"",
-            "data-action=\"access\"",
+            "id=\"bulk-bar\"",
+            "id=\"fleet-overview\"",
+            "id=\"pending-approvals-bar\"",
+            "id=\"audit-search\"",
+            "<script defer src=\"/assets/web-prefs.js\"></script>",
+            "<script defer src=\"/assets/admin.js\"></script>",
         ] {
             assert!(body.contains(text), "missing {text}");
         }
+        assert!(ADMIN_SCRIPT.contains("data-action=\"access\""));
         for forbidden_popup in ["confirm(", "prompt(", "alert("] {
             assert!(
-                !body.contains(forbidden_popup),
+                !body.contains(forbidden_popup) && !ADMIN_SCRIPT.contains(forbidden_popup),
                 "found native popup {forbidden_popup}"
             );
         }
         assert!(!body.contains("admin-token-0123456789"));
-        assert!(response
-            .header("Content-Security-Policy")
-            .unwrap()
-            .contains("frame-ancestors 'none'"));
+        let csp = response.header("Content-Security-Policy").unwrap();
+        assert!(
+            csp.contains("script-src 'self'"),
+            "CSP must enforce strict script-src 'self': {csp}"
+        );
+        assert!(
+            !csp.contains("script-src 'unsafe-inline'"),
+            "CSP must not allow unsafe-inline scripts: {csp}"
+        );
+        assert!(csp.contains("frame-ancestors 'none'"));
+        assert_eq!(
+            response.header("Permissions-Policy"),
+            Some("camera=(), microphone=(), geolocation=()")
+        );
+        for script_path in [ADMIN_SCRIPT_PATH, WEB_PREFS_SCRIPT_PATH] {
+            let asset = service
+                .handle(&RequestContext::new("GET", script_path), None)
+                .await
+                .unwrap();
+            assert_eq!(asset.status, 200, "missing {script_path}");
+            assert_eq!(
+                asset.header("Content-Type"),
+                Some("text/javascript; charset=utf-8")
+            );
+        }
     }
 
     #[tokio::test]

@@ -934,6 +934,20 @@ impl FederationClient {
     }
 }
 
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct ReplicaHealthSummary {
+    pub origin: String,
+    pub active_tunnels: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_tunnels: Option<usize>,
+    pub monthly_bytes: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_monthly_bytes: Option<u64>,
+    pub healthy: bool,
+    pub stale: bool,
+    pub age_secs: u64,
+}
+
 #[derive(Clone, Debug)]
 struct RecordedReplicaNode {
     origin: String,
@@ -1028,6 +1042,34 @@ impl FederationHub {
                         > REPLICA_TELEMETRY_STALE_AFTER
             })
             .count()
+    }
+
+    /// Snapshot of all tracked federated replicas for the Admin Fleet overview.
+    pub fn replica_summaries(&self) -> Vec<ReplicaHealthSummary> {
+        self.replica_summaries_at(Instant::now())
+    }
+
+    pub fn replica_summaries_at(&self, now: Instant) -> Vec<ReplicaHealthSummary> {
+        let guard = self.replicas.lock();
+        let mut out: Vec<ReplicaHealthSummary> = guard
+            .values()
+            .map(|entry| {
+                let age = now.saturating_duration_since(entry.updated_at);
+                let stale = age > REPLICA_TELEMETRY_STALE_AFTER;
+                ReplicaHealthSummary {
+                    origin: entry.origin.clone(),
+                    active_tunnels: entry.load.active_tunnels,
+                    max_tunnels: entry.load.max_tunnels,
+                    monthly_bytes: entry.load.monthly_bytes,
+                    max_monthly_bytes: entry.load.max_monthly_bytes,
+                    healthy: entry.load.healthy,
+                    stale,
+                    age_secs: age.as_secs(),
+                }
+            })
+            .collect();
+        out.sort_by(|a, b| a.origin.cmp(&b.origin));
+        out
     }
 
     /// Aggregated live load per normalized gateway HTTPS origin across all

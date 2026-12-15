@@ -1,4 +1,7 @@
-use super::admin::{json_response, AdminActor, AdminService, ClientRegistry, RegistryError};
+use super::admin::{
+    json_response, AdminActor, AdminService, ClientRegistry, RegistryError, ADMIN_SCRIPT,
+    ADMIN_SCRIPT_PATH, WEB_PREFS_SCRIPT, WEB_PREFS_SCRIPT_PATH,
+};
 use super::downloads::{
     download_content_type, open_download_file, DownloadService, CLIENT_DOWNLOAD_PREFIX,
 };
@@ -1155,8 +1158,19 @@ impl Portal {
         }
         match request.path.as_str() {
             "/v1/version" if request.is_get_or_head() => Some(self.serve_version(request)),
-            PORTAL_JOIN_SCRIPT_PATH => Some(serve_portal_script(request, PORTAL_JOIN_SCRIPT)),
-            PORTAL_CLIENT_SCRIPT_PATH => Some(serve_portal_script(request, PORTAL_CLIENT_SCRIPT)),
+            PORTAL_JOIN_SCRIPT_PATH if request.is_get_or_head() => {
+                Some(serve_portal_script(request, PORTAL_JOIN_SCRIPT))
+            }
+            PORTAL_CLIENT_SCRIPT_PATH if request.is_get_or_head() => {
+                Some(serve_portal_script(request, PORTAL_CLIENT_SCRIPT))
+            }
+            ADMIN_SCRIPT_PATH if request.is_get_or_head() => self
+                .session(request, now)
+                .and_then(|s| self.admin_actor(&s))
+                .map(|_| serve_portal_script(request, ADMIN_SCRIPT)),
+            WEB_PREFS_SCRIPT_PATH if request.is_get_or_head() => {
+                Some(serve_portal_script(request, WEB_PREFS_SCRIPT))
+            }
             "/join" => {
                 if !request.is_get_or_head() {
                     Some(Response::not_found())
@@ -1194,6 +1208,9 @@ impl Portal {
             "/portal/api/account" if request.is_get_or_head() => {
                 Some(self.serve_portal_account(request, now))
             }
+            "/portal/api/setup" if request.method == "POST" => {
+                Some(self.serve_portal_setup(request, now))
+            }
             path if path.starts_with("/portal/api/devices/") && request.method == "DELETE" => {
                 Some(self.forget_portal_device(request, now).await)
             }
@@ -1227,6 +1244,144 @@ impl Portal {
         response.set_header("Cache-Control", "no-store");
         response.set_header("X-Content-Type-Options", "nosniff");
         response.without_body_for_head(request)
+    }
+
+    fn build_download_profile(
+        &self,
+        request: &RequestContext,
+        session: &PortalSession,
+        now: u64,
+        include_qr: bool,
+    ) -> Result<DownloadProfile, Response> {
+        let binding = format!("{}\n{}", session.client_id, session.token_hash);
+        let token = match self
+            .token_cipher
+            .open(&session.encrypted_token, &binding, 4096)
+        {
+            Ok(token) if hash_token(&String::from_utf8_lossy(&token)) == session.token_hash => {
+                String::from_utf8_lossy(&token).into_owned()
+            }
+            _ => {
+                return Err(Response::text(
+                    503,
+                    "text/plain; charset=utf-8",
+                    b"profile configuration unavailable; sign in again\n".to_vec(),
+                ))
+            }
+        };
+        let origin = match client_access_origin(&format!(
+            "https://{}",
+            portal_request_host_with_proxies(request, &self.trusted_proxies)
+        )) {
+            Ok(origin) => origin,
+            Err(_) => {
+                return Err(Response::text(
+                    503,
+                    "text/plain; charset=utf-8",
+                    b"public server address is invalid\n".to_vec(),
+                ))
+            }
+        };
+        let setup_result =
+            self.build_portal_profile_uri(&session.client_name, &origin, &token, now);
+        let mirrored_snap = self
+            .mirrored_manifest
+            .as_ref()
+            .and_then(|(m, _)| m.get())
+            .filter(|s| !s.public_key_b64.is_empty() && !s.encrypted);
+        let has_manifest_profile = self.manifest.is_some() || mirrored_snap.is_some();
+        let display_server = if self.profile_options.manifest_only && has_manifest_profile {
+            if let Some(m) = &self.manifest {
+                m.bootstrap_urls.first().cloned().unwrap_or_else(|| {
+                    format!("{}{}", origin.trim_end_matches('/'), m.manifest_path())
+                })
+            } else if let Some(snap) = &mirrored_snap {
+                snap.bootstrap_urls.first().cloned().unwrap_or_else(|| {
+                    format!("{}{}", origin.trim_end_matches('/'), snap.manifest_path)
+                })
+            } else {
+                format!(
+                    "{}{}",
+                    origin.trim_end_matches('/'),
+                    porta_wire::manifest::MANIFEST_PATH
+                )
+            }
+        } else {
+            origin.clone()
+        };
+        let mut value = DownloadProfile {
+            server: display_server,
+            token: token.clone(),
+            ..DownloadProfile::default()
+        };
+        match setup_result {
+            Ok(payload) => {
+                value.setup_uri = payload.clone();
+                if include_qr {
+                    match qr_code_data_uri(&payload).or_else(|err| {
+                        if self.profile_options.inline_manifest {
+                            let compact = self
+                                .build_portal_profile_uri_inner(
+                                    &session.client_name,
+                                    &origin,
+                                    &token,
+                                    now,
+                                    false,
+                                )
+                                .map_err(|_| ())?;
+                            qr_code_data_uri(&compact)
+                        } else {
+                            Err(err)
+                        }
+                    }) {
+                        Ok(image) => value.qr_code = image,
+                        Err(_) => {
+                            value.notice = "QR setup is unavailable for this credential. Use the setup URI or server and token.".into();
+                        }
+                    }
+                }
+            }
+            Err(_) => {
+                value.notice =
+                    "QR setup is unavailable for this credential. Use the server and token for manual setup."
+                        .into();
+            }
+        }
+        Ok(value)
+    }
+
+    fn serve_portal_setup(&self, request: &RequestContext, now: u64) -> Response {
+        if !same_origin_portal_request_with_proxies(request, &self.trusted_proxies) {
+            return Response::json(
+                403,
+                br#"{"error":"cross-origin request rejected"}"#.to_vec(),
+            );
+        }
+        let Some(session) = self
+            .session(request, now)
+            .filter(|s| s.role == PortalRole::Client)
+        else {
+            return Response::json(401, br#"{"error":"authentication required"}"#.to_vec());
+        };
+        let profile = match self.build_download_profile(request, &session, now, false) {
+            Ok(profile) => profile,
+            Err(_) => {
+                return Response::json(
+                    503,
+                    br#"{"error":"profile configuration unavailable; sign in again"}"#.to_vec(),
+                )
+            }
+        };
+        let body = serde_json::to_vec(&serde_json::json!({
+            "server": profile.server,
+            "token": profile.token,
+            "setup_uri": profile.setup_uri,
+        }))
+        .unwrap_or_else(|_| b"{}".to_vec());
+        let mut response = Response::json(200, body);
+        response.set_header("Cache-Control", "private, no-store");
+        set_portal_security_headers(&mut response);
+        response
     }
 
     fn serve_portal_account(&self, request: &RequestContext, now: u64) -> Response {
@@ -2108,93 +2263,10 @@ impl Portal {
         };
         let mut profile = None;
         if request.method == "GET" && session.role == PortalRole::Client {
-            let binding = format!("{}\n{}", session.client_id, session.token_hash);
-            let token = match self
-                .token_cipher
-                .open(&session.encrypted_token, &binding, 4096)
-            {
-                Ok(token) if hash_token(&String::from_utf8_lossy(&token)) == session.token_hash => {
-                    String::from_utf8_lossy(&token).into_owned()
-                }
-                _ => {
-                    return Response::text(
-                        503,
-                        "text/plain; charset=utf-8",
-                        b"profile configuration unavailable; sign in again\n".to_vec(),
-                    )
-                }
-            };
-            let origin = match client_access_origin(&format!(
-                "https://{}",
-                portal_request_host_with_proxies(request, &self.trusted_proxies)
-            )) {
-                Ok(origin) => origin,
-                Err(_) => {
-                    return Response::text(
-                        503,
-                        "text/plain; charset=utf-8",
-                        b"public server address is invalid\n".to_vec(),
-                    )
-                }
-            };
-            let setup_result =
-                self.build_portal_profile_uri(&session.client_name, &origin, &token, now);
-            let mirrored_snap = self
-                .mirrored_manifest
-                .as_ref()
-                .and_then(|(m, _)| m.get())
-                .filter(|s| !s.public_key_b64.is_empty() && !s.encrypted);
-            let has_manifest_profile = self.manifest.is_some() || mirrored_snap.is_some();
-            let display_server = if self.profile_options.manifest_only && has_manifest_profile {
-                if let Some(m) = &self.manifest {
-                    m.bootstrap_urls.first().cloned().unwrap_or_else(|| {
-                        format!("{}{}", origin.trim_end_matches('/'), m.manifest_path())
-                    })
-                } else if let Some(snap) = &mirrored_snap {
-                    snap.bootstrap_urls.first().cloned().unwrap_or_else(|| {
-                        format!("{}{}", origin.trim_end_matches('/'), snap.manifest_path)
-                    })
-                } else {
-                    format!(
-                        "{}{}",
-                        origin.trim_end_matches('/'),
-                        porta_wire::manifest::MANIFEST_PATH
-                    )
-                }
-            } else {
-                origin.clone()
-            };
-            let mut value = DownloadProfile {
-                server: display_server,
-                token: token.clone(),
-                ..DownloadProfile::default()
-            };
-            match setup_result {
-                Ok(payload) => {
-                    value.setup_uri = payload.clone();
-                    match qr_code_data_uri(&payload).or_else(|err| {
-                        if self.profile_options.inline_manifest {
-                            let compact = self
-                                .build_portal_profile_uri_inner(
-                                    &session.client_name,
-                                    &origin,
-                                    &token,
-                                    now,
-                                    false,
-                                )
-                                .map_err(|_| ())?;
-                            qr_code_data_uri(&compact)
-                        } else {
-                            Err(err)
-                        }
-                    }) {
-                        Ok(image) => value.qr_code = image,
-                        Err(_) => value.notice = "QR setup is unavailable for this credential. Use the setup URI or server and token.".into(),
-                    }
-                }
-                Err(_) => value.notice = "QR setup is unavailable for this credential. Use the server and token for manual setup.".into(),
+            match self.build_download_profile(request, &session, now, true) {
+                Ok(value) => profile = Some(value),
+                Err(response) => return response,
             }
-            profile = Some(value);
         }
         let local_artifacts = available_downloads(&self.downloads_directory);
         let artifacts = if self.download_base_url.is_some() {
@@ -3189,13 +3261,9 @@ fn client_setup_html(profile: Option<&DownloadProfile>) -> String {
     let setup = if profile.setup_uri.is_empty() {
         String::new()
     } else {
-        format!(
-            "<div class=\"setup-phone\"><p>On this phone: copy setup, then <strong>Add profile &gt; Paste setup</strong> in Porta. Review and save.</p><input id=\"setup-uri\" type=\"hidden\" value=\"{}\"><button id=\"setup-copy-uri\" type=\"button\">Copy setup</button></div>",
-            html_escape(&profile.setup_uri)
-        )
+        "<div class=\"setup-phone\" data-has-setup=\"1\"><p data-i18n-en=\"On this device: import directly into the Porta app or copy your private setup URI.\" data-i18n-zh=\"在当前设备上：直接一键导入 Porta 客户端，或复制配置链接手动粘贴。\">On this device: import directly into the Porta app or copy your private setup URI.</p><div class=\"setup-quick-actions\"><button id=\"setup-open-app\" class=\"setup-primary\" type=\"button\" data-i18n-en=\"Open in Porta\" data-i18n-zh=\"在 Porta 中一键导入\">Open in Porta</button><button id=\"setup-copy-uri\" type=\"button\" data-i18n-en=\"Copy setup\" data-i18n-zh=\"复制配置链接\">Copy setup</button></div></div>".to_owned()
     };
     let server = html_escape(&profile.server);
-    let token = html_escape(&profile.token);
     render_asset_template(
         PORTAL_CLIENT_SETUP_HTML,
         &[
@@ -3203,7 +3271,6 @@ fn client_setup_html(profile: Option<&DownloadProfile>) -> String {
             ("%%PORTA_SETUP_QR%%", &qr),
             ("%%PORTA_SETUP_COPY%%", &setup),
             ("%%PORTA_SETUP_SERVER%%", &server),
-            ("%%PORTA_SETUP_TOKEN%%", &token),
         ],
     )
 }
@@ -3320,6 +3387,10 @@ fn set_portal_security_headers_without_referrer(response: &mut Response) {
     response.set_header(
         "Content-Security-Policy",
         "default-src 'self'; script-src 'self'; style-src 'unsafe-inline'; img-src 'self' data:; base-uri 'none'; frame-ancestors 'none'; form-action 'self'",
+    );
+    response.set_header(
+        "Permissions-Policy",
+        "camera=(), microphone=(), geolocation=()",
     );
     response.set_header("X-Content-Type-Options", "nosniff");
     response.set_header("X-Frame-Options", "DENY");
@@ -4053,6 +4124,10 @@ mod tests {
             response.header("Content-Security-Policy"),
             Some("default-src 'self'; script-src 'self'; style-src 'unsafe-inline'; img-src 'self' data:; base-uri 'none'; frame-ancestors 'none'; form-action 'self'")
         );
+        assert_eq!(
+            response.header("Permissions-Policy"),
+            Some("camera=(), microphone=(), geolocation=()")
+        );
     }
 
     #[test]
@@ -4070,24 +4145,22 @@ mod tests {
             let page = String::from_utf8(response.body).unwrap();
             for fragment in [
                 "font-weight:200 900;font-display:swap",
+                ":root[data-theme=\"dark\"]{color-scheme:dark;",
                 "*{box-sizing:border-box}",
                 "body{margin:0;min-height:100vh;display:grid;place-items:center;padding:24px;background:radial-gradient(",
-                ".card{width:min(430px,100%);padding:30px;border:1px solid rgba(255,255,255,.9);border-radius:22px;background:rgba(255,255,255,.86);box-shadow:0 28px 80px rgba(35,40,68,.12)}",
+                ".card{width:min(430px,100%);padding:30px;",
                 ".brand{display:flex;align-items:center;gap:10px;",
-                "h1{margin:44px 0 10px;font-size:38px;letter-spacing:-.05em}",
-                ".field{display:grid;gap:7px;margin-top:24px}",
-                ".field input:focus{border-color:#8f86ef;box-shadow:0 0 0 3px rgba(102,92,246,.1)}",
-                "outline:none;font:inherit;font-size:14px",
-                "button{width:100%;margin-top:12px;border:0;border-radius:11px;background:#171923;color:white;",
-                "font:inherit;font-size:13px;font-weight:750",
-                ".note{margin:14px 0 0;font-size:11px}",
-                "@media(max-width:430px){body{place-items:start center;padding:14px}.card{margin-top:8vh;padding:23px;border-radius:18px}h1{margin-top:32px;font-size:34px}.field{margin-top:20px}}",
+                "<script defer src=\"/assets/web-prefs.js\"></script>",
+                "data-lang-toggle",
+                "data-theme-toggle",
+                "data-pw-toggle=\"token\"",
+                "@media(max-width:430px)",
                 "<a class=\"brand\" href=\"/\">",
                 "<form method=\"post\" action=\"/access\">",
                 "<div class=\"field\">",
                 "<input id=\"token\" name=\"token\" type=\"password\" autocomplete=\"current-password\" autofocus required>",
-                "<p class=\"note\">Credentials are exchanged for a secure, temporary browser session.",
-                "<a href=\"/admin/sign-in\">sign in with an account</a>",
+                "Credentials are exchanged for a secure, temporary browser session.",
+                "href=\"/admin/sign-in\"",
             ] {
                 assert!(page.contains(fragment), "missing access design: {fragment}");
             }
@@ -4098,7 +4171,8 @@ mod tests {
                 invalid
             );
             assert!(!page.contains("%%PORTA_"));
-            assert!(!page.contains("<script"));
+            assert_eq!(page.matches("<script").count(), 1);
+            assert!(page.contains("<script defer src=\"/assets/web-prefs.js\"></script>"));
         }
         let head = render_access_page(&RequestContext::new("HEAD", "/access"), false, "", 200);
         assert_eq!(head.status, 200);
@@ -4116,49 +4190,23 @@ mod tests {
         let page = downloads_page_html("Phone", "porta.test", "v1.2.3", "", &tickets, None, "");
         for fragment in [
             "@font-face{font-family:\"Mona Sans\";src:url(\"/assets/mona-sans.woff2\") format(\"woff2-variations\");font-weight:200 900;font-display:swap}",
-            ":root{font-family:\"Mona Sans\",sans-serif;color:#171923;background:#f5f6fa;--violet:#6558ed;--line:#e2e4ea}",
-            "*{box-sizing:border-box}",
-            "body{margin:0;min-height:100vh;background:radial-gradient(circle at 85% 0,rgba(115,217,208,.3),transparent 25rem),#f5f6fa}",
-            ".page{width:min(900px,calc(100% - 28px));margin:auto;padding:24px 0 44px}",
-            ".top{display:flex;justify-content:space-between;align-items:center}",
-            ".brand{display:flex;align-items:center;gap:9px;font-size:15px;font-weight:800}",
-            ".logout{border:1px solid var(--line);border-radius:8px;",
-            "font-family:inherit;font-size:11px;cursor:pointer",
-            ".hero{display:grid;grid-template-columns:1fr auto;gap:24px;align-items:end;margin:38px 0 22px}",
-            ".eyebrow{color:var(--violet);",
-            ".version{display:inline-flex;margin-left:7px;padding:3px 7px;border-radius:999px;background:#ece9ff;",
-            "h1{margin:8px 0 8px;font-size:clamp(36px,5vw,48px);line-height:1;letter-spacing:-.05em}",
-            ".lead{max-width:560px;margin:0;color:#747987;font-size:13px;line-height:1.6}",
-            ".endpoint{min-width:240px;padding:12px 14px;",
-            ".endpoint small{display:block;",
-            ".files{display:grid;gap:8px}",
-            ".download-row{display:grid;grid-template-columns:40px minmax(0,1fr) auto 118px;gap:13px;align-items:center;padding:13px 14px;",
-            ".platform-icon{display:grid;place-items:center;width:40px;height:40px;border-radius:11px;background:linear-gradient(145deg,#ece9ff,#e5f8f5);",
-            ".platform-line{display:flex;align-items:center;gap:7px}",
-            ".platform-line h2{margin:0;font-size:15px;letter-spacing:-.02em}",
-            ".package p{margin:3px 0 0;color:#7d828f;font-size:11px;line-height:1.4}",
-            ".recommended{padding:3px 6px;border-radius:5px;background:#e6f7f2;color:#218568;",
-            ".meta{display:flex;gap:5px}",
-            ".meta span{padding:5px 7px;border-radius:6px;background:#f1f2f6;",
-            ".download-button{display:flex;align-items:center;justify-content:space-between;border-radius:8px;background:#171923;color:white;",
-            ".support{display:flex;justify-content:space-between;gap:18px;",
-            ".support a{color:#665cf6;text-decoration:none}",
-            ".release-links{display:flex;flex-wrap:wrap;gap:8px 12px}",
-            ".empty{padding:34px;border:1px dashed #ccd0da;border-radius:13px;text-align:center}",
-            "@media(max-width:680px){.hero{grid-template-columns:1fr;margin-top:32px}.endpoint{min-width:0}.download-row{grid-template-columns:40px minmax(0,1fr) 104px}.meta{display:none}}",
-            "@media(max-width:430px){.page{width:min(100% - 20px,900px)}.download-row{grid-template-columns:36px minmax(0,1fr)}.platform-icon{width:36px;height:36px}.download-button{grid-column:1/-1}.support{align-items:flex-start;flex-direction:column}}",
+            ":root[data-theme=\"dark\"]{color-scheme:dark;",
+            "<script defer src=\"/assets/web-prefs.js\"></script>",
+            "data-lang-toggle",
+            "data-theme-toggle",
             "<main class=\"page\">",
             "<div class=\"top\">",
             "<div class=\"brand\"><img src=\"/assets/porta-mark.svg\" alt=\"\">Porta</div>",
-            "<form method=\"post\" action=\"/portal/logout\"><button class=\"logout\">Sign out</button></form>",
+            "action=\"/portal/logout\"",
             "<section class=\"hero\">",
-            "<div class=\"eyebrow\">Client version <span class=\"version\">v1.2.3</span></div>",
-            "<p class=\"lead\">Welcome, Phone.",
-            "<div class=\"endpoint\"><small>Server address</small><code>https://porta.test</code></div>",
-            "<section class=\"files\">",
+            "<span class=\"version\">v1.2.3</span>",
+            "Phone",
+            "<code>https://porta.test</code>",
+            "<section class=\"files\" id=\"download-files\">",
             "<div class=\"support\">",
-            "<span>Verify package integrity before installation.</span>",
             "<span class=\"release-links\">",
+            "@media(max-width:680px)",
+            "@media(max-width:430px)",
         ] {
             assert!(page.contains(fragment), "missing downloads design: {fragment}");
         }
@@ -4192,14 +4240,24 @@ mod tests {
             &tickets.signature,
             &tickets.certificate,
             &profile.server,
-            &profile.token,
             &profile.notice,
-            &profile.setup_uri,
         ] {
             assert!(!page.contains(value), "unescaped value: {value}");
             assert!(
                 page.contains(&html_escape(value)),
                 "missing escaped value: {value}"
+            );
+        }
+        // Raw plaintext token and setup_uri must NEVER be embedded in initial HTML
+        // (they are loaded on demand via authenticated POST /portal/api/setup).
+        for secret in [&profile.token, &profile.setup_uri] {
+            assert!(
+                !page.contains(secret),
+                "leaked raw secret in HTML: {secret}"
+            );
+            assert!(
+                !page.contains(&html_escape(secret)),
+                "leaked escaped secret in HTML: {secret}"
             );
         }
         for (file, ticket) in [
@@ -4214,10 +4272,8 @@ mod tests {
         }
         assert_eq!(page.matches(rows).count(), 1);
         assert_eq!(page.matches("id=\"client-setup\"").count(), 1);
-        assert!(page.contains(&format!(
-            "id=\"setup-token\" type=\"password\" value=\"{}\"",
-            html_escape(&profile.token)
-        )));
+        assert!(page.contains("id=\"setup-token\" type=\"password\" value=\"\""));
+        assert!(page.contains("id=\"setup-open-app\""));
         assert!(!page.contains(&profile.qr_code));
     }
 
@@ -4292,20 +4348,47 @@ mod tests {
                 "id=\"client-setup\"",
                 "id=\"setup-qr\" class=\"setup-qr\" src=\"data:image/png;base64,",
                 "id=\"setup-server\" value=\"https://porta.test\"",
-                "id=\"setup-token\" type=\"password\"",
+                "id=\"setup-token\" type=\"password\" value=\"\"",
                 "id=\"setup-copy-server\"",
                 "id=\"setup-copy-token\"",
+                "id=\"setup-copy-cli\"",
                 "id=\"setup-reveal-token\"",
+                "id=\"setup-open-app\"",
                 "id=\"setup-copy-uri\"",
-                "id=\"setup-uri\" type=\"hidden\" value=\"porta://profile?",
                 "<script defer src=\"/assets/portal-client.js\"></script>",
-                client_token,
             ] {
                 assert_eq!(page.contains(fragment), is_client, "{fragment}");
             }
+            // Initial HTML must NEVER expose plaintext client or admin tokens.
+            assert!(!page.contains(client_token));
             assert!(!page.contains(admin_token));
             assert!(!page.contains("%%PORTA_"));
-            assert_eq!(page.matches("<script").count(), usize::from(is_client));
+            assert_eq!(page.matches("<script").count(), 1 + usize::from(is_client));
+
+            // On-demand POST /portal/api/setup enforces client auth & same-origin.
+            let mut setup_req = (*request).clone();
+            setup_req.method = "POST".into();
+            setup_req.path = "/portal/api/setup".into();
+            let setup_resp = portal.serve_portal_setup(&setup_req, now);
+            if is_client {
+                assert_eq!(setup_resp.status, 200);
+                let json: serde_json::Value = serde_json::from_slice(&setup_resp.body).unwrap();
+                assert_eq!(json["server"], "https://porta.test");
+                assert_eq!(json["token"], client_token);
+                assert!(json["setup_uri"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("porta://profile?"));
+            } else {
+                assert_eq!(setup_resp.status, 401);
+            }
+            let cross_origin_resp = portal.serve_portal_setup(
+                &setup_req
+                    .clone()
+                    .with_header("Origin", "https://evil.example"),
+                now,
+            );
+            assert_eq!(cross_origin_resp.status, 403);
             let mut head_request = (*request).clone();
             head_request.method = "HEAD".into();
             let head = portal.serve_downloads_page(&head_request, now);
@@ -4571,15 +4654,23 @@ mod tests {
         assert_eq!(dl_page_resp.status, 200);
         let html = String::from_utf8(dl_page_resp.body).unwrap();
         assert!(html.contains("<span>CDN</span>"), "{html}");
+        assert!(
+            !html.contains(client_token),
+            "plaintext token leaked in HTML"
+        );
 
-        let uri_attr = html
-            .split("id=\"setup-uri\" type=\"hidden\" value=\"")
-            .nth(1)
-            .unwrap()
-            .split('"')
-            .next()
-            .unwrap()
-            .replace("&amp;", "&");
+        let setup_resp = portal
+            .handle(
+                &RequestContext::new("POST", "/portal/api/setup")
+                    .with_host("hk1.porta.example")
+                    .with_header("Origin", "https://hk1.porta.example")
+                    .with_header("Cookie", &cookie),
+            )
+            .await
+            .unwrap();
+        assert_eq!(setup_resp.status, 200);
+        let setup_json: serde_json::Value = serde_json::from_slice(&setup_resp.body).unwrap();
+        let uri_attr = setup_json["setup_uri"].as_str().unwrap().to_owned();
         let parsed_uri = porta_wire::profile::ProfileUri::parse(&uri_attr).unwrap();
         assert_eq!(parsed_uri.server, "https://hk1.porta.example");
         assert_eq!(parsed_uri.backup_servers, vec!["https://jp1.porta.example"]);
@@ -4702,14 +4793,18 @@ mod tests {
         assert_eq!(dl_resp.status, 200);
         let html = String::from_utf8(dl_resp.body).unwrap();
 
-        let uri_attr = html
-            .split("id=\"setup-uri\" type=\"hidden\" value=\"")
-            .nth(1)
-            .unwrap()
-            .split('"')
-            .next()
-            .unwrap()
-            .replace("&amp;", "&");
+        let setup_resp = portal
+            .handle(
+                &RequestContext::new("POST", "/portal/api/setup")
+                    .with_host("ctrl.porta.example")
+                    .with_header("Origin", "https://ctrl.porta.example")
+                    .with_header("Cookie", &cookie),
+            )
+            .await
+            .unwrap();
+        assert_eq!(setup_resp.status, 200);
+        let setup_json: serde_json::Value = serde_json::from_slice(&setup_resp.body).unwrap();
+        let uri_attr = setup_json["setup_uri"].as_str().unwrap().to_owned();
         assert!(
             uri_attr.len() > 550,
             "expected multi-mirror decentralized URI > 550 bytes, got {}",
@@ -4984,15 +5079,19 @@ mod tests {
             )
             .await
             .unwrap();
-        let html = String::from_utf8(dl_resp.body).unwrap();
-        let uri_attr = html
-            .split("id=\"setup-uri\" type=\"hidden\" value=\"")
-            .nth(1)
-            .unwrap()
-            .split('"')
-            .next()
-            .unwrap()
-            .replace("&amp;", "&");
+        assert_eq!(dl_resp.status, 200);
+        let setup_resp = portal
+            .handle(
+                &RequestContext::new("POST", "/portal/api/setup")
+                    .with_host("hk1.porta.example")
+                    .with_header("Origin", "https://hk1.porta.example")
+                    .with_header("Cookie", &cookie),
+            )
+            .await
+            .unwrap();
+        assert_eq!(setup_resp.status, 200);
+        let setup_json: serde_json::Value = serde_json::from_slice(&setup_resp.body).unwrap();
+        let uri_attr = setup_json["setup_uri"].as_str().unwrap().to_owned();
         let parsed = porta_wire::profile::ProfileUri::parse(&uri_attr).unwrap();
         assert_eq!(
             parsed.manifest_urls,
