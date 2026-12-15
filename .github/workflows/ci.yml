@@ -4,9 +4,11 @@ on:
   push:
     branches:
       - main
+      - dev
   pull_request:
     branches:
       - main
+      - dev
   workflow_dispatch:
 
 permissions:
@@ -14,10 +16,170 @@ permissions:
 
 concurrency:
   group: ci-${{ github.event_name }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
+  changes:
+    name: Detect affected layers
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      rust: ${{ steps.detect.outputs.rust }}
+      flutter: ${{ steps.detect.outputs.flutter }}
+      dependencies: ${{ steps.detect.outputs.dependencies }}
+      fuzz: ${{ steps.detect.outputs.fuzz }}
+      masque_interop: ${{ steps.detect.outputs.masque_interop }}
+      opengfw: ${{ steps.detect.outputs.opengfw }}
+      apple: ${{ steps.detect.outputs.apple }}
+      windows: ${{ steps.detect.outputs.windows }}
+      android: ${{ steps.detect.outputs.android }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - id: detect
+        name: Compute affected build and test layers
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          PR_BASE_REF: ${{ github.event.pull_request.base.ref }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PUSH_BEFORE: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+          all_layers=(rust flutter dependencies fuzz masque_interop opengfw apple windows android)
+          # Always run the full 9-job matrix on main, manual dispatch, or PRs targeting main (dev -> main Release PR).
+          if [[ "$EVENT_NAME" == workflow_dispatch || "$REF_NAME" == main || "$PR_BASE_REF" == main ]]; then
+            for layer in "${all_layers[@]}"; do
+              echo "${layer}=true" >> "$GITHUB_OUTPUT"
+            done
+            echo "Full multi-platform CI matrix enabled (${EVENT_NAME} / ${REF_NAME} -> ${PR_BASE_REF:-none})."
+            exit 0
+          fi
+
+          base=""
+          if [[ -n "${PR_BASE_SHA:-}" ]] && git cat-file -e "${PR_BASE_SHA}^{commit}" 2>/dev/null; then
+            base="$PR_BASE_SHA"
+          elif [[ -n "${PUSH_BEFORE:-}" && "$PUSH_BEFORE" != 0000000000000000000000000000000000000000 ]] && git cat-file -e "${PUSH_BEFORE}^{commit}" 2>/dev/null; then
+            base="$PUSH_BEFORE"
+          elif git rev-parse -q --verify HEAD~1 >/dev/null 2>&1; then
+            base="HEAD~1"
+          fi
+
+          if [[ -z "$base" ]]; then
+            for layer in "${all_layers[@]}"; do
+              echo "${layer}=true" >> "$GITHUB_OUTPUT"
+            done
+            exit 0
+          fi
+
+          files=$(git diff --name-only "${base}..HEAD")
+          echo "Changed files (${base}..HEAD):"
+          echo "$files"
+
+          rust=false
+          flutter=false
+          dependencies=false
+          fuzz=false
+          masque_interop=false
+          opengfw=false
+          apple=false
+          windows=false
+          android=false
+
+          while IFS= read -r f; do
+            [[ -n "$f" ]] || continue
+            case "$f" in
+              .github/*|Makefile|VERSION|rust/Cargo.toml|rust/Cargo.lock|rust/deny.toml)
+                for layer in "${all_layers[@]}"; do declare "$layer=true"; done
+                ;;
+              docs/*|*.md|.gitignore|LICENSE)
+                # test_automation.py validates every doc link & anchor inside rust job.
+                rust=true
+                ;;
+              rust/fuzz/*)
+                fuzz=true
+                rust=true
+                dependencies=true
+                ;;
+              rust/porta-wire/*)
+                rust=true
+                fuzz=true
+                dependencies=true
+                masque_interop=true
+                opengfw=true
+                apple=true
+                windows=true
+                android=true
+                ;;
+              rust/porta-server/vendor/*)
+                for layer in "${all_layers[@]}"; do declare "$layer=true"; done
+                ;;
+              scripts/*windows*.ps1)
+                windows=true
+                rust=true
+                ;;
+              scripts/*apple*.sh)
+                apple=true
+                rust=true
+                ;;
+              scripts/*android*.sh)
+                android=true
+                rust=true
+                ;;
+              rust/porta-server/*|deploy/*|scripts/*)
+                rust=true
+                masque_interop=true
+                opengfw=true
+                ;;
+              rust/porta-client/*|rust/porta-keygen/*)
+                rust=true
+                dependencies=true
+                masque_interop=true
+                opengfw=true
+                apple=true
+                windows=true
+                android=true
+                ;;
+              rust/porta-windows*/*)
+                windows=true
+                dependencies=true
+                ;;
+              rust/porta-android/*|app/android/*)
+                android=true
+                flutter=true
+                dependencies=true
+                ;;
+              rust/porta-apple/*|apple/*|app/ios/*|app/macos/*)
+                apple=true
+                flutter=true
+                rust=true
+                ;;
+              experiments/masque-interop/*)
+                masque_interop=true
+                ;;
+              app/*)
+                flutter=true
+                windows=true
+                android=true
+                apple=true
+                ;;
+              *)
+                rust=true
+                flutter=true
+                dependencies=true
+                ;;
+            esac
+          done <<< "$files"
+
+          for layer in "${all_layers[@]}"; do
+            echo "${layer}=${!layer}" >> "$GITHUB_OUTPUT"
+            echo "  ${layer}=${!layer}"
+          done
+
   rust:
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
@@ -31,11 +193,12 @@ jobs:
         env:
           EVENT_NAME: ${{ github.event_name }}
           REF_NAME: ${{ github.ref_name }}
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
           BASE_REVISION: ${{ github.event.pull_request.base.sha }}
           BEFORE_REVISION: ${{ github.event.before }}
         run: |
           previous_revision=
-          if [[ "$EVENT_NAME" == pull_request ]]; then
+          if [[ "$EVENT_NAME" == pull_request && "$BASE_REF" == main ]]; then
             previous_revision=$BASE_REVISION
           elif [[ "$EVENT_NAME" == push && "$REF_NAME" == main ]]; then
             previous_revision=$BEFORE_REVISION
@@ -103,6 +266,8 @@ jobs:
 
   flutter:
     # Analyzes, tests, and builds the unified Flutter Linux desktop app.
+    needs: changes
+    if: needs.changes.outputs.flutter == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -120,6 +285,8 @@ jobs:
   dependencies:
     # Known vulnerabilities, licenses and sources of every Rust dependency
     # (rust/deny.toml).
+    needs: changes
+    if: needs.changes.outputs.dependencies == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -133,6 +300,8 @@ jobs:
   fuzz:
     # Coverage-guided fuzzing of every parser that reads network input
     # (rust/fuzz). A crash uploads the input that reproduces it.
+    needs: changes
+    if: needs.changes.outputs.fuzz == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -153,6 +322,8 @@ jobs:
   masque-interop:
     # An independent RFC 9484 client (quic-go/connect-ip-go) against the
     # gateway's standard CONNECT-IP mode. Test tooling only.
+    needs: changes
+    if: needs.changes.outputs.masque_interop == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -174,6 +345,8 @@ jobs:
   apple:
     # Builds the tunnel for macOS and iOS, compiles and tests PortaKit, then
     # builds the unified Flutter iOS and macOS apps without signing.
+    needs: changes
+    if: needs.changes.outputs.apple == 'true'
     runs-on: macos-latest
     timeout-minutes: 45
     steps:
@@ -185,6 +358,8 @@ jobs:
       - run: make test-apple build-apple-apps
 
   windows:
+    needs: changes
+    if: needs.changes.outputs.windows == 'true'
     runs-on: windows-latest
     timeout-minutes: 45
     steps:
@@ -263,6 +438,8 @@ jobs:
           if-no-files-found: error
 
   android:
+    needs: changes
+    if: needs.changes.outputs.android == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -306,6 +483,8 @@ jobs:
     # Tier 4 DPI regression suite: exercises TLS ClientHello fragmentation,
     # adaptive auto escalation, FQDN trailing-dot SNI, QUIC decoy CRYPTO frames,
     # and the aggressive preset against an isolated OpenGFW Docker router.
+    needs: changes
+    if: needs.changes.outputs.opengfw == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -315,18 +494,21 @@ jobs:
         run: make test-opengfw
 
   required:
-    name: ${{ github.event_name == 'pull_request' && 'Rust PR required' || 'Rust CI required' }}
+    name: ${{ github.event_name == 'pull_request' && 'PR required' || 'CI required' }}
     if: ${{ always() }}
-    needs: [rust, flutter, dependencies, fuzz, masque-interop, opengfw, apple, windows, android]
+    needs: [changes, rust, flutter, dependencies, fuzz, masque-interop, opengfw, apple, windows, android]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - name: Require Rust promotion and every build
+      - name: Require dev promotion and every required build
         env:
           EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          BASE_BRANCH: ${{ github.base_ref }}
           HEAD_BRANCH: ${{ github.head_ref }}
           HEAD_REPOSITORY: ${{ github.event.pull_request.head.repo.full_name }}
           REPOSITORY: ${{ github.repository }}
+          CHANGES_RESULT: ${{ needs.changes.result }}
           RUST_RESULT: ${{ needs.rust.result }}
           FLUTTER_RESULT: ${{ needs.flutter.result }}
           WINDOWS_RESULT: ${{ needs.windows.result }}
@@ -337,13 +519,88 @@ jobs:
           DEPENDENCIES_RESULT: ${{ needs.dependencies.result }}
           FUZZ_RESULT: ${{ needs.fuzz.result }}
         run: |
-          if [[ "$EVENT_NAME" == pull_request && ( "$HEAD_BRANCH" != rust || "$HEAD_REPOSITORY" != "$REPOSITORY" ) ]]; then
-            echo "main only accepts promotion PRs from this repository's rust branch" >&2
+          if [[ "$CHANGES_RESULT" != success ]]; then
+            echo "Layer detection job failed or was cancelled: $CHANGES_RESULT" >&2
             exit 1
           fi
-          for result in "$RUST_RESULT" "$FLUTTER_RESULT" "$WINDOWS_RESULT" "$ANDROID_RESULT" "$INTEROP_RESULT" "$OPENGFW_RESULT" "$APPLE_RESULT" "$DEPENDENCIES_RESULT" "$FUZZ_RESULT"; do
-            if [[ "$result" != success ]]; then
-              echo "A required Rust build/test job failed, was cancelled, or was skipped: $result" >&2
+          require_all=false
+          if [[ "$EVENT_NAME" == pull_request && "$BASE_BRANCH" == main ]]; then
+            if [[ "$HEAD_BRANCH" != dev || "$HEAD_REPOSITORY" != "$REPOSITORY" ]]; then
+              echo "main only accepts promotion PRs from this repository's dev branch" >&2
               exit 1
             fi
+            require_all=true
+          elif [[ "$EVENT_NAME" == workflow_dispatch || ( "$EVENT_NAME" == push && "$REF_NAME" == main ) ]]; then
+            require_all=true
+          fi
+          for result in "$RUST_RESULT" "$FLUTTER_RESULT" "$WINDOWS_RESULT" "$ANDROID_RESULT" "$INTEROP_RESULT" "$OPENGFW_RESULT" "$APPLE_RESULT" "$DEPENDENCIES_RESULT" "$FUZZ_RESULT"; do
+            if [[ "$require_all" == true ]]; then
+              if [[ "$result" != success ]]; then
+                echo "A required build/test job failed, was cancelled, or was skipped: $result" >&2
+                exit 1
+              fi
+            else
+              if [[ "$result" != success && "$result" != skipped ]]; then
+                echo "An affected dev build/test job failed or was cancelled: $result" >&2
+                exit 1
+              fi
+            fi
           done
+
+  sync-dev-release-pr:
+    name: Sync dev -> main Release PR
+    if: github.event_name == 'push' && github.ref == 'refs/heads/dev'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: dev
+          fetch-depth: 0
+      - name: Create or update rolling Release PR (dev -> main)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          git fetch origin main --tags
+          ahead=$(git rev-list --count origin/main..HEAD)
+          if [[ "$ahead" == 0 ]]; then
+            echo "dev has no commits ahead of main; skipping rolling Release PR."
+            exit 0
+          fi
+          version=$(tr -d '\r\n' < VERSION)
+          latest_tag=$(git tag --sort=-v:refname 'v0.1.*' | head -n 1 || true)
+          next_note=""
+          if [[ -n "$latest_tag" && "v$version" == "$latest_tag" ]]; then
+            patch=${version##*.}
+            next_ver="0.1.$((10#$patch + 1))"
+            next_note="> **Note:** \`VERSION\` is still \`$version\`. Run \`./scripts/bump-version.sh $next_ver\` on \`dev\` before merging so \`PR required\` passes."
+          fi
+          title="chore(release): promote dev -> main (v$version)"
+          {
+            echo "## Rolling Release PR: \`dev\` → \`main\` (\`v$version\`, $ahead commit(s))"
+            echo ""
+            if [[ -n "$next_note" ]]; then
+              echo "$next_note"
+              echo ""
+            fi
+            echo "Merging this PR into protected \`main\` triggers full 9-platform **CI**, followed automatically by signed **Release** publication (Linux, Windows x64/ARM64, Android APKs, macOS DMG, iOS IPA, and \`porta-deploy.tar.gz\`)."
+            echo ""
+            echo "### Changes Included"
+            git log --no-merges --pretty=format:'- %s (`%h`)' origin/main..HEAD
+            echo ""
+          } > /tmp/pr-body.md
+
+          existing_pr=$(gh pr list --base main --head dev --state open \
+            --json number,isCrossRepository \
+            --jq '[.[] | select(.isCrossRepository == false)][0].number // ""')
+          if [[ -n "$existing_pr" ]]; then
+            gh pr edit "$existing_pr" --title "$title" --body-file /tmp/pr-body.md
+            echo "Updated rolling Release PR #$existing_pr: $title"
+          else
+            gh pr create --base main --head dev --title "$title" --body-file /tmp/pr-body.md
+            echo "Created rolling Release PR: $title"
+          fi
