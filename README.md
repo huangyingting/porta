@@ -67,20 +67,32 @@ flowchart LR
 - **Unified clients across 5 platforms (phones, tablets & desktops):** shared
   adaptive Material 3 Flutter UI in `app/` wired to native engines (Wintun/WFP
   on Windows x64 + ARM64 CLI/FFI, `porta-client --daemon` on Linux,
-  `VpnService`/JNI on Android, `PortaKit`/`NEPacketTunnelProvider` on iOS,
-  iPadOS & macOS) with system trays (macOS menu bar, Windows tray, Linux SNI
-  tray), Android Quick Settings Tile & Always-On VPN, Apple Trusted Wi-Fi
-  SSIDs, `porta://` deep links, native camera QR scanning (Android & iOS),
-  custom CIDR/domain bypass & Android per-app split tunneling, active-exit RTT
-  probing & preferred-exit switching, optional local HTTP `CONNECT`/SOCKS5
-  proxy & LAN sharing, one-tap Network Diagnostics, in-app update notices,
-  fail-closed leak protection, captive Wi-Fi sign-in pause, and full English /
-  Simplified Chinese localization.
-- **Fleet governance, self-service & operations:** per-device ECDSA P-256 keys,
-  TPM 2.0 & Android Key Attestation, OIDC SSO, RBAC + 2FA + audit log, browser
-  portal self-service quota & device management, keyless federated replicas,
-  multi-hop cascade relays, egress/bandwidth cost guardrails, zero-downtime
-  `SIGHUP` upgrades, backups, and Prometheus alerts.
+  `VpnService`/JNI with zero-copy Rust `AsyncFd` TUN pump on Android,
+  `PortaKit`/`NEPacketTunnelProvider` with batched C-ABI & 50 MiB iOS memory
+  profile on iOS, iPadOS & macOS) with rich system trays (macOS menu bar,
+  Windows tray, Linux SNI tray with App Lock redaction), live Wi-Fi ↔ 5G QUIC
+  connection migration, cross-platform laptop sleep/wake instant recovery,
+  adaptive mobile power-saving keepalives, Biometric/PIN App Lock, encrypted
+  `.porta-backup` export/restore, in-app self-service Account & Devices center,
+  Android Quick Settings Tile, home widget & Always-On VPN, Apple Trusted Wi-Fi
+  SSIDs & WidgetKit, `porta://` deep links & sharing, native camera QR scanning,
+  custom CIDR/wildcard domain bypass & Android per-app split tunneling,
+  one-tap Global / China Direct toggle, active-exit RTT probing & Fastest Exit
+  switching, optional local HTTP `CONNECT`/SOCKS5 proxy + proxy-env copy,
+  one-tap Network Diagnostics & Captive Portal browser launch, in-app update
+  notices, fail-closed leak protection, and persistent English / Simplified
+  Chinese & Light/Dark preferences.
+- **Fleet governance, observability, self-service & operations:** per-device
+  ECDSA P-256 keys, TPM 2.0 & Android Key Attestation, OIDC SSO, strict-CSP
+  bilingual Light/Dark **Porta Control** & user portal (on-demand credential
+  loading, one-tap `Open in Porta`, OS auto-detection, batch provisioning, bulk
+  actions, pending-approvals bar, Fleet replica health, built-in zero-knowledge
+  SVG **Analytics** dashboard, and **Security Posture** scorecard), RBAC + 2FA
+  + tamper-evident SHA-256 hash-chained audit log, per-request `X-Request-Id`
+  tracing & HSTS, built-in HMAC-signed HTTPS alert webhooks, AdGuard Safe-DNS
+  blocklist (`builtin:safe`), keyless federated replicas, multi-hop cascade
+  relays, egress/bandwidth cost guardrails, zero-downtime `SIGHUP` upgrades,
+  `scripts/porta-doctor.sh`, Prometheus alerts & Grafana dashboard.
 
 ## Quick Start
 
@@ -184,7 +196,7 @@ unset PORTA_UPSTREAM_TOKEN
 
 ```sh
 sudo systemctl status porta
-curl http://127.0.0.1:9090/readyz
+sudo ./scripts/porta-doctor.sh
 sudo --preserve-env=GH_TOKEN ./scripts/deploy.sh   # backs up & upgrades in place
 ```
 
@@ -198,11 +210,11 @@ Browse the [English Documentation Hub](docs/README.md) or
 | **Overview** | [Documentation Hub](docs/README.md) | [文档总览](docs/zh-CN/README.md) | Role-based map, platform matrix, repository layout |
 | **End Users** | [User manual](docs/user-manual.md) | [用户手册](docs/zh-CN/user-manual.md) | Step-by-step setup with screenshots, `porta://profile`, troubleshooting |
 | **End Users** | [Client guide](docs/clients.md) | [客户端指南](docs/zh-CN/clients.md) | Linux, Windows, Android, macOS, iOS, CLIs, hardware keys, forward proxy |
-| **Operators** | [Production deployment](docs/deployment.md) | [生产部署指南](docs/zh-CN/deployment.md) | Installation, federation, manifests, relays, split-horizon DNS, cost caps |
-| **Operators** | [Administrator guide](docs/admin-guide.md) | [管理员指南](docs/zh-CN/admin-guide.md) | Porta Control console, accounts, devices, quotas, roles, 2FA/SSO, audit |
-| **Operators** | [Operations](docs/operations.md) | [运维手册](docs/zh-CN/operations.md) | Prometheus alerts, backups/restores, zero-downtime upgrades, rollbacks |
+| **Operators** | [Production deployment](docs/deployment.md) | [生产部署指南](docs/zh-CN/deployment.md) | Installation, federation, manifests, relays, split-horizon DNS, alert webhooks, cost caps |
+| **Operators** | [Administrator guide](docs/admin-guide.md) | [管理员指南](docs/zh-CN/admin-guide.md) | Porta Control console, accounts, devices, quotas, roles, Analytics, Security Posture, audit |
+| **Operators** | [Operations](docs/operations.md) | [运维手册](docs/zh-CN/operations.md) | `porta-doctor.sh`, Grafana/Prometheus alerts, alert webhooks, backups, zero-downtime upgrades |
 | **Architecture** | [Architecture](docs/architecture.md) | [系统架构](docs/zh-CN/architecture.md) | Protocol design, global fleet topology, browser profiles, Flutter bridges |
-| **Architecture** | [Endpoint reference](docs/endpoints.md) | [接口参考](docs/zh-CN/endpoints.md) | HTTP, MASQUE, manifest, federation, attestation, and loopback routes |
-| **Security** | [Threat model](docs/threat-model.md) | [威胁模型](docs/zh-CN/threat-model.md) | Protected properties, operator duties, network observability boundaries |
-| **Developers** | [Development & releases](docs/development.md) | [开发与发布](docs/zh-CN/development.md) | Validation matrix, Android signing, fuzzing, unified CI/release pipelines |
+| **Architecture** | [Endpoint reference](docs/endpoints.md) | [接口参考](docs/zh-CN/endpoints.md) | HTTP, MASQUE, manifest, federation, attestation, analytics, security, and loopback routes |
+| **Security** | [Threat model](docs/threat-model.md) · [Security policy](SECURITY.md) | [威胁模型](docs/zh-CN/threat-model.md) · [Security policy](SECURITY.md) | Protected properties, vulnerability reporting, emergency key rotation runbook |
+| **Developers** | [Development & releases](docs/development.md) · [Changelog](CHANGELOG.md) | [开发与发布](docs/zh-CN/development.md) · [Changelog](CHANGELOG.md) | Validation matrix, Web VM tests, Android signing, fuzzing, CI/CD & rolling deploy |
 | **Platforms** | [Flutter app (`app/`)](app/README.md) · [`PortaKit` (`apple/`)](apple/README.md) | [文档总览 · 平台矩阵](docs/zh-CN/README.md#客户端平台矩阵) | Unified Flutter UI codebase, native bridges, Apple Network Extension |

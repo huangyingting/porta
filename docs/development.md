@@ -135,7 +135,9 @@ tunnel.
 fake OpenID provider that enforces PKCE and signs RS256 ID tokens. It checks
 local sign-in, TOTP enrollment and replay protection, role limits, single
 sign-on for a mapped and an unknown email, that disabling an administrator
-ends their session's rights, and the audit log's contents and permissions.
+ends their session's rights, the SHA-256 hash-chained audit log's contents and
+permissions, `/api/analytics`, `/api/security`, `/api/audit/verify`, HSTS and
+`X-Request-Id` stealth boundaries, and `scripts/porta-doctor.sh`.
 
 `make test-gateway-failover` runs `scripts/test-gateway-failover.sh` over both
 transports: a client lists a primary and a faster replica, enrolls through
@@ -217,7 +219,10 @@ deadlines and cancellation. Deterministic capacity changes cover reductions
 after setup; these regressions do not claim to reproduce every WAN loss pattern.
 
 The server and desktop suites also use Node.js, when available, to syntax-check
-the embedded browser JavaScript:
+and execute behavioral Node VM regressions across the embedded browser
+JavaScript (`/assets/portal-client.js`, `/assets/portal-join.js`,
+`/assets/web-prefs.js`, and `/assets/admin.js`) while enforcing zero inline
+`<script>` blocks or inline `on*=` handlers in `admin.html`:
 
 ```sh
 make test-server-web
@@ -288,8 +293,9 @@ environment and reads two environment secrets:
 - `PORTA_E2E_LINUX_IDENTITY_BASE64` is that device's fixed private identity file.
 
 The identity is reused so scheduled runs do not consume additional persistent
-device slots. The test starts the production Linux client with both HTTP/3 and
-HTTP/2 inside a disposable network namespace. It applies real TUN routes and
+device slots. The test starts the production Linux client with HTTP/3, HTTP/2, and WebSocket
+transports (`PORTA_E2E_TRANSPORTS="h3 h2 ws"`) inside a disposable network
+namespace. It applies real TUN routes and
 nftables leak protection, adds temporary forwarding accepts scoped to the test
 veth, confirms that `10.66.0.1` is unreachable before connection, verifies the
 route uses the Porta TUN, exchanges normal ICMP and a don't-fragment payload
@@ -501,10 +507,11 @@ Update the profile and its tests together.
 ## Fuzzing
 
 `rust/fuzz` holds coverage-guided fuzz targets for every parser that reads
-network input: MASQUE capsules (`capsules`), IP packets with fragmentation,
+untrusted input: MASQUE capsules (`capsules`), IP packets with fragmentation,
 ICMP errors and NAT (`ip_packets`), device proof headers (`device_proof`),
 direct-path messages (`peer_messages`), the HTTP/2 packet stream
-(`packet_frames`) and durations (`durations`). Targets assert that what
+(`packet_frames`), durations (`durations`), and `porta://` profile deep-link
+URIs (`profile_uris`). Targets assert that what
 decodes re-encodes to the same value. It is a separate workspace because
 fuzzing needs nightly:
 
@@ -573,17 +580,19 @@ toolchain versions and caching consistent across CI and release jobs:
 
 | Workflow | File | Purpose |
 | --- | --- | --- |
-| **CI** | `.github/workflows/ci.yml` | Runs `flutter` (`analyze` + `test`), `rust` (unit, clippy, fmt, automation, Linux namespace suites), `dependencies` (`cargo-deny`), `fuzz`, `windows` (WFP tests + `porta_windows.dll` + Flutter Windows x64 ZIP + Windows ARM64 CLI/FFI ZIP), `masque-interop`, `opengfw`, `android` (Rust JNI + Flutter debug APKs + unit tests), and `apple` (`Porta.xcframework` + Swift tests + unsigned Flutter iOS/macOS builds), aggregated by **Rust PR required** / **Rust CI required**. |
-| **Release** | `.github/workflows/release.yml` | Triggered only by successful push CI on `main` (`workflow_run`); builds, signs, and publishes all 16 Linux, Windows (x64 & ARM64), Android, and deployment artifacts to a GitHub release. |
+| **CI** | `.github/workflows/ci.yml` | Runs `flutter` (`analyze` + `test`), `rust` (unit, clippy, fmt, automation, Web VM tests, Linux namespace suites), `dependencies` (`cargo-deny`), `fuzz`, `windows` (WFP tests + PS1 syntax check + `porta_windows.dll` + Flutter Windows x64 ZIP + Windows ARM64 CLI/FFI ZIP), `masque-interop`, `opengfw`, `android` (NDK Rust JNI `clippy -D warnings` + Flutter debug APKs + unit tests), and `apple` (`Porta.xcframework` + Swift tests + unsigned Flutter iOS/macOS builds), all bounded by explicit `timeout-minutes` and aggregated by **Rust PR required** / **Rust CI required**. |
+| **Release** | `.github/workflows/release.yml` | Triggered only by successful push CI on `main` (`workflow_run`); builds, signs, and publishes all 16 Linux, Windows (x64 & ARM64), Android, and deployment artifacts (including `scripts/porta-doctor.sh` and `deploy/grafana/porta-dashboard.json` inside `porta-deploy.tar.gz`) to a GitHub release. |
+| **Deploy fleet** | `.github/workflows/deploy.yml` | Manual `workflow_dispatch` rolling deployment workflow (`dev` → primary → replicas) that verifies pinned release signing cert SHA-256 and `SHA256SUMS.sig`, deploys signed release bundles over SSH, and gates every wave on `scripts/porta-doctor.sh`. |
 | **Apple release** | `.github/workflows/apple-release.yml` | Manual workflow on `main` that builds `Porta.xcframework`, archives and signs the Flutter iOS and macOS apps, uploads them to App Store Connect / TestFlight, and supports an optional macOS DMG packaging job (note: direct distribution outside the Mac App Store requires Developer ID signing, notarization, and a System Extension). |
-| **Live diagnostics** | `.github/workflows/live.yml` | Daily and post-`main`-push credential-free TLS probes (Windows + Android emulator) and credentialed Linux full-tunnel E2E test (`vpn-e2e-linux`). |
+| **Live diagnostics** | `.github/workflows/live.yml` | Daily and post-`main`-push credential-free TLS probes (Windows + Android emulator) and credentialed Linux full-tunnel E2E test (`vpn-e2e-linux`, covering `h3`, `h2`, and `ws`). |
 
-**CI** builds and tests branch pushes, PRs targeting `main`, and manual runs.
+**CI** builds and tests PRs targeting `main`, pushes to `main` (avoiding
+duplicate branch-push + PR runs on feature branches), and manual runs.
 The Flutter client, Linux/Rust, dependency policy, fuzzing, standard CONNECT-IP
 interop, Apple `PortaKit`/apps, native Windows, and Android jobs must all pass.
 The stable **Rust PR required** check rejects failed, cancelled or skipped jobs
 and rejects promotion PRs whose source is not this repository's `rust` branch.
-Branch/main and manual runs use **Rust CI required**, so they cannot substitute
+`main` push and manual runs use **Rust CI required**, so they cannot substitute
 for the PR merge check. Branch and PR runs have separate cancellation groups.
 
 `main` requires an up-to-date **Rust PR required** result from GitHub Actions,

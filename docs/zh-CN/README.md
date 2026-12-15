@@ -106,8 +106,10 @@ porta/
 │   ├── porta-keygen/      离线清单签名、加密、DNS TXT 分片与密钥工具
 │   ├── porta-loadgen/     性能基准测试压测器
 │   └── fuzz/              Nightly libFuzzer 网络解析器模糊测试目标
-├── deploy/                systemd 服务单元、nftables/网络辅助脚本、Prometheus 告警规则
-├── scripts/               一键部署、备份、传输中继、集成测试与自动化校验套件
+├── deploy/                systemd 服务单元、nftables/网络辅助、Prometheus 告警与 Grafana 仪表盘
+├── scripts/               一键部署、备份、porta-doctor.sh 体检、中继、集成测试与 Web VM 回归套件
 ├── docs/                  中英文文档中心（英文位于 docs/，简体中文位于 docs/zh-CN/）
-└── .github/               统一 CI、Release、Apple Release、Live 诊断与复合安装 Action
+├── SECURITY.md            安全漏洞披露政策、核心安全不变量与应急密钥轮换手册
+├── CHANGELOG.md           签名发布版本里程碑更新日志
+└── .github/               统一 CI、Release、滚动部署 Deploy、Apple Release、Live 诊断与复合 Action
 ```

@@ -54,7 +54,7 @@ test-windows-cross:
 
 # Coverage-guided fuzzing of the wire parsers; needs nightly and cargo-fuzz.
 FUZZ_SECONDS ?= 30
-FUZZ_TARGETS := capsules ip_packets device_proof peer_messages packet_frames durations
+FUZZ_TARGETS := capsules ip_packets device_proof peer_messages packet_frames durations profile_uris
 fuzz:
 	cd rust/fuzz && $(CARGO) +nightly metadata --locked --format-version 1 >/dev/null && \
 	for target in $(FUZZ_TARGETS); do \
@@ -79,7 +79,10 @@ test-server-web:
 		node --check rust/porta-server/assets/web-prefs.js && \
 		node --check rust/porta-server/assets/admin.js && \
 		python3 -c 'import re,sys; h=open(sys.argv[1]).read(); assert not any(b.strip() for b in re.findall(r"<script[^>]*>(.*?)</script>", h, re.S)), "inline script found in admin.html"; assert not re.search(r"\bon[a-z]+\s*=", h, re.I), "inline event handler found in admin.html"' \
-			rust/porta-server/assets/admin.html; \
+			rust/porta-server/assets/admin.html && \
+		node scripts/tests/portal_onboarding_ui.cjs && \
+		node scripts/tests/admin_web_ui.cjs && \
+		node scripts/tests/profile_qr_ui.cjs; \
 	else \
 		echo "node is not installed; skipping browser script checks"; \
 	fi

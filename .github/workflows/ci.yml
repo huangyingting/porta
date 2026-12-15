@@ -3,7 +3,7 @@ name: CI
 on:
   push:
     branches:
-      - "**"
+      - main
   pull_request:
     branches:
       - main
@@ -19,6 +19,7 @@ concurrency:
 jobs:
   rust:
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -103,6 +104,7 @@ jobs:
   flutter:
     # Analyzes, tests, and builds the unified Flutter Linux desktop app.
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/setup-flutter
@@ -119,6 +121,7 @@ jobs:
     # Known vulnerabilities, licenses and sources of every Rust dependency
     # (rust/deny.toml).
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
@@ -131,6 +134,7 @@ jobs:
     # Coverage-guided fuzzing of every parser that reads network input
     # (rust/fuzz). A crash uploads the input that reproduces it.
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install Rust nightly and cargo-fuzz
@@ -150,6 +154,7 @@ jobs:
     # An independent RFC 9484 client (quic-go/connect-ip-go) against the
     # gateway's standard CONNECT-IP mode. Test tooling only.
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
@@ -170,6 +175,7 @@ jobs:
     # Builds the tunnel for macOS and iOS, compiles and tests PortaKit, then
     # builds the unified Flutter iOS and macOS apps without signing.
     runs-on: macos-latest
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/setup-rust
@@ -180,6 +186,7 @@ jobs:
 
   windows:
     runs-on: windows-latest
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/setup-flutter
@@ -199,7 +206,7 @@ jobs:
       - name: Parse Windows PowerShell scripts
         shell: pwsh
         run: |
-          foreach ($path in @("rust/porta-client/src/windows/network.ps1", "scripts/package-windows.ps1")) {
+          foreach ($path in @("rust/porta-client/src/windows/network.ps1", "scripts/package-windows.ps1", "scripts/install-windows-service.ps1")) {
             $errors = $null
             [System.Management.Automation.Language.Parser]::ParseFile(
               (Resolve-Path $path), [ref]$null, [ref]$errors) | Out-Null
@@ -257,6 +264,7 @@ jobs:
 
   android:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/setup-flutter
@@ -264,8 +272,18 @@ jobs:
           pub-get: "true"
       - uses: ./.github/actions/setup-rust
         with:
+          components: clippy
+          targets: aarch64-linux-android
           shared-key: android
       - uses: ./.github/actions/setup-android
+      - name: Lint Android native Rust crate
+        run: |
+          toolchain="$ANDROID_HOME/ndk/27.2.12479018/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          CC_aarch64_linux_android="$toolchain/aarch64-linux-android26-clang" \
+          AR_aarch64_linux_android="$toolchain/llvm-ar" \
+          CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$toolchain/aarch64-linux-android26-clang" \
+          cargo clippy --manifest-path rust/Cargo.toml --locked \
+            --target aarch64-linux-android --package porta-android --all-targets -- -D warnings
       - name: Verify release signing cannot fall back to a debug key
         working-directory: app/android
         env:

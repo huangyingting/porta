@@ -109,8 +109,10 @@ porta/
 │   ├── porta-keygen/      Offline manifest signing, encryption, DNS chunking & key tools
 │   ├── porta-loadgen/     Benchmark traffic generator
 │   └── fuzz/              Nightly libFuzzer targets for network parsers
-├── deploy/                systemd units, nftables/network helpers, Prometheus alert rules
-├── scripts/               Deployment, backup, relay, integration tests, and automation test suite
+├── deploy/                systemd units, nftables/network helpers, Prometheus alerts & Grafana dashboard
+├── scripts/               Deployment, backup, porta-doctor.sh self-check, relay, integration & Web VM tests
 ├── docs/                  Documentation guides and screenshots (this directory)
-└── .github/               Unified CI, Release, Apple Release, Live diagnostics & composite actions
+├── SECURITY.md            Security disclosure policy, invariants & emergency key rotation runbook
+├── CHANGELOG.md           Signed release milestone changelog
+└── .github/               Unified CI, Release, Rolling Deploy, Apple Release, Live diagnostics & actions
 ```

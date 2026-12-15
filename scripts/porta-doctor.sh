@@ -43,7 +43,9 @@ curl_with_bearer() {
 echo "=== Porta Production Doctor ($(hostname -f 2>/dev/null || hostname)) ==="
 
 # 1. Systemd unit
-if command -v systemctl >/dev/null 2>&1; then
+if [ "${PORTA_DOCTOR_SKIP_SYSTEMD:-0}" = "1" ]; then
+  ok "systemd check skipped (PORTA_DOCTOR_SKIP_SYSTEMD=1)"
+elif command -v systemctl >/dev/null 2>&1; then
   if systemctl is-active --quiet porta.service; then
     ok "systemd unit porta.service is active"
   else

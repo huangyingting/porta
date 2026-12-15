@@ -2090,7 +2090,7 @@ class AutomationTests(unittest.TestCase):
     def test_main_requires_rust_promotion_and_all_platform_results(self):
         workflow = (ROOT / ".github/workflows/ci.yml").read_text()
         triggers = workflow.split("\non:\n", 1)[1].split("\npermissions:", 1)[0]
-        self.assertIn('  push:\n    branches:\n      - "**"', triggers)
+        self.assertIn("  push:\n    branches:\n      - main", triggers)
         self.assertIn("  pull_request:\n    branches:\n      - main", triggers)
         self.assertNotIn("tags:", triggers)
         self.assertNotIn("schedule:", triggers)

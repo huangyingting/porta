@@ -179,4 +179,5 @@ sudo ./scripts/relay.sh up 203.0.113.10:8443 --port 8443 --allow 198.51.100.0/24
   - 入站：TCP + UDP `443`（或自定义 `--port`）；如用 HTTP-01 ACME，入站 TCP `80`。
   - 回环管理接口 `127.0.0.1:9090` **严禁** 暴露到公网网卡。
 - **内核优化：** `deploy.sh` 自动启用 `net.ipv4.ip_forward=1`、`net.ipv6.conf.all.forwarding=1`、TCP BBR 拥塞控制以及较大的 UDP socket 缓冲区，显著提升高丢包跨国链路下的 QUIC 与 HTTP/2 吞吐。
-- **零停机升级：** 在主机上重新执行 `sudo --preserve-env=GH_TOKEN ./scripts/deploy.sh` 即可自动完成升级前备份、校验下载、二进制替换与 `SIGHUP` / 重载验证。回滚步骤参见[运维手册](operations.md)。
+- **防篡改告警 Webhook 与体检：** 可在 `/etc/porta/porta.env` 中配置 `PORTA_ALERT_WEBHOOK_URL` 与 `PORTA_ALERT_WEBHOOK_SECRET`（或直接向 `porta-server` 传入 `--alert-webhook-url`）启用内置 HTTPS 告警推送（支持 HMAC-SHA256 签名、单次解析公网 IP SSRF 防护、5 分钟周期巡检 TLS 到期/月流量/联邦副本/级联上游状态，以及应急令牌与 AbuseGuard 实时告警），并配合打包在 `porta-deploy.tar.gz` 中的 `scripts/porta-doctor.sh`（含磁盘水位与 SHA-256 审计哈希链验真）与 `deploy/grafana/porta-dashboard.json` 完成部署后一键体检与监控接入。
+- **零停机升级与编排：** 在主机上重新执行 `sudo --preserve-env=GH_TOKEN ./scripts/deploy.sh` 即可自动完成升级前备份、校验下载、二进制替换与 `SIGHUP` / 重载验证；亦可按需在 GitHub Actions 中使用手动触发的 `.github/workflows/deploy.yml` 滚动部署（`dev` → 主网关 → 边缘副本，并由 `porta-doctor.sh` 逐台门禁验收）。回滚步骤参见[运维手册](operations.md)。

@@ -35,7 +35,7 @@ jobs:
     env:
       PORTA_E2E_SERVER: https://porta-dev.i-csu.org:8443
       PORTA_E2E_GATEWAY: 10.66.0.1
-      PORTA_E2E_TRANSPORTS: h3 h2
+      PORTA_E2E_TRANSPORTS: h3 h2 ws
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/setup-rust

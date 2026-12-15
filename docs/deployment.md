@@ -643,6 +643,18 @@ sudo --preserve-env=PORTA_MANIFEST_SECRET ./scripts/deploy.sh \
   clean-IP dial overrides, TLS `ClientHello` SNI cloaking, leaf-certificate
   SHA-256 pinning, and split-bypass rules directly into generated setup
   links.
+  - Setting `PORTA_ALERT_WEBHOOK_URL` and `PORTA_ALERT_WEBHOOK_SECRET` in
+    `/etc/porta/porta.env` (or passing `--alert-webhook-url` directly to
+    `porta-server`) enables built-in real-time operational alert webhooks
+    (Slack / Discord / Telegram / DingTalk / Feishu / PagerDuty / generic JSON)
+    with HMAC-SHA256 `X-Porta-Signature` signing, SSRF-hardened public-IP-only
+    DNS resolution, cooldown deduplication, real-time break-glass & AbuseGuard
+    hooks, and a 5-minute watchdog (TLS expiry `<= 7d`, monthly bandwidth
+    `>= 85%`, stale federated replicas, and cascade relay upstream
+    disconnects). See [Operations](operations.md) for webhook setup,
+    `scripts/porta-doctor.sh` (which checks disk headroom and SHA-256 audit
+    hash-chain integrity), and the bundled Grafana dashboard
+    (`deploy/grafana/porta-dashboard.json`).
 - Clear saved manifest or profile settings on later upgrades with
   `--manifest-signing-key=`, `--manifest-path=`, `--manifest-export-path=`,
   `--upstream-manifest=`, `--max-tunnels=`, `--max-monthly-bytes=`,

@@ -15,11 +15,13 @@
 | `/join#invite=...` · `/join/redeem` | `GET` · `POST` | 二维码/访问链接自助引导落地页（仅在浏览器本地处理 URL fragment 后提交换取会话并 303 跳转 `/portal/downloads`）。 |
 | `/portal/downloads` · `/download/<artifact>` | `GET` | 个人下载与单配置页（含二维码、**复制配置**与客户端安装包镜像，含 Windows x64/ARM64；需活跃客户端或管理员会话）。 |
 | `/v1/version` | `GET` | 客户端版本检查接口（返回 `{"version","portal_path"}`，优先报告下载目录 `CLIENT_VERSION`，否则回退服务端版本；启用 `--disable-public-portal` 时隐藏）。 |
+| `/portal/api/setup` | `POST` | 按需凭据获取接口（活跃客户端会话 + 同源 CSRF 校验，返回 `{"server","token","setup_uri"}` 与 `Cache-Control: private, no-store`，确保 `/portal/downloads` 初始 HTML 绝不内嵌明文令牌）。 |
 | `/portal/api/account` | `GET` | 终端用户自助账户状态接口（返回当前客户端配额、已用流量、到期时间、限速、设备列表、`read_only` 与 `can_forget_devices` 标志；配额耗尽或到期但令牌有效的启用账户仍可读，停用或轮换令牌返回 `401`）。 |
 | `/portal/api/devices/{device_id}` | `DELETE` | 终端用户自助移除本人账户下的单个设备（强制同源 CSRF 校验、按账户隔离并记入 `portal.device.forget` 审计日志；开启 `--federation-proxy-enrollment` 的边缘副本会自动经 `POST /federation/v1/forget-device` 代理到主网关并立即刷新本地镜像，未开启代理的只读副本返回 `403`）。 |
 | `/auth/oidc/start` · `/auth/oidc/callback` · `/auth/sso/start` | `GET` | OIDC 单点登录授权跳转与回调（管理员及 `--sso-user-domains` 用户）。 |
-| `/portal/admin` · `/admin/sign-in` | `GET` · `POST` | **Porta Control** 管理员控制台单页应用与命名管理员登录（支持 2FA）。 |
-| `/api/*` | `GET` / `POST` / `PUT` / `DELETE` | 管理 API（客户端账户、配额、审批、ACL、子网路由、网关状态、管理员、2FA 与审计导出；公网需管理员会话，回环支持 `PORTA_ADMIN_TOKEN`）。 |
+| `/portal/admin` · `/admin/sign-in` | `GET` · `POST` | **Porta Control** 管理员控制台单页应用（严格 `script-src 'self'` CSP，公网 `/assets/admin.js` 需管理员会话鉴权）与命名管理员登录（支持 2FA）。 |
+| `/api/analytics` · `/api/security` · `/api/audit/verify` | `GET` | 生产可观测性与安全态势接口：`/api/analytics`（Viewer+，零隐私泄露 24h/30d 趋势、协议占比、断连/拒因与进程健康）、`/api/security`（Operator+，安全态势总览）与 `/api/audit/verify`（Operator+，非阻塞 SHA-256 审计哈希链验真）。 |
+| `/api/*` | `GET` / `POST` / `PUT` / `DELETE` | 管理 API（客户端账户、配额、审批、ACL、子网路由、网关与联邦副本状态、管理员、2FA 与审计导出；公网需管理员会话，回环支持 `PORTA_ADMIN_TOKEN`）。公网门户与管理响应统一附带 `Strict-Transport-Security`、`Permissions-Policy` 与 `X-Request-Id`（落地伪装页与公网 CDN 清单绝不附带 `X-Request-Id`）。 |
 
 ## 隧道、代理、联邦与硬件证明接口
 

@@ -76,7 +76,7 @@ EOF
   mkdir -p "$work/artifacts"
   for transport in $transports; do
     case "$transport" in
-      h2|h3) ;;
+      h2|h3|ws) ;;
       *)
         echo "unsupported E2E transport: $transport" >&2
         exit 2
@@ -280,7 +280,7 @@ repository_root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 server=${PORTA_E2E_SERVER:-https://porta-dev.i-csu.org:8443}
 server_address=${PORTA_E2E_SERVER_ADDRESS:-}
 gateway=${PORTA_E2E_GATEWAY:-10.66.0.1}
-transports=${PORTA_E2E_TRANSPORTS:-"h3 h2"}
+transports=${PORTA_E2E_TRANSPORTS:-"h3 h2 ws"}
 token=${PORTA_E2E_TOKEN:-}
 identity=${PORTA_E2E_LINUX_IDENTITY_BASE64:-}
 artifact_directory=${PORTA_E2E_ARTIFACT_DIR:-}
@@ -356,7 +356,7 @@ cleanup() {
   status=$?
   trap - EXIT
   if [[ -n $artifact_directory ]] && sudo -n test -d "$work/artifacts"; then
-    for artifact in h2.log h3.log summary.txt cleanup.log; do
+    for artifact in h2.log h3.log ws.log summary.txt cleanup.log; do
       if sudo -n test -f "$work/artifacts/$artifact"; then
         sudo -n install -o "$(id -u)" -g "$(id -g)" -m 0600 \
           "$work/artifacts/$artifact" "$artifact_directory/$artifact" || status=1
