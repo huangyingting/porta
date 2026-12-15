@@ -36,6 +36,22 @@ static constexpr char kSniIntrospectionXml[] =
     "  </interface>"
     "</node>";
 
+struct TrayProfileEntry {
+  gchar* id;
+  gchar* name;
+  gboolean active;
+  gboolean selected;
+};
+
+static void tray_profile_entry_free(gpointer data) {
+  auto* entry = static_cast<TrayProfileEntry*>(data);
+  if (entry != nullptr) {
+    g_free(entry->id);
+    g_free(entry->name);
+    g_free(entry);
+  }
+}
+
 struct _MyApplication {
   GtkApplication parent_instance;
   char** dart_entrypoint_arguments;
@@ -46,8 +62,11 @@ struct _MyApplication {
   guint sni_registration_id;
   guint sni_watcher_id;
   gchar* tray_title;
+  gchar* tray_exit;
   gboolean tray_connected;
   gboolean tray_running;
+  gboolean tray_has_multi_gateway;
+  GPtrArray* tray_profiles;
   GtkWidget* tray_menu;
   gchar* initial_deep_link;
 };
@@ -70,6 +89,25 @@ static void tray_menu_toggle_cb(GtkMenuItem* /*item*/, gpointer user_data) {
   }
 }
 
+static void tray_menu_fastest_cb(GtkMenuItem* /*item*/, gpointer user_data) {
+  MyApplication* self = MY_APPLICATION(user_data);
+  if (self->tray_channel != nullptr) {
+    fl_method_channel_invoke_method(self->tray_channel, "fastestExit", nullptr,
+                                    nullptr, nullptr, nullptr);
+  }
+}
+
+static void tray_menu_select_profile_cb(GtkMenuItem* item, gpointer user_data) {
+  MyApplication* self = MY_APPLICATION(user_data);
+  const gchar* id =
+      static_cast<const gchar*>(g_object_get_data(G_OBJECT(item), "profile-id"));
+  if (self->tray_channel != nullptr && id != nullptr && *id != '\0') {
+    g_autoptr(FlValue) arg = fl_value_new_string(id);
+    fl_method_channel_invoke_method(self->tray_channel, "selectProfile", arg,
+                                    nullptr, nullptr, nullptr);
+  }
+}
+
 static void tray_menu_quit_cb(GtkMenuItem* /*item*/, gpointer user_data) {
   MyApplication* self = MY_APPLICATION(user_data);
   if (self->main_window != nullptr) {
@@ -85,17 +123,57 @@ static void show_sni_context_menu(MyApplication* self, gint x, gint y) {
     self->tray_menu = nullptr;
   }
   GtkWidget* menu = gtk_menu_new();
+  if (self->tray_title != nullptr && *self->tray_title != '\0') {
+    GtkWidget* header = gtk_menu_item_new_with_label(self->tray_title);
+    gtk_widget_set_sensitive(header, FALSE);
+    gtk_menu_shell_append(GTK_MENU_SHELL(menu), header);
+    if (self->tray_connected && self->tray_exit != nullptr &&
+        *self->tray_exit != '\0') {
+      g_autofree gchar* exit_label =
+          g_strdup_printf("Exit: %s", self->tray_exit);
+      GtkWidget* exit_item = gtk_menu_item_new_with_label(exit_label);
+      gtk_widget_set_sensitive(exit_item, FALSE);
+      gtk_menu_shell_append(GTK_MENU_SHELL(menu), exit_item);
+    }
+    gtk_menu_shell_append(GTK_MENU_SHELL(menu), gtk_separator_menu_item_new());
+  }
+
   GtkWidget* toggle_item = gtk_menu_item_new_with_label(
       self->tray_running ? "Disconnect" : "Connect");
   g_signal_connect(toggle_item, "activate", G_CALLBACK(tray_menu_toggle_cb),
                    self);
   gtk_menu_shell_append(GTK_MENU_SHELL(menu), toggle_item);
 
+  if (self->tray_has_multi_gateway) {
+    GtkWidget* fastest_item =
+        gtk_menu_item_new_with_label("Switch to Fastest Exit");
+    g_signal_connect(fastest_item, "activate", G_CALLBACK(tray_menu_fastest_cb),
+                     self);
+    gtk_menu_shell_append(GTK_MENU_SHELL(menu), fastest_item);
+  }
+
+  if (self->tray_profiles != nullptr && self->tray_profiles->len > 0) {
+    gtk_menu_shell_append(GTK_MENU_SHELL(menu), gtk_separator_menu_item_new());
+    for (guint i = 0; i < self->tray_profiles->len; i++) {
+      auto* entry =
+          static_cast<TrayProfileEntry*>(g_ptr_array_index(self->tray_profiles, i));
+      g_autofree gchar* label = g_strdup_printf(
+          "%s%s", entry->active ? "● " : (entry->selected ? "✓ " : "   "),
+          entry->name ? entry->name : "");
+      GtkWidget* pitem = gtk_menu_item_new_with_label(label);
+      g_object_set_data_full(G_OBJECT(pitem), "profile-id", g_strdup(entry->id),
+                             g_free);
+      g_signal_connect(pitem, "activate",
+                       G_CALLBACK(tray_menu_select_profile_cb), self);
+      gtk_menu_shell_append(GTK_MENU_SHELL(menu), pitem);
+    }
+  }
+
+  gtk_menu_shell_append(GTK_MENU_SHELL(menu), gtk_separator_menu_item_new());
+
   GtkWidget* show_item = gtk_menu_item_new_with_label("Show Porta");
   g_signal_connect(show_item, "activate", G_CALLBACK(tray_menu_show_cb), self);
   gtk_menu_shell_append(GTK_MENU_SHELL(menu), show_item);
-
-  gtk_menu_shell_append(GTK_MENU_SHELL(menu), gtk_separator_menu_item_new());
 
   GtkWidget* quit_item = gtk_menu_item_new_with_label("Quit Porta");
   g_signal_connect(quit_item, "activate", G_CALLBACK(tray_menu_quit_cb), self);
@@ -294,8 +372,11 @@ static void tray_method_call_cb(FlMethodChannel* /*channel*/,
     FlValue* args = fl_method_call_get_args(method_call);
     const gchar* status = "Disconnected";
     const gchar* profile = "";
+    const gchar* exit_summary = "";
     gboolean connected = FALSE;
     gboolean running = FALSE;
+    gboolean has_multi = FALSE;
+    GPtrArray* next_profiles = g_ptr_array_new_with_free_func(tray_profile_entry_free);
     if (args != nullptr && fl_value_get_type(args) == FL_VALUE_TYPE_MAP) {
       FlValue* s = fl_value_lookup_string(args, "status");
       if (s != nullptr && fl_value_get_type(s) == FL_VALUE_TYPE_STRING) {
@@ -305,6 +386,10 @@ static void tray_method_call_cb(FlMethodChannel* /*channel*/,
       if (p != nullptr && fl_value_get_type(p) == FL_VALUE_TYPE_STRING) {
         profile = fl_value_get_string(p);
       }
+      FlValue* ex = fl_value_lookup_string(args, "exit");
+      if (ex != nullptr && fl_value_get_type(ex) == FL_VALUE_TYPE_STRING) {
+        exit_summary = fl_value_get_string(ex);
+      }
       FlValue* c = fl_value_lookup_string(args, "connected");
       if (c != nullptr && fl_value_get_type(c) == FL_VALUE_TYPE_BOOL) {
         connected = fl_value_get_bool(c);
@@ -313,6 +398,38 @@ static void tray_method_call_cb(FlMethodChannel* /*channel*/,
       if (r != nullptr && fl_value_get_type(r) == FL_VALUE_TYPE_BOOL) {
         running = fl_value_get_bool(r);
       }
+      FlValue* hm = fl_value_lookup_string(args, "hasMultiGateway");
+      if (hm != nullptr && fl_value_get_type(hm) == FL_VALUE_TYPE_BOOL) {
+        has_multi = fl_value_get_bool(hm);
+      }
+      FlValue* list = fl_value_lookup_string(args, "profiles");
+      if (list != nullptr && fl_value_get_type(list) == FL_VALUE_TYPE_LIST) {
+        const size_t n = fl_value_get_length(list);
+        for (size_t i = 0; i < n && i < 16; i++) {
+          FlValue* item = fl_value_get_list_value(list, i);
+          if (item == nullptr || fl_value_get_type(item) != FL_VALUE_TYPE_MAP) {
+            continue;
+          }
+          FlValue* id_v = fl_value_lookup_string(item, "id");
+          FlValue* name_v = fl_value_lookup_string(item, "name");
+          if (id_v == nullptr || fl_value_get_type(id_v) != FL_VALUE_TYPE_STRING ||
+              name_v == nullptr || fl_value_get_type(name_v) != FL_VALUE_TYPE_STRING) {
+            continue;
+          }
+          auto* entry = g_new0(TrayProfileEntry, 1);
+          entry->id = g_strdup(fl_value_get_string(id_v));
+          entry->name = g_strdup(fl_value_get_string(name_v));
+          FlValue* act_v = fl_value_lookup_string(item, "active");
+          entry->active = (act_v != nullptr && fl_value_get_type(act_v) == FL_VALUE_TYPE_BOOL)
+                              ? fl_value_get_bool(act_v)
+                              : FALSE;
+          FlValue* sel_v = fl_value_lookup_string(item, "selected");
+          entry->selected = (sel_v != nullptr && fl_value_get_type(sel_v) == FL_VALUE_TYPE_BOOL)
+                                ? fl_value_get_bool(sel_v)
+                                : FALSE;
+          g_ptr_array_add(next_profiles, entry);
+        }
+      }
     }
     g_free(self->tray_title);
     if (profile != nullptr && std::strlen(profile) > 0) {
@@ -320,8 +437,17 @@ static void tray_method_call_cb(FlMethodChannel* /*channel*/,
     } else {
       self->tray_title = g_strdup_printf("Porta — %s", status);
     }
+    g_free(self->tray_exit);
+    self->tray_exit = (exit_summary != nullptr && *exit_summary != '\0')
+                          ? g_strdup(exit_summary)
+                          : nullptr;
     self->tray_connected = connected;
     self->tray_running = running || connected;
+    self->tray_has_multi_gateway = has_multi;
+    if (self->tray_profiles != nullptr) {
+      g_ptr_array_unref(self->tray_profiles);
+    }
+    self->tray_profiles = next_profiles;
     if (self->dbus != nullptr && self->sni_registration_id != 0) {
       g_dbus_connection_emit_signal(
           self->dbus, nullptr, "/StatusNotifierItem",
@@ -440,6 +566,8 @@ static void my_application_dispose(GObject* object) {
   MyApplication* self = MY_APPLICATION(object);
   g_clear_pointer(&self->dart_entrypoint_arguments, g_strfreev);
   g_clear_pointer(&self->tray_title, g_free);
+  g_clear_pointer(&self->tray_exit, g_free);
+  g_clear_pointer(&self->tray_profiles, g_ptr_array_unref);
   if (self->initial_deep_link != nullptr) {
     std::memset(self->initial_deep_link, 0,
                 std::strlen(self->initial_deep_link));

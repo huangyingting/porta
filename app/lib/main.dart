@@ -2,7 +2,9 @@ import 'dart:ui' show AppExitResponse;
 
 import 'package:material_ui/material_ui.dart';
 
+import 'l10n/strings.dart';
 import 'screens/home_screen.dart';
+import 'services/app_preferences.dart';
 import 'services/porta_backend.dart';
 import 'services/porta_controller.dart';
 import 'theme/porta_theme.dart';
@@ -50,8 +52,27 @@ class _PortaAppState extends State<PortaApp> with WidgetsBindingObserver {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
     _ownsController = widget.controller == null;
-    _controller =
-        widget.controller ?? PortaController(backend: createPlatformBackend());
+    if (widget.controller != null) {
+      _controller = widget.controller!;
+    } else {
+      final backend = createPlatformBackend();
+      final sysLocale = WidgetsBinding.instance.platformDispatcher.locale;
+      final defaultLocale =
+          sysLocale.languageCode.toLowerCase().startsWith('zh')
+              ? PortaLocale.zh
+              : PortaLocale.en;
+      final prefs = AppPreferencesService(
+        readStorage:
+            backend.usesNativeAppLockStorage ? backend.readUiPrefs : null,
+        writeStorage:
+            backend.usesNativeAppLockStorage ? backend.writeUiPrefs : null,
+      );
+      _controller = PortaController(
+        backend: backend,
+        preferencesService: prefs,
+        initialLocale: defaultLocale,
+      );
+    }
     _controller.start(
       connectAtLogin: widget.connectAtLogin,
       initialProfileUri: widget.initialProfileUri,

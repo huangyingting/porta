@@ -435,6 +435,12 @@ pub struct GatewayStatus {
     pub peer_to_peer: bool,
     /// The built-in resolver serves device names (`--dns-resolver`).
     pub dns_resolver: bool,
+    /// Number of active domains loaded in the built-in Safe-DNS blocklist.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dns_blocklist_domains: Option<u64>,
+    /// Cumulative queries blocked (NXDOMAIN) by the built-in Safe-DNS resolver.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dns_blocked_total: Option<u64>,
     /// Exit names an account's access policy may select.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub exits: Vec<String>,

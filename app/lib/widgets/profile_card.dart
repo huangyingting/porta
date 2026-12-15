@@ -14,6 +14,8 @@ class ProfileCard extends StatelessWidget {
     this.activeStatusLabel,
     this.probeResult,
     this.onManageExits,
+    this.onShare,
+    this.onDuplicate,
     required this.onSelect,
     required this.onConnect,
     required this.onEdit,
@@ -26,6 +28,8 @@ class ProfileCard extends StatelessWidget {
   final String? activeStatusLabel;
   final GatewayProbeResult? probeResult;
   final VoidCallback? onManageExits;
+  final VoidCallback? onShare;
+  final VoidCallback? onDuplicate;
   final VoidCallback onSelect;
   final VoidCallback onConnect;
   final VoidCallback onEdit;
@@ -97,6 +101,20 @@ class ProfileCard extends StatelessWidget {
                       ],
                     ),
                   ),
+                  if (onShare != null)
+                    IconButton(
+                      tooltip: strings.t('Share profile', '分享配置'),
+                      onPressed: onShare,
+                      icon: Icon(Icons.share_rounded, size: 17, color: palette.textSecondary),
+                      visualDensity: VisualDensity.compact,
+                    ),
+                  if (onDuplicate != null)
+                    IconButton(
+                      tooltip: strings.t('Duplicate profile', '复制配置'),
+                      onPressed: onDuplicate,
+                      icon: Icon(Icons.copy_all_rounded, size: 17, color: palette.textSecondary),
+                      visualDensity: VisualDensity.compact,
+                    ),
                   IconButton(
                     tooltip: strings.editProfile,
                     onPressed: onEdit,

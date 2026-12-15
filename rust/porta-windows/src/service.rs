@@ -240,6 +240,20 @@ async fn handle_pipe_client(
             // Closing an unprivileged GUI window detaches from the Windows
             // Service without stopping the tunnel or setting state.quitting.
             Some("quit") => controller.dispatch(&rt, json!({"command": "snapshot"})),
+            // Never allow unprivileged IU named-pipe clients to export stored
+            // DPAPI credentials; require running elevated (in-process).
+            Some("export_encrypted_backup") => json!({
+                "error": "Encrypted backup export requires Administrator privileges so DPAPI-protected tokens stay isolated from unprivileged desktop processes."
+            }),
+            // Run blocking portal HTTPS requests on the blocking threadpool so
+            // `rt.block_on` never panics inside the async pipe task.
+            Some("account_overview") | Some("forget_device") => {
+                let ctrl = Arc::clone(&controller);
+                let rt_clone = rt.clone();
+                tokio::task::spawn_blocking(move || ctrl.dispatch(&rt_clone, request))
+                    .await
+                    .unwrap_or_else(|e| json!({"error": format!("portal request failed: {e}")}))
+            }
             _ => controller.dispatch(&rt, request),
         },
         Err(err) => json!({"error": format!("invalid JSON request: {err}")}),

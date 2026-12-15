@@ -7,7 +7,9 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:porta_app/l10n/strings.dart';
 import 'package:porta_app/main.dart';
 import 'package:porta_app/models/porta_models.dart';
+import 'package:porta_app/services/account_service.dart';
 import 'package:porta_app/services/app_lock_service.dart';
+import 'package:porta_app/services/app_preferences.dart';
 import 'package:porta_app/services/diagnostics.dart';
 import 'package:porta_app/services/gateway_prober.dart';
 import 'package:porta_app/services/notification_service.dart';
@@ -27,7 +29,7 @@ class _FakeBackend extends PortaBackend {
 
   PortaSnapshot state = const PortaSnapshot(
     platform: 'linux',
-    version: '0.1.83',
+    version: '0.1.84',
     selectedProfileId: 'p1',
     status: 'Disconnected',
     detail: 'Choose a profile to connect securely.',
@@ -1085,7 +1087,20 @@ void main() {
     // Open Exits dialog and promote jp.porta.example:443 as primary exit.
     await tester.tap(find.text('Exits'));
     await tester.pump(const Duration(milliseconds: 200));
-    expect(find.textContaining('38 ms'), findsOneWidget);
+    expect(
+      find.descendant(
+        of: find.byType(StatusHeroCard),
+        matching: find.text('38 ms'),
+      ),
+      findsOneWidget,
+    );
+    expect(
+      find.descendant(
+        of: find.byType(AlertDialog),
+        matching: find.textContaining('38 ms'),
+      ),
+      findsOneWidget,
+    );
     await tester.tap(find.text('Prefer'));
     await tester.pump(const Duration(milliseconds: 200));
     expect(backend.state.profiles.first.serverUrl, 'https://jp.porta.example:443');
@@ -1836,6 +1851,172 @@ void main() {
     expect(redacted, contains('Bearer <redacted>'));
     expect(redacted, contains('token=<redacted>'));
   });
+
+  test('AppPreferencesService persists theme & locale and PortaController restores them', () async {
+    final dir = await Directory.systemTemp.createTemp('porta-prefs-test-');
+    addTearDown(() => dir.delete(recursive: true));
+    final prefsFile = File('${dir.path}/ui-prefs.json');
+    final prefs = AppPreferencesService(storageFile: prefsFile);
+
+    final backend1 = _FakeBackend();
+    final ctrl1 = PortaController(backend: backend1, preferencesService: prefs);
+    await ctrl1.start();
+    expect(ctrl1.themeMode, ThemeMode.dark);
+    expect(ctrl1.locale, PortaLocale.en);
+    ctrl1.toggleTheme();
+    ctrl1.toggleLocale();
+    await Future<void>.delayed(const Duration(milliseconds: 20));
+    ctrl1.dispose();
+
+    final backend2 = _FakeBackend();
+    final ctrl2 = PortaController(backend: backend2, preferencesService: prefs);
+    await ctrl2.start();
+    expect(ctrl2.themeMode, ThemeMode.light);
+    expect(ctrl2.locale, PortaLocale.zh);
+    ctrl2.dispose();
+  });
+
+  test('toggleBypassChina, formatProxyEnvCommand, AccountOverview & buildShareableProfileUri work cleanly', () async {
+    expect(
+      PortaController.formatProxyEnvCommand('0.0.0.0:1080', 'linux'),
+      'export http_proxy="http://127.0.0.1:1080" https_proxy="http://127.0.0.1:1080" ALL_PROXY="socks5h://127.0.0.1:1080"',
+    );
+    expect(
+      PortaController.formatProxyEnvCommand('1080', 'windows'),
+      '\$env:HTTP_PROXY="http://127.0.0.1:1080"; \$env:HTTPS_PROXY="http://127.0.0.1:1080"; \$env:ALL_PROXY="socks5h://127.0.0.1:1080"',
+    );
+    // Reject shell / PowerShell command injection payloads.
+    expect(
+      PortaController.formatProxyEnvCommand('127.0.0.1:1080"; rm -rf /; #', 'linux'),
+      '',
+    );
+    expect(
+      PortaController.formatProxyEnvCommand('127.0.0.1:1080"; calc.exe', 'windows'),
+      '',
+    );
+    // Strict external URL validation rejects authority-less and userInfo URIs.
+    expect(PortaBackend.parseSafeExternalHttpUri('http:calc.exe'), isNull);
+    expect(PortaBackend.parseSafeExternalHttpUri('http://'), isNull);
+    expect(PortaBackend.parseSafeExternalHttpUri('https://user:pass@example.com'), isNull);
+    expect(PortaBackend.parseSafeExternalHttpUri('https://example.com\r\nfoo'), isNull);
+    expect(
+      PortaBackend.parseSafeExternalHttpUri(
+        'http://connectivitycheck.gstatic.com/generate_204',
+      )?.host,
+      'connectivitycheck.gstatic.com',
+    );
+
+    final backend = _AccountShareFakeBackend();
+    var forgottenId = '';
+    final ctrl = PortaController(
+      backend: backend,
+      accountService: PortaAccountService(
+        customFetch: (origin, token) async {
+          expect(origin, 'https://porta-sg.i-csu.org:443');
+          expect(token, 'tok_live_abc');
+          return AccountOverview.fromJson(<String, dynamic>{
+            'name': 'Alice',
+            'status': 'active',
+            'enabled': true,
+            'device_count': 2,
+            'max_devices': 5,
+            'can_forget_devices': true,
+            'read_only': true,
+            'monthly_quota_bytes': 10737418240,
+            'quota_used_bytes': 2147483648,
+            'devices': <Map<String, dynamic>>[
+              <String, dynamic>{
+                'id': 'd-oldphone',
+                'name': 'Old Phone',
+                'active_sessions': 0,
+              },
+            ],
+          });
+        },
+        customForget: (origin, token, devId) async {
+          forgottenId = devId;
+        },
+      ),
+    );
+    await ctrl.start();
+    final p = ctrl.snapshot.profiles.first;
+
+    // Cross-gateway safety: even if another profile is connected to a different
+    // server, querying Profile p must ONLY send p's token to p's own serverUrl.
+    backend.state = PortaSnapshot(
+      platform: 'macos',
+      version: '1.0.0',
+      connected: true,
+      running: true,
+      activeProfileId: 'other-profile',
+      connectedServer: 'https://evil-other-gateway.example:443',
+      selectedProfileId: 'p1',
+      profiles: backend.state.profiles,
+    );
+    backend._snapCtrl.add(backend.state);
+    await Future<void>.delayed(const Duration(milliseconds: 10));
+
+    final overview = await ctrl.fetchAccountOverview(p);
+    expect(overview.name, 'Alice');
+    expect(overview.canForgetDevices, isTrue);
+    expect(overview.devices.single.id, 'd-oldphone');
+    await ctrl.forgetEnrolledDevice(p, 'd-oldphone');
+    expect(forgottenId, 'd-oldphone');
+
+    final shareUri = await ctrl.buildShareableProfileUri(p.id, overrideName: 'SG Copy');
+    expect(shareUri, isNotNull);
+    // Must emit repeated singular `relay=` (never `relays=`) and preserve evasion/ECH.
+    expect(shareUri!, isNot(contains('relays=')));
+    expect(shareUri, contains('relay=https%3A%2F%2Fporta-jp.i-csu.org%3D203.0.113.8%3A443'));
+    expect(shareUri, contains('evasion=aggressive'));
+    expect(shareUri, contains('tls_ech=auto'));
+    final parsed = ParsedProfileUri.tryParse(shareUri);
+    expect(parsed, isNotNull);
+    expect(parsed!.name, 'SG Copy');
+    expect(parsed.token, 'tok_live_abc');
+    expect(parsed.bypassChina, isFalse);
+
+    final toggled = await ctrl.toggleBypassChina(p);
+    expect(toggled, isTrue);
+    expect(ctrl.snapshot.profiles.first.bypassChina, isTrue);
+    ctrl.dispose();
+  });
+}
+
+class _AccountShareFakeBackend extends _FakeBackend {
+  _AccountShareFakeBackend() {
+    state = const PortaSnapshot(
+      platform: 'macos',
+      version: '1.0.0',
+      selectedProfileId: 'p1',
+      status: 'Disconnected',
+      profiles: <PortaProfile>[
+        PortaProfile(
+          id: 'p1',
+          name: 'SG',
+          serverUrl: 'https://porta-sg.i-csu.org:443',
+          bypassChina: false,
+          selected: true,
+        ),
+      ],
+    );
+  }
+
+  @override
+  Future<List<Map<String, dynamic>>?> exportBackupProfiles() async =>
+      <Map<String, dynamic>>[
+        <String, dynamic>{
+          'id': 'p1',
+          'name': 'SG',
+          'serverUrl': 'https://porta-sg.i-csu.org:443',
+          'token': 'tok_live_abc',
+          'relays': <String>['https://porta-jp.i-csu.org=203.0.113.8:443'],
+          'evasion': 'aggressive',
+          'tlsEch': 'auto',
+          'bypassChina': false,
+          'transport': 'auto',
+        },
+      ];
 }
 
 class _AsyncDisconnectBackend extends _FakeBackend {

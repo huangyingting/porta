@@ -213,6 +213,45 @@ class WindowsFfiBackend extends PortaBackend {
       _callSnapshot(<String, dynamic>{'command': 'clear_activity'});
 
   @override
+  Future<String?> exportEncryptedBackup(String passphrase) async {
+    try {
+      final res = _invokeRaw(<String, dynamic>{
+        'command': 'export_encrypted_backup',
+        'passphrase': passphrase,
+      });
+      final encoded = res['backup'];
+      return encoded is String && encoded.trim().isNotEmpty ? encoded : null;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  @override
+  Future<Map<String, dynamic>?> fetchProfileAccount(String profileId) async {
+    final res = _invokeRaw(<String, dynamic>{
+      'command': 'account_overview',
+      'id': profileId,
+    });
+    final account = res['account'];
+    if (account is! Map) {
+      throw const PortaBackendException(
+        'Windows service returned invalid account data.',
+      );
+    }
+    return Map<String, dynamic>.from(account);
+  }
+
+  @override
+  Future<bool?> forgetProfileDevice(String profileId, String deviceId) async {
+    _invokeRaw(<String, dynamic>{
+      'command': 'forget_device',
+      'id': profileId,
+      'device_id': deviceId,
+    });
+    return true;
+  }
+
+  @override
   Future<String> exportActivityLog(String content) async {
     final res = _invokeRaw(<String, dynamic>{'command': 'save_activity_log'});
     return (res['path'] as String?) ?? '';

@@ -631,9 +631,46 @@ private final class PortaAppleBridge: NSObject, FlutterStreamHandler {
       }
     case "exportBackupProfiles":
       result(exportBackupProfilesJSON())
+    case "readUiPrefs":
+      if let url = uiPrefsFileURL(), FileManager.default.fileExists(atPath: url.path) {
+        result(try? String(contentsOf: url, encoding: .utf8))
+      } else {
+        result(nil)
+      }
+    case "writeUiPrefs":
+      let content = args["content"] as? String ?? ""
+      if let url = uiPrefsFileURL() {
+        try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try? content.write(to: url, atomically: true, encoding: .utf8)
+      }
+      result(true)
+    case "openExternalUrl":
+      let raw = (args["url"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+      let hasControl = raw.unicodeScalars.contains { $0.value < 0x20 || $0.value == 0x7F }
+      if !hasControl,
+         let comps = URLComponents(string: raw),
+         let scheme = comps.scheme?.lowercased(),
+         (scheme == "http" || scheme == "https"),
+         let host = comps.host, !host.isEmpty,
+         comps.user == nil, comps.password == nil,
+         let url = comps.url {
+        DispatchQueue.main.async {
+          UIApplication.shared.open(url, options: [:]) { ok in
+            result(ok)
+          }
+        }
+      } else {
+        result(false)
+      }
     default:
       result(FlutterMethodNotImplemented)
     }
+  }
+
+  private func uiPrefsFileURL() -> URL? {
+    FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first?
+      .appendingPathComponent("Porta", isDirectory: true)
+      .appendingPathComponent("ui-prefs.json")
   }
 
   private func appLockFileURL() -> URL? {
@@ -1523,7 +1560,7 @@ private final class PortaAppleBridge: NSObject, FlutterStreamHandler {
     let disconnecting = activeStatus == .disconnecting
     let hasError = !connected && !running && !disconnecting && (!lastDisconnectDetail.isEmpty || !lastAccountDenial.isEmpty)
     let tone = connected ? "connected" : (hasError ? "danger" : (running || disconnecting ? "working" : "offline"))
-    let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.1.83"
+    let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.1.84"
     let connectedAt = (connected ? activeConnectedDate : nil).map { isoFormatter.string(from: $0) } ?? ""
     let reportInfo = connected ? latestReportInfo : nil
     let accountInfo = reportInfo?["account"] as? [String: Any]

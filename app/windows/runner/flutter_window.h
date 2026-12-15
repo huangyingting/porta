@@ -9,6 +9,7 @@
 
 #include <memory>
 #include <string>
+#include <vector>
 
 #include "win32_window.h"
 
@@ -42,14 +43,25 @@ class FlutterWindow : public Win32Window {
   // Platform channel synchronizing tray tooltip/actions with Flutter.
   std::unique_ptr<flutter::MethodChannel<flutter::EncodableValue>> tray_channel_;
 
+  struct TrayProfileItem {
+    std::string id;
+    std::wstring label;
+    bool active = false;
+    bool selected = false;
+  };
+
   NOTIFYICONDATAW tray_icon_{};
   UINT taskbar_created_msg_ = 0;
   bool tray_icon_added_ = false;
   bool tray_running_ = false;
+  bool tray_connected_ = false;
+  bool tray_has_multi_gateway_ = false;
   bool tray_dart_ready_ = false;
   std::string pending_deep_link_;
   std::wstring tray_status_ = L"Disconnected";
+  std::wstring tray_exit_;
   std::wstring tray_tip_ = L"Porta — Disconnected";
+  std::vector<TrayProfileItem> tray_profiles_;
 };
 
 #endif  // RUNNER_FLUTTER_WINDOW_H_

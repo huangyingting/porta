@@ -86,10 +86,7 @@ class LinuxSocketBackend extends PortaBackend {
     }
   }
 
-  Future<PortaSnapshot> _request(
-    Map<String, dynamic> payload, {
-    bool publish = true,
-  }) async {
+  Future<Map<String, dynamic>> _requestRaw(Map<String, dynamic> payload) async {
     Socket? socket;
     try {
       final address = InternetAddress(_socketPath, type: InternetAddressType.unix);
@@ -115,15 +112,7 @@ class LinuxSocketBackend extends PortaBackend {
       if (err is String && err.isNotEmpty) {
         throw PortaBackendException(err);
       }
-      final snapRaw = decoded['snapshot'];
-      if (snapRaw is! Map) {
-        throw const PortaBackendException('Daemon response missing snapshot.');
-      }
-      final snap = PortaSnapshot.fromJson(Map<String, dynamic>.from(snapRaw));
-      if (publish && !_disposed) {
-        _snapshotController.add(snap);
-      }
-      return snap;
+      return decoded;
     } on SocketException catch (e) {
       throw PortaBackendException(
         'Cannot reach Porta service ($_socketPath): ${e.message}',
@@ -144,6 +133,22 @@ class LinuxSocketBackend extends PortaBackend {
         socket?.destroy();
       } catch (_) {}
     }
+  }
+
+  Future<PortaSnapshot> _request(
+    Map<String, dynamic> payload, {
+    bool publish = true,
+  }) async {
+    final decoded = await _requestRaw(payload);
+    final snapRaw = decoded['snapshot'];
+    if (snapRaw is! Map) {
+      throw const PortaBackendException('Daemon response missing snapshot.');
+    }
+    final snap = PortaSnapshot.fromJson(Map<String, dynamic>.from(snapRaw));
+    if (publish && !_disposed) {
+      _snapshotController.add(snap);
+    }
+    return snap;
   }
 
   @override
@@ -182,6 +187,43 @@ class LinuxSocketBackend extends PortaBackend {
   @override
   Future<PortaSnapshot> clearActivity() =>
       _request(<String, dynamic>{'command': 'clear_activity'});
+
+  @override
+  Future<String?> exportEncryptedBackup(String passphrase) async {
+    try {
+      final res = await _requestRaw(<String, dynamic>{
+        'command': 'export_encrypted_backup',
+        'passphrase': passphrase,
+      });
+      final encoded = res['backup'];
+      return encoded is String && encoded.trim().isNotEmpty ? encoded : null;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  @override
+  Future<Map<String, dynamic>?> fetchProfileAccount(String profileId) async {
+    final res = await _requestRaw(<String, dynamic>{
+      'command': 'account_overview',
+      'id': profileId,
+    });
+    final account = res['account'];
+    if (account is! Map) {
+      throw const PortaBackendException('Daemon returned invalid account data.');
+    }
+    return Map<String, dynamic>.from(account);
+  }
+
+  @override
+  Future<bool?> forgetProfileDevice(String profileId, String deviceId) async {
+    await _requestRaw(<String, dynamic>{
+      'command': 'forget_device',
+      'id': profileId,
+      'device_id': deviceId,
+    });
+    return true;
+  }
 
   @override
   Future<String> exportActivityLog(String content) async {
