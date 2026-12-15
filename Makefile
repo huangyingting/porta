@@ -76,9 +76,10 @@ test-server-web:
 	@if command -v node >/dev/null 2>&1; then \
 		node --check rust/porta-server/assets/portal-client.js && \
 		node --check rust/porta-server/assets/portal-join.js && \
-		inline=$$(mktemp --suffix=.js) && \
-		python3 -c 'import re,sys; print("\n".join(re.findall(r"<script[^>]*>(.*?)</script>", open(sys.argv[1]).read(), re.S)))' \
-			rust/porta-server/assets/admin.html >"$$inline" && node --check "$$inline"; status=$$?; rm -f "$$inline"; [ $$status -eq 0 ] || exit 1; \
+		node --check rust/porta-server/assets/web-prefs.js && \
+		node --check rust/porta-server/assets/admin.js && \
+		python3 -c 'import re,sys; h=open(sys.argv[1]).read(); assert not any(b.strip() for b in re.findall(r"<script[^>]*>(.*?)</script>", h, re.S)), "inline script found in admin.html"; assert not re.search(r"\bon[a-z]+\s*=", h, re.I), "inline event handler found in admin.html"' \
+			rust/porta-server/assets/admin.html; \
 	else \
 		echo "node is not installed; skipping browser script checks"; \
 	fi

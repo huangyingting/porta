@@ -674,6 +674,10 @@ fn landing_response(request: &RequestContext, content: &str) -> Response {
         "Content-Security-Policy",
         "default-src 'none'; style-src 'unsafe-inline'; font-src 'self'; img-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'",
     );
+    response.set_header(
+        "Permissions-Policy",
+        "camera=(), microphone=(), geolocation=()",
+    );
     response.set_header("Referrer-Policy", "no-referrer");
     response.set_header("X-Content-Type-Options", "nosniff");
     response.set_header("Cache-Control", "no-store");

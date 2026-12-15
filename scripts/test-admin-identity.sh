@@ -280,12 +280,21 @@ user_sign_in() {
   callback=$(browser "$jar" -o /dev/null -w '%{redirect_url}' "$start")
   browser "$jar" -o /dev/null -w '%{http_code} %{redirect_url}' "$callback"
 }
-# The token in the setup the downloads page offers the signed-in user.
+# The token returned by on-demand POST /portal/api/setup (never leaked in downloads HTML).
 setup_token() {
-  browser "$1" "$gateway/portal/downloads" | python3 -c '
-import html, re, sys, urllib.parse
-setup = re.search(r"porta://profile\?[^\"]+", sys.stdin.read())
-print(urllib.parse.parse_qs(html.unescape(setup.group(0)).split("?", 1)[1])["token"][0])'
+  local html
+  html=$(browser "$1" "$gateway/portal/downloads")
+  if grep -q 'porta://profile?' <<<"$html"; then
+    echo "downloads HTML unexpectedly embedded plaintext setup URI" >&2
+    return 1
+  fi
+  browser "$1" -X POST -H "Origin: $gateway" "$gateway/portal/api/setup" | python3 -c '
+import json, sys, urllib.parse
+data = json.load(sys.stdin)
+tok = data["token"]
+uri_tok = urllib.parse.parse_qs(data["setup_uri"].split("?", 1)[1])["token"][0]
+assert tok == uri_tok and len(tok) >= 16, f"token mismatch: {data}"
+print(tok)'
 }
 accounts() {
   token_api http://127.0.0.1:9090/api/clients |

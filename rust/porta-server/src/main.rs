@@ -174,9 +174,12 @@ async fn run() -> Result<Stop> {
             );
         }));
     }
+    let federation_hub_slot: Arc<std::sync::OnceLock<Arc<FederationHub>>> =
+        Arc::new(std::sync::OnceLock::new());
     let gateway_status = {
         let base = upstream::gateway_status(&relays);
         let federation = federation_status.clone();
+        let hub_slot = federation_hub_slot.clone();
         let serves_replicas =
             config.federation_primary.is_none() && !config.federation_token.is_empty();
         let routes = config
@@ -200,6 +203,10 @@ async fn run() -> Result<Stop> {
         let max_monthly_bytes = config.max_monthly_bytes;
         let provider: GatewayStatusProvider = Arc::new(move || {
             let (period, bytes) = usage_for_status.monthly_transfer();
+            let replicas = hub_slot
+                .get()
+                .map(|hub| hub.replica_summaries())
+                .unwrap_or_default();
             GatewayStatus {
                 routes: routes.clone(),
                 exclude_routes: exclude_routes.clone(),
@@ -225,6 +232,8 @@ async fn run() -> Result<Stop> {
                 monthly_transfer_period: Some(period),
                 monthly_transfer_bytes: Some(bytes),
                 max_monthly_bytes,
+                version: env!("CARGO_PKG_VERSION").to_owned(),
+                replicas,
                 ..base()
             }
         });
@@ -714,6 +723,7 @@ async fn run() -> Result<Stop> {
                 hub_for_metrics.stale_replica_count(),
             );
         }));
+        let _ = federation_hub_slot.set(hub.clone());
         portal.set_federation_hub(Some(hub.clone()));
         Some(hub)
     } else {
