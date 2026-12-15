@@ -793,6 +793,10 @@ enum Outbound {
         packet: Bytes,
         result: tokio::sync::oneshot::Sender<Result<(), ClientError>>,
     },
+    /// High-throughput fire-and-forget data-plane packet (zero per-packet
+    /// `oneshot` allocation and zero writer round-trip wait; fatal transport
+    /// errors still propagate through `FailureSignal`).
+    PacketNoAck { packet: Bytes },
     Datagram {
         payload: Bytes,
         result: tokio::sync::oneshot::Sender<Result<DatagramSend, ClientError>>,
@@ -892,6 +896,36 @@ impl Connection {
 
     /// Sends an already-owned IP packet buffer without an extra heap copy.
     pub async fn send_bytes(&self, packet: Bytes) -> Result<(), ClientError> {
+        let Some(packet) = self.prepare_outbound_packet(packet)? else {
+            return Ok(());
+        };
+        send_outbound(&self.inner.outbound, &self.inner.failure, |result| {
+            Outbound::Packet { packet, result }
+        })
+        .await
+    }
+
+    /// Pipelined data-plane send for TUN pumps: validates the packet inline and
+    /// enqueues it onto the bounded outbound channel with **zero `oneshot`
+    /// allocation and zero per-packet writer ACK stall**. Fatal transport errors
+    /// propagate via `FailureSignal`.
+    pub async fn send_bytes_pipelined(&self, packet: Bytes) -> Result<(), ClientError> {
+        let Some(packet) = self.prepare_outbound_packet(packet)? else {
+            return Ok(());
+        };
+        if self
+            .inner
+            .outbound
+            .send(Outbound::PacketNoAck { packet })
+            .await
+            .is_err()
+        {
+            return Err(self.inner.failure.current().unwrap_or(ClientError::Closed));
+        }
+        Ok(())
+    }
+
+    fn prepare_outbound_packet(&self, packet: Bytes) -> Result<Option<Bytes>, ClientError> {
         if self.inner.closed.load(Ordering::Acquire) {
             return Err(ClientError::Closed);
         }
@@ -916,13 +950,10 @@ impl Connection {
         self.inner.power_save.record_tx();
         if let Some(peers) = &self.peers {
             if self.lease.owns(info.source) && peers.send(info.destination, &packet) {
-                return Ok(());
+                return Ok(None);
             }
         }
-        send_outbound(&self.inner.outbound, &self.inner.failure, |result| {
-            Outbound::Packet { packet, result }
-        })
-        .await
+        Ok(Some(packet))
     }
 
     /// Non-blocking drain of the next already-queued inbound IP packet, for

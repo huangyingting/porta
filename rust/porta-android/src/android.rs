@@ -1614,18 +1614,17 @@ pub extern "system" fn Java_portamobile_Portamobile_nativeSessionRunTun(
             let up_conn = connection.clone();
             let up_cancel = cancellation.clone();
             let uplink = tokio::spawn(async move {
+                const UPLINK_BATCH_MAX: usize = 32;
                 let cap = usize::from(lease.mtu) + 256;
                 let mut slab = BytesMut::with_capacity(cap.max(TUN_SLAB_BYTES));
+                let mut batch: Vec<bytes::Bytes> = Vec::with_capacity(UPLINK_BATCH_MAX);
                 let mut current_fd = uplink_tun_rx.borrow().clone();
                 loop {
                     let Some(fd) = current_fd.as_ref() else {
                         return Ok::<(), BridgeError>(());
                     };
-                    if slab.capacity() < cap {
-                        slab = BytesMut::with_capacity(cap.max(TUN_SLAB_BYTES));
-                    }
-                    slab.clear();
-                    let read_len = tokio::select! {
+                    batch.clear();
+                    let read_outcome = tokio::select! {
                         biased;
                         _ = up_cancel.cancelled() => return Ok(()),
                         changed = uplink_tun_rx.changed() => {
@@ -1640,66 +1639,88 @@ pub extern "system" fn Java_portamobile_Portamobile_nativeSessionRunTun(
                                 Ok(g) => g,
                                 Err(err) => return Err(BridgeError::Message(format!("retryable: TUN readable failed: {err}"))),
                             };
-                            match guard.try_io(|inner| {
-                                let n = unsafe {
-                                    libc::read(
-                                        inner.get_ref().as_raw_fd(),
-                                        slab.as_mut_ptr().cast::<libc::c_void>(),
-                                        cap,
-                                    )
-                                };
-                                if n < 0 {
-                                    Err(io::Error::last_os_error())
-                                } else {
-                                    Ok(n as usize)
+                            // Greedily drain up to UPLINK_BATCH_MAX packets per epoll wakeup.
+                            let mut err_out: Option<BridgeError> = None;
+                            while batch.len() < UPLINK_BATCH_MAX {
+                                if slab.capacity() < cap {
+                                    slab = BytesMut::with_capacity(cap.max(TUN_SLAB_BYTES));
                                 }
-                            }) {
-                                Ok(Ok(0)) => {
-                                    // Old TUN fd may have been retired during a dynamic route swap;
-                                    // check if a replacement descriptor is already queued before failing.
-                                    if uplink_tun_rx.has_changed().unwrap_or(false) {
-                                        current_fd = uplink_tun_rx.borrow_and_update().clone();
-                                        continue;
+                                slab.clear();
+                                match guard.try_io(|inner| {
+                                    let n = unsafe {
+                                        libc::read(
+                                            inner.get_ref().as_raw_fd(),
+                                            slab.as_mut_ptr().cast::<libc::c_void>(),
+                                            cap,
+                                        )
+                                    };
+                                    if n < 0 {
+                                        Err(io::Error::last_os_error())
+                                    } else {
+                                        Ok(n as usize)
                                     }
-                                    return Err(BridgeError::Message("retryable: VPN packet reader reached EOF".to_owned()));
-                                }
-                                Ok(Ok(n)) => n,
-                                Ok(Err(err)) if err.kind() == io::ErrorKind::Interrupted => continue,
-                                Ok(Err(err)) => {
-                                    if uplink_tun_rx.has_changed().unwrap_or(false) {
-                                        current_fd = uplink_tun_rx.borrow_and_update().clone();
-                                        continue;
+                                }) {
+                                    Ok(Ok(0)) => {
+                                        if uplink_tun_rx.has_changed().unwrap_or(false) {
+                                            current_fd = uplink_tun_rx.borrow_and_update().clone();
+                                            break;
+                                        }
+                                        err_out = Some(BridgeError::Message(
+                                            "retryable: VPN packet reader reached EOF".to_owned(),
+                                        ));
+                                        break;
                                     }
-                                    return Err(BridgeError::Message(format!("retryable: VPN packet read failed: {err}")));
+                                    Ok(Ok(n)) => {
+                                        // SAFETY: `libc::read` initialized `0..n` bytes (`n <= cap`).
+                                        unsafe { slab.set_len(n) };
+                                        batch.push(slab.split_to(n).freeze());
+                                    }
+                                    Ok(Err(err)) if err.kind() == io::ErrorKind::Interrupted => continue,
+                                    Ok(Err(err)) => {
+                                        if uplink_tun_rx.has_changed().unwrap_or(false) {
+                                            current_fd = uplink_tun_rx.borrow_and_update().clone();
+                                            break;
+                                        }
+                                        err_out = Some(BridgeError::Message(format!(
+                                            "retryable: VPN packet read failed: {err}"
+                                        )));
+                                        break;
+                                    }
+                                    // WouldBlock (EAGAIN): epoll readiness cleared; send drained batch.
+                                    Err(_) => break,
                                 }
-                                Err(_) => continue,
                             }
+                            err_out
                         }
                     };
+                    if let Some(err) = read_outcome {
+                        if batch.is_empty() {
+                            return Err(err);
+                        }
+                    }
                     if fail_closed.load(Ordering::Acquire) {
                         continue;
                     }
-                    // SAFETY: `libc::read` initialized `0..read_len` bytes (`read_len <= cap`).
-                    unsafe { slab.set_len(read_len) };
-                    let packet = slab.split_to(read_len).freeze();
-                    let Ok(info) = porta_wire::ip::parse_ip(&packet) else {
-                        continue;
-                    };
-                    if !lease.owns(info.source) && !routing.serves(info.source) {
-                        continue;
-                    }
-                    let packet_len = packet.len() as u64;
-                    let send_res = tokio::select! {
-                        biased;
-                        _ = up_cancel.cancelled() => return Ok(()),
-                        res = up_conn.send_bytes(packet) => res,
-                    };
-                    match send_res {
-                        Ok(()) => {
-                            bytes_uploaded.fetch_add(packet_len, Ordering::Relaxed);
+                    for packet in batch.drain(..) {
+                        let Ok(info) = porta_wire::ip::parse_ip(&packet) else {
+                            continue;
+                        };
+                        if !lease.owns(info.source) && !routing.serves(info.source) {
+                            continue;
                         }
-                        Err(ClientError::Permanent(_)) => {}
-                        Err(err) => return Err(BridgeError::from(err)),
+                        let packet_len = packet.len() as u64;
+                        let send_res = tokio::select! {
+                            biased;
+                            _ = up_cancel.cancelled() => return Ok(()),
+                            res = up_conn.send_bytes_pipelined(packet) => res,
+                        };
+                        match send_res {
+                            Ok(()) => {
+                                bytes_uploaded.fetch_add(packet_len, Ordering::Relaxed);
+                            }
+                            Err(ClientError::Permanent(_)) => {}
+                            Err(err) => return Err(BridgeError::from(err)),
+                        }
                     }
                 }
             });

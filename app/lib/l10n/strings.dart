@@ -12,9 +12,32 @@ class PortaStrings {
   String get appTitle => 'Porta';
   String get subtitle => t('Private Tunnel', '安全隧道');
 
-  String get navHome => t('Overview', '概览');
+  String get navHome => t('Home', '主页');
+  String get navConnect => t('Connect', '连接');
   String get navProfiles => t('Profiles', '配置');
   String get navLogs => t('Activity', '日志');
+  String get navSettings => t('Settings', '设置');
+  String get downloadUpdate => t('Download Update', '下载更新');
+  String get openingDownloads => t('Opening authenticated downloads…', '正在打开免密下载页…');
+  String get fallbackTokenCopied => t(
+        'Access token copied — paste it on the portal sign-in page.',
+        '已复制访问令牌，请在打开的门户页直接粘贴登录下载。',
+      );
+  String get smartStandbyTitle => t('Smart Idle Standby', '智能零心跳待机');
+  String get smartStandbySubtitle => t(
+        'Suspend transport after 90s idle while screen is off (0 radio wakeups, instant wake on screen-on)',
+        '息屏且连续 90 秒零流量时自动停止心跳（0 基带唤醒，亮屏或有流量瞬间无感恢复）',
+      );
+  String get switchNode => t('Switch Node', '切换节点');
+  String get activeNode => t('Active Node', '当前节点');
+  String get appearanceSection => t('Appearance & Language', '外观与语言');
+  String get darkMode => t('Dark Mode', '深色外观');
+  String get languageLabel => t('Language', '语言');
+  String get powerSection => t('Power & Battery', '省电与待机');
+  String get supportSection => t('Diagnostics & Logs', '诊断与日志');
+  String get aboutSection => t('Account & Updates', '账户与更新');
+  String get checkForUpdates => t('Check for Updates', '检查更新');
+  String get upToDate => t('You are on the latest version.', '当前已是最新版本。');
 
   String get connect => t('Connect', '连接');
   String get disconnect => t('Disconnect', '断开');
@@ -235,6 +258,8 @@ class PortaStrings {
     switch (raw.toLowerCase()) {
       case 'connected':
         return '已连接';
+      case 'connected (power save)':
+        return '已连接 · 省电休眠';
       case 'connecting':
       case 'connecting...':
         return '正在连接';

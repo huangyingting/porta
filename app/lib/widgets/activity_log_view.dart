@@ -6,6 +6,11 @@ import '../models/porta_models.dart';
 import '../theme/porta_theme.dart';
 
 class ActivityLogView extends StatelessWidget {
+  static final RegExp _errorLineRegex = RegExp(
+    r'error|fail|denied|expired|quota|block',
+    caseSensitive: false,
+  );
+
   const ActivityLogView({
     super.key,
     required this.lines,
@@ -168,28 +173,27 @@ class ActivityLogView extends StatelessWidget {
                       style: TextStyle(fontSize: 13, color: palette.textMuted),
                     ),
                   )
-                : ListView.separated(
-                    itemCount: lines.length,
-                    separatorBuilder: (_, _) => Divider(
-                      height: 10,
-                      color: palette.border.withValues(alpha: 0.5),
+                : SelectionArea(
+                    child: ListView.separated(
+                      itemCount: lines.length,
+                      separatorBuilder: (_, _) => Divider(
+                        height: 10,
+                        color: palette.border.withValues(alpha: 0.5),
+                      ),
+                      itemBuilder: (context, index) {
+                        final line = lines[lines.length - 1 - index];
+                        final isErr = _errorLineRegex.hasMatch(line);
+                        return Text(
+                          line,
+                          style: TextStyle(
+                            fontFamily: 'monospace',
+                            fontSize: 12,
+                            height: 1.4,
+                            color: isErr ? palette.danger : palette.textSecondary,
+                          ),
+                        );
+                      },
                     ),
-                    itemBuilder: (context, index) {
-                      final line = lines[lines.length - 1 - index];
-                      final isErr = RegExp(
-                        r'error|fail|denied|expired|quota|block',
-                        caseSensitive: false,
-                      ).hasMatch(line);
-                      return SelectableText(
-                        line,
-                        style: TextStyle(
-                          fontFamily: 'monospace',
-                          fontSize: 12,
-                          height: 1.4,
-                          color: isErr ? palette.danger : palette.textSecondary,
-                        ),
-                      );
-                    },
                   ),
           ),
         ),

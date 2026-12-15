@@ -1679,6 +1679,15 @@ impl Controller {
         ))
     }
 
+    fn portal_ticket(&self, rt: &tokio::runtime::Handle, id: &str) -> Result<String, String> {
+        let (origin, token, thumbprint) = self.resolve_portal_target(id)?;
+        rt.block_on(porta_client::portal_account::request_portal_ticket(
+            &origin,
+            &token,
+            thumbprint.as_deref(),
+        ))
+    }
+
     fn export_encrypted_backup(&self, passphrase: &str) -> Result<String, String> {
         let profiles = self.store.list().map_err(|error| error.to_string())?;
         let mut out = Vec::with_capacity(profiles.len());
@@ -1911,6 +1920,16 @@ impl Controller {
                     .unwrap_or_default();
                 match self.forget_device(rt, id, device_id) {
                     Ok(()) => json!({"ok": true}),
+                    Err(error) => json!({"error": error}),
+                }
+            }
+            "portal_ticket" => {
+                let id = request
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                match self.portal_ticket(rt, id) {
+                    Ok(url) => json!({"url": url}),
                     Err(error) => json!({"error": error}),
                 }
             }

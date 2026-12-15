@@ -44,6 +44,9 @@ class PortaApp extends StatefulWidget {
 }
 
 class _PortaAppState extends State<PortaApp> with WidgetsBindingObserver {
+  static final ThemeData _lightTheme = buildPortaTheme(Brightness.light);
+  static final ThemeData _darkTheme = buildPortaTheme(Brightness.dark);
+
   late final PortaController _controller;
   late final bool _ownsController;
 
@@ -105,8 +108,8 @@ class _PortaAppState extends State<PortaApp> with WidgetsBindingObserver {
           title: 'Porta',
           debugShowCheckedModeBanner: false,
           themeMode: _controller.themeMode,
-          theme: buildPortaTheme(Brightness.light),
-          darkTheme: buildPortaTheme(Brightness.dark),
+          theme: _lightTheme,
+          darkTheme: _darkTheme,
           builder: (ctx, child) {
             final content = child ?? const SizedBox.shrink();
             if (!_controller.appLocked) return content;

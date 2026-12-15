@@ -816,15 +816,18 @@ pub unsafe extern "C" fn porta_send_batch(
     let Ok(runtime) = runtime() else {
         return PORTA_PERMANENT;
     };
+    // Copy the entire packed batch once and yield zero-copy sub-slices instead
+    // of allocating a separate heap buffer per packet (64 allocs -> 1 alloc).
+    let shared = bytes::Bytes::copy_from_slice(slice);
     let mut packets: Vec<bytes::Bytes> = Vec::with_capacity(16);
     let mut offset = 0usize;
-    while offset + 2 <= slice.len() {
-        let len = usize::from(u16::from_be_bytes([slice[offset], slice[offset + 1]]));
+    while offset + 2 <= shared.len() {
+        let len = usize::from(u16::from_be_bytes([shared[offset], shared[offset + 1]]));
         offset += 2;
-        if len == 0 || offset + len > slice.len() {
+        if len == 0 || offset + len > shared.len() {
             break;
         }
-        packets.push(bytes::Bytes::copy_from_slice(&slice[offset..offset + len]));
+        packets.push(shared.slice(offset..offset + len));
         offset += len;
         if packets.len() >= 64 {
             break;
@@ -838,7 +841,7 @@ pub unsafe extern "C" fn porta_send_batch(
         let mut sent = 0u64;
         for packet in packets {
             let len = packet.len() as u64;
-            match connection.send_bytes(packet).await {
+            match connection.send_bytes_pipelined(packet).await {
                 Ok(()) => sent += len,
                 Err(ClientError::Permanent(_)) => {
                     // Foreign-source or oversized local packets are dropped per-packet.
@@ -955,9 +958,17 @@ pub unsafe extern "C" fn porta_receive_batch(
     let connection = session.connection.clone();
     let cancellation = session.cancellation.clone();
     let first = runtime.block_on(async move {
-        tokio::select! {
-            _ = cancellation.cancelled() => Some(Err(ClientError::Closed)),
-            packet = tokio::time::timeout(Duration::from_millis(u64::from(timeout_ms)), connection.receive()) => packet.ok(),
+        if timeout_ms == 0 {
+            // Pure event-driven wait with zero timer wakeups while idle/sleeping.
+            tokio::select! {
+                _ = cancellation.cancelled() => Some(Err(ClientError::Closed)),
+                packet = connection.receive() => Some(packet),
+            }
+        } else {
+            tokio::select! {
+                _ = cancellation.cancelled() => Some(Err(ClientError::Closed)),
+                packet = tokio::time::timeout(Duration::from_millis(u64::from(timeout_ms)), connection.receive()) => packet.ok(),
+            }
         }
     });
     let first_pkt = match first {

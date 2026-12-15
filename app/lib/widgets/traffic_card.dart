@@ -13,16 +13,21 @@ class TrafficCard extends StatelessWidget {
     required this.samples,
     required this.peakRate,
     required this.strings,
+    this.revision = 0,
   });
 
   final PortaSnapshot snapshot;
-  final List<PortaTrafficSample> samples;
+  final Iterable<PortaTrafficSample> samples;
   final int peakRate;
   final PortaStrings strings;
+  final int revision;
 
   @override
   Widget build(BuildContext context) {
     final palette = PortaPalette.of(context);
+    final sampleList = samples is List<PortaTrafficSample>
+        ? samples as List<PortaTrafficSample>
+        : samples.toList(growable: false);
     return Container(
       decoration: BoxDecoration(
         color: palette.surface,
@@ -89,15 +94,19 @@ class TrafficCard extends StatelessWidget {
             ],
           ),
           const SizedBox(height: 14),
-          SizedBox(
-            height: 92,
-            width: double.infinity,
-            child: CustomPaint(
-              painter: _TrafficChartPainter(
-                samples: samples,
-                downloadColor: palette.downloadLine,
-                uploadColor: palette.uploadLine,
-                gridColor: palette.border,
+          RepaintBoundary(
+            child: SizedBox(
+              height: 92,
+              width: double.infinity,
+              child: CustomPaint(
+                isComplex: true,
+                painter: _TrafficChartPainter(
+                  samples: sampleList,
+                  revision: revision,
+                  downloadColor: palette.downloadLine,
+                  uploadColor: palette.uploadLine,
+                  gridColor: palette.border,
+                ),
               ),
             ),
           ),
@@ -186,12 +195,14 @@ class _MetricTile extends StatelessWidget {
 class _TrafficChartPainter extends CustomPainter {
   const _TrafficChartPainter({
     required this.samples,
+    required this.revision,
     required this.downloadColor,
     required this.uploadColor,
     required this.gridColor,
   });
 
   final List<PortaTrafficSample> samples;
+  final int revision;
   final Color downloadColor;
   final Color uploadColor;
   final Color gridColor;
@@ -219,67 +230,70 @@ class _TrafficChartPainter extends CustomPainter {
     }
 
     var maxVal = 1024.0;
+    var hasDown = false;
+    var hasUp = false;
     for (final s in samples) {
-      maxVal = math.max(maxVal, s.downloadRate.toDouble());
-      maxVal = math.max(maxVal, s.uploadRate.toDouble());
+      if (s.downloadRate > 0) hasDown = true;
+      if (s.uploadRate > 0) hasUp = true;
+      final d = s.downloadRate.toDouble();
+      final u = s.uploadRate.toDouble();
+      if (d > maxVal) maxVal = d;
+      if (u > maxVal) maxVal = u;
     }
     maxVal *= 1.15;
 
-    _drawSeries(
-      canvas,
-      size,
-      samples.map((s) => s.downloadRate.toDouble()).toList(growable: false),
-      maxVal,
-      downloadColor,
-    );
-    _drawSeries(
-      canvas,
-      size,
-      samples.map((s) => s.uploadRate.toDouble()).toList(growable: false),
-      maxVal,
-      uploadColor,
-    );
+    _drawSeries(canvas, size, maxVal, downloadColor, isDownload: true, hasArea: hasDown);
+    _drawSeries(canvas, size, maxVal, uploadColor, isDownload: false, hasArea: hasUp);
   }
 
   void _drawSeries(
     Canvas canvas,
     Size size,
-    List<double> values,
     double maxVal,
-    Color color,
-  ) {
-    final stepX = size.width / math.max(1, values.length - 1);
-    final points = <Offset>[];
-    for (var i = 0; i < values.length; i++) {
+    Color color, {
+    required bool isDownload,
+    required bool hasArea,
+  }) {
+    final n = samples.length;
+    final stepX = size.width / math.max(1, n - 1);
+    final usableHeight = size.height - 10;
+
+    double yFor(int index) {
+      final raw = isDownload
+          ? samples[index].downloadRate.toDouble()
+          : samples[index].uploadRate.toDouble();
+      final normalized = (raw / maxVal).clamp(0.0, 1.0);
+      return size.height - 4 - normalized * usableHeight;
+    }
+
+    var prevX = 0.0;
+    var prevY = yFor(0);
+    final stroke = Path()..moveTo(prevX, prevY);
+    for (var i = 1; i < n; i++) {
       final x = i * stepX;
-      final normalized = (values[i] / maxVal).clamp(0.0, 1.0);
-      final y = size.height - 4 - normalized * (size.height - 10);
-      points.add(Offset(x, y));
+      final y = yFor(i);
+      final midX = (prevX + x) * 0.5;
+      stroke.cubicTo(midX, prevY, midX, y, x, y);
+      prevX = x;
+      prevY = y;
     }
 
-    final stroke = Path()..moveTo(points.first.dx, points.first.dy);
-    for (var i = 0; i < points.length - 1; i++) {
-      final p0 = points[i];
-      final p1 = points[i + 1];
-      final midX = (p0.dx + p1.dx) / 2;
-      stroke.cubicTo(midX, p0.dy, midX, p1.dy, p1.dx, p1.dy);
+    if (hasArea) {
+      final fill = Path.from(stroke)
+        ..lineTo(prevX, size.height)
+        ..lineTo(0, size.height)
+        ..close();
+      final fillPaint = Paint()
+        ..shader = LinearGradient(
+          begin: Alignment.topCenter,
+          end: Alignment.bottomCenter,
+          colors: <Color>[
+            color.withValues(alpha: 0.24),
+            color.withValues(alpha: 0.0),
+          ],
+        ).createShader(Rect.fromLTWH(0, 0, size.width, size.height));
+      canvas.drawPath(fill, fillPaint);
     }
-
-    final fill = Path.from(stroke)
-      ..lineTo(points.last.dx, size.height)
-      ..lineTo(points.first.dx, size.height)
-      ..close();
-
-    final fillPaint = Paint()
-      ..shader = LinearGradient(
-        begin: Alignment.topCenter,
-        end: Alignment.bottomCenter,
-        colors: <Color>[
-          color.withValues(alpha: 0.24),
-          color.withValues(alpha: 0.0),
-        ],
-      ).createShader(Rect.fromLTWH(0, 0, size.width, size.height));
-    canvas.drawPath(fill, fillPaint);
 
     final linePaint = Paint()
       ..color = color
@@ -292,6 +306,12 @@ class _TrafficChartPainter extends CustomPainter {
 
   @override
   bool shouldRepaint(covariant _TrafficChartPainter oldDelegate) {
+    if (revision != 0 || oldDelegate.revision != 0) {
+      return oldDelegate.revision != revision ||
+          oldDelegate.downloadColor != downloadColor ||
+          oldDelegate.uploadColor != uploadColor ||
+          oldDelegate.gridColor != gridColor;
+    }
     return oldDelegate.samples != samples ||
         oldDelegate.downloadColor != downloadColor ||
         oldDelegate.uploadColor != uploadColor ||

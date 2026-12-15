@@ -70,6 +70,8 @@ abstract class PortaBackend {
       const <InstalledAppInfo>[];
   Future<bool> isIgnoringBatteryOptimizations() async => true;
   Future<bool> requestIgnoreBatteryOptimizations() async => false;
+  Future<bool> getSmartStandby() async => true;
+  Future<bool> setSmartStandby(bool enabled) async => enabled;
   Future<bool> canAuthenticateBiometrics() async => false;
   Future<bool> authenticateBiometric(String reason) async => false;
 
@@ -151,6 +153,12 @@ abstract class PortaBackend {
   /// Returns `null` when the backend does not proxy portal calls.
   Future<bool?> forgetProfileDevice(String profileId, String deviceId) async =>
       null;
+
+  /// Requests a short-lived authenticated `/join#invite=<ticket>` download URL
+  /// (`POST /v1/portal-ticket`) inside the privileged daemon/service without
+  /// exposing plaintext access tokens over local IPC.
+  /// Returns `null` when the backend does not proxy portal calls.
+  Future<String?> requestPortalDownloadUrl(String profileId) async => null;
 
   /// Writes a `.porta-backup` file to user-accessible storage and returns its path.
   Future<String> exportBackupFile(String content) async {

@@ -1,3 +1,4 @@
+import 'package:flutter/foundation.dart' show ValueListenable;
 import 'package:material_ui/material_ui.dart';
 
 import '../l10n/strings.dart';
@@ -11,6 +12,8 @@ class StatusHeroCard extends StatelessWidget {
     required this.strings,
     required this.sessionDuration,
     required this.busy,
+    this.clockTick,
+    this.sessionDurationBuilder,
     this.activeExitProbe,
     this.onToggleBypassChina,
     this.onFastestExit,
@@ -27,6 +30,8 @@ class StatusHeroCard extends StatelessWidget {
   final PortaStrings strings;
   final Duration? sessionDuration;
   final bool busy;
+  final ValueListenable<int>? clockTick;
+  final Duration? Function()? sessionDurationBuilder;
   final GatewayProbeResult? activeExitProbe;
   final VoidCallback? onToggleBypassChina;
   final VoidCallback? onFastestExit;
@@ -93,7 +98,21 @@ class StatusHeroCard extends StatelessWidget {
                 ),
                 const SizedBox(width: 6),
               ],
-              if (sessionDuration != null)
+              if (clockTick != null && sessionDurationBuilder != null)
+                ValueListenableBuilder<int>(
+                  valueListenable: clockTick!,
+                  builder: (_, _, _) {
+                    final dur = sessionDurationBuilder!();
+                    if (dur == null) return const SizedBox.shrink();
+                    return _CompactBadge(
+                      icon: Icons.schedule_rounded,
+                      label: formatDuration(dur),
+                      color: palette.accent,
+                      palette: palette,
+                    );
+                  },
+                )
+              else if (sessionDuration != null)
                 _CompactBadge(
                   icon: Icons.schedule_rounded,
                   label: formatDuration(sessionDuration!),
@@ -239,7 +258,12 @@ class StatusHeroCard extends StatelessWidget {
                   OutlinedButton.icon(
                     onPressed: busy ? null : onSignInNetwork,
                     icon: const Icon(Icons.wifi_find_rounded, size: 16),
-                    label: Text(_signInButtonLabel()),
+                    label: clockTick != null
+                        ? ValueListenableBuilder<int>(
+                            valueListenable: clockTick!,
+                            builder: (_, _, _) => Text(_signInButtonLabel()),
+                          )
+                        : Text(_signInButtonLabel()),
                     style: OutlinedButton.styleFrom(
                       foregroundColor: palette.warning,
                       side: BorderSide(color: palette.warning.withValues(alpha: 0.5)),

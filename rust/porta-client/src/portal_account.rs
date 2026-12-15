@@ -92,7 +92,7 @@ async fn send_https_request(
         req.push_str(v);
         req.push_str("\r\n");
     }
-    if !body.is_empty() {
+    if !body.is_empty() || matches!(method, "POST" | "PUT" | "PATCH") {
         req.push_str(&format!("Content-Length: {}\r\n", body.len()));
     }
     req.push_str("\r\n");
@@ -329,6 +329,50 @@ pub async fn forget_device(
         return Err(msg);
     }
     Ok(())
+}
+
+/// Requests a short-lived authenticated `/join#invite=<ticket>` portal download
+/// URL (`POST /v1/portal-ticket`) using the profile's stored Bearer token.
+pub async fn request_portal_ticket(
+    raw_origin: &str,
+    token: &str,
+    thumbprint: Option<&str>,
+) -> Result<String, String> {
+    let trimmed_token = token.trim();
+    if trimmed_token.is_empty() {
+        return Err("Profile has no stored access token.".to_owned());
+    }
+    let endpoint = normalize_https_origin(raw_origin, thumbprint)?;
+    let auth = format!("Bearer {trimmed_token}");
+    let res = send_https_request(
+        &endpoint,
+        "POST",
+        "/v1/portal-ticket",
+        &[("Authorization", auth.as_str())],
+        &[],
+    )
+    .await?;
+    if res.status == 404 {
+        return Err("unsupported".to_owned());
+    }
+    if res.status != 200 {
+        return Err(format!(
+            "Authenticated download link request failed (HTTP {}).",
+            res.status
+        ));
+    }
+    let parsed: Value = serde_json::from_slice(&res.body)
+        .map_err(|_| "Gateway returned invalid portal ticket JSON.".to_owned())?;
+    let url = parsed
+        .get("url")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or_default();
+    let expected_prefix = format!("{}/join#invite=", endpoint.origin);
+    if !url.starts_with(&expected_prefix) || url.len() <= expected_prefix.len() {
+        return Err("Gateway returned an unexpected portal download URL.".to_owned());
+    }
+    Ok(url.to_owned())
 }
 
 #[cfg(test)]

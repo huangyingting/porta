@@ -337,8 +337,8 @@ where
         .initial_stream_window_size(4 << 20)
         .initial_connection_window_size(16 << 20)
         .adaptive_window(true)
-        .keep_alive_interval(Some(std::time::Duration::from_secs(30)))
-        .keep_alive_timeout(std::time::Duration::from_secs(10))
+        .keep_alive_interval(Some(std::time::Duration::from_secs(120)))
+        .keep_alive_timeout(std::time::Duration::from_secs(20))
         .max_send_buf_size(4 << 20)
         .enable_connect_protocol();
     let connection = builder.serve_connection_with_upgrades(TokioIo::new(stream), service);

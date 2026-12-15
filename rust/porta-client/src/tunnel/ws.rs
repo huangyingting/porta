@@ -36,9 +36,9 @@ use super::{
 const WRITE_BATCH_MAX_PACKETS: usize = 16;
 const WRITE_BATCH_MAX_BYTES: usize = 32 * 1024;
 const MAX_HANDSHAKE_HEAD: usize = 16 * 1024;
-const PING_INTERVAL: Duration = Duration::from_secs(25);
-const POWER_SAVE_PING_INTERVAL: Duration = Duration::from_secs(50);
-const READ_IDLE_TIMEOUT: Duration = Duration::from_secs(75);
+const PING_INTERVAL: Duration = Duration::from_secs(35);
+const POWER_SAVE_PING_INTERVAL: Duration = Duration::from_secs(75);
+const READ_IDLE_TIMEOUT: Duration = Duration::from_secs(150);
 const STARTUP_CHAFF_BATCHES: usize = 16;
 const SMALL_BATCH_THRESHOLD: usize = 600;
 
@@ -554,6 +554,11 @@ fn enqueue_outbound_frame(
                     let _ = result.send(Err(ClientError::permanent(err.to_string())));
                 }
             }
+        }
+        Outbound::PacketNoAck { packet } => {
+            let mut mask = [0_u8; 4];
+            rand::rng().fill_bytes(&mut mask);
+            let _ = encode_frame(Opcode::Binary, &packet, Some(mask), batch);
         }
         Outbound::Datagram { result, .. } => {
             let _ = result.send(Err(ClientError::permanent(

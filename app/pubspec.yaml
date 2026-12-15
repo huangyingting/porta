@@ -1,7 +1,7 @@
 name: porta_app
 description: "Porta — Unified Cross-Platform VPN Client"
 publish_to: 'none'
-version: 0.1.88+1085
+version: 0.1.89+1086
 
 environment:
   sdk: ^3.14.0
@@ -10,6 +10,7 @@ dependencies:
   flutter:
     sdk: flutter
   material_ui: ^1.1.0
+  cupertino_ui: ^1.1.0
   cupertino_icons: ^2.0.0
   crypto: ^3.0.7
   ffi: ^2.1.3

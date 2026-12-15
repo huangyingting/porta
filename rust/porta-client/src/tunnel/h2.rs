@@ -34,6 +34,12 @@ use super::{
     DeliveryMode, FailureSignal, Inbound, Lease, Outbound, Transport, TUNNEL_PATH,
 };
 
+// Mobile platforms use 3 lanes (1 dedicated control/DNS lane + 2 data lanes)
+// to preserve multi-lane anti-HoL isolation while reducing TLS handshakes,
+// iOS 50 MiB extension RSS, and cellular radio wakeups; desktops keep 4 lanes.
+#[cfg(any(target_os = "android", target_os = "ios"))]
+const LANE_COUNT: usize = 3;
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 const LANE_COUNT: usize = 4;
 const UPLOAD_BATCH_PACKETS: usize = 16;
 const UPLOAD_BATCH_BYTES: usize = 16 << 10;
@@ -44,9 +50,9 @@ const NO_FLOW_INDEX: u16 = u16::MAX;
 const _: () = assert!(FLOW_LIMIT < NO_FLOW_INDEX as usize);
 const RETRY_INITIAL: Duration = Duration::from_millis(100);
 const RETRY_MAXIMUM: Duration = Duration::from_secs(2);
-const LANE_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(25);
-const LANE_POWER_SAVE_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(55);
-const LANE_IDLE_TIMEOUT: Duration = Duration::from_secs(95);
+const LANE_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(35);
+const LANE_POWER_SAVE_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(110);
+const LANE_IDLE_TIMEOUT: Duration = Duration::from_secs(180);
 const STARTUP_CHAFF_BATCHES: usize = 16;
 const SMALL_BATCH_THRESHOLD: usize = 600;
 static ZERO_FRAME_CHAFF: [u8; 512] = [0_u8; 512];
@@ -1999,6 +2005,9 @@ async fn dispatch_outbound(group: Arc<Group>, mut outbound: mpsc::Receiver<Outbo
             Outbound::Packet { packet, result } => {
                 let _ = result.send(group.route(packet));
             }
+            Outbound::PacketNoAck { packet } => {
+                let _ = group.route(packet);
+            }
             Outbound::Datagram { result, .. } => {
                 let _ = result.send(Err(ClientError::permanent(
                     "invalid outbound operation for HTTP/2",
@@ -2533,8 +2542,10 @@ mod tests {
                 .1,
             1
         );
-        for lane in [&group.lanes[0], &group.lanes[2], &group.lanes[3]] {
-            assert_eq!(lane.upload.queued_bytes_at(Instant::now()), 0);
+        for (index, lane) in group.lanes.iter().enumerate() {
+            if index != 1 {
+                assert_eq!(lane.upload.queued_bytes_at(Instant::now()), 0);
+            }
         }
     }
 

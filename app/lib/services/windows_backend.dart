@@ -252,6 +252,19 @@ class WindowsFfiBackend extends PortaBackend {
   }
 
   @override
+  Future<String?> requestPortalDownloadUrl(String profileId) async {
+    final res = _invokeRaw(<String, dynamic>{
+      'command': 'portal_ticket',
+      'id': profileId,
+    });
+    final url = res['url'];
+    if (url is String && url.trim().isNotEmpty) {
+      return url.trim();
+    }
+    return null;
+  }
+
+  @override
   Future<String> exportActivityLog(String content) async {
     final res = _invokeRaw(<String, dynamic>{'command': 'save_activity_log'});
     return (res['path'] as String?) ?? '';

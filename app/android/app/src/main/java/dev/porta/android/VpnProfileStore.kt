@@ -139,7 +139,35 @@ internal class VpnProfileStore(private val context: Context) {
         },
     )
 
-    fun read(): Pair<ProfileSnapshot, ProfileReadResult> = repository.read()
+    fun read(): Pair<ProfileSnapshot, ProfileReadResult> {
+        val rawEncoded = preferences.getString(KEY_PROFILES, null)
+        val rawAlias = preferences.getString(KEY_KEY_ALIAS, null) ?: KEY_ALIAS
+        val rawSelected = preferences.getString(KEY_SELECTED_PROFILE, null)
+        synchronized(CACHE_LOCK) {
+            val hit = cachedRead
+            if (hit != null &&
+                hit.encoded == rawEncoded &&
+                hit.keyAlias == rawAlias &&
+                hit.selectedProfileId == rawSelected
+            ) {
+                return hit.value
+            }
+        }
+        val fresh = repository.read()
+        // Only cache clean reads, keyed strictly on the decoded snapshot itself
+        // to avoid TOCTOU key/value mismatch across concurrent writes.
+        if (!fresh.second.needsRecovery) {
+            synchronized(CACHE_LOCK) {
+                cachedRead = CachedProfileRead(
+                    encoded = fresh.first.encoded,
+                    keyAlias = fresh.first.keyAlias,
+                    selectedProfileId = fresh.first.selectedProfileId,
+                    value = fresh,
+                )
+            }
+        }
+        return fresh
+    }
 
     fun profiles(): List<VpnProfile> = read().second.profiles
 
@@ -193,6 +221,8 @@ internal class VpnProfileStore(private val context: Context) {
         } catch (error: IOException) {
             Log.e(TAG, "Could not encrypt VPN profiles", error)
             false
+        } finally {
+            synchronized(CACHE_LOCK) { cachedRead = null }
         }
     }
 
@@ -361,7 +391,16 @@ internal class VpnProfileStore(private val context: Context) {
         }
     }
 
+    private data class CachedProfileRead(
+        val encoded: String?,
+        val keyAlias: String,
+        val selectedProfileId: String?,
+        val value: Pair<ProfileSnapshot, ProfileReadResult>,
+    )
+
     companion object {
+        private val CACHE_LOCK = Any()
+        @Volatile private var cachedRead: CachedProfileRead? = null
         private const val TAG = "VpnProfileStore"
         private const val PREFERENCES = "vpn_profiles"
         private const val KEYSTORE = "AndroidKeyStore"

@@ -22,6 +22,7 @@
   advertises the staged download catalog's `CLIENT_VERSION` when present
   (falling back to the server binary version) and is hidden when
   `--disable-public-portal` is enabled.
+- `POST /v1/portal-ticket` (public portal enabled, `Authorization: Bearer <client_token>`, AbuseGuard-protected) mints a short-lived (15-minute) HMAC-sealed `https://<host>/join#invite=<ticket>` URL (`Cache-Control: private, no-store`, zero raw token in URL or logs) so native apps can open `/portal/downloads` directly in the user's browser for one-tap update downloads on both primaries and federated replicas.
 - `POST /portal/api/setup` (active client session, same-origin CSRF check)
   returns `{"server","token","setup_uri"}` with `Cache-Control: private, no-store`
   on demand when the user taps **Open in Porta**, **Copy setup**, **Reveal

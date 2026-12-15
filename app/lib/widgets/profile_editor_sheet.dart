@@ -1109,6 +1109,7 @@ class _AppPickerDialogState extends State<_AppPickerDialog> {
                     )
                   : ListView.builder(
                       itemCount: visible.length,
+                      itemExtent: 56,
                       itemBuilder: (context, index) {
                         final app = visible[index];
                         final checked = _selected.contains(app.packageName);

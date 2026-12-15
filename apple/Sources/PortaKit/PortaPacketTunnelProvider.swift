@@ -26,6 +26,7 @@ open class PortaPacketTunnelProvider: NEPacketTunnelProvider {
     private let backoffCondition = NSCondition()
     private var session: TunnelSession?
     private var manifestRefreshTask: Task<Void, Never>?
+    private var sleepStandbyTask: Task<Void, Never>?
     private var activeManifestSpec: ManifestRefreshSpec?
     private var activeRemoteAddress: String?
     private var pathObservation: NSKeyValueObservation?
@@ -37,6 +38,7 @@ open class PortaPacketTunnelProvider: NEPacketTunnelProvider {
     private var migrating = false
     private var migrationPending = false
     private var sleeping = false
+    private var idleStandby = false
     private var consecutiveShortFailures = 0
     private var connectedAt: Date?
     private var connectedServer: String?
@@ -56,6 +58,9 @@ open class PortaPacketTunnelProvider: NEPacketTunnelProvider {
             migrating = false
             migrationPending = false
             sleeping = false
+            idleStandby = false
+            sleepStandbyTask?.cancel()
+            sleepStandbyTask = nil
             consecutiveShortFailures = 0
             cachedDomainExcludeRoutes = []
             configuredExcludeDomains = []
@@ -99,7 +104,7 @@ open class PortaPacketTunnelProvider: NEPacketTunnelProvider {
                             return false
                         }
                         self.manifestRefreshTask?.cancel()
-                        self.manifestRefreshTask = refresher
+                        self.manifestRefreshTask = self.sleeping ? nil : refresher
                         self.activeManifestSpec = connected.manifestRefresh
                         self.activeRemoteAddress = connected.remoteAddress
                         self.session = connected.session
@@ -107,7 +112,9 @@ open class PortaPacketTunnelProvider: NEPacketTunnelProvider {
                         self.connectedAt = Date()
                         self.connectedServer = connected.server
                         if self.sleeping {
+                            refresher?.cancel()
                             connected.session.setPowerSave(true)
+                            self.armSleepStandbyLocked()
                         }
                         return true
                     }
@@ -128,11 +135,68 @@ open class PortaPacketTunnelProvider: NEPacketTunnelProvider {
         }
     }
 
+    private enum StandbyOutcome {
+        case suspend(TunnelSession)
+        case wait(UInt64?)
+        case stop
+    }
+
+    private func armSleepStandbyLocked() {
+        sleepStandbyTask?.cancel()
+        guard sleeping, running, !stopped, !idleStandby else {
+            sleepStandbyTask = nil
+            return
+        }
+        let baselineBytes = bytesSent &+ bytesReceived
+        let standbyTask = Task.detached(priority: .utility) { [weak self] in
+            var lastBytes = baselineBytes
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 60 * 1_000_000_000)
+                if Task.isCancelled { return }
+                guard let self else { return }
+                let outcome = self.lock.withLock { () -> StandbyOutcome in
+                    guard self.sleeping, self.running, !self.stopped, !self.idleStandby else {
+                        return .stop
+                    }
+                    if self.reconnecting {
+                        return .wait(nil)
+                    }
+                    guard let active = self.session else {
+                        return .wait(nil)
+                    }
+                    let total = self.bytesSent &+ self.bytesReceived
+                    if total != lastBytes {
+                        return .wait(total)
+                    }
+                    self.session = nil
+                    self.idleStandby = true
+                    self.sleepStandbyTask = nil
+                    return .suspend(active)
+                }
+                switch outcome {
+                case .suspend(let active):
+                    active.cancel()
+                    self.record("Device asleep & idle for 60s; entering zero-heartbeat power-save standby")
+                    return
+                case .wait(let updated):
+                    if let updated {
+                        lastBytes = updated
+                    }
+                case .stop:
+                    return
+                }
+            }
+        }
+        sleepStandbyTask = standbyTask
+    }
+
     open override func sleep(completionHandler: @escaping () -> Void) {
-        let (activeSession, refresher) = lock.withLock { () -> (TunnelSession?, Task<Void, Never>?) in
+        let (activeSession, refresher) = lock.withLock {
+            () -> (TunnelSession?, Task<Void, Never>?) in
             sleeping = true
             let task = self.manifestRefreshTask
             self.manifestRefreshTask = nil
+            armSleepStandbyLocked()
             return (self.session, task)
         }
         refresher?.cancel()
@@ -142,10 +206,23 @@ open class PortaPacketTunnelProvider: NEPacketTunnelProvider {
     }
 
     open override func wake() {
-        let (activeSession, specToRestart) = lock.withLock { () -> (TunnelSession?, ManifestRefreshSpec?) in
+        let (activeSession, specToRestart, standbyTask, shouldResumeFromStandby) = lock.withLock {
+            () -> (TunnelSession?, ManifestRefreshSpec?, Task<Void, Never>?, Bool) in
             sleeping = false
+            let task = self.sleepStandbyTask
+            self.sleepStandbyTask = nil
+            if self.idleStandby {
+                self.idleStandby = false
+                return (nil, nil, task, self.running && !self.stopped)
+            }
             let spec = (running && !stopped && manifestRefreshTask == nil) ? activeManifestSpec : nil
-            return (self.session, spec)
+            return (self.session, spec, task, false)
+        }
+        standbyTask?.cancel()
+        if shouldResumeFromStandby {
+            record("Device woke from sleep; resuming tunnel from power-save standby")
+            reconnect()
+            return
         }
         activeSession?.setPowerSave(false)
         if let specToRestart {
@@ -164,12 +241,14 @@ open class PortaPacketTunnelProvider: NEPacketTunnelProvider {
 
     open override func stopTunnel(with reason: NEProviderStopReason, completionHandler: @escaping () -> Void) {
         record("Disconnected (reason \(reason.rawValue))")
-        let (session, refresher, observation) = lock.withLock { () -> (TunnelSession?, Task<Void, Never>?, NSKeyValueObservation?) in
+        let (session, refresher, standbyTask, observation) = lock.withLock {
+            () -> (TunnelSession?, Task<Void, Never>?, Task<Void, Never>?, NSKeyValueObservation?) in
             stopped = true
             running = false
             reconnecting = false
             migrating = false
             sleeping = false
+            idleStandby = false
             connectedAt = nil
             connectedServer = nil
             activeManifestSpec = nil
@@ -178,12 +257,15 @@ open class PortaPacketTunnelProvider: NEPacketTunnelProvider {
             configuredExcludeDomains = []
             let task = self.manifestRefreshTask
             self.manifestRefreshTask = nil
+            let standby = self.sleepStandbyTask
+            self.sleepStandbyTask = nil
             let obs = self.pathObservation
             self.pathObservation = nil
-            return (self.session, task, obs)
+            return (self.session, task, standby, obs)
         }
         observation?.invalidate()
         refresher?.cancel()
+        standbyTask?.cancel()
         session?.cancel()
         TunnelSession.cancelPending()
         backoffCondition.lock()
@@ -627,13 +709,43 @@ open class PortaPacketTunnelProvider: NEPacketTunnelProvider {
         record(line)
     }
 
+    private static func isWakeWorthyUnicastPacket(_ packet: Data) -> Bool {
+        guard packet.count >= 20 else { return false }
+        let version = packet[packet.startIndex] >> 4
+        if version == 4 {
+            let dst0 = packet[packet.startIndex + 16]
+            // Ignore multicast (224.0.0.0/4), broadcast (255.x), loopback (127.x), 0.x.
+            return dst0 != 0 && dst0 != 127 && dst0 < 224
+        }
+        if version == 6 && packet.count >= 40 {
+            let dst0 = packet[packet.startIndex + 24]
+            let dst1 = packet[packet.startIndex + 25]
+            // Ignore IPv6 multicast (ff00::/8) and link-local (fe80::/10).
+            return dst0 != 0xFF && !(dst0 == 0xFE && (dst1 & 0xC0) == 0x80)
+        }
+        return false
+    }
+
     /// Moves packets from the system into the tunnel in a single batched FFI call.
     private func readPackets() {
         packetFlow.readPackets { [weak self] packets, _ in
             guard let self else { return }
-            let (session, running) = self.lock.withLock { (self.session, self.running) }
+            let (session, running, wakeFromStandby) = self.lock.withLock { () -> (TunnelSession?, Bool, Bool) in
+                guard self.running else { return (nil, false, false) }
+                if let active = self.session {
+                    return (active, true, false)
+                }
+                if self.idleStandby && packets.contains(where: Self.isWakeWorthyUnicastPacket) {
+                    self.idleStandby = false
+                    return (nil, true, true)
+                }
+                return (nil, true, false)
+            }
             guard running else { return }
-            if let session, !packets.isEmpty {
+            if wakeFromStandby {
+                self.record("Outbound traffic detected; resuming tunnel from power-save standby")
+                self.reconnect()
+            } else if let session, !packets.isEmpty {
                 if let sent = try? session.sendBatch(packets), sent > 0 {
                     self.lock.withLock { self.bytesSent += sent }
                 }
@@ -651,19 +763,27 @@ open class PortaPacketTunnelProvider: NEPacketTunnelProvider {
             var lastDynamicVersion: UInt64 = 0
             var lastDynamicPoll = Date.distantPast
             while let self {
-                let (session, running) = self.lock.withLock { (self.session, self.running) }
+                let (session, running, hasDynamicDomains) = self.lock.withLock {
+                    (self.session, self.running, !self.configuredExcludeDomains.isEmpty)
+                }
                 guard running, let session else { return }
                 do {
-                    let batch = try session.receiveBatch(into: &scratch, maxPackets: 64, timeout: 1)
+                    // Block purely event-driven (timeout: 0 => zero idle wakeups/hour)
+                    // when no dynamic domain exclusions are configured; otherwise use
+                    // a relaxed 15s timeout so idle iOS extensions stay asleep.
+                    let waitTimeout: TimeInterval = hasDynamicDomains ? 15 : 0
+                    let batch = try session.receiveBatch(into: &scratch, maxPackets: 64, timeout: waitTimeout)
                     if !batch.packets.isEmpty {
                         self.lock.withLock { self.bytesReceived += batch.totalBytes }
                         self.packetFlow.writePackets(batch.packets, withProtocols: batch.protocols)
                     }
-                    let now = Date()
-                    if now.timeIntervalSince(lastDynamicPoll) >= 2.0 {
-                        lastDynamicPoll = now
-                        if let dynamicPrefixes = session.pollDynamicExcludeRoutes(lastVersion: &lastDynamicVersion) {
-                            self.applyDynamicDomainExcludes(dynamicPrefixes, for: session)
+                    if hasDynamicDomains {
+                        let now = Date()
+                        if now.timeIntervalSince(lastDynamicPoll) >= 2.0 {
+                            lastDynamicPoll = now
+                            if let dynamicPrefixes = session.pollDynamicExcludeRoutes(lastVersion: &lastDynamicVersion) {
+                                self.applyDynamicDomainExcludes(dynamicPrefixes, for: session)
+                            }
                         }
                     }
                 } catch let error as PortaError {
@@ -770,7 +890,7 @@ open class PortaPacketTunnelProvider: NEPacketTunnelProvider {
                                 return false
                             }
                             self.manifestRefreshTask?.cancel()
-                            self.manifestRefreshTask = refresher
+                            self.manifestRefreshTask = self.sleeping ? nil : refresher
                             self.activeManifestSpec = connected.manifestRefresh
                             self.activeRemoteAddress = connected.remoteAddress
                             self.session = connected.session
@@ -778,7 +898,9 @@ open class PortaPacketTunnelProvider: NEPacketTunnelProvider {
                             self.connectedServer = connected.server
                             self.reconnecting = false
                             if self.sleeping {
+                                refresher?.cancel()
                                 connected.session.setPowerSave(true)
+                                self.armSleepStandbyLocked()
                             }
                             return true
                         }
