@@ -45,7 +45,8 @@ class ProfileCard extends StatelessWidget {
             ? palette.accent.withValues(alpha: 0.55)
             : palette.border;
 
-    return Material(
+    return RepaintBoundary(
+      child: Material(
       color: isHighlighted ? palette.surfaceElevated : palette.surface,
       shape: RoundedRectangleBorder(
         borderRadius: BorderRadius.circular(16),
@@ -264,6 +265,7 @@ class ProfileCard extends StatelessWidget {
             ],
           ),
         ),
+      ),
       ),
     );
   }

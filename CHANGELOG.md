@@ -4,6 +4,36 @@ All notable production milestones of **Porta** are documented here.
 Every release is signed with Porta's pinned offline signing certificate and
 verified via `SHA256SUMS.sig`.
 
+## [0.1.90] — Full-Screen Mobile Push Pages, Render/Data-Plane/Standby Fast-Wake & Authenticated Copy-Link
+
+- **Full-Screen Mobile Push Pages (#191):** Replaced all 8 compact-mobile popup
+  dialogs and bottom sheets (**Profile Editor**, **Per-App Split-Tunnel Picker**,
+  **Account & Devices**, **Security & Backup**, **Network Diagnostics**, **Share
+  Profile**, **Gateway Exit Nodes**, and **Active Node Switcher**) with native
+  full-screen pushed pages (`CupertinoPageRoute` + opaque `CupertinoNavigationBar`
+  on iOS; `MaterialPageRoute` + M3 `AppBar` on Android), matching Connection Log.
+  Desktop viewports keep centered dialogs, and destructive actions keep brief
+  native confirmation alerts.
+- **Flutter UI Rendering & Cold-Start Optimizations (#191):** Decoupled
+  `MaterialApp` rebuilds onto dedicated `themeModeNotifier` and
+  `appLockedNotifier` listenables (with fail-closed startup sync before daemon
+  init), lazy-mounted `IndexedStack` tabs on first visit, wrapped `ProfileCard`
+  in `RepaintBoundary`, and replaced colored `Container` wrappers around
+  `SwitchListTile` with `Material`.
+- **Android Downlink Batching & Smart Idle Standby Fast-Wake (#191):** Added
+  32-packet downlink `try_receive()` batch TUN writes in `porta-android` and
+  removed redundant uplink `parse_ip()` validation; added zero-probe fast-path
+  reconnect (`lastConnectedEndpoint`) when waking from Android Smart Idle Standby
+  (leveraging TLS 1.3 session resumption with seamless fallback to full endpoint
+  resolution on stale manifest parameters, network change, drain migration, or
+  `ACTION_SWITCH_FASTEST`); throttled automatic `/v1/version` checks to 6 hours
+  per origin while keeping manual checks and origin switches immediate.
+- **Hardened Authenticated Update Copy-Link (#191):** Added explicit
+  `Content-Length: 0` on Dart `POST /v1/portal-ticket` calls and added a dedicated
+  **Copy Download Link** action on the update banner and Settings view that mints
+  and copies the `/join#invite=<ticket>` auto-login URL directly (never copying
+  raw persistent tokens on fallback).
+
 ## [0.1.89] — Platform-Native Zero-Duplication Client UI, Deep Mobile Battery/Perf & Authenticated Updates
 
 - **Zero-Duplication Platform-Native Client UI (#186):** Eliminated the

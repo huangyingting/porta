@@ -77,6 +77,7 @@ class UpdateChecker {
     try {
       final request = await client.postUrl(ticketUri).timeout(timeout);
       request.followRedirects = false;
+      request.contentLength = 0;
       request.headers.set(HttpHeaders.acceptHeader, 'application/json');
       request.headers.set(HttpHeaders.authorizationHeader, 'Bearer $trimmed');
       final response = await request.close().timeout(timeout);

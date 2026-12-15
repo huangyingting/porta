@@ -19,6 +19,7 @@ class SettingsView extends StatefulWidget {
     required this.onOpenDiagnostics,
     required this.onOpenActivityLog,
     required this.onDownloadUpdate,
+    this.onCopyUpdateLink,
     required this.showActivityLogEntry,
   });
 
@@ -29,6 +30,7 @@ class SettingsView extends StatefulWidget {
   final VoidCallback onOpenDiagnostics;
   final VoidCallback onOpenActivityLog;
   final Future<void> Function() onDownloadUpdate;
+  final Future<void> Function()? onCopyUpdateLink;
   final bool showActivityLogEntry;
 
   @override
@@ -91,7 +93,7 @@ class _SettingsViewState extends State<SettingsView>
       _updateStatus = null;
     });
     try {
-      final info = await _ctrl.checkForUpdates();
+      final info = await _ctrl.checkForUpdates(force: true);
       if (!mounted) return;
       setState(() {
         _updateStatus = info == null ? _s.upToDate : null;
@@ -191,23 +193,42 @@ class _SettingsViewState extends State<SettingsView>
                 style: TextStyle(color: palette.textMuted, fontSize: 12.5),
               ),
               trailing: update != null
-                  ? CupertinoButton(
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 12,
-                        vertical: 4,
-                      ),
-                      minimumSize: Size.zero,
-                      color: palette.accent,
-                      borderRadius: BorderRadius.circular(999),
-                      onPressed: _downloadingUpdate ? null : _triggerDownloadUpdate,
-                      child: Text(
-                        _s.downloadUpdate,
-                        style: const TextStyle(
-                          fontSize: 12.5,
-                          fontWeight: FontWeight.w600,
-                          color: Colors.white,
+                  ? Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: <Widget>[
+                        if (widget.onCopyUpdateLink != null)
+                          CupertinoButton(
+                            padding: const EdgeInsets.symmetric(horizontal: 6),
+                            minimumSize: Size.zero,
+                            onPressed: _downloadingUpdate
+                                ? null
+                                : () => widget.onCopyUpdateLink!(),
+                            child: Icon(
+                              CupertinoIcons.link,
+                              size: 18,
+                              color: palette.info,
+                            ),
+                          ),
+                        CupertinoButton(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 12,
+                            vertical: 4,
+                          ),
+                          minimumSize: Size.zero,
+                          color: palette.accent,
+                          borderRadius: BorderRadius.circular(999),
+                          onPressed:
+                              _downloadingUpdate ? null : _triggerDownloadUpdate,
+                          child: Text(
+                            _s.downloadUpdate,
+                            style: const TextStyle(
+                              fontSize: 12.5,
+                              fontWeight: FontWeight.w600,
+                              color: Colors.white,
+                            ),
+                          ),
                         ),
-                      ),
+                      ],
                     )
                   : _checkingUpdate
                       ? const CupertinoActivityIndicator(radius: 9)
@@ -373,9 +394,28 @@ class _SettingsViewState extends State<SettingsView>
                     (snap.version.isNotEmpty ? 'v${snap.version}' : ''),
               ),
               trailing: update != null
-                  ? FilledButton.tonal(
-                      onPressed: _downloadingUpdate ? null : _triggerDownloadUpdate,
-                      child: Text(_s.downloadUpdate),
+                  ? Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: <Widget>[
+                        if (widget.onCopyUpdateLink != null)
+                          IconButton(
+                            tooltip: _s.copyDownloadLink,
+                            onPressed: _downloadingUpdate
+                                ? null
+                                : () => widget.onCopyUpdateLink!(),
+                            icon: Icon(
+                              Icons.link_rounded,
+                              size: 20,
+                              color: palette.info,
+                            ),
+                            visualDensity: VisualDensity.compact,
+                          ),
+                        FilledButton.tonal(
+                          onPressed:
+                              _downloadingUpdate ? null : _triggerDownloadUpdate,
+                          child: Text(_s.downloadUpdate),
+                        ),
+                      ],
                     )
                   : _checkingUpdate
                       ? const SizedBox(

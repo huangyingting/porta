@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:io';
 
 import 'package:cupertino_ui/cupertino_ui.dart';
+import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter_test/flutter_test.dart';
 
@@ -22,6 +23,8 @@ import 'package:porta_app/theme/porta_theme.dart';
 import 'package:porta_app/theme/responsive.dart';
 import 'package:porta_app/widgets/profile_card.dart';
 import 'package:porta_app/widgets/profile_editor_sheet.dart';
+import 'package:porta_app/widgets/security_backup_dialog.dart';
+import 'package:porta_app/widgets/settings_view.dart';
 import 'package:porta_app/widgets/status_hero_card.dart';
 
 class _FakeBackend extends PortaBackend {
@@ -30,7 +33,7 @@ class _FakeBackend extends PortaBackend {
 
   PortaSnapshot state = const PortaSnapshot(
     platform: 'linux',
-    version: '0.1.89',
+    version: '0.1.90',
     selectedProfileId: 'p1',
     status: 'Disconnected',
     detail: 'Choose a profile to connect securely.',
@@ -2084,6 +2087,192 @@ void main() {
 
     ctrl.dispose();
   });
+
+  testWidgets('Mobile compact layout lazy-mounts tabs and pushes full-screen pages instead of dialogs',
+      (WidgetTester tester) async {
+    tester.view.physicalSize = const Size(390, 844);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(() {
+      tester.view.resetPhysicalSize();
+      tester.view.resetDevicePixelRatio();
+    });
+
+    final backend = _FakeBackend();
+    backend.state = const PortaSnapshot(
+      platform: 'android',
+      version: '1.0.0',
+      selectedProfileId: 'p1',
+      status: 'Disconnected',
+      profiles: <PortaProfile>[
+        PortaProfile(
+          id: 'p1',
+          name: 'SG Node',
+          serverUrl: 'https://porta-sg.i-csu.org:443',
+          backupServers: <String>['https://porta-jp.i-csu.org:443'],
+          selected: true,
+        ),
+      ],
+    );
+    final ctrl = PortaController(backend: backend);
+    await tester.pumpWidget(PortaApp(controller: ctrl));
+    await tester.pumpAndSettle();
+
+    // Lazy IndexedStack mounting: SettingsView & ProfileCard are not built yet on Tab 0.
+    expect(find.byType(SettingsView), findsNothing);
+    expect(find.byType(ProfileCard), findsNothing);
+
+    // Tapping Active Node pushes full-screen Switch Node page (no BottomSheet/Dialog).
+    await tester.tap(find.text('SG · SG Node'));
+    await tester.pumpAndSettle();
+    expect(find.text('Switch Node'), findsOneWidget);
+    expect(find.byType(AlertDialog), findsNothing);
+    expect(find.byType(BottomSheet), findsNothing);
+    await tester.pageBack();
+    await tester.pumpAndSettle();
+
+    // Tapping Settings tab mounts SettingsView and pushes Security & Backup as a full page.
+    await tester.tap(
+      find.descendant(
+        of: find.byType(NavigationBar),
+        matching: find.text('Settings'),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(find.byType(SettingsView), findsOneWidget);
+
+    await tester.tap(find.text('Security & Backup').last);
+    await tester.pumpAndSettle();
+    expect(find.byType(SecurityBackupDialog), findsOneWidget);
+    expect(find.byType(AlertDialog), findsNothing);
+    await tester.pageBack();
+    await tester.pumpAndSettle();
+
+    // Tapping Profiles tab mounts ProfileCard and Add Profile pushes full-screen editor page.
+    await tester.tap(
+      find.descendant(
+        of: find.byType(NavigationBar),
+        matching: find.text('Profiles'),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(find.byType(ProfileCard), findsOneWidget);
+    await tester.tap(find.byType(FloatingActionButton));
+    await tester.pumpAndSettle();
+    expect(find.byType(ProfileEditorSheet), findsOneWidget);
+    expect(find.byType(AlertDialog), findsNothing);
+    expect(find.byType(BottomSheet), findsNothing);
+
+    ctrl.dispose();
+  });
+
+  test('Auto update checks throttle for 6 hours while force: true runs immediately',
+      () async {
+    var fetches = 0;
+    final backend = _AccountShareFakeBackend();
+    final ctrl = PortaController(
+      backend: backend,
+      updateChecker: UpdateChecker(
+        fetchVersion: (_, _) async {
+          fetches++;
+          return '9.9.9';
+        },
+      ),
+    );
+    await ctrl.start();
+    await Future<void>.delayed(const Duration(milliseconds: 20));
+    expect(fetches, 1);
+    expect(ctrl.availableUpdate?.latestVersion, '9.9.9');
+
+    // Second automatic check on the same origin within 6 hours is throttled.
+    await ctrl.checkForUpdates();
+    expect(fetches, 1);
+
+    // Explicit manual check bypasses the 6-hour auto throttle.
+    await ctrl.checkForUpdates(force: true);
+    expect(fetches, 2);
+
+    // Switching to a different gateway origin still checks immediately within 6 hours.
+    backend.state = const PortaSnapshot(
+      platform: 'macos',
+      version: '1.0.0',
+      selectedProfileId: 'p2',
+      status: 'Disconnected',
+      profiles: <PortaProfile>[
+        PortaProfile(
+          id: 'p2',
+          name: 'JP',
+          serverUrl: 'https://porta-jp.i-csu.org:443',
+          selected: true,
+        ),
+      ],
+    );
+    backend._snapCtrl.add(backend.state);
+    await Future<void>.delayed(const Duration(milliseconds: 20));
+    expect(fetches, 3);
+    ctrl.dispose();
+  });
+
+  test('appLockedNotifier locks even if backend.initialize() throws at startup',
+      () async {
+    final dir = await Directory.systemTemp.createTemp('porta-lock-fail-init-');
+    addTearDown(() => dir.delete(recursive: true));
+    final lockFile = File('${dir.path}/app-lock.json');
+    final pre = AppLockService(storageFile: lockFile);
+    await pre.load();
+    await pre.enable(pin: '258099', useBiometrics: false);
+
+    final ctrl = PortaController(
+      backend: _FailingInitBackend(),
+      appLockService: AppLockService(storageFile: lockFile),
+    );
+    await ctrl.start();
+    expect(ctrl.appLocked, isTrue);
+    expect(ctrl.appLockedNotifier.value, isTrue);
+    ctrl.dispose();
+  });
+
+  testWidgets('Update banner copy-link button copies authenticated /join#invite ticket URL',
+      (WidgetTester tester) async {
+    String? copiedText;
+    tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+      SystemChannels.platform,
+      (MethodCall call) async {
+        if (call.method == 'Clipboard.setData') {
+          copiedText = (call.arguments as Map<dynamic, dynamic>)['text'] as String?;
+        }
+        return null;
+      },
+    );
+    addTearDown(() {
+      tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+        SystemChannels.platform,
+        null,
+      );
+    });
+
+    final backend = _UpdateTicketFakeBackend(openedUrls: <String>[]);
+    final ctrl = PortaController(
+      backend: backend,
+      updateChecker: UpdateChecker(
+        fetchVersion: (_, _) async => '9.9.9',
+        fetchPortalTicket: (_, _, _) async =>
+            'https://porta-sg.i-csu.org/join#invite=copy-ticket-999',
+      ),
+    );
+    await tester.pumpWidget(PortaApp(controller: ctrl));
+    await tester.pumpAndSettle();
+
+    final copyBtn = find.byTooltip('Copy Download Link');
+    expect(copyBtn, findsOneWidget);
+    await tester.tap(copyBtn);
+    await tester.pumpAndSettle();
+
+    expect(
+      copiedText,
+      'https://porta-sg.i-csu.org/join#invite=copy-ticket-999',
+    );
+    ctrl.dispose();
+  });
 }
 
 class _UpdateTicketFakeBackend extends _AccountShareFakeBackend {
@@ -2100,6 +2289,16 @@ class _UpdateTicketFakeBackend extends _AccountShareFakeBackend {
 class _IosFakeBackend extends _FakeBackend {
   @override
   String get platformName => 'ios';
+}
+
+class _FailingInitBackend extends _FakeBackend {
+  @override
+  Future<void> initialize() async {
+    throw const PortaBackendException(
+      'Service offline',
+      isServiceUnavailable: true,
+    );
+  }
 }
 
 class _AccountShareFakeBackend extends _FakeBackend {

@@ -1,3 +1,4 @@
+import 'package:cupertino_ui/cupertino_ui.dart';
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
@@ -11,11 +12,15 @@ class DiagnosticsDialog extends StatefulWidget {
     required this.strings,
     required this.onRun,
     this.onExport,
+    this.asPage = false,
+    this.useCupertino = false,
   });
 
   final PortaStrings strings;
   final Future<DiagnosticReport> Function() onRun;
   final Future<String?> Function(String redactedText)? onExport;
+  final bool asPage;
+  final bool useCupertino;
 
   @override
   State<DiagnosticsDialog> createState() => _DiagnosticsDialogState();
@@ -41,11 +46,132 @@ class _DiagnosticsDialogState extends State<DiagnosticsDialog> {
     });
   }
 
+  Future<void> _copyReport(DiagnosticReport report) async {
+    await Clipboard.setData(ClipboardData(text: report.toRedactedText()));
+    if (mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text(widget.strings.diagnosticsCopied)),
+      );
+    }
+  }
+
+  Future<void> _exportReport(DiagnosticReport report) async {
+    final path = await widget.onExport!(report.toRedactedText());
+    if (mounted && path != null && path.isNotEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('${widget.strings.diagnosticsExported}: $path')),
+      );
+    }
+  }
+
+  Widget _buildBody(PortaPalette palette, PortaStrings s, DiagnosticReport? report) {
+    if (_running && report == null) {
+      return Center(
+        heightFactor: widget.asPage ? null : 1.0,
+        child: Padding(
+          padding: const EdgeInsets.symmetric(vertical: 28),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: <Widget>[
+              CircularProgressIndicator(color: palette.accent),
+              const SizedBox(height: 12),
+              Text(
+                s.runningDiagnostics,
+                style: TextStyle(fontSize: 13, color: palette.textSecondary),
+              ),
+            ],
+          ),
+        ),
+      );
+    }
+    return ListView(
+      shrinkWrap: !widget.asPage,
+      children: <Widget>[
+        for (final check in report?.checks ?? const <DiagnosticCheck>[])
+          _CheckRow(check: check, palette: palette),
+      ],
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final palette = PortaPalette.of(context);
     final s = widget.strings;
     final report = _report;
+
+    if (widget.asPage) {
+      return Scaffold(
+        appBar: widget.useCupertino
+            ? CupertinoNavigationBar(
+                backgroundColor: palette.surface,
+                border: Border(
+                  bottom: BorderSide(color: palette.border, width: 0.5),
+                ),
+                middle: Text(
+                  s.diagnosticsTitle,
+                  style: TextStyle(color: palette.textPrimary),
+                ),
+                trailing: CupertinoButton(
+                  padding: EdgeInsets.zero,
+                  minimumSize: Size.zero,
+                  onPressed: _running ? null : _execute,
+                  child: Icon(
+                    CupertinoIcons.refresh,
+                    size: 20,
+                    color: _running ? palette.textMuted : palette.accent,
+                  ),
+                ),
+              )
+            : AppBar(
+                title: Text(s.diagnosticsTitle),
+                actions: <Widget>[
+                  IconButton(
+                    tooltip: s.rerunDiagnostics,
+                    onPressed: _running ? null : _execute,
+                    icon: const Icon(Icons.refresh_rounded, size: 20),
+                  ),
+                ],
+              ),
+        body: SafeArea(
+          child: Padding(
+            padding: const EdgeInsets.all(16),
+            child: Column(
+              children: <Widget>[
+                Expanded(child: _buildBody(palette, s, report)),
+                if (report != null) ...<Widget>[
+                  const SizedBox(height: 12),
+                  Row(
+                    children: <Widget>[
+                      Expanded(
+                        child: OutlinedButton.icon(
+                          onPressed: () => _copyReport(report),
+                          icon: const Icon(Icons.copy_rounded, size: 16),
+                          label: Text(s.copyDiagnostics),
+                        ),
+                      ),
+                      if (widget.onExport != null) ...<Widget>[
+                        const SizedBox(width: 10),
+                        Expanded(
+                          child: FilledButton.icon(
+                            onPressed: () => _exportReport(report),
+                            style: FilledButton.styleFrom(
+                              backgroundColor: palette.accent,
+                              foregroundColor: Colors.white,
+                            ),
+                            icon: const Icon(Icons.download_rounded, size: 16),
+                            label: Text(s.exportDiagnostics),
+                          ),
+                        ),
+                      ],
+                    ],
+                  ),
+                ],
+              ],
+            ),
+          ),
+        ),
+      );
+    }
 
     return AlertDialog(
       title: Row(
@@ -63,57 +189,18 @@ class _DiagnosticsDialogState extends State<DiagnosticsDialog> {
       ),
       content: SizedBox(
         width: 480,
-        child: _running && report == null
-            ? Padding(
-                padding: const EdgeInsets.symmetric(vertical: 28),
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  children: <Widget>[
-                    CircularProgressIndicator(color: palette.accent),
-                    const SizedBox(height: 12),
-                    Text(
-                      s.runningDiagnostics,
-                      style: TextStyle(fontSize: 13, color: palette.textSecondary),
-                    ),
-                  ],
-                ),
-              )
-            : SingleChildScrollView(
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  children: <Widget>[
-                    for (final check in report?.checks ?? const <DiagnosticCheck>[])
-                      _CheckRow(check: check, palette: palette),
-                  ],
-                ),
-              ),
+        child: _buildBody(palette, s, report),
       ),
       actions: <Widget>[
         if (report != null)
           TextButton.icon(
-            onPressed: () async {
-              await Clipboard.setData(
-                ClipboardData(text: report.toRedactedText()),
-              );
-              if (context.mounted) {
-                ScaffoldMessenger.of(context).showSnackBar(
-                  SnackBar(content: Text(s.diagnosticsCopied)),
-                );
-              }
-            },
+            onPressed: () => _copyReport(report),
             icon: const Icon(Icons.copy_rounded, size: 15),
             label: Text(s.copyDiagnostics),
           ),
         if (report != null && widget.onExport != null)
           TextButton.icon(
-            onPressed: () async {
-              final path = await widget.onExport!(report.toRedactedText());
-              if (context.mounted && path != null && path.isNotEmpty) {
-                ScaffoldMessenger.of(context).showSnackBar(
-                  SnackBar(content: Text('${s.diagnosticsExported}: $path')),
-                );
-              }
-            },
+            onPressed: () => _exportReport(report),
             icon: const Icon(Icons.download_rounded, size: 15),
             label: Text(s.exportDiagnostics),
           ),
