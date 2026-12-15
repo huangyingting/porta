@@ -352,6 +352,35 @@ class MainActivity : FlutterActivity() {
                     }
                     result.success(true)
                 }
+                "readUiPrefs" -> {
+                    val file = File(filesDir, "ui-prefs.json")
+                    result.success(if (file.exists()) file.readText() else null)
+                }
+                "writeUiPrefs" -> {
+                    val content = call.argument<String>("content").orEmpty()
+                    val file = File(filesDir, "ui-prefs.json")
+                    val tmp = File(filesDir, "ui-prefs.json.tmp")
+                    tmp.writeText(content)
+                    if (!tmp.renameTo(file)) {
+                        file.writeText(content)
+                        tmp.delete()
+                    }
+                    result.success(true)
+                }
+                "openExternalUrl" -> {
+                    val raw = call.argument<String>("url")?.trim().orEmpty()
+                    val uri = runCatching { Uri.parse(raw) }.getOrNull()
+                    val scheme = uri?.scheme?.lowercase(Locale.ROOT)
+                    if (uri == null || (scheme != "http" && scheme != "https")) {
+                        result.success(false)
+                        return
+                    }
+                    val launched = runCatching {
+                        startActivity(Intent(Intent.ACTION_VIEW, uri))
+                        true
+                    }.getOrDefault(false)
+                    result.success(launched)
+                }
                 "exportBackupFile" -> {
                     val content = call.argument<String>("content").orEmpty()
                     val dir = getExternalFilesDir(null) ?: filesDir

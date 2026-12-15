@@ -11,6 +11,12 @@ class StatusHeroCard extends StatelessWidget {
     required this.strings,
     required this.sessionDuration,
     required this.busy,
+    this.activeExitProbe,
+    this.onToggleBypassChina,
+    this.onFastestExit,
+    this.onCopyProxyEnv,
+    this.onOpenAccount,
+    this.onOpenCaptivePortal,
     required this.onToggleConnect,
     required this.onRestoreNetwork,
     required this.onSignInNetwork,
@@ -21,6 +27,12 @@ class StatusHeroCard extends StatelessWidget {
   final PortaStrings strings;
   final Duration? sessionDuration;
   final bool busy;
+  final GatewayProbeResult? activeExitProbe;
+  final VoidCallback? onToggleBypassChina;
+  final VoidCallback? onFastestExit;
+  final VoidCallback? onCopyProxyEnv;
+  final VoidCallback? onOpenAccount;
+  final VoidCallback? onOpenCaptivePortal;
   final VoidCallback onToggleConnect;
   final VoidCallback onRestoreNetwork;
   final VoidCallback onSignInNetwork;
@@ -68,6 +80,19 @@ class StatusHeroCard extends StatelessWidget {
                   ),
                 ),
               ),
+              if (activeExitProbe != null &&
+                  activeExitProbe!.reachable &&
+                  activeExitProbe!.latencyMs != null) ...<Widget>[
+                _CompactBadge(
+                  icon: Icons.speed_rounded,
+                  label: '${activeExitProbe!.latencyMs} ms',
+                  color: (activeExitProbe!.latencyMs ?? 999) < 100
+                      ? palette.accent
+                      : palette.warning,
+                  palette: palette,
+                ),
+                const SizedBox(width: 6),
+              ],
               if (sessionDuration != null)
                 _CompactBadge(
                   icon: Icons.schedule_rounded,
@@ -115,6 +140,85 @@ class StatusHeroCard extends StatelessWidget {
             const SizedBox(height: 12),
             Wrap(spacing: 6, runSpacing: 6, children: pills),
           ],
+          if (profile != null &&
+              (onToggleBypassChina != null ||
+                  onFastestExit != null ||
+                  onCopyProxyEnv != null ||
+                  onOpenAccount != null)) ...<Widget>[
+            const SizedBox(height: 10),
+            Wrap(
+              spacing: 6,
+              runSpacing: 6,
+              children: <Widget>[
+                if (onToggleBypassChina != null)
+                  ActionChip(
+                    avatar: Icon(
+                      profile.bypassChina
+                          ? Icons.alt_route_rounded
+                          : Icons.public_rounded,
+                      size: 15,
+                      color: profile.bypassChina
+                          ? palette.warning
+                          : palette.accent,
+                    ),
+                    label: Text(
+                      profile.bypassChina
+                          ? strings.t('China Direct', '大陆直连')
+                          : strings.t('Global Mode', '全局代理'),
+                      style: const TextStyle(fontSize: 11.5),
+                    ),
+                    onPressed: busy ? null : onToggleBypassChina,
+                    visualDensity: VisualDensity.compact,
+                  ),
+                if (onFastestExit != null && profile.backupServers.isNotEmpty)
+                  ActionChip(
+                    avatar: Icon(
+                      Icons.flash_on_rounded,
+                      size: 15,
+                      color: palette.accent,
+                    ),
+                    label: Text(
+                      strings.t('Fastest Exit', '最快节点'),
+                      style: const TextStyle(fontSize: 11.5),
+                    ),
+                    onPressed: busy ? null : onFastestExit,
+                    visualDensity: VisualDensity.compact,
+                  ),
+                if (onCopyProxyEnv != null && profile.localProxy.isNotEmpty)
+                  ActionChip(
+                    avatar: Icon(
+                      Icons.terminal_rounded,
+                      size: 15,
+                      color: palette.info,
+                    ),
+                    label: Text(
+                      strings.t('Copy Proxy Env', '复制代理命令'),
+                      style: const TextStyle(fontSize: 11.5),
+                    ),
+                    onPressed: onCopyProxyEnv,
+                    visualDensity: VisualDensity.compact,
+                  ),
+                if (onOpenAccount != null)
+                  ActionChip(
+                    avatar: Icon(
+                      Icons.manage_accounts_rounded,
+                      size: 15,
+                      color: snapshot.accountDenial == 'device-limit'
+                          ? palette.danger
+                          : palette.textSecondary,
+                    ),
+                    label: Text(
+                      snapshot.accountDenial == 'device-limit'
+                          ? strings.t('Manage Devices', '管理设备槽位')
+                          : strings.t('Account', '账户与设备'),
+                      style: const TextStyle(fontSize: 11.5),
+                    ),
+                    onPressed: onOpenAccount,
+                    visualDensity: VisualDensity.compact,
+                  ),
+              ],
+            ),
+          ],
           if (_hasAccountInfo) ...<Widget>[
             const SizedBox(height: 14),
             _AccountSummary(snapshot: snapshot, strings: strings, palette: palette),
@@ -139,6 +243,20 @@ class StatusHeroCard extends StatelessWidget {
                     style: OutlinedButton.styleFrom(
                       foregroundColor: palette.warning,
                       side: BorderSide(color: palette.warning.withValues(alpha: 0.5)),
+                      shape: RoundedRectangleBorder(
+                        borderRadius: BorderRadius.circular(12),
+                      ),
+                    ),
+                  ),
+                if ((snapshot.signInSuggested || snapshot.isSigningIn) &&
+                    onOpenCaptivePortal != null)
+                  OutlinedButton.icon(
+                    onPressed: onOpenCaptivePortal,
+                    icon: const Icon(Icons.open_in_browser_rounded, size: 16),
+                    label: Text(strings.t('Open Wi-Fi Login', '打开 Wi-Fi 登录页')),
+                    style: OutlinedButton.styleFrom(
+                      foregroundColor: palette.info,
+                      side: BorderSide(color: palette.info.withValues(alpha: 0.5)),
                       shape: RoundedRectangleBorder(
                         borderRadius: BorderRadius.circular(12),
                       ),

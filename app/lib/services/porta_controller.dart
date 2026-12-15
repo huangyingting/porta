@@ -5,7 +5,9 @@ import 'package:material_ui/material_ui.dart';
 
 import '../l10n/strings.dart';
 import '../models/porta_models.dart';
+import 'account_service.dart';
 import 'app_lock_service.dart';
+import 'app_preferences.dart';
 import 'desktop_tray.dart';
 import 'diagnostics.dart';
 import 'gateway_prober.dart';
@@ -20,7 +22,9 @@ class PortaController extends ChangeNotifier {
     this.gatewayProber = const GatewayProber(),
     this.updateChecker = const UpdateChecker(),
     this.diagnosticsRunner = const NetworkDiagnosticsRunner(),
+    this.accountService = const PortaAccountService(),
     AppLockService? appLockService,
+    AppPreferencesService? preferencesService,
     ThemeMode initialThemeMode = ThemeMode.dark,
     PortaLocale initialLocale = PortaLocale.en,
   })  : _appLock = appLockService ??
@@ -32,6 +36,7 @@ class PortaController extends ChangeNotifier {
                   ? backend.writeAppLockConfig
                   : null,
             ),
+        _preferences = preferencesService,
         _themeMode = initialThemeMode,
         _locale = initialLocale;
 
@@ -41,7 +46,9 @@ class PortaController extends ChangeNotifier {
   final GatewayProber gatewayProber;
   final UpdateChecker updateChecker;
   final NetworkDiagnosticsRunner diagnosticsRunner;
+  final PortaAccountService accountService;
   final AppLockService _appLock;
+  final AppPreferencesService? _preferences;
   ThemeMode _themeMode;
   PortaLocale _locale;
   PortaSnapshot _snapshot = const PortaSnapshot();
@@ -181,6 +188,13 @@ class PortaController extends ChangeNotifier {
     _notify();
 
     try {
+      if (_preferences != null) {
+        final saved = await _preferences.load();
+        if (saved != null && !_disposed) {
+          _themeMode = saved.themeMode;
+          _locale = saved.locale;
+        }
+      }
       await _appLock.load();
       await backend.initialize();
       if (_disposed) return;
@@ -201,6 +215,31 @@ class PortaController extends ChangeNotifier {
       _trayBridge ??= DesktopTrayBridge(
         onToggleConnection: togglePrimaryConnection,
         onDeepLink: submitIncomingProfileUri,
+        onSelectProfile: (id) async {
+          if (_disposed) return;
+          final wasRunning = _snapshot.running || _snapshot.connected;
+          if (wasRunning && id != _snapshot.activeProfileId) {
+            await disconnect();
+            if (_disposed) return;
+            await _waitUntilTunnelStopped();
+            if (_disposed) return;
+            await connectProfile(id);
+          } else {
+            await selectProfile(id);
+          }
+        },
+        onFastestExit: () async {
+          if (_disposed) return;
+          final target = _snapshot.activeProfile ?? _snapshot.selectedProfile;
+          if (target != null && target.backupServers.isNotEmpty) {
+            await selectFastestGateway(target);
+          }
+        },
+        onSystemWake: () async {
+          if (_disposed) return;
+          await refresh();
+          unawaited(probeAllGateways());
+        },
       )..attach();
       unawaited(
         _trayBridge!.consumeInitialLink().then((trayLaunchLink) {
@@ -742,6 +781,212 @@ class PortaController extends ChangeNotifier {
     }
   }
 
+  /// Toggles `bypassChina` ("China Direct" vs "Global") directly from the
+  /// Overview card, performing a clean stop -> save -> reconnect cycle on
+  /// active desktop profiles where live edits are disallowed.
+  Future<bool> toggleBypassChina(PortaProfile profile) async {
+    final nextBypass = !profile.bypassChina;
+    final wasActiveDesktop = profile.active &&
+        (_snapshot.running || _snapshot.connected) &&
+        (_snapshot.platform == 'linux' || _snapshot.platform == 'windows');
+    _busyCount++;
+    _notify();
+    try {
+      if (wasActiveDesktop) {
+        await disconnect();
+        if (_disposed) return false;
+        final stopped = await _waitUntilTunnelStopped();
+        if (!stopped || _disposed) {
+          _errorMessage = strings.t(
+            'Timed out waiting for the active tunnel to stop before switching routing mode.',
+            '等待当前隧道断开超时，无法切换路由模式。',
+          );
+          _notify();
+          return false;
+        }
+      }
+      final ok = await saveProfile(
+        ProfileDraft(
+          id: profile.id,
+          name: profile.name,
+          serverUrl: profile.serverUrl,
+          backupServers: profile.backupServers,
+          transport: profile.transport,
+          allowLan: profile.allowLan,
+          connectAtLogin: profile.connectAtLogin,
+          bypassChina: nextBypass,
+          relay: profile.relay,
+          browser: profile.browser,
+          evasion: profile.evasion,
+          tlsEch: profile.tlsEch,
+          echConfig: profile.echConfig,
+          excludeRoutes: profile.excludeRoutes,
+          excludeDomains: profile.excludeDomains,
+          trustedWifiSsids: backend.supportsTrustedWifiSsids
+              ? profile.trustedWifiSsids
+              : null,
+          strictLeakGuard: backend.supportsStrictLeakGuard
+              ? profile.strictLeakGuard
+              : null,
+          onDemandMode: backend.supportsTrustedWifiSsids
+              ? profile.onDemandMode
+              : null,
+          localProxy: backend.supportsLocalProxy ? profile.localProxy : null,
+          appMode: backend.supportsPerAppSplitTunnel ? profile.appMode : null,
+          apps: backend.supportsPerAppSplitTunnel ? profile.apps : null,
+        ),
+      );
+      if (wasActiveDesktop && ok && !_disposed) {
+        await connectProfile(profile.id);
+      }
+      return ok;
+    } finally {
+      _busyCount = (_busyCount - 1).clamp(0, 1 << 20);
+      _notify();
+    }
+  }
+
+  /// Resolves the active profile's stored access token and gateway origin to
+  /// query self-service account quota and enrolled devices.
+  Future<({String origin, String token})> _resolvePortalCredentials(
+    PortaProfile profile,
+  ) async {
+    final exported = await backend.exportBackupProfiles();
+    final match = exported?.cast<Map<String, dynamic>?>().firstWhere(
+          (m) => m != null && (m['id'] ?? '').toString() == profile.id,
+          orElse: () => null,
+        );
+    final token = (match?['token'] ?? '').toString().trim();
+    final origin = _snapshot.connectedServer.isNotEmpty
+        ? _snapshot.connectedServer
+        : (profile.serverUrl.isNotEmpty
+            ? profile.serverUrl
+            : (profile.backupServers.isNotEmpty ? profile.backupServers.first : ''));
+    if (origin.isEmpty) {
+      throw const AccountServiceException(
+        'Connect to a gateway first or configure a gateway URL to view account details.',
+      );
+    }
+    if (token.isEmpty) {
+      throw const AccountServiceException(
+        'Could not retrieve the saved access token for this profile.',
+      );
+    }
+    return (origin: origin, token: token);
+  }
+
+  Future<AccountOverview> fetchAccountOverview(PortaProfile profile) async {
+    final creds = await _resolvePortalCredentials(profile);
+    return accountService.fetchAccount(
+      gatewayOrigin: creds.origin,
+      token: creds.token,
+    );
+  }
+
+  Future<void> forgetEnrolledDevice(PortaProfile profile, String deviceId) async {
+    final creds = await _resolvePortalCredentials(profile);
+    await accountService.forgetDevice(
+      gatewayOrigin: creds.origin,
+      token: creds.token,
+      deviceId: deviceId,
+    );
+  }
+
+  /// Constructs a full `porta://profile?...` setup URI (including stored token
+  /// and fleet metadata) for sharing a profile to another personal device or
+  /// duplicating it cleanly.
+  Future<String?> buildShareableProfileUri(
+    String profileId, {
+    String? overrideName,
+  }) async {
+    final exported = await backend.exportBackupProfiles();
+    final match = exported?.cast<Map<String, dynamic>?>().firstWhere(
+          (m) => m != null && (m['id'] ?? '').toString() == profileId,
+          orElse: () => null,
+        );
+    if (match == null) return null;
+    final token = (match['token'] ?? '').toString().trim();
+    if (token.isEmpty) return null;
+    final p = PortaProfile.fromJson(match);
+    final name = (overrideName != null && overrideName.trim().isNotEmpty)
+        ? overrideName.trim()
+        : p.name;
+    final manifestKey = (match['manifestKey'] ?? '').toString().trim();
+    final manifestSecret = (match['manifestSecret'] ?? '').toString().trim();
+    final dohUrls = (match['dohUrls'] is List)
+        ? (match['dohUrls'] as List)
+            .map((e) => e.toString().trim())
+            .where((e) => e.isNotEmpty)
+            .toList()
+        : const <String>[];
+    final wsPath = (match['wsPath'] ?? '').toString().trim();
+    final tlsSni = (match['tlsSni'] ?? '').toString().trim();
+    final thumbprint = (match['thumbprint'] ?? '').toString().trim();
+    final relays = (match['relays'] is List)
+        ? (match['relays'] as List)
+            .map((e) => e.toString().trim())
+            .where((e) => e.isNotEmpty)
+            .toList()
+        : const <String>[];
+    final params = <String>[
+      'v=1',
+      if (name.isNotEmpty) 'name=${Uri.encodeQueryComponent(name)}',
+      if (p.serverUrl.isNotEmpty) 'server=${Uri.encodeQueryComponent(p.serverUrl)}',
+      'token=${Uri.encodeQueryComponent(token)}',
+      for (final b in p.backupServers) 'backup=${Uri.encodeQueryComponent(b)}',
+      for (final m in p.manifestSources) 'manifest=${Uri.encodeQueryComponent(m)}',
+      if (manifestKey.isNotEmpty)
+        'manifest_key=${Uri.encodeQueryComponent(manifestKey)}',
+      if (manifestSecret.isNotEmpty)
+        'manifest_secret=${Uri.encodeQueryComponent(manifestSecret)}',
+      for (final d in dohUrls) 'doh=${Uri.encodeQueryComponent(d)}',
+      if (wsPath.isNotEmpty) 'ws_path=${Uri.encodeQueryComponent(wsPath)}',
+      if (tlsSni.isNotEmpty) 'sni=${Uri.encodeQueryComponent(tlsSni)}',
+      if (thumbprint.isNotEmpty)
+        'thumbprint=${Uri.encodeQueryComponent(thumbprint)}',
+      if (p.relay.isNotEmpty) 'relay=${Uri.encodeQueryComponent(p.relay)}',
+      for (final r in relays) 'relays=${Uri.encodeQueryComponent(r)}',
+      if (p.transport.isNotEmpty)
+        'transport=${Uri.encodeQueryComponent(p.transport)}',
+      if (p.bypassChina) 'bypass_china=1',
+      if (p.allowLan) 'allow_lan=1',
+      for (final r in p.excludeRoutes) 'exclude=${Uri.encodeQueryComponent(r)}',
+      for (final d in p.excludeDomains)
+        'exclude_domain=${Uri.encodeQueryComponent(d)}',
+    ];
+    return 'porta://profile?${params.join('&')}';
+  }
+
+  /// Launches a lightweight HTTP captive-portal trigger URL in the OS browser
+  /// so hotel/airport Wi-Fi login pages appear immediately.
+  Future<bool> openCaptivePortalBrowser() {
+    final trigger = _snapshot.platform == 'ios' || _snapshot.platform == 'macos'
+        ? 'http://captive.apple.com/hotspot-detect.html'
+        : 'http://connectivitycheck.gstatic.com/generate_204';
+    return backend.openExternalUrl(trigger);
+  }
+
+  /// Formats a ready-to-paste shell environment command for [localProxySpec].
+  static String formatProxyEnvCommand(String localProxySpec, String platform) {
+    final trimmed = localProxySpec.trim();
+    if (trimmed.isEmpty) return '';
+    final barePort = int.tryParse(trimmed);
+    var hostPort = barePort != null ? '127.0.0.1:$barePort' : trimmed;
+    if (hostPort.startsWith('0.0.0.0:')) {
+      hostPort = '127.0.0.1:${hostPort.substring('0.0.0.0:'.length)}';
+    } else if (hostPort.startsWith('[::]:')) {
+      hostPort = '127.0.0.1:${hostPort.substring('[::]:'.length)}';
+    }
+    if (platform == 'windows') {
+      return '\$env:HTTP_PROXY="http://$hostPort"; '
+          '\$env:HTTPS_PROXY="http://$hostPort"; '
+          '\$env:ALL_PROXY="socks5h://$hostPort"';
+    }
+    return 'export http_proxy="http://$hostPort" '
+        'https_proxy="http://$hostPort" '
+        'ALL_PROXY="socks5h://$hostPort"';
+  }
+
   void setLogFilter(LogFilter filter) {
     if (_logFilter == filter) return;
     _logFilter = filter;
@@ -751,12 +996,23 @@ class PortaController extends ChangeNotifier {
   void toggleTheme() {
     _themeMode =
         _themeMode == ThemeMode.dark ? ThemeMode.light : ThemeMode.dark;
+    _persistUiPreferences();
     _notify();
   }
 
   void toggleLocale() {
     _locale = _locale == PortaLocale.en ? PortaLocale.zh : PortaLocale.en;
+    _persistUiPreferences();
     _notify();
+  }
+
+  void _persistUiPreferences() {
+    if (_preferences == null) return;
+    unawaited(
+      _preferences.save(
+        UiPreferences(themeMode: _themeMode, locale: _locale),
+      ),
+    );
   }
 
   void clearError() {

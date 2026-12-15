@@ -322,6 +322,42 @@ class MethodChannelBackend extends PortaBackend {
   }
 
   @override
+  Future<String?> readUiPrefs() async {
+    try {
+      return await _methodChannel.invokeMethod<String>('readUiPrefs');
+    } catch (_) {
+      return null;
+    }
+  }
+
+  @override
+  Future<void> writeUiPrefs(String content) async {
+    try {
+      await _methodChannel.invokeMethod<bool>(
+        'writeUiPrefs',
+        <String, dynamic>{'content': content},
+      );
+    } catch (_) {}
+  }
+
+  @override
+  Future<bool> openExternalUrl(String url) async {
+    final uri = Uri.tryParse(url.trim());
+    if (uri == null || (uri.scheme != 'http' && uri.scheme != 'https')) {
+      return false;
+    }
+    try {
+      return (await _methodChannel.invokeMethod<bool>(
+            'openExternalUrl',
+            <String, dynamic>{'url': uri.toString()},
+          )) ??
+          false;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  @override
   Future<List<Map<String, dynamic>>?> exportBackupProfiles() async {
     try {
       final raw = await _methodChannel.invokeMethod<String>('exportBackupProfiles');

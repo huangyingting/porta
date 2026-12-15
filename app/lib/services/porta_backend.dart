@@ -79,6 +79,32 @@ abstract class PortaBackend {
   Future<String?> readAppLockConfig() async => null;
   Future<void> writeAppLockConfig(String content) async {}
 
+  Future<String?> readUiPrefs() async => null;
+  Future<void> writeUiPrefs(String content) async {}
+
+  /// Launches a strictly validated `http://` or `https://` URL (e.g. a Wi-Fi
+  /// captive-portal trigger page) in the system web browser.
+  Future<bool> openExternalUrl(String url) async {
+    final uri = Uri.tryParse(url.trim());
+    if (uri == null || (uri.scheme != 'http' && uri.scheme != 'https')) {
+      return false;
+    }
+    try {
+      if (Platform.isLinux) {
+        final res = await Process.run('xdg-open', <String>[uri.toString()]);
+        return res.exitCode == 0;
+      }
+      if (Platform.isWindows) {
+        final res = await Process.run(
+          'rundll32',
+          <String>['url.dll,FileProtocolHandler', uri.toString()],
+        );
+        return res.exitCode == 0;
+      }
+    } catch (_) {}
+    return false;
+  }
+
   /// Exports full stored profiles (including access tokens and manifest
   /// metadata) for passphrase-encrypted `.porta-backup` creation.
   Future<List<Map<String, dynamic>>?> exportBackupProfiles() async => null;

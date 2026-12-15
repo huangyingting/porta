@@ -449,7 +449,9 @@ regional routing automatically.
 | **Trusted Wi-Fi SSIDs** | iOS, iPadOS, macOS | One Wi-Fi network name per line (commas inside an SSID are preserved). Automatically pauses Apple VPN On-Demand when connected to listed trusted Wi-Fi networks. |
 | **Reconnect after device restart** | Android | Reconnects automatically at boot and supports Android **Always-On VPN**, API 33+ native `excludeRoute`, dynamic `setMetered`, Quick Settings tile, **Home Screen Widget**, notification quick actions (**Disconnect** / **Fastest**), and battery-optimization whitelist guidance in **Security & Backup**. |
 | **Apps** | Android | Selects whether all apps, only chosen apps, or all apps except chosen ones use the tunnel, with live search, a **Show system apps** filter, and a one-tap **Exclude China apps** preset. |
-| **Security & Backup (App Bar lock icon)** | All platforms | Configure **App Lock** (Face ID, Touch ID, Android BiometricPrompt, or PIN fallback) and export/restore passphrase-encrypted `.porta-backup` profiles across devices. |
+| **Security & Backup (App Bar lock icon)** | All platforms | Configure **App Lock** (Face ID, Touch ID, Android BiometricPrompt, or PIN fallback) and export/restore passphrase-encrypted `.porta-backup` profiles across all desktop and mobile platforms. |
+| **Overview Quick Controls** | All platforms | One-tap **Global / China Direct** routing toggle, live active exit **RTT badge**, one-tap **Fastest Exit**, **Copy Proxy Env** shell command, **Account & Devices** self-service (view quota & forget unused devices in-app), and one-tap **Open Wi-Fi Login** for captive portals. |
+| **Profile Productivity & Desktop Tray** | All platforms | Duplicate/clone profiles, search when managing 4+ profiles, share `porta://profile` links to your other devices, instant laptop sleep/wake recovery, and switch profiles or trigger **Fastest Exit** directly from the macOS, Windows, and Linux tray / menu bar. |
 
 ### Choosing which apps use the tunnel (Android)
 

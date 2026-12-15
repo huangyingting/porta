@@ -16,6 +16,8 @@ constexpr UINT_PTR kMenuShowId = 2001;
 constexpr UINT_PTR kMenuToggleId = 2002;
 constexpr UINT_PTR kMenuHideId = 2003;
 constexpr UINT_PTR kMenuQuitId = 2004;
+constexpr UINT_PTR kMenuFastestExitId = 2005;
+constexpr UINT_PTR kMenuProfileBaseId = 2100;
 constexpr ULONG_PTR kDeepLinkCopyDataId = 0x504F5254;  // "PORT"
 
 bool StartsWithPortaScheme(const std::string& uri) {
@@ -124,7 +126,11 @@ bool FlutterWindow::OnCreate() {
           tray_dart_ready_ = true;
           std::string status = "Disconnected";
           std::string profile;
+          std::string exit_summary;
           bool running = false;
+          bool connected = false;
+          bool has_multi = false;
+          std::vector<TrayProfileItem> next_profiles;
           if (const auto* args =
                   std::get_if<flutter::EncodableMap>(call.arguments())) {
             if (auto it = args->find(flutter::EncodableValue("status"));
@@ -139,13 +145,78 @@ bool FlutterWindow::OnCreate() {
                 profile = *s;
               }
             }
+            if (auto it = args->find(flutter::EncodableValue("exit"));
+                it != args->end()) {
+              if (const auto* s = std::get_if<std::string>(&it->second)) {
+                exit_summary = *s;
+              }
+            }
             if (auto it = args->find(flutter::EncodableValue("running"));
                 it != args->end()) {
               if (const auto* b = std::get_if<bool>(&it->second)) {
                 running = *b;
               }
             }
+            if (auto it = args->find(flutter::EncodableValue("connected"));
+                it != args->end()) {
+              if (const auto* b = std::get_if<bool>(&it->second)) {
+                connected = *b;
+              }
+            }
+            if (auto it = args->find(flutter::EncodableValue("hasMultiGateway"));
+                it != args->end()) {
+              if (const auto* b = std::get_if<bool>(&it->second)) {
+                has_multi = *b;
+              }
+            }
+            if (auto it = args->find(flutter::EncodableValue("profiles"));
+                it != args->end()) {
+              if (const auto* list =
+                      std::get_if<flutter::EncodableList>(&it->second)) {
+                for (const auto& raw_item : *list) {
+                  if (next_profiles.size() >= 16) break;
+                  const auto* item =
+                      std::get_if<flutter::EncodableMap>(&raw_item);
+                  if (!item) continue;
+                  TrayProfileItem entry;
+                  if (auto id_it = item->find(flutter::EncodableValue("id"));
+                      id_it != item->end()) {
+                    if (const auto* s =
+                            std::get_if<std::string>(&id_it->second)) {
+                      entry.id = *s;
+                    }
+                  }
+                  if (auto n_it = item->find(flutter::EncodableValue("name"));
+                      n_it != item->end()) {
+                    if (const auto* s =
+                            std::get_if<std::string>(&n_it->second)) {
+                      entry.label = Utf8ToWide(*s);
+                    }
+                  }
+                  if (auto a_it = item->find(flutter::EncodableValue("active"));
+                      a_it != item->end()) {
+                    if (const auto* b = std::get_if<bool>(&a_it->second)) {
+                      entry.active = *b;
+                    }
+                  }
+                  if (auto s_it =
+                          item->find(flutter::EncodableValue("selected"));
+                      s_it != item->end()) {
+                    if (const auto* b = std::get_if<bool>(&s_it->second)) {
+                      entry.selected = *b;
+                    }
+                  }
+                  if (!entry.id.empty() && !entry.label.empty()) {
+                    next_profiles.push_back(std::move(entry));
+                  }
+                }
+              }
+            }
           }
+          tray_connected_ = connected;
+          tray_has_multi_gateway_ = has_multi;
+          tray_exit_ = Utf8ToWide(exit_summary);
+          tray_profiles_ = std::move(next_profiles);
           UpdateTrayTooltip(status, running, profile);
           result->Success();
           return;
@@ -274,9 +345,28 @@ void FlutterWindow::ShowTrayContextMenu() {
   }
   std::wstring header = L"Porta · " + tray_status_;
   AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, header.c_str());
+  if (tray_connected_ && !tray_exit_.empty()) {
+    std::wstring exit_line = L"Exit: " + tray_exit_;
+    AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, exit_line.c_str());
+  }
   AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
   AppendMenuW(menu, MF_STRING, kMenuToggleId,
               tray_running_ ? L"Disconnect" : L"Connect");
+  if (tray_has_multi_gateway_) {
+    AppendMenuW(menu, MF_STRING, kMenuFastestExitId, L"Switch to Fastest Exit");
+  }
+  if (!tray_profiles_.empty()) {
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    for (size_t i = 0; i < tray_profiles_.size(); ++i) {
+      UINT flags = MF_STRING;
+      if (tray_profiles_[i].active || tray_profiles_[i].selected) {
+        flags |= MF_CHECKED;
+      }
+      AppendMenuW(menu, flags, kMenuProfileBaseId + i,
+                  tray_profiles_[i].label.c_str());
+    }
+  }
+  AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
   AppendMenuW(menu, MF_STRING, kMenuShowId, L"Show Porta");
   AppendMenuW(menu, MF_STRING, kMenuHideId, L"Hide to Tray");
   AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
@@ -348,8 +438,26 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
         ShowTrayContextMenu();
       }
       return 0;
-    case WM_COMMAND:
-      switch (LOWORD(wparam)) {
+    case WM_POWERBROADCAST:
+      if (wparam == PBT_APMRESUMEAUTOMATIC || wparam == PBT_APMRESUMESUSPEND) {
+        if (tray_channel_ && tray_dart_ready_) {
+          tray_channel_->InvokeMethod("systemWake", nullptr);
+        }
+      }
+      break;
+    case WM_COMMAND: {
+      const UINT_PTR cmd = LOWORD(wparam);
+      if (cmd >= kMenuProfileBaseId &&
+          cmd < kMenuProfileBaseId + tray_profiles_.size()) {
+        const size_t idx = static_cast<size_t>(cmd - kMenuProfileBaseId);
+        if (tray_channel_) {
+          tray_channel_->InvokeMethod(
+              "selectProfile",
+              std::make_unique<flutter::EncodableValue>(tray_profiles_[idx].id));
+        }
+        return 0;
+      }
+      switch (cmd) {
         case kMenuShowId:
           ShowWindow(hwnd, SW_SHOW);
           ShowWindow(hwnd, SW_RESTORE);
@@ -363,6 +471,11 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
             tray_channel_->InvokeMethod("toggleConnection", nullptr);
           }
           return 0;
+        case kMenuFastestExitId:
+          if (tray_channel_) {
+            tray_channel_->InvokeMethod("fastestExit", nullptr);
+          }
+          return 0;
         case kMenuQuitId:
           // Use WM_CLOSE so Flutter invokes didRequestAppExit() and disposes
           // the active VPN controller cleanly before process exit.
@@ -370,6 +483,7 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
           return 0;
       }
       break;
+    }
   }
 
   return Win32Window::MessageHandler(hwnd, message, wparam, lparam);

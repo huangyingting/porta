@@ -55,8 +55,14 @@ flowchart LR
     badges), DNS resolution & sinkhole/poisoning checks, and copies or exports
     secret-redacted diagnostic reports.
   - `profile_backup.dart` & `app_lock_service.dart`: passphrase-encrypted
-    (PBKDF2-HMAC-SHA256 + Encrypt-then-MAC) `.porta-backup` export/restore and
-    optional Biometric (`BiometricPrompt` / `LAContext`) + salted-PIN App Lock.
+    (PBKDF2-HMAC-SHA256 + Encrypt-then-MAC) `.porta-backup` export/restore
+    across all 5 platforms (including Linux daemon & Windows FFI/Service token
+    + fleet metadata export) and optional Biometric (`BiometricPrompt` /
+    `LAContext`) + salted-PIN App Lock rendered above the root `Navigator`.
+  - `app_preferences.dart` & `account_service.dart`: persistent theme/language
+    preferences (auto-detecting Simplified Chinese on first launch) and in-app
+    self-service Account & Devices management (quota, expiry & one-tap forget
+    device via `/portal/api/account` & `DELETE /portal/api/devices/{id}`).
 - **Profile editor (`app/lib/widgets/profile_editor_sheet.dart`):** Parses and
   previews `porta://profile?...` links (including manifest/fleet, `allow_lan`,
   `bypass_china`, `exclude`, and `exclude_domain` / `exclude_domains` flags),

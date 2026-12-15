@@ -386,6 +386,7 @@ private final class PortaMacBridge: NSObject, FlutterStreamHandler {
   private var lastAccountDenial: String = ""
   private var reportTimer: Timer?
   private var observer: NSObjectProtocol?
+  private var wakeObserver: NSObjectProtocol?
   private weak var mainWindow: NSWindow?
   private var statusItem: NSStatusItem?
   private var statusMenuItem: NSMenuItem?
@@ -443,6 +444,7 @@ private final class PortaMacBridge: NSObject, FlutterStreamHandler {
     localProxy?.stop()
     reportTimer?.invalidate()
     if let observer { NotificationCenter.default.removeObserver(observer) }
+    if let wakeObserver { NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver) }
     if let statusItem {
       NSStatusBar.system.removeStatusItem(statusItem)
     }
@@ -451,6 +453,17 @@ private final class PortaMacBridge: NSObject, FlutterStreamHandler {
   func attachWindow(_ window: NSWindow) {
     self.mainWindow = window
     setupStatusBarItem()
+    if wakeObserver == nil {
+      wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
+        forName: NSWorkspace.didWakeNotification,
+        object: nil,
+        queue: .main
+      ) { [weak self] _ in
+        guard let self else { return }
+        self.appendLog("Mac woke from sleep; refreshing tunnel state")
+        self.emitSnapshot()
+      }
+    }
   }
 
   func handleIncomingURL(_ url: URL) {
@@ -531,6 +544,79 @@ private final class PortaMacBridge: NSObject, FlutterStreamHandler {
         : "Porta · \(statusText) (\(profileName))"
       self.toggleMenuItem?.title = running ? "Disconnect" : "Connect"
       self.toggleMenuItem?.isEnabled = running || !self.managers.isEmpty
+
+      // Rebuild dynamic menu bar entries (active exit & profile quick switcher).
+      let menu = NSMenu()
+      let header = NSMenuItem(
+        title: profileName.isEmpty ? "Porta · \(statusText)" : "Porta · \(statusText) (\(profileName))",
+        action: nil,
+        keyEquivalent: ""
+      )
+      header.isEnabled = false
+      menu.addItem(header)
+      if connected, let exitOrigin = self.latestConnectedServer, !exitOrigin.isEmpty {
+        let host = exitOrigin.replacingOccurrences(of: "https://", with: "")
+        let exitItem = NSMenuItem(title: "Exit: \(host)", action: nil, keyEquivalent: "")
+        exitItem.isEnabled = false
+        menu.addItem(exitItem)
+      }
+      menu.addItem(NSMenuItem.separator())
+
+      let toggle = NSMenuItem(
+        title: running ? "Disconnect" : "Connect",
+        action: #selector(self.handleMenuToggle(_:)),
+        keyEquivalent: ""
+      )
+      toggle.target = self
+      toggle.isEnabled = running || !self.managers.isEmpty
+      menu.addItem(toggle)
+
+      let sortedIDs = self.managers.keys.sorted()
+      if !sortedIDs.isEmpty {
+        menu.addItem(NSMenuItem.separator())
+        for id in sortedIDs.prefix(16) {
+          guard let mgr = self.managers[id] else { continue }
+          let title = mgr.localizedDescription ?? "Porta"
+          let pItem = NSMenuItem(
+            title: title,
+            action: #selector(self.handleMenuSelectProfile(_:)),
+            keyEquivalent: ""
+          )
+          pItem.target = self
+          pItem.representedObject = id
+          let isMgrActive = [.connecting, .connected, .reasserting].contains(mgr.connection.status)
+          pItem.state = (isMgrActive || id == self.selectedProfileID) ? .on : .off
+          menu.addItem(pItem)
+        }
+      }
+
+      menu.addItem(NSMenuItem.separator())
+      let show = NSMenuItem(title: "Show Porta", action: #selector(self.handleMenuShow(_:)), keyEquivalent: "")
+      show.target = self
+      menu.addItem(show)
+
+      let quit = NSMenuItem(title: "Quit Porta", action: #selector(self.handleMenuQuit(_:)), keyEquivalent: "q")
+      quit.target = self
+      menu.addItem(quit)
+
+      item.menu = menu
+      self.statusMenuItem = header
+      self.toggleMenuItem = toggle
+    }
+  }
+
+  @objc private func handleMenuSelectProfile(_ sender: NSMenuItem) {
+    guard let id = sender.representedObject as? String, !id.isEmpty else { return }
+    selectedProfileID = id
+    let wasRunning = managers.values.contains {
+      [.connecting, .connected, .reasserting].contains($0.connection.status)
+    }
+    if wasRunning {
+      connect(id: id) { [weak self] _ in
+        self?.emitSnapshot()
+      }
+    } else {
+      emitSnapshot()
     }
   }
 
@@ -705,6 +791,28 @@ private final class PortaMacBridge: NSObject, FlutterStreamHandler {
       }
     case "exportBackupProfiles":
       result(exportBackupProfilesJSON())
+    case "readUiPrefs":
+      if let url = uiPrefsFileURL(), FileManager.default.fileExists(atPath: url.path) {
+        result(try? String(contentsOf: url, encoding: .utf8))
+      } else {
+        result(nil)
+      }
+    case "writeUiPrefs":
+      let content = args["content"] as? String ?? ""
+      if let url = uiPrefsFileURL() {
+        try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try? content.write(to: url, atomically: true, encoding: .utf8)
+      }
+      result(true)
+    case "openExternalUrl":
+      let raw = (args["url"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+      if let url = URL(string: raw), let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https" {
+        DispatchQueue.main.async {
+          result(NSWorkspace.shared.open(url))
+        }
+      } else {
+        result(false)
+      }
     case "consumeInitialLink":
       let link = pendingInitialLink
       pendingInitialLink = nil
@@ -718,6 +826,12 @@ private final class PortaMacBridge: NSObject, FlutterStreamHandler {
     FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first?
       .appendingPathComponent("Porta", isDirectory: true)
       .appendingPathComponent("app-lock.json")
+  }
+
+  private func uiPrefsFileURL() -> URL? {
+    FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first?
+      .appendingPathComponent("Porta", isDirectory: true)
+      .appendingPathComponent("ui-prefs.json")
   }
 
   private func exportBackupProfilesJSON() -> String {

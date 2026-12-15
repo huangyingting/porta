@@ -8,11 +8,13 @@ import '../services/porta_controller.dart';
 import '../services/update_checker.dart';
 import '../theme/porta_theme.dart';
 import '../theme/responsive.dart';
+import '../widgets/account_dialog.dart';
 import '../widgets/activity_log_view.dart';
 import '../widgets/diagnostics_dialog.dart';
 import '../widgets/profile_card.dart';
 import '../widgets/profile_editor_sheet.dart';
 import '../widgets/security_backup_dialog.dart';
+import '../widgets/share_profile_dialog.dart';
 import '../widgets/status_hero_card.dart';
 import '../widgets/traffic_card.dart';
 
@@ -28,6 +30,8 @@ class HomeScreen extends StatefulWidget {
 class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   int _tabIndex = 0;
   bool _openingPendingLink = false;
+  final TextEditingController _profileSearchCtrl = TextEditingController();
+  String _profileSearchQuery = '';
 
   PortaController get _ctrl => widget.controller;
 
@@ -75,6 +79,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
 
   @override
   void dispose() {
+    _profileSearchCtrl.dispose();
     WidgetsBinding.instance.removeObserver(this);
     _ctrl.removeListener(_checkPendingDeepLink);
     super.dispose();
@@ -465,6 +470,8 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
       onManageExits: profile.backupServers.isNotEmpty
           ? () => _openGatewayPicker(profile)
           : null,
+      onShare: () => _openShareProfile(profile),
+      onDuplicate: () => _duplicateProfile(profile),
       onSelect: () => _ctrl.selectProfile(profile.id),
       onConnect: () => _ctrl.connectProfile(profile.id),
       onEdit: () => _openEditor(existing: profile),
@@ -488,6 +495,77 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
       context: context,
       builder: (ctx) => SecurityBackupDialog(controller: _ctrl),
     );
+  }
+
+  Future<void> _openAccountDialog(PortaProfile profile) async {
+    await showDialog<void>(
+      context: context,
+      builder: (ctx) => AccountDialog(controller: _ctrl, profile: profile),
+    );
+  }
+
+  Future<void> _openShareProfile(PortaProfile profile) async {
+    await showDialog<void>(
+      context: context,
+      builder: (ctx) => ShareProfileDialog(controller: _ctrl, profile: profile),
+    );
+  }
+
+  Future<void> _duplicateProfile(PortaProfile profile) async {
+    final copyName = '${profile.name} (${_ctrl.strings.t('Copy', '副本')})';
+    final shareUri = await _ctrl.buildShareableProfileUri(
+      profile.id,
+      overrideName: copyName,
+    );
+    if (!mounted) return;
+    if (shareUri != null && shareUri.isNotEmpty) {
+      await _openEditor(initialProfileUri: shareUri);
+      return;
+    }
+    // Fallback when token retrieval is unavailable: pre-populate via a
+    // synthetic porta:// URI without token so user only fills in token.
+    final fallbackParams = <String>[
+      'v=1',
+      'name=${Uri.encodeQueryComponent(copyName)}',
+      if (profile.serverUrl.isNotEmpty)
+        'server=${Uri.encodeQueryComponent(profile.serverUrl)}',
+      for (final b in profile.backupServers)
+        'backup=${Uri.encodeQueryComponent(b)}',
+      if (profile.transport.isNotEmpty)
+        'transport=${Uri.encodeQueryComponent(profile.transport)}',
+      if (profile.bypassChina) 'bypass_china=1',
+      if (profile.allowLan) 'allow_lan=1',
+      if (profile.relay.isNotEmpty)
+        'relay=${Uri.encodeQueryComponent(profile.relay)}',
+      for (final r in profile.excludeRoutes)
+        'exclude=${Uri.encodeQueryComponent(r)}',
+      for (final d in profile.excludeDomains)
+        'exclude_domain=${Uri.encodeQueryComponent(d)}',
+    ];
+    await _openEditor(
+      initialProfileUri: 'porta://profile?${fallbackParams.join('&')}',
+    );
+  }
+
+  Future<void> _copyProxyEnv(PortaProfile profile) async {
+    final cmd = PortaController.formatProxyEnvCommand(
+      profile.localProxy,
+      _ctrl.snapshot.platform,
+    );
+    if (cmd.isEmpty) return;
+    await Clipboard.setData(ClipboardData(text: cmd));
+    if (mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            _ctrl.strings.t(
+              'Proxy shell command copied to clipboard',
+              '终端代理命令已复制到剪贴板',
+            ),
+          ),
+        ),
+      );
+    }
   }
 
   Future<void> _openGatewayPicker(PortaProfile profile) async {
@@ -795,11 +873,57 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
       return LayoutBuilder(
         builder: (context, constraints) {
           final quickSwitcher = _buildQuickProfileSwitcher(snap, palette);
+          final heroProfile = snap.activeProfile ?? snap.selectedProfile;
+          final activeExitUrl = snap.connectedServer.isNotEmpty
+              ? snap.connectedServer
+              : (heroProfile?.serverUrl ?? '');
+          final activeProbe = activeExitUrl.isNotEmpty
+              ? _ctrl.gatewayProbes[activeExitUrl]
+              : null;
           final statusCard = StatusHeroCard(
             snapshot: snap,
             strings: s,
             sessionDuration: _ctrl.sessionDuration,
             busy: _ctrl.busy,
+            activeExitProbe: activeProbe,
+            onToggleBypassChina: heroProfile != null
+                ? () {
+                    _hapticSelection();
+                    _ctrl.toggleBypassChina(heroProfile);
+                  }
+                : null,
+            onFastestExit: (heroProfile != null &&
+                    heroProfile.backupServers.isNotEmpty)
+                ? () async {
+                    _hapticSelection();
+                    final chosen =
+                        await _ctrl.selectFastestGateway(heroProfile);
+                    if (!context.mounted) return;
+                    final host = chosen
+                        ?.replaceFirst(RegExp(r'^https?://'), '')
+                        .replaceAll(RegExp(r'/$'), '');
+                    ScaffoldMessenger.of(context).showSnackBar(
+                      SnackBar(
+                        content: Text(
+                          host != null
+                              ? s.t('Fastest exit: $host', '已切换至最快节点：$host')
+                              : s.t(
+                                  'No reachable gateway responded.',
+                                  '暂无可达网关响应。',
+                                ),
+                        ),
+                      ),
+                    );
+                  }
+                : null,
+            onCopyProxyEnv:
+                (heroProfile != null && heroProfile.localProxy.isNotEmpty)
+                    ? () => _copyProxyEnv(heroProfile)
+                    : null,
+            onOpenAccount: heroProfile != null
+                ? () => _openAccountDialog(heroProfile)
+                : null,
+            onOpenCaptivePortal: () => _ctrl.openCaptivePortalBrowser(),
             onToggleConnect: () {
               _hapticImpact();
               _ctrl.togglePrimaryConnection();
@@ -877,39 +1001,97 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
       if (snap.profiles.isEmpty) {
         return _buildEmptyProfilesCard(palette);
       }
-      return LayoutBuilder(
-        builder: (context, constraints) {
-          final columns = PortaLayout.profileGridColumns(constraints.maxWidth);
-          if (columns <= 1) {
-            return ListView.separated(
-              itemCount: snap.profiles.length,
-              separatorBuilder: (_, _) => const SizedBox(height: 10),
-              itemBuilder: (context, index) =>
-                  _buildProfileCard(snap.profiles[index], snap),
-            );
-          }
-          final rowCount = (snap.profiles.length + columns - 1) ~/ columns;
-          return ListView.separated(
-            itemCount: rowCount,
-            separatorBuilder: (_, _) => const SizedBox(height: 12),
-            itemBuilder: (context, rowIndex) {
-              final start = rowIndex * columns;
-              return Row(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: <Widget>[
-                  for (var col = 0; col < columns; col++) ...<Widget>[
-                    if (col > 0) const SizedBox(width: 12),
-                    Expanded(
-                      child: start + col < snap.profiles.length
-                          ? _buildProfileCard(snap.profiles[start + col], snap)
-                          : const SizedBox.shrink(),
+      final q = _profileSearchQuery.trim().toLowerCase();
+      final visibleProfiles = q.isEmpty
+          ? snap.profiles
+          : snap.profiles.where((p) {
+              final region =
+                  p.serverUrl.isNotEmpty ? inferGatewayRegion(p.serverUrl) : null;
+              return p.name.toLowerCase().contains(q) ||
+                  p.serverUrl.toLowerCase().contains(q) ||
+                  (region?.code.toLowerCase().contains(q) ?? false) ||
+                  (region?.enName.toLowerCase().contains(q) ?? false) ||
+                  (region?.zhName.toLowerCase().contains(q) ?? false);
+            }).toList(growable: false);
+
+      return Column(
+        children: <Widget>[
+          if (snap.profiles.length >= 4) ...<Widget>[
+            TextField(
+              controller: _profileSearchCtrl,
+              decoration: InputDecoration(
+                hintText: s.t(
+                  'Search profiles by name, host or region',
+                  '按名称、网关或地区搜索配置',
+                ),
+                prefixIcon: const Icon(Icons.search_rounded, size: 18),
+                suffixIcon: _profileSearchQuery.isNotEmpty
+                    ? IconButton(
+                        onPressed: () {
+                          _profileSearchCtrl.clear();
+                          setState(() => _profileSearchQuery = '');
+                        },
+                        icon: const Icon(Icons.close_rounded, size: 16),
+                      )
+                    : null,
+                isDense: true,
+              ),
+              onChanged: (v) => setState(() => _profileSearchQuery = v),
+            ),
+            const SizedBox(height: 12),
+          ],
+          Expanded(
+            child: visibleProfiles.isEmpty
+                ? Center(
+                    child: Text(
+                      s.t('No profiles match your search.', '没有匹配的配置。'),
+                      style: TextStyle(fontSize: 13, color: palette.textMuted),
                     ),
-                  ],
-                ],
-              );
-            },
-          );
-        },
+                  )
+                : LayoutBuilder(
+                    builder: (context, constraints) {
+                      final columns =
+                          PortaLayout.profileGridColumns(constraints.maxWidth);
+                      if (columns <= 1) {
+                        return ListView.separated(
+                          itemCount: visibleProfiles.length,
+                          separatorBuilder: (_, _) =>
+                              const SizedBox(height: 10),
+                          itemBuilder: (context, index) => _buildProfileCard(
+                            visibleProfiles[index],
+                            snap,
+                          ),
+                        );
+                      }
+                      final rowCount =
+                          (visibleProfiles.length + columns - 1) ~/ columns;
+                      return ListView.separated(
+                        itemCount: rowCount,
+                        separatorBuilder: (_, _) => const SizedBox(height: 12),
+                        itemBuilder: (context, rowIndex) {
+                          final start = rowIndex * columns;
+                          return Row(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: <Widget>[
+                              for (var col = 0; col < columns; col++) ...<Widget>[
+                                if (col > 0) const SizedBox(width: 12),
+                                Expanded(
+                                  child: start + col < visibleProfiles.length
+                                      ? _buildProfileCard(
+                                          visibleProfiles[start + col],
+                                          snap,
+                                        )
+                                      : const SizedBox.shrink(),
+                                ),
+                              ],
+                            ],
+                          );
+                        },
+                      );
+                    },
+                  ),
+          ),
+        ],
       );
     }
 

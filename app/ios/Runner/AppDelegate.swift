@@ -631,9 +631,39 @@ private final class PortaAppleBridge: NSObject, FlutterStreamHandler {
       }
     case "exportBackupProfiles":
       result(exportBackupProfilesJSON())
+    case "readUiPrefs":
+      if let url = uiPrefsFileURL(), FileManager.default.fileExists(atPath: url.path) {
+        result(try? String(contentsOf: url, encoding: .utf8))
+      } else {
+        result(nil)
+      }
+    case "writeUiPrefs":
+      let content = args["content"] as? String ?? ""
+      if let url = uiPrefsFileURL() {
+        try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try? content.write(to: url, atomically: true, encoding: .utf8)
+      }
+      result(true)
+    case "openExternalUrl":
+      let raw = (args["url"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+      if let url = URL(string: raw), let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https" {
+        DispatchQueue.main.async {
+          UIApplication.shared.open(url, options: [:]) { ok in
+            result(ok)
+          }
+        }
+      } else {
+        result(false)
+      }
     default:
       result(FlutterMethodNotImplemented)
     }
+  }
+
+  private func uiPrefsFileURL() -> URL? {
+    FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first?
+      .appendingPathComponent("Porta", isDirectory: true)
+      .appendingPathComponent("ui-prefs.json")
   }
 
   private func appLockFileURL() -> URL? {
