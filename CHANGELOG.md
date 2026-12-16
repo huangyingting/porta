@@ -4,6 +4,19 @@ All notable production milestones of **Porta** are documented here.
 Every release is signed with Porta's pinned offline signing certificate and
 verified via `SHA256SUMS.sig`.
 
+## [0.1.91] — Restore Quick Bottom Sheets & Deduplicate China Direct Badge
+
+- **Restore Native Mobile Bottom Sheets (#193):** Restored draggable bottom
+  sheets (`showModalBottomSheet`) on compact mobile for the two quick-access
+  sheets (**Switch Node** on Connect and **Add / Edit Profile**), while keeping
+  secondary Settings and detail screens (**Account & Devices**, **Security &
+  Backup**, **Network Diagnostics**, **Share Profile**, **Gateway Exit Nodes**,
+  **Per-App Split-Tunnel Picker**, and **Connection Log**) as native full-screen
+  pushed pages.
+- **Deduplicate China Direct Indicator (#193):** Removed the redundant read-only
+  `China Direct` (`大陆直连`) status pill on `StatusHeroCard` whenever the
+  interactive one-tap `China Direct` / `Global Mode` toggle chip is present.
+
 ## [0.1.90] — Full-Screen Mobile Push Pages, Render/Data-Plane/Standby Fast-Wake & Authenticated Copy-Link
 
 - **Full-Screen Mobile Push Pages (#191):** Replaced all 8 compact-mobile popup

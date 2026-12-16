@@ -445,7 +445,7 @@ class StatusHeroCard extends StatelessWidget {
         ),
       );
     }
-    if (profile != null && profile.bypassChina) {
+    if (profile != null && profile.bypassChina && onToggleBypassChina == null) {
       pills.add(
         _MetaPill(
           label: strings.chinaDirect,
