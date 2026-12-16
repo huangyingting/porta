@@ -30,12 +30,15 @@ straight to the reference they need.
 | [Architecture](architecture.md) | [系统架构](zh-CN/architecture.md) | MASQUE `CONNECT-IP` (HTTP/3), multi-lane HTTP/2, WebSocket CDN rescue, automatic MTU selection, browser handshake profiles, unified Flutter client bridges, and global fleet topology. |
 | [Endpoint reference](endpoints.md) | [接口参考](zh-CN/endpoints.md) | Public browser routes, tunnel/proxy/manifest/federation endpoints, loopback operations API, and device attestation contracts. |
 | [Threat model](threat-model.md) | [威胁模型](zh-CN/threat-model.md) | Protected properties, operator responsibilities, network observability boundaries, and operational limits. |
+| [Mobile performance & battery engineering](mobile-performance-and-battery.md) | [移动端省电与性能工程手册](zh-CN/mobile-performance-and-battery.md) | Coordinated keepalives, Android/iOS Smart Idle Standby, zero-probe TLS 1.3 fast wake, 32-packet TUN batching, kernel/wire profiling methodology, and Flutter UI rendering rules. |
+| [Security hardening & DPI evasion engineering](security-and-evasion-engineering.md) | [安全加固与 DPI 抗审查工程复盘](zh-CN/security-and-evasion-engineering.md) | Live OpenGFW-verified DPI evasion tiers, ECH, active-probe stealth, `/v1/portal-ticket` fragment auth, keyless federation, and fail-closed security invariants. |
 
 ### Track 4 — Developers & Release Engineering
 
 | Guide | Chinese | What it covers |
 | --- | --- | --- |
 | [Development and releases](development.md) | [开发与发布](zh-CN/development.md) | Repository layout, toolchain requirements, local test/validation matrix, Android signing, browser fingerprinting, fuzzing, and unified CI/CD release workflows. |
+| [Cross-platform & CI/CD lessons](engineering-lessons.md) | [跨平台与 CI/CD 踩坑录](zh-CN/engineering-lessons.md) | Real-world Linux/nftables/GLIBC/IPv6 quirks, Windows/Android/Apple bridge fixes, mobile bottom-sheet vs push-page UX guidelines, and GitHub Actions release patterns. |
 | [Unified Flutter app (`app/`)](../app/README.md) | — | Cross-platform Flutter UI architecture, native platform bridges (`LinuxSocketBackend`, `WindowsFfiBackend`, `MethodChannelBackend`), and build/test commands. |
 | [Apple `PortaKit` (`apple/`)](../apple/README.md) | — | `NEPacketTunnelProvider` extension, Secure Enclave/Keychain identity, `Porta.xcframework`, and App Store / TestFlight distribution. |
 
