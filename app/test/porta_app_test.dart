@@ -21,6 +21,7 @@ import 'package:porta_app/services/profile_backup.dart';
 import 'package:porta_app/services/update_checker.dart';
 import 'package:porta_app/theme/porta_theme.dart';
 import 'package:porta_app/theme/responsive.dart';
+import 'package:porta_app/widgets/porta_select_field.dart';
 import 'package:porta_app/widgets/profile_card.dart';
 import 'package:porta_app/widgets/profile_editor_sheet.dart';
 import 'package:porta_app/widgets/security_backup_dialog.dart';
@@ -33,7 +34,7 @@ class _FakeBackend extends PortaBackend {
 
   PortaSnapshot state = const PortaSnapshot(
     platform: 'linux',
-    version: '0.1.91',
+    version: '0.1.92',
     selectedProfileId: 'p1',
     status: 'Disconnected',
     detail: 'Choose a profile to connect securely.',
@@ -2277,6 +2278,108 @@ void main() {
       'https://porta-sg.i-csu.org/join#invite=copy-ticket-999',
     );
     ctrl.dispose();
+  });
+
+  test('buildPortaTheme maps Material 3 surfaces to Porta slate ramp with zero sage tint',
+      () {
+    for (final brightness in Brightness.values) {
+      final theme = buildPortaTheme(brightness);
+      final palette =
+          brightness == Brightness.dark ? PortaPalette.dark : PortaPalette.light;
+      expect(theme.colorScheme.surfaceTint, Colors.transparent);
+      expect(theme.colorScheme.surface, palette.surface);
+      expect(theme.colorScheme.surfaceContainerHigh, palette.surfaceElevated);
+      expect(theme.dialogTheme.backgroundColor, palette.surface);
+      expect(theme.bottomSheetTheme.backgroundColor, palette.surface);
+      expect(theme.chipTheme.backgroundColor, palette.surfaceElevated);
+      expect(theme.popupMenuTheme.color, palette.surfaceElevated);
+    }
+  });
+
+  testWidgets('PortaSelectField renders native picker per platform (Android sheet, iOS action sheet, Desktop popup)',
+      (WidgetTester tester) async {
+    const opts = <PortaSelectOption<String>>[
+      PortaSelectOption<String>(value: 'auto', label: 'Auto'),
+      PortaSelectOption<String>(value: 'h3', label: 'HTTP/3 (QUIC)'),
+      PortaSelectOption<String>(value: 'h2', label: 'HTTP/2 (TLS)'),
+    ];
+
+    // 1. Android / compact mobile -> draggable Material BottomSheet.
+    var pickedAndroid = 'auto';
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: buildPortaTheme(Brightness.dark),
+        home: Scaffold(
+          body: StatefulBuilder(
+            builder: (_, setState) => PortaSelectField<String>(
+              label: 'Transport',
+              value: pickedAndroid,
+              options: opts,
+              cancelLabel: 'Cancel',
+              onChanged: (v) => setState(() => pickedAndroid = v),
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.tap(find.text('Auto'));
+    await tester.pumpAndSettle();
+    expect(find.byType(BottomSheet), findsOneWidget);
+    await tester.tap(find.text('HTTP/2 (TLS)'));
+    await tester.pumpAndSettle();
+    expect(pickedAndroid, 'h2');
+
+    // 2. iOS -> native CupertinoActionSheet.
+    var pickedIos = 'auto';
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: buildPortaTheme(Brightness.dark),
+        home: Scaffold(
+          body: StatefulBuilder(
+            builder: (_, setState) => PortaSelectField<String>(
+              label: 'Transport',
+              value: pickedIos,
+              options: opts,
+              cancelLabel: 'Cancel',
+              useCupertino: true,
+              onChanged: (v) => setState(() => pickedIos = v),
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.tap(find.text('Auto'));
+    await tester.pumpAndSettle();
+    expect(find.byType(CupertinoActionSheet), findsOneWidget);
+    await tester.tap(find.text('HTTP/3 (QUIC)'));
+    await tester.pumpAndSettle();
+    expect(pickedIos, 'h3');
+
+    // 3. Desktop -> Porta-themed PopupMenu.
+    var pickedDesktop = 'auto';
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: buildPortaTheme(Brightness.dark),
+        home: Scaffold(
+          body: StatefulBuilder(
+            builder: (_, setState) => PortaSelectField<String>(
+              label: 'Transport',
+              value: pickedDesktop,
+              options: opts,
+              cancelLabel: 'Cancel',
+              usePopupMenu: true,
+              onChanged: (v) => setState(() => pickedDesktop = v),
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.tap(find.text('Auto'));
+    await tester.pumpAndSettle();
+    expect(find.byType(PopupMenuItem<String>), findsNWidgets(3));
+    await tester.tap(find.text('HTTP/3 (QUIC)'));
+    await tester.pumpAndSettle();
+    expect(pickedDesktop, 'h3');
   });
 }
 

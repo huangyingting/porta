@@ -104,13 +104,54 @@ class PortaPalette {
 ThemeData buildPortaTheme(Brightness brightness) {
   final palette =
       brightness == Brightness.dark ? PortaPalette.dark : PortaPalette.light;
+  final isDark = brightness == Brightness.dark;
+  final surfaceLowest =
+      isDark ? const Color(0xFF070C17) : const Color(0xFFF8FAFC);
+  final surfaceHigh =
+      isDark ? const Color(0xFF1E293B) : const Color(0xFFF1F5F9);
+  final surfaceHighest =
+      isDark ? const Color(0xFF263347) : const Color(0xFFE2E8F0);
+
+  final containerBg =
+      isDark ? const Color(0xFF0F2E2A) : const Color(0xFFD1FAE5);
+  final containerFg =
+      isDark ? const Color(0xFF34D399) : const Color(0xFF065F46);
+  final focusedLabelColor =
+      isDark ? palette.accent : const Color(0xFF047857);
+
+  // Explicit slate surface ramp eliminates Material 3's sage-green seed tint
+  // on dialogs, bottom sheets, menus, chips, switches, and tonal buttons.
   final scheme = ColorScheme.fromSeed(
     seedColor: palette.accent,
     brightness: brightness,
+  ).copyWith(
     primary: palette.accent,
-    surface: palette.surface,
+    onPrimary: Colors.white,
+    primaryContainer: containerBg,
+    onPrimaryContainer: containerFg,
+    secondary: palette.info,
+    onSecondary: Colors.white,
+    secondaryContainer: containerBg,
+    onSecondaryContainer: containerFg,
     error: palette.danger,
+    onError: Colors.white,
+    surface: palette.surface,
+    onSurface: palette.textPrimary,
+    onSurfaceVariant: palette.textSecondary,
+    surfaceTint: Colors.transparent,
+    surfaceContainerLowest: surfaceLowest,
+    surfaceContainerLow: palette.bg,
+    surfaceContainer: palette.surface,
+    surfaceContainerHigh: palette.surfaceElevated,
+    surfaceContainerHighest: surfaceHighest,
+    outline: palette.borderStrong,
+    outlineVariant: palette.border,
   );
+
+  final buttonShape = RoundedRectangleBorder(
+    borderRadius: BorderRadius.circular(12),
+  );
+
   return ThemeData(
     useMaterial3: true,
     brightness: brightness,
@@ -121,12 +162,42 @@ ThemeData buildPortaTheme(Brightness brightness) {
     appBarTheme: AppBarTheme(
       backgroundColor: palette.bg,
       foregroundColor: palette.textPrimary,
+      surfaceTintColor: Colors.transparent,
       elevation: 0,
       scrolledUnderElevation: 0,
     ),
     inputDecorationTheme: InputDecorationTheme(
       filled: true,
       fillColor: palette.surfaceElevated,
+      labelStyle: TextStyle(color: palette.textSecondary, fontSize: 13.5),
+      floatingLabelStyle: WidgetStateTextStyle.resolveWith((states) {
+        if (states.contains(WidgetState.error)) {
+          return TextStyle(
+            color: palette.danger,
+            fontSize: 13,
+            fontWeight: FontWeight.w600,
+          );
+        }
+        if (states.contains(WidgetState.disabled)) {
+          return TextStyle(color: palette.textMuted, fontSize: 13);
+        }
+        if (states.contains(WidgetState.focused)) {
+          return TextStyle(
+            color: focusedLabelColor,
+            fontSize: 13,
+            fontWeight: FontWeight.w600,
+          );
+        }
+        return TextStyle(
+          color: palette.textSecondary,
+          fontSize: 13,
+          fontWeight: FontWeight.w500,
+        );
+      }),
+      hintStyle: TextStyle(color: palette.textMuted, fontSize: 13.5),
+      helperStyle: TextStyle(color: palette.textMuted, fontSize: 11.5),
+      prefixIconColor: palette.textSecondary,
+      suffixIconColor: palette.textSecondary,
       border: OutlineInputBorder(
         borderRadius: BorderRadius.circular(12),
         borderSide: BorderSide(color: palette.border),
@@ -139,7 +210,176 @@ ThemeData buildPortaTheme(Brightness brightness) {
         borderRadius: BorderRadius.circular(12),
         borderSide: BorderSide(color: palette.accent, width: 1.5),
       ),
+      errorBorder: OutlineInputBorder(
+        borderRadius: BorderRadius.circular(12),
+        borderSide: BorderSide(color: palette.danger),
+      ),
+      focusedErrorBorder: OutlineInputBorder(
+        borderRadius: BorderRadius.circular(12),
+        borderSide: BorderSide(color: palette.danger, width: 1.5),
+      ),
       contentPadding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+    ),
+    chipTheme: ChipThemeData(
+      backgroundColor: palette.surfaceElevated,
+      selectedColor: palette.accentSoft,
+      disabledColor: palette.surface,
+      surfaceTintColor: Colors.transparent,
+      shadowColor: Colors.transparent,
+      checkmarkColor: palette.accent,
+      side: WidgetStateBorderSide.resolveWith((states) {
+        if (states.contains(WidgetState.selected)) {
+          return BorderSide(color: palette.accent.withValues(alpha: 0.65));
+        }
+        return BorderSide(color: palette.border);
+      }),
+      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+      labelStyle: TextStyle(
+        fontSize: 12,
+        fontWeight: FontWeight.w500,
+        color: palette.textPrimary,
+      ),
+      secondaryLabelStyle: TextStyle(
+        fontSize: 12,
+        fontWeight: FontWeight.w600,
+        color: palette.accent,
+      ),
+      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+    ),
+    dialogTheme: DialogThemeData(
+      backgroundColor: palette.surface,
+      surfaceTintColor: Colors.transparent,
+      elevation: isDark ? 12 : 6,
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(20),
+        side: BorderSide(color: palette.borderStrong),
+      ),
+      titleTextStyle: TextStyle(
+        fontSize: 17,
+        fontWeight: FontWeight.w700,
+        color: palette.textPrimary,
+      ),
+      contentTextStyle: TextStyle(
+        fontSize: 13.5,
+        color: palette.textSecondary,
+      ),
+    ),
+    bottomSheetTheme: BottomSheetThemeData(
+      backgroundColor: palette.surface,
+      modalBackgroundColor: palette.surface,
+      surfaceTintColor: Colors.transparent,
+      dragHandleColor: palette.borderStrong,
+      dragHandleSize: const Size(36, 4),
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(22)),
+      ),
+    ),
+    popupMenuTheme: PopupMenuThemeData(
+      color: palette.surfaceElevated,
+      surfaceTintColor: Colors.transparent,
+      elevation: 8,
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(14),
+        side: BorderSide(color: palette.borderStrong),
+      ),
+      textStyle: TextStyle(fontSize: 13.5, color: palette.textPrimary),
+    ),
+    dropdownMenuTheme: DropdownMenuThemeData(
+      menuStyle: MenuStyle(
+        backgroundColor: WidgetStatePropertyAll<Color>(palette.surfaceElevated),
+        surfaceTintColor: const WidgetStatePropertyAll<Color>(Colors.transparent),
+        shape: WidgetStatePropertyAll<OutlinedBorder>(
+          RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(14),
+            side: BorderSide(color: palette.borderStrong),
+          ),
+        ),
+      ),
+    ),
+    switchTheme: SwitchThemeData(
+      thumbColor: WidgetStateProperty.resolveWith((states) {
+        if (states.contains(WidgetState.disabled)) {
+          if (states.contains(WidgetState.selected)) {
+            return palette.surface;
+          }
+          return palette.textPrimary.withValues(alpha: 0.38);
+        }
+        if (states.contains(WidgetState.selected)) {
+          return Colors.white;
+        }
+        return isDark ? palette.textSecondary : const Color(0xFF475569);
+      }),
+      trackColor: WidgetStateProperty.resolveWith((states) {
+        if (states.contains(WidgetState.disabled)) {
+          return palette.textPrimary.withValues(alpha: 0.12);
+        }
+        if (states.contains(WidgetState.selected)) {
+          return palette.accent;
+        }
+        return isDark ? surfaceHigh : surfaceHighest;
+      }),
+      trackOutlineColor: WidgetStateProperty.resolveWith((states) {
+        if (states.contains(WidgetState.selected)) {
+          return Colors.transparent;
+        }
+        if (states.contains(WidgetState.disabled)) {
+          return palette.textPrimary.withValues(alpha: 0.12);
+        }
+        return palette.borderStrong;
+      }),
+    ),
+    checkboxTheme: CheckboxThemeData(
+      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(5)),
+      fillColor: WidgetStateProperty.resolveWith((states) {
+        if (states.contains(WidgetState.disabled)) {
+          if (states.contains(WidgetState.selected)) {
+            return palette.textMuted.withValues(alpha: 0.38);
+          }
+          return Colors.transparent;
+        }
+        if (states.contains(WidgetState.selected)) {
+          return palette.accent;
+        }
+        return Colors.transparent;
+      }),
+      checkColor: const WidgetStatePropertyAll<Color>(Colors.white),
+      side: WidgetStateBorderSide.resolveWith((states) {
+        if (states.contains(WidgetState.selected)) {
+          return BorderSide.none;
+        }
+        if (states.contains(WidgetState.disabled)) {
+          return BorderSide(
+            color: palette.textMuted.withValues(alpha: 0.38),
+            width: 1.5,
+          );
+        }
+        return BorderSide(color: palette.textMuted, width: 1.5);
+      }),
+    ),
+    filledButtonTheme: FilledButtonThemeData(
+      style: FilledButton.styleFrom(
+        shape: buttonShape,
+        textStyle: const TextStyle(fontWeight: FontWeight.w600),
+      ),
+    ),
+    outlinedButtonTheme: OutlinedButtonThemeData(
+      style: OutlinedButton.styleFrom(
+        foregroundColor: palette.textPrimary,
+        side: BorderSide(color: palette.borderStrong),
+        shape: buttonShape,
+        textStyle: const TextStyle(fontWeight: FontWeight.w500),
+      ),
+    ),
+    textButtonTheme: TextButtonThemeData(
+      style: TextButton.styleFrom(
+        foregroundColor: palette.accent,
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+        textStyle: const TextStyle(fontWeight: FontWeight.w600),
+      ),
+    ),
+    progressIndicatorTheme: ProgressIndicatorThemeData(
+      color: palette.accent,
+      linearTrackColor: palette.border,
     ),
     snackBarTheme: SnackBarThemeData(
       behavior: SnackBarBehavior.floating,

@@ -102,9 +102,13 @@ class _ShareProfileDialogState extends State<ShareProfileDialog> {
 
   Widget _buildContent(PortaPalette palette, PortaStrings s, String? uri) {
     if (_loading) {
-      return const Padding(
-        padding: EdgeInsets.symmetric(vertical: 20),
-        child: Center(child: CircularProgressIndicator()),
+      return Padding(
+        padding: const EdgeInsets.symmetric(vertical: 20),
+        child: Center(
+          child: widget.useCupertino
+              ? const CupertinoActivityIndicator(radius: 12)
+              : CircularProgressIndicator(color: palette.accent),
+        ),
       );
     }
     if (_error != null || uri == null) {
