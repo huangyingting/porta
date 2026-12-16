@@ -5,6 +5,7 @@ import 'package:flutter/services.dart';
 import '../l10n/strings.dart';
 import '../models/porta_models.dart';
 import '../theme/porta_theme.dart';
+import 'porta_select_field.dart';
 
 class ProfileEditorSheet extends StatefulWidget {
   const ProfileEditorSheet({
@@ -599,21 +600,35 @@ class _ProfileEditorSheetState extends State<ProfileEditorSheet> {
                 ),
               ),
               const SizedBox(height: 12),
-              DropdownButtonFormField<String>(
+              PortaSelectField<String>(
                 key: ValueKey<String>('transport-$_transport'),
-                initialValue: _transport,
-                isExpanded: true,
-                decoration: InputDecoration(labelText: s.transport),
-                items: <DropdownMenuItem<String>>[
-                  DropdownMenuItem(value: 'auto', child: Text(s.transportAuto)),
-                  DropdownMenuItem(value: 'prefer-h2', child: Text(s.transportPreferH2)),
-                  DropdownMenuItem(value: 'h3', child: Text(s.transportH3)),
-                  DropdownMenuItem(value: 'h2', child: Text(s.transportH2)),
-                  DropdownMenuItem(value: 'ws', child: Text(s.transportWs)),
+                label: s.transport,
+                value: _transport,
+                cancelLabel: s.cancel,
+                useCupertino: widget.isIOS,
+                usePopupMenu: widget.asDialog,
+                options: <PortaSelectOption<String>>[
+                  PortaSelectOption<String>(
+                    value: 'auto',
+                    label: s.transportAuto,
+                    subtitle: s.t(
+                      'Fastest automatic failover across QUIC, H2 & WS',
+                      '自动在 QUIC、HTTP/2 与 WebSocket 间择优切换',
+                    ),
+                  ),
+                  PortaSelectOption<String>(
+                    value: 'prefer-h2',
+                    label: s.transportPreferH2,
+                    subtitle: s.t(
+                      'Best when ISP throttles UDP / QUIC',
+                      '运营商限速或封锁 UDP 时优先使用',
+                    ),
+                  ),
+                  PortaSelectOption<String>(value: 'h3', label: s.transportH3),
+                  PortaSelectOption<String>(value: 'h2', label: s.transportH2),
+                  PortaSelectOption<String>(value: 'ws', label: s.transportWs),
                 ],
-                onChanged: (v) {
-                  if (v != null) setState(() => _transport = v);
-                },
+                onChanged: (v) => setState(() => _transport = v),
               ),
               const SizedBox(height: 10),
               InkWell(
@@ -658,50 +673,62 @@ class _ProfileEditorSheetState extends State<ProfileEditorSheet> {
                 ),
                 if (widget.supportsBrowserFingerprint) ...<Widget>[
                   const SizedBox(height: 12),
-                  DropdownButtonFormField<String>(
+                  PortaSelectField<String>(
                     key: ValueKey<String>('browser-$_browser'),
-                    initialValue: _browser,
-                    decoration: InputDecoration(labelText: s.browserProfile),
-                    items: const <DropdownMenuItem<String>>[
-                      DropdownMenuItem(value: 'auto', child: Text('Auto')),
-                      DropdownMenuItem(value: 'chrome', child: Text('Chrome')),
-                      DropdownMenuItem(value: 'edge', child: Text('Edge')),
-                      DropdownMenuItem(value: 'firefox', child: Text('Firefox')),
+                    label: s.browserProfile,
+                    value: _browser,
+                    cancelLabel: s.cancel,
+                    useCupertino: widget.isIOS,
+                    usePopupMenu: widget.asDialog,
+                    options: const <PortaSelectOption<String>>[
+                      PortaSelectOption<String>(value: 'auto', label: 'Auto'),
+                      PortaSelectOption<String>(value: 'chrome', label: 'Chrome'),
+                      PortaSelectOption<String>(value: 'edge', label: 'Edge'),
+                      PortaSelectOption<String>(value: 'firefox', label: 'Firefox'),
                     ],
-                    onChanged: (v) {
-                      if (v != null) setState(() => _browser = v);
-                    },
+                    onChanged: (v) => setState(() => _browser = v),
                   ),
                 ],
                 const SizedBox(height: 12),
-                DropdownButtonFormField<String>(
+                PortaSelectField<String>(
                   key: ValueKey<String>('evasion-$_evasion'),
-                  initialValue: _evasion,
-                  decoration: InputDecoration(labelText: s.evasionMode),
-                  items: <DropdownMenuItem<String>>[
-                    DropdownMenuItem(value: 'auto', child: Text(s.evasionAuto)),
-                    DropdownMenuItem(value: 'aggressive', child: Text(s.evasionAggressive)),
-                    DropdownMenuItem(value: 'off', child: Text(s.evasionOff)),
+                  label: s.evasionMode,
+                  value: _evasion,
+                  cancelLabel: s.cancel,
+                  useCupertino: widget.isIOS,
+                  usePopupMenu: widget.asDialog,
+                  options: <PortaSelectOption<String>>[
+                    PortaSelectOption<String>(value: 'auto', label: s.evasionAuto),
+                    PortaSelectOption<String>(
+                      value: 'aggressive',
+                      label: s.evasionAggressive,
+                    ),
+                    PortaSelectOption<String>(value: 'off', label: s.evasionOff),
                     if (_evasion == 'custom')
-                      DropdownMenuItem(value: 'custom', child: Text(s.evasionCustom)),
+                      PortaSelectOption<String>(
+                        value: 'custom',
+                        label: s.evasionCustom,
+                      ),
                   ],
-                  onChanged: (v) {
-                    if (v != null) setState(() => _evasion = v);
-                  },
+                  onChanged: (v) => setState(() => _evasion = v),
                 ),
                 const SizedBox(height: 12),
-                DropdownButtonFormField<String>(
+                PortaSelectField<String>(
                   key: ValueKey<String>('tls-ech-$_tlsEch'),
-                  initialValue: _tlsEch,
-                  decoration: InputDecoration(labelText: s.tlsEchMode),
-                  items: <DropdownMenuItem<String>>[
-                    DropdownMenuItem(value: 'auto', child: Text(s.tlsEchAuto)),
-                    DropdownMenuItem(value: 'require', child: Text(s.tlsEchRequire)),
-                    DropdownMenuItem(value: 'off', child: Text(s.tlsEchOff)),
+                  label: s.tlsEchMode,
+                  value: _tlsEch,
+                  cancelLabel: s.cancel,
+                  useCupertino: widget.isIOS,
+                  usePopupMenu: widget.asDialog,
+                  options: <PortaSelectOption<String>>[
+                    PortaSelectOption<String>(value: 'auto', label: s.tlsEchAuto),
+                    PortaSelectOption<String>(
+                      value: 'require',
+                      label: s.tlsEchRequire,
+                    ),
+                    PortaSelectOption<String>(value: 'off', label: s.tlsEchOff),
                   ],
-                  onChanged: (v) {
-                    if (v != null) setState(() => _tlsEch = v);
-                  },
+                  onChanged: (v) => setState(() => _tlsEch = v),
                 ),
                 const SizedBox(height: 12),
                 TextFormField(
@@ -787,18 +814,25 @@ class _ProfileEditorSheetState extends State<ProfileEditorSheet> {
                 ],
                 if (widget.supportsPerAppSplitTunnel) ...<Widget>[
                   const SizedBox(height: 12),
-                  DropdownButtonFormField<String>(
+                  PortaSelectField<String>(
                     key: ValueKey<String>('app-mode-$_appMode'),
-                    initialValue: _appMode,
-                    decoration: InputDecoration(labelText: s.appSplitTitle),
-                    items: <DropdownMenuItem<String>>[
-                      DropdownMenuItem(value: 'all', child: Text(s.appModeAll)),
-                      DropdownMenuItem(value: 'except', child: Text(s.appModeExcept)),
-                      DropdownMenuItem(value: 'only', child: Text(s.appModeOnly)),
+                    label: s.appSplitTitle,
+                    value: _appMode,
+                    cancelLabel: s.cancel,
+                    useCupertino: widget.isIOS,
+                    usePopupMenu: widget.asDialog,
+                    options: <PortaSelectOption<String>>[
+                      PortaSelectOption<String>(value: 'all', label: s.appModeAll),
+                      PortaSelectOption<String>(
+                        value: 'except',
+                        label: s.appModeExcept,
+                      ),
+                      PortaSelectOption<String>(
+                        value: 'only',
+                        label: s.appModeOnly,
+                      ),
                     ],
-                    onChanged: (v) {
-                      if (v != null) setState(() => _appMode = v);
-                    },
+                    onChanged: (v) => setState(() => _appMode = v),
                   ),
                   if (_appMode != 'all') ...<Widget>[
                     const SizedBox(height: 8),
@@ -856,32 +890,38 @@ class _ProfileEditorSheetState extends State<ProfileEditorSheet> {
                   ),
                 if (widget.supportsTrustedWifiSsids) ...<Widget>[
                   const SizedBox(height: 8),
-                  DropdownButtonFormField<String>(
+                  PortaSelectField<String>(
                     key: ValueKey<String>('ondemand-$_onDemandMode'),
-                    initialValue: _onDemandMode,
-                    isExpanded: true,
-                    decoration: InputDecoration(labelText: s.onDemandModeLabel),
-                    items: <DropdownMenuItem<String>>[
-                      DropdownMenuItem(value: 'off', child: Text(s.onDemandOff)),
-                      DropdownMenuItem(value: 'always', child: Text(s.onDemandAlways)),
-                      DropdownMenuItem(
-                        value: 'untrusted_wifi',
-                        child: Text(s.onDemandUntrustedWifi),
+                    label: s.onDemandModeLabel,
+                    value: _onDemandMode,
+                    cancelLabel: s.cancel,
+                    useCupertino: widget.isIOS,
+                    usePopupMenu: widget.asDialog,
+                    options: <PortaSelectOption<String>>[
+                      PortaSelectOption<String>(value: 'off', label: s.onDemandOff),
+                      PortaSelectOption<String>(
+                        value: 'always',
+                        label: s.onDemandAlways,
                       ),
-                      DropdownMenuItem(value: 'wifi_only', child: Text(s.onDemandWifiOnly)),
+                      PortaSelectOption<String>(
+                        value: 'untrusted_wifi',
+                        label: s.onDemandUntrustedWifi,
+                      ),
+                      PortaSelectOption<String>(
+                        value: 'wifi_only',
+                        label: s.onDemandWifiOnly,
+                      ),
                       if (widget.isIOS)
-                        DropdownMenuItem(
+                        PortaSelectOption<String>(
                           value: 'cellular_only',
-                          child: Text(s.onDemandCellularOnly),
+                          label: s.onDemandCellularOnly,
                         ),
                     ],
                     onChanged: (v) {
-                      if (v != null) {
-                        setState(() {
-                          _onDemandMode = v;
-                          _connectAtLogin = v != 'off';
-                        });
-                      }
+                      setState(() {
+                        _onDemandMode = v;
+                        _connectAtLogin = v != 'off';
+                      });
                     },
                   ),
                 ],

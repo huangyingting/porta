@@ -4,6 +4,27 @@ All notable production milestones of **Porta** are documented here.
 Every release is signed with Porta's pinned offline signing certificate and
 verified via `SHA256SUMS.sig`.
 
+## [0.1.92] — Platform-Native Selectors, Full Slate Theme Overhaul & Engineering Playbooks
+
+- **Platform-Native Selectors (`PortaSelectField`) (#197):** Replaced all 6 raw
+  Material 2 `DropdownButtonFormField` controls in `ProfileEditorSheet`
+  (transport, browser fingerprint, DPI evasion, TLS ECH, per-app split mode,
+  and On-Demand auto-connect) with a unified `PortaSelectField<T>` that opens a
+  native `CupertinoActionSheet` on iOS, a themed draggable Material 3 bottom
+  sheet with emerald checkmark highlight on Android/mobile, and a themed rounded
+  popup menu on desktop (unfocusing active text inputs cleanly before opening).
+- **Complete Porta Slate Theme Overhaul (#197):** Explicitly mapped all
+  Material 3 `ColorScheme` `surfaceContainer*` roles to Porta's slate palette
+  with `surfaceTint: Colors.transparent` and opaque WCAG-AA emerald containers,
+  eliminating M3's muddy sage-green seed tints across dialogs, bottom sheets,
+  menus, chips, switches, checkboxes, buttons, inputs (including stateful
+  error/focused floating labels), and progress indicators in both light and dark
+  modes.
+- **Bilingual Engineering Playbooks (#195):** Added three comprehensive English
+  & `zh-CN` engineering guides linked from `docs/README.md`:
+  `mobile-performance-and-battery.md`, `security-and-evasion-engineering.md`,
+  and `engineering-lessons.md`.
+
 ## [0.1.91] — Restore Quick Bottom Sheets & Deduplicate China Direct Badge
 
 - **Restore Native Mobile Bottom Sheets (#193):** Restored draggable bottom

@@ -436,7 +436,7 @@ class _SettingsViewState extends State<SettingsView>
             title: _s.powerSection,
             palette: palette,
             children: <Widget>[
-              SwitchListTile(
+              SwitchListTile.adaptive(
                 secondary: Icon(Icons.bolt_rounded, color: palette.accent),
                 title: Text(_s.smartStandbyTitle),
                 subtitle: Text(
@@ -497,7 +497,7 @@ class _SettingsViewState extends State<SettingsView>
           title: _s.appearanceSection,
           palette: palette,
           children: <Widget>[
-            SwitchListTile(
+            SwitchListTile.adaptive(
               secondary: Icon(
                 palette.isDark ? Icons.dark_mode_rounded : Icons.light_mode_rounded,
                 color: palette.warning,

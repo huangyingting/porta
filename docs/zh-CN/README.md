@@ -28,12 +28,15 @@
 | [系统架构](architecture.md) | [Architecture](../architecture.md) | MASQUE `CONNECT-IP`（HTTP/3）、多通道 HTTP/2、CDN WebSocket 救援、自动 MTU 协商、浏览器握手指纹、统一 Flutter 客户端桥接与全球集群拓扑。 |
 | [接口参考](endpoints.md) | [Endpoint reference](../endpoints.md) | 公开浏览器路由、隧道/代理/清单/联邦端点、回环运维接口、`porta://profile` 格式与硬件证明接口规范。 |
 | [威胁模型](threat-model.md) | [Threat model](../threat-model.md) | 密码学与系统受保护属性、运维方职责、网络层可观测属性及明确的安全与运行边界。 |
+| [移动端省电与性能工程手册](mobile-performance-and-battery.md) | [Mobile performance & battery engineering](../mobile-performance-and-battery.md) | 端云协同保活、Android/iOS 智能零耗电休眠与零探测快路径唤醒、32 包 TUN 批量读写、工具剖析实证与 Flutter UI 渲染规范。 |
+| [安全加固与 DPI 抗审查工程复盘](security-and-evasion-engineering.md) | [Security hardening & DPI evasion engineering](../security-and-evasion-engineering.md) | OpenGFW 实测分层 DPI 规避、ECH、主动探测隐蔽性、`/v1/portal-ticket` 免密票据、无密钥联邦与全栈 Fail-Closed 安全不变量。 |
 
 ### 轨道四：研发、客户端源码与发布
 
 | 简体中文 | English | 覆盖内容 |
 | --- | --- | --- |
 | [开发与发布](development.md) | [Development and releases](../development.md) | 仓库结构、工具链矩阵、本地验证命令矩阵、Android 签名策略、浏览器指纹抓取、模糊测试与统一 CI/CD 发布流水线。 |
+| [跨平台与 CI/CD 踩坑录](engineering-lessons.md) | [Cross-platform & CI/CD lessons](../engineering-lessons.md) | Linux `nftables`/`GLIBC`/IPv6 实战坑、Windows/Android/Apple 原生桥接修复、移动端抽屉与推入页设计边界、统一发布流水线避坑指南。 |
 | — | [统一 Flutter 应用（`app/`）](../../app/README.md) | 跨平台 Flutter UI 架构、三大原生桥接（`LinuxSocketBackend`、`WindowsFfiBackend`、`MethodChannelBackend`）与运行时安全不变量。 |
 | — | [Apple `PortaKit`（`apple/`）](../../apple/README.md) | `NEPacketTunnelProvider` 扩展、安全隔区/钥匙串设备身份、`Porta.xcframework` 及 App Store / TestFlight 分发流程。 |
 
