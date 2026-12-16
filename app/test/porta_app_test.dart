@@ -33,7 +33,7 @@ class _FakeBackend extends PortaBackend {
 
   PortaSnapshot state = const PortaSnapshot(
     platform: 'linux',
-    version: '0.1.90',
+    version: '0.1.91',
     selectedProfileId: 'p1',
     status: 'Disconnected',
     detail: 'Choose a profile to connect securely.',
@@ -2088,7 +2088,7 @@ void main() {
     ctrl.dispose();
   });
 
-  testWidgets('Mobile compact layout lazy-mounts tabs and pushes full-screen pages instead of dialogs',
+  testWidgets('Mobile compact layout lazy-mounts tabs, keeps bottom sheets for quick actions, pushes pages for settings & deduplicates China Direct badge',
       (WidgetTester tester) async {
     tester.view.physicalSize = const Size(390, 844);
     tester.view.devicePixelRatio = 1.0;
@@ -2109,6 +2109,7 @@ void main() {
           name: 'SG Node',
           serverUrl: 'https://porta-sg.i-csu.org:443',
           backupServers: <String>['https://porta-jp.i-csu.org:443'],
+          bypassChina: true,
           selected: true,
         ),
       ],
@@ -2121,13 +2122,17 @@ void main() {
     expect(find.byType(SettingsView), findsNothing);
     expect(find.byType(ProfileCard), findsNothing);
 
-    // Tapping Active Node pushes full-screen Switch Node page (no BottomSheet/Dialog).
+    // China Direct appears exactly once on the Connect hero card (interactive toggle chip only,
+    // no duplicate read-only pill above it).
+    expect(find.text('China Direct'), findsOneWidget);
+
+    // Tapping Active Node opens the native draggable Switch Node BottomSheet.
     await tester.tap(find.text('SG · SG Node'));
     await tester.pumpAndSettle();
     expect(find.text('Switch Node'), findsOneWidget);
+    expect(find.byType(BottomSheet), findsOneWidget);
     expect(find.byType(AlertDialog), findsNothing);
-    expect(find.byType(BottomSheet), findsNothing);
-    await tester.pageBack();
+    Navigator.of(tester.element(find.text('Switch Node'))).pop();
     await tester.pumpAndSettle();
 
     // Tapping Settings tab mounts SettingsView and pushes Security & Backup as a full page.
@@ -2147,7 +2152,7 @@ void main() {
     await tester.pageBack();
     await tester.pumpAndSettle();
 
-    // Tapping Profiles tab mounts ProfileCard and Add Profile pushes full-screen editor page.
+    // Tapping Profiles tab mounts ProfileCard and Add Profile opens ProfileEditorSheet bottom sheet.
     await tester.tap(
       find.descendant(
         of: find.byType(NavigationBar),
@@ -2159,8 +2164,8 @@ void main() {
     await tester.tap(find.byType(FloatingActionButton));
     await tester.pumpAndSettle();
     expect(find.byType(ProfileEditorSheet), findsOneWidget);
+    expect(find.byType(BottomSheet), findsOneWidget);
     expect(find.byType(AlertDialog), findsNothing);
-    expect(find.byType(BottomSheet), findsNothing);
 
     ctrl.dispose();
   });

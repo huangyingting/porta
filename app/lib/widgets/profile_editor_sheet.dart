@@ -287,7 +287,7 @@ class _ProfileEditorSheetState extends State<ProfileEditorSheet> {
         : const <InstalledAppInfo>[];
     if (!mounted) return;
     final Set<String>? picked;
-    if (widget.asPage) {
+    if (widget.asPage || !widget.asDialog) {
       Widget pageBuilder(BuildContext _) => _AppPickerDialog(
             strings: widget.strings,
             installedApps: installed,

@@ -172,8 +172,11 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
       return;
     }
 
-    await _pushPage<bool>(
-      ProfileEditorSheet(
+    await showModalBottomSheet<bool>(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: Colors.transparent,
+      builder: (ctx) => ProfileEditorSheet(
         strings: _ctrl.strings,
         supportsConnectAtLogin: _ctrl.backend.supportsConnectAtLogin,
         supportsQrScan: _ctrl.backend.supportsQrScan,
@@ -183,7 +186,6 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
         isIOS: _ctrl.backend.platformName == 'ios',
         supportsBrowserFingerprint: _ctrl.backend.supportsBrowserFingerprint,
         supportsLocalProxy: _ctrl.backend.supportsLocalProxy,
-        asPage: true,
         initialProfileUri: initialProfileUri,
         onScanQr: _ctrl.scanQrCode,
         onListInstalledApps: _ctrl.listInstalledApps,
@@ -980,18 +982,166 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   }
 
   Future<void> _openMobileNodeSheet(PortaSnapshot snap) async {
+    final s = _ctrl.strings;
     if (_ctrl.gatewayProbes.isEmpty && !_ctrl.probingGateways) {
       _ctrl.probeAllGateways();
     }
-    await _pushPage<void>(
-      _SwitchNodePage(
-        controller: _ctrl,
-        useCupertino: _isIOS,
-        onSelectNode: (id) async {
-          _hapticSelection();
-          await _ctrl.selectProfile(id);
+    await showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      showDragHandle: !_isIOS,
+      backgroundColor: PortaPalette.of(context).surface,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(22)),
+      ),
+      builder: (ctx) => AnimatedBuilder(
+        animation: _ctrl,
+        builder: (ctx, _) {
+          final palette = PortaPalette.of(ctx);
+          final latestSnap = _ctrl.snapshot;
+          final hero = latestSnap.activeProfile ?? latestSnap.selectedProfile;
+          return SafeArea(
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(18, 12, 18, 18),
+              child: ConstrainedBox(
+                constraints: BoxConstraints(
+                  maxHeight: MediaQuery.sizeOf(ctx).height * 0.65,
+                ),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: <Widget>[
+                    Row(
+                      children: <Widget>[
+                        Expanded(
+                          child: Text(
+                            s.switchNode,
+                            style: TextStyle(
+                              fontSize: 17,
+                              fontWeight: FontWeight.w700,
+                              color: palette.textPrimary,
+                            ),
+                          ),
+                        ),
+                        TextButton.icon(
+                          onPressed: _ctrl.probingGateways
+                              ? null
+                              : _ctrl.probeAllGateways,
+                          icon: const Icon(Icons.speed_rounded, size: 16),
+                          label: Text(
+                            _ctrl.probingGateways
+                                ? s.testingLatency
+                                : s.testLatency,
+                          ),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 6),
+                    Flexible(
+                      child: ListView.separated(
+                        shrinkWrap: true,
+                        itemCount: latestSnap.profiles.length,
+                        separatorBuilder: (_, _) => Divider(
+                          height: 1,
+                          color: palette.border,
+                        ),
+                        itemBuilder: (ctx, idx) {
+                          final p = latestSnap.profiles[idx];
+                          final isSelected = p.selected ||
+                              p.active ||
+                              p.id == latestSnap.selectedProfileId;
+                          final probe = p.serverUrl.isNotEmpty
+                              ? _ctrl.gatewayProbes[p.serverUrl]
+                              : null;
+                          final region = p.serverUrl.isNotEmpty
+                              ? inferGatewayRegion(p.serverUrl)
+                              : null;
+                          final rtt = probe == null
+                              ? ''
+                              : probe.reachable && probe.latencyMs != null
+                                  ? '${probe.latencyMs} ms'
+                                  : s.unreachable;
+                          return ListTile(
+                            contentPadding: const EdgeInsets.symmetric(
+                              horizontal: 4,
+                            ),
+                            leading: Icon(
+                              p.active
+                                  ? Icons.radio_button_checked_rounded
+                                  : isSelected
+                                      ? Icons.check_circle_rounded
+                                      : Icons.radio_button_unchecked_rounded,
+                              color: p.active || isSelected
+                                  ? palette.accent
+                                  : palette.textMuted,
+                            ),
+                            title: Text(
+                              region != null ? '${region.code} · ${p.name}' : p.name,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(
+                                fontWeight: isSelected
+                                    ? FontWeight.w700
+                                    : FontWeight.w500,
+                                color: palette.textPrimary,
+                              ),
+                            ),
+                            subtitle: p.displayEndpoint.isNotEmpty
+                                ? Text(
+                                    p.displayEndpoint,
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: TextStyle(
+                                      fontSize: 12,
+                                      color: palette.textMuted,
+                                    ),
+                                  )
+                                : null,
+                            trailing: rtt.isNotEmpty
+                                ? Text(
+                                    rtt,
+                                    style: TextStyle(
+                                      fontSize: 12,
+                                      fontWeight: FontWeight.w600,
+                                      color: probe != null && !probe.reachable
+                                          ? palette.danger
+                                          : palette.accent,
+                                    ),
+                                  )
+                                : null,
+                            onTap: _ctrl.busy
+                                ? null
+                                : () async {
+                                    _hapticSelection();
+                                    Navigator.of(ctx).pop();
+                                    await _ctrl.selectProfile(p.id);
+                                  },
+                          );
+                        },
+                      ),
+                    ),
+                    if (hero != null && hero.backupServers.isNotEmpty) ...<Widget>[
+                      const SizedBox(height: 10),
+                      SizedBox(
+                        width: double.infinity,
+                        child: OutlinedButton.icon(
+                          onPressed: _ctrl.busy
+                              ? null
+                              : () {
+                                  Navigator.of(ctx).pop();
+                                  _openGatewayPicker(hero);
+                                },
+                          icon: const Icon(Icons.auto_awesome_rounded, size: 16),
+                          label: Text(s.exitNodesTitle),
+                        ),
+                      ),
+                    ],
+                  ],
+                ),
+              ),
+            ),
+          );
         },
-        onOpenExits: _openGatewayPicker,
       ),
     );
   }
@@ -1644,181 +1794,6 @@ class _GatewayPickerPage extends StatelessWidget {
                         ),
                         icon: const Icon(Icons.auto_awesome_rounded, size: 17),
                         label: Text(s.autoBestExit),
-                      ),
-                    ),
-                  ),
-              ],
-            ),
-          ),
-        );
-      },
-    );
-  }
-}
-
-class _SwitchNodePage extends StatelessWidget {
-  const _SwitchNodePage({
-    required this.controller,
-    required this.useCupertino,
-    required this.onSelectNode,
-    required this.onOpenExits,
-  });
-
-  final PortaController controller;
-  final bool useCupertino;
-  final Future<void> Function(String profileId) onSelectNode;
-  final Future<void> Function(PortaProfile profile) onOpenExits;
-
-  @override
-  Widget build(BuildContext context) {
-    return AnimatedBuilder(
-      animation: controller,
-      builder: (context, _) {
-        final palette = PortaPalette.of(context);
-        final s = controller.strings;
-        final snap = controller.snapshot;
-        final hero = snap.activeProfile ?? snap.selectedProfile;
-        return Scaffold(
-          appBar: useCupertino
-              ? CupertinoNavigationBar(
-                  backgroundColor: palette.surface,
-                  border: Border(
-                    bottom: BorderSide(color: palette.border, width: 0.5),
-                  ),
-                  middle: Text(
-                    s.switchNode,
-                    style: TextStyle(color: palette.textPrimary),
-                  ),
-                  trailing: CupertinoButton(
-                    padding: EdgeInsets.zero,
-                    minimumSize: Size.zero,
-                    onPressed: controller.probingGateways
-                        ? null
-                        : controller.probeAllGateways,
-                    child: Text(
-                      controller.probingGateways
-                          ? s.testingLatency
-                          : s.testLatency,
-                      style: TextStyle(
-                        fontSize: 14,
-                        fontWeight: FontWeight.w600,
-                        color: controller.probingGateways
-                            ? palette.textMuted
-                            : palette.accent,
-                      ),
-                    ),
-                  ),
-                )
-              : AppBar(
-                  title: Text(s.switchNode),
-                  actions: <Widget>[
-                    TextButton.icon(
-                      onPressed: controller.probingGateways
-                          ? null
-                          : controller.probeAllGateways,
-                      icon: const Icon(Icons.speed_rounded, size: 16),
-                      label: Text(
-                        controller.probingGateways
-                            ? s.testingLatency
-                            : s.testLatency,
-                      ),
-                    ),
-                  ],
-                ),
-          body: SafeArea(
-            child: Column(
-              children: <Widget>[
-                Expanded(
-                  child: ListView.separated(
-                    padding: const EdgeInsets.fromLTRB(16, 12, 16, 16),
-                    itemCount: snap.profiles.length,
-                    separatorBuilder: (_, _) =>
-                        Divider(height: 1, color: palette.border),
-                    itemBuilder: (ctx, idx) {
-                      final p = snap.profiles[idx];
-                      final isSelected = p.selected ||
-                          p.active ||
-                          p.id == snap.selectedProfileId;
-                      final probe = p.serverUrl.isNotEmpty
-                          ? controller.gatewayProbes[p.serverUrl]
-                          : null;
-                      final region = p.serverUrl.isNotEmpty
-                          ? inferGatewayRegion(p.serverUrl)
-                          : null;
-                      final rtt = probe == null
-                          ? ''
-                          : probe.reachable && probe.latencyMs != null
-                              ? '${probe.latencyMs} ms'
-                              : s.unreachable;
-                      return ListTile(
-                        contentPadding: const EdgeInsets.symmetric(
-                          horizontal: 4,
-                          vertical: 2,
-                        ),
-                        leading: Icon(
-                          p.active
-                              ? Icons.radio_button_checked_rounded
-                              : isSelected
-                                  ? Icons.check_circle_rounded
-                                  : Icons.radio_button_unchecked_rounded,
-                          color: p.active || isSelected
-                              ? palette.accent
-                              : palette.textMuted,
-                        ),
-                        title: Text(
-                          region != null ? '${region.code} · ${p.name}' : p.name,
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: TextStyle(
-                            fontWeight:
-                                isSelected ? FontWeight.w700 : FontWeight.w500,
-                            color: palette.textPrimary,
-                          ),
-                        ),
-                        subtitle: p.displayEndpoint.isNotEmpty
-                            ? Text(
-                                p.displayEndpoint,
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                style: TextStyle(
-                                  fontSize: 12,
-                                  color: palette.textMuted,
-                                ),
-                              )
-                            : null,
-                        trailing: rtt.isNotEmpty
-                            ? Text(
-                                rtt,
-                                style: TextStyle(
-                                  fontSize: 12.5,
-                                  fontWeight: FontWeight.w600,
-                                  color: probe != null && !probe.reachable
-                                      ? palette.danger
-                                      : palette.accent,
-                                ),
-                              )
-                            : null,
-                        onTap: controller.busy
-                            ? null
-                            : () async {
-                                Navigator.of(ctx).pop();
-                                await onSelectNode(p.id);
-                              },
-                      );
-                    },
-                  ),
-                ),
-                if (hero != null && hero.backupServers.isNotEmpty)
-                  Padding(
-                    padding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
-                    child: SizedBox(
-                      width: double.infinity,
-                      child: OutlinedButton.icon(
-                        onPressed: controller.busy
-                            ? null
-                            : () => onOpenExits(hero),
-                        icon: const Icon(Icons.auto_awesome_rounded, size: 16),
-                        label: Text(s.exitNodesTitle),
                       ),
                     ),
                   ),
