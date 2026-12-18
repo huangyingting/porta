@@ -486,7 +486,9 @@ class ProfileBackupCodec {
           trustedWifiSsids: profile.trustedWifiSsids,
           strictLeakGuard: profile.strictLeakGuard,
           onDemandMode: profile.onDemandMode,
-          localProxy: isValidLocalProxyAddr(profile.localProxy)
+          localProxy: isValidLocalProxyAddr(profile.localProxy) &&
+                  (profile.allowLan ||
+                      isLoopbackLocalProxyAddr(profile.localProxy))
               ? profile.localProxy
               : '',
           appMode: profile.appMode,

@@ -178,13 +178,13 @@ bool isValidLocalProxyAddr(String raw) {
   if (trimmed.isEmpty) return true;
   final barePort = int.tryParse(trimmed);
   if (barePort != null) {
-    return barePort >= 1 && barePort <= 65535;
+    return barePort >= 1024 && barePort <= 65535;
   }
   final colon = trimmed.lastIndexOf(':');
   if (colon <= 0) return false;
   final host = trimmed.substring(0, colon);
   final port = int.tryParse(trimmed.substring(colon + 1));
-  if (port == null || port < 1 || port > 65535) return false;
+  if (port == null || port < 1024 || port > 65535) return false;
   if (host.startsWith('[') && host.endsWith(']')) {
     final inner = host.substring(1, host.length - 1);
     return inner.isNotEmpty && RegExp(r'^[0-9a-fA-F:]+$').hasMatch(inner);
@@ -195,6 +195,22 @@ bool isValidLocalProxyAddr(String raw) {
     final v = int.tryParse(p);
     return v != null && v >= 0 && v <= 255;
   });
+}
+
+/// Returns `true` when [raw] is empty or resolves to a loopback bind address
+/// (`127.0.0.0/8`, `[::1]`, or a bare port which binds `127.0.0.1:PORT`).
+bool isLoopbackLocalProxyAddr(String raw) {
+  final trimmed = raw.trim();
+  if (trimmed.isEmpty || int.tryParse(trimmed) != null) return true;
+  final colon = trimmed.lastIndexOf(':');
+  if (colon <= 0) return false;
+  final host = trimmed.substring(0, colon);
+  if (host.startsWith('[') && host.endsWith(']')) {
+    final inner = host.substring(1, host.length - 1).toLowerCase();
+    return inner == '::1' || inner == '0:0:0:0:0:0:0:1';
+  }
+  final parts = host.split('.');
+  return parts.length == 4 && int.tryParse(parts[0]) == 127;
 }
 
 class PortaProfile {

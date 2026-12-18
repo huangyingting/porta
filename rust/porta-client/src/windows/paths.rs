@@ -2,6 +2,7 @@ use std::ffi::{c_void, OsString};
 use std::fs::{self, File};
 use std::mem::size_of;
 use std::os::windows::ffi::{OsStrExt as _, OsStringExt as _};
+use std::os::windows::fs::MetadataExt as _;
 use std::os::windows::io::{AsRawHandle as _, FromRawHandle as _};
 use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
@@ -30,9 +31,9 @@ use windows_sys::Win32::Storage::FileSystem::{
     CreateDirectoryW, CreateFileW, GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, DELETE,
     FILE_ALL_ACCESS, FILE_APPEND_DATA, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
     FILE_DELETE_CHILD, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
-    FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE,
-    FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA, FILE_WRITE_EA, OPEN_EXISTING, READ_CONTROL, WRITE_DAC,
-    WRITE_OWNER,
+    FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_READ_DATA, FILE_SHARE_DELETE, FILE_SHARE_READ,
+    FILE_SHARE_WRITE, FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA, FILE_WRITE_EA, OPEN_EXISTING,
+    READ_CONTROL, WRITE_DAC, WRITE_OWNER,
 };
 use windows_sys::Win32::System::Com::CoTaskMemFree;
 use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
@@ -226,7 +227,7 @@ fn validate_elevated_object_security(
     if !is_privileged_sid(owner) || dacl.is_null() || unsafe { IsValidAcl(dacl) } == 0 {
         return Err(std::io::Error::new(
             std::io::ErrorKind::PermissionDenied,
-            "install Porta in an administrator-protected directory such as Program Files before enabling elevated connect-at-login",
+            "install Porta in an administrator-protected directory such as Program Files before running elevated features or the PortaClient Windows Service",
         ));
     }
     let mut info = ACL_SIZE_INFORMATION::default();
@@ -274,23 +275,47 @@ fn validate_elevated_object_security(
         if ace.Mask & WRITE_MASK != 0 && !is_privileged_sid(sid) {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::PermissionDenied,
-                "install Porta in an administrator-protected directory such as Program Files before enabling elevated connect-at-login",
+                "install Porta in an administrator-protected directory such as Program Files before running elevated features or the PortaClient Windows Service",
             ));
         }
     }
     Ok(())
 }
 
-/// Verifies that an installation directory (e.g. `C:\Program Files\Porta`) and
-/// its executables/DLLs are non-reparse objects owned by
-/// Administrators/SYSTEM/TrustedInstaller that grant write/modify permissions
-/// only to those privileged principals, so an elevated login task cannot be
-/// hijacked by replacing executables or DLLs.
+/// Verifies that an installation directory (e.g. `C:\Program Files\Porta`),
+/// its non-root ancestor directories, and all executables/DLLs inside it are
+/// non-reparse objects owned by Administrators/SYSTEM/TrustedInstaller that
+/// grant write/modify permissions only to those privileged principals, so
+/// elevated login tasks and the `LocalSystem` `PortaClient` Windows Service
+/// cannot be hijacked by replacing executables or DLLs.
 pub fn validate_elevated_install_directory(path: &Path) -> std::io::Result<()> {
-    let dir = open_admin_probe(path, true)?;
-    validate_directory_type(&dir)?;
+    if !path.is_absolute() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "privileged installation directory must be an absolute path",
+        ));
+    }
     let trusted_installer =
         string_sid("S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464")?;
+    for ancestor in path.ancestors().skip(1) {
+        let meta = fs::symlink_metadata(ancestor)?;
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "privileged installation path must not traverse symlinks or junctions",
+            ));
+        }
+        // Check non-root ancestors (e.g. `C:\Program Files`, rejecting
+        // user-owned parents like `C:\Users\alice`) while skipping drive roots
+        // like `C:\` where Windows grants Authenticated Users Create Folders.
+        if ancestor.parent().is_some() {
+            let parent_handle = open_ancestor_probe(ancestor)?;
+            validate_directory_type(&parent_handle)?;
+            validate_elevated_object_security(&parent_handle, trusted_installer.0, true)?;
+        }
+    }
+    let dir = open_admin_probe(path, true)?;
+    validate_directory_type(&dir)?;
     validate_elevated_object_security(&dir, trusted_installer.0, true)?;
     for entry in fs::read_dir(path)? {
         let entry = entry?;
@@ -307,6 +332,67 @@ pub fn validate_elevated_install_directory(path: &Path) -> std::io::Result<()> {
         validate_elevated_object_security(&file, trusted_installer.0, false)?;
     }
     Ok(())
+}
+
+/// Validates the install directory and opens a pinned read-only (`FILE_SHARE_READ`)
+/// handle to a privileged DLL/EXE (such as `porta_windows.dll`) so the file
+/// cannot be replaced or renamed between ACL validation and `LoadLibraryExW`.
+pub fn open_validated_elevated_binary(path: &Path) -> std::io::Result<File> {
+    if !path.is_absolute() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "privileged binary path must be absolute",
+        ));
+    }
+    let parent = path.parent().ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "privileged binary has no parent directory",
+        )
+    })?;
+    validate_elevated_install_directory(parent)?;
+    let trusted_installer =
+        string_sid("S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464")?;
+    // Request `FILE_READ_DATA` with `FILE_SHARE_READ` only so NTFS enforces the
+    // share lock against concurrent writers/deleters while `LoadLibraryExW` maps it.
+    let wide = wide_path(path)?;
+    let handle = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            FILE_READ_DATA | READ_CONTROL | FILE_READ_ATTRIBUTES,
+            FILE_SHARE_READ,
+            null(),
+            OPEN_EXISTING,
+            FILE_FLAG_OPEN_REPARSE_POINT,
+            null_mut(),
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE {
+        return Err(std::io::Error::last_os_error());
+    }
+    let file = unsafe { File::from_raw_handle(handle.cast()) };
+    validate_single_link_file(&file)?;
+    validate_elevated_object_security(&file, trusted_installer.0, false)?;
+    Ok(file)
+}
+
+fn open_ancestor_probe(path: &Path) -> std::io::Result<File> {
+    let path = wide_path(path)?;
+    let handle = unsafe {
+        CreateFileW(
+            path.as_ptr(),
+            READ_CONTROL | FILE_READ_ATTRIBUTES,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            null(),
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+            null_mut(),
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(unsafe { File::from_raw_handle(handle.cast()) })
 }
 
 struct OwnedSid(PSID);

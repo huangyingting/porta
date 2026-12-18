@@ -51,7 +51,7 @@ flowchart LR
 
 客户端点击「下载更新」或「复制免密下载链接」时，必须做到**一键直达 `/portal/downloads` 免输令牌**，同时**绝不把长效 Bearer 令牌暴露在浏览器历史、服务端日志或用户误粘的剪贴板中**：
 
-1. **短效票据签发**：客户端携带 `Authorization: Bearer <client-token>` 与显式 `Content-Length: 0` 调用 `POST /v1/portal-ticket`（防止空请求体触发 `Transfer-Encoding: chunked` 被反代拒绝）。
+1. **短效且仅限下载的票据签发**：客户端携带 `Authorization: Bearer <client-token>` 与显式 `Content-Length: 0` 调用 `POST /v1/portal-ticket`（防止空请求体触发 `Transfer-Encoding: chunked` 被反代拒绝）。服务端使用独立 `portal-downloads-v1` 域分离封装仅含 `client_id`、`client_name`、`token_hash` 与过期时间的 `DownloadAccessClaim`（绝不内嵌明文令牌）并返回 `"scope": "downloads"`；兑换后仅生成 `DownloadsOnly` 下载会话（不渲染配置二维码，对 `/portal/api/setup`、`/portal/api/account` 与 `/portal/api/devices/*` 返回 `403`），桌面守护进程与客户端均严格校验 `"scope": "downloads"` 以守住本地凭据隔离不变量。
 2. **仅通过 URL Fragment 传递（`/join#invite=<ticket>`）**：
    - 票据有效期 **15 分钟**（`PORTAL_TICKET_TTL_SECS = 900`），受 `AbuseGuard` 限流保护；Fragment（`#...`）在浏览器规范中永不随 HTTP 请求行或 `Referer` 发往服务器。
    - `UpdateChecker.requestPortalDownloadUrl()` 严格校验证书来源一致（同 `https`、同主机端口、固定路径 `/join`、无 Query 参数且仅含 `#invite=...`）。

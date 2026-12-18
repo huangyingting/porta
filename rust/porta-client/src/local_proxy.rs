@@ -46,6 +46,42 @@ pub fn parse_bind_addr(raw: &str) -> Result<SocketAddr, String> {
     Ok(addr)
 }
 
+/// Validates a local proxy bind address for CLI invocations (`porta-client`),
+/// requiring `--allow-lan` whenever binding a non-loopback interface.
+pub fn parse_cli_bind_addr(raw: &str, allow_lan: bool) -> Result<SocketAddr, String> {
+    let addr = parse_bind_addr(raw)?;
+    if !addr.ip().is_loopback() && !allow_lan {
+        return Err(
+            "binding local proxy to a non-loopback address requires --allow-lan".to_owned(),
+        );
+    }
+    Ok(addr)
+}
+
+/// Validates a local proxy bind address for privileged desktop daemons/services
+/// configured over local IPC.
+///
+/// Enforces unprivileged ports (`1024..=65535`) so unprivileged local IPC
+/// callers cannot force a root/SYSTEM daemon to bind privileged ports, and
+/// requires `allow_lan` before exposing the unauthenticated proxy on any
+/// non-loopback interface.
+pub fn parse_desktop_bind_addr(raw: &str, allow_lan: bool) -> Result<SocketAddr, String> {
+    let addr = parse_bind_addr(raw)?;
+    if addr.port() < 1024 {
+        return Err(
+            "local proxy port must be between 1024 and 65535 (privileged ports below 1024 are not allowed)"
+                .to_owned(),
+        );
+    }
+    if !addr.ip().is_loopback() && !allow_lan {
+        return Err(
+            "binding local proxy to a non-loopback address requires enabling Allow Local Network (allow_lan)"
+                .to_owned(),
+        );
+    }
+    Ok(addr)
+}
+
 /// Returns `true` when `ip` points at the host itself or a non-global
 /// link/multicast/unspecified target that must never be reached through the
 /// proxy (including IPv4-mapped IPv6 aliases like `::ffff:127.0.0.1`).
@@ -722,6 +758,40 @@ mod tests {
         assert!(parse_bind_addr("0").is_err());
         assert!(parse_bind_addr("127.0.0.1:0").is_err());
         assert!(parse_bind_addr("not-an-addr").is_err());
+
+        // Desktop IPC validation enforces unprivileged ports (>= 1024) and allow_lan on non-loopback binds.
+        assert_eq!(
+            parse_desktop_bind_addr("1080", false).unwrap(),
+            SocketAddr::from(([127, 0, 0, 1], 1080))
+        );
+        assert_eq!(
+            parse_desktop_bind_addr("[::1]:1080", false).unwrap(),
+            "[::1]:1080".parse().unwrap()
+        );
+        assert!(parse_desktop_bind_addr("80", false).is_err());
+        assert!(parse_desktop_bind_addr("127.0.0.1:1023", true).is_err());
+        assert!(parse_desktop_bind_addr("0.0.0.0:443", true).is_err());
+        assert!(parse_desktop_bind_addr("0.0.0.0:1080", false).is_err());
+        assert!(parse_desktop_bind_addr("[::]:1080", false).is_err());
+        assert_eq!(
+            parse_desktop_bind_addr("0.0.0.0:1080", true).unwrap(),
+            SocketAddr::from(([0, 0, 0, 0], 1080))
+        );
+        assert_eq!(
+            parse_desktop_bind_addr("127.0.0.1:1024", false).unwrap(),
+            SocketAddr::from(([127, 0, 0, 1], 1024))
+        );
+
+        // CLI validation enforces --allow-lan for non-loopback binds.
+        assert!(parse_cli_bind_addr("0.0.0.0:1080", false).is_err());
+        assert_eq!(
+            parse_cli_bind_addr("0.0.0.0:1080", true).unwrap(),
+            SocketAddr::from(([0, 0, 0, 0], 1080))
+        );
+        assert_eq!(
+            parse_cli_bind_addr("127.0.0.1:1080", false).unwrap(),
+            SocketAddr::from(([127, 0, 0, 1], 1080))
+        );
 
         assert!(is_forbidden_proxy_target("127.0.0.1".parse().unwrap()));
         assert!(is_forbidden_proxy_target(

@@ -1233,16 +1233,17 @@ private final class PortaMacBridge: NSObject, FlutterStreamHandler, NSMenuDelega
     }
     let localProxySpec: String
     if let explicitProxy = args["localProxy"] as? String {
-      let trimmedProxy = explicitProxy.trimmingCharacters(in: .whitespacesAndNewlines)
-      if !trimmedProxy.isEmpty && PortaMacLocalProxy.parseBindSpec(trimmedProxy) == nil {
-        completion(NSError(domain: "dev.porta", code: 2, userInfo: [
-          NSLocalizedDescriptionKey: "Local proxy address must be a valid host:port."
-        ]))
-        return
-      }
-      localProxySpec = trimmedProxy
+      localProxySpec = explicitProxy.trimmingCharacters(in: .whitespacesAndNewlines)
     } else {
-      localProxySpec = (prevOpts["localProxy"] as? String) ?? ""
+      localProxySpec = ((prevOpts["localProxy"] as? String) ?? "")
+        .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+    if !localProxySpec.isEmpty,
+       let proxyError = PortaMacLocalProxy.validateBindSpec(localProxySpec, allowLan: allowLan) {
+      completion(NSError(domain: "dev.porta", code: 2, userInfo: [
+        NSLocalizedDescriptionKey: proxyError
+      ]))
+      return
     }
     let hasBypassRoutes = bypassChina || !excludeRoutes.isEmpty || !excludeDomains.isEmpty
     var options: [String: Any] = [
@@ -1614,8 +1615,9 @@ private final class PortaMacBridge: NSObject, FlutterStreamHandler, NSMenuDelega
       [.connecting, .connected, .reasserting].contains($0.connection.status)
     }
     let connected = activeManager?.connection.status == .connected
-    let desiredSpec = ((activeManager?.protocolConfiguration as? NETunnelProviderProtocol)?
-      .providerConfiguration?["localProxy"] as? String)?
+    let tunnelProto = activeManager?.protocolConfiguration as? NETunnelProviderProtocol
+    let allowLan = tunnelProto?.excludeLocalNetworks ?? false
+    let desiredSpec = (tunnelProto?.providerConfiguration?["localProxy"] as? String)?
       .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
     if desiredSpec.isEmpty {
       if localProxy != nil {
@@ -1623,6 +1625,15 @@ private final class PortaMacBridge: NSObject, FlutterStreamHandler, NSMenuDelega
         localProxy = nil
         localProxyBindSpec = ""
       }
+      return
+    }
+    if let proxyError = PortaMacLocalProxy.validateBindSpec(desiredSpec, allowLan: allowLan) {
+      if localProxy != nil {
+        localProxy?.stop()
+        localProxy = nil
+        localProxyBindSpec = ""
+      }
+      appendLog("Refusing to start local proxy on \(desiredSpec): \(proxyError)")
       return
     }
     if localProxyBindSpec != desiredSpec || localProxy == nil {
@@ -1819,10 +1830,31 @@ private final class PortaMacLocalProxy {
     return instance
   }
 
+  static func isLoopbackHost(_ host: String?) -> Bool {
+    guard let raw = host?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+          !raw.isEmpty
+    else { return false }
+    if raw == "::1" || raw == "0:0:0:0:0:0:0:1" {
+      return true
+    }
+    let parts = raw.split(separator: ".", omittingEmptySubsequences: false)
+    return parts.count == 4 && parts[0] == "127" && parts.allSatisfy { UInt8($0) != nil }
+  }
+
+  static func validateBindSpec(_ raw: String, allowLan: Bool) -> String? {
+    guard let parsed = parseBindSpec(raw) else {
+      return "Local proxy address must be host:port with port 1024-65535."
+    }
+    if !isLoopbackHost(parsed.host) && !allowLan {
+      return "Binding local proxy to a non-loopback address requires enabling Allow Local Network (allow_lan)."
+    }
+    return nil
+  }
+
   static func parseBindSpec(_ raw: String) -> (host: String?, port: Network.NWEndpoint.Port)? {
     let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !trimmed.isEmpty else { return nil }
-    if let bare = UInt16(trimmed), bare > 0, let port = Network.NWEndpoint.Port(rawValue: bare) {
+    if let bare = UInt16(trimmed), bare >= 1024, let port = Network.NWEndpoint.Port(rawValue: bare) {
       return ("127.0.0.1", port)
     }
     guard let colon = trimmed.lastIndex(of: ":") else { return nil }
@@ -1831,7 +1863,7 @@ private final class PortaMacLocalProxy {
     if host.hasPrefix("[") && host.hasSuffix("]") {
       host = String(host.dropFirst().dropLast())
     }
-    guard let portNum = UInt16(portStr), portNum > 0,
+    guard let portNum = UInt16(portStr), portNum >= 1024,
           let port = Network.NWEndpoint.Port(rawValue: portNum), !host.isEmpty
     else { return nil }
     if host == "0.0.0.0" || host == "::" {

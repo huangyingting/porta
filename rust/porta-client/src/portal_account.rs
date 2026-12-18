@@ -331,8 +331,32 @@ pub async fn forget_device(
     Ok(())
 }
 
-/// Requests a short-lived authenticated `/join#invite=<ticket>` portal download
-/// URL (`POST /v1/portal-ticket`) using the profile's stored Bearer token.
+/// Parses and validates a `POST /v1/portal-ticket` JSON response body.
+///
+/// Requires `"scope": "downloads"` so privileged desktop daemons/services
+/// never return a legacy over-scoped full-access invitation link over
+/// unprivileged local IPC.
+fn parse_portal_ticket_response(raw: &[u8], expected_origin: &str) -> Result<String, String> {
+    let parsed: Value = serde_json::from_slice(raw)
+        .map_err(|_| "Gateway returned invalid portal ticket JSON.".to_owned())?;
+    if parsed.get("scope").and_then(Value::as_str) != Some("downloads") {
+        return Err("unsupported".to_owned());
+    }
+    let url = parsed
+        .get("url")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or_default();
+    let expected_prefix = format!("{expected_origin}/join#invite=");
+    if !url.starts_with(&expected_prefix) || url.len() <= expected_prefix.len() {
+        return Err("Gateway returned an unexpected portal download URL.".to_owned());
+    }
+    Ok(url.to_owned())
+}
+
+/// Requests a short-lived, strictly download-only `/join#invite=<ticket>`
+/// portal URL (`POST /v1/portal-ticket`) using the profile's stored Bearer
+/// token.
 pub async fn request_portal_ticket(
     raw_origin: &str,
     token: &str,
@@ -361,18 +385,7 @@ pub async fn request_portal_ticket(
             res.status
         ));
     }
-    let parsed: Value = serde_json::from_slice(&res.body)
-        .map_err(|_| "Gateway returned invalid portal ticket JSON.".to_owned())?;
-    let url = parsed
-        .get("url")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .unwrap_or_default();
-    let expected_prefix = format!("{}/join#invite=", endpoint.origin);
-    if !url.starts_with(&expected_prefix) || url.len() <= expected_prefix.len() {
-        return Err("Gateway returned an unexpected portal download URL.".to_owned());
-    }
-    Ok(url.to_owned())
+    parse_portal_ticket_response(&res.body, &endpoint.origin)
 }
 
 #[cfg(test)]
@@ -403,5 +416,28 @@ mod tests {
     fn decode_chunked_body_parses_valid_chunks() {
         let raw = b"4\r\nWiki\r\n5\r\npedia\r\n0\r\n\r\n";
         assert_eq!(decode_chunked_body(raw).unwrap(), b"Wikipedia");
+    }
+
+    #[test]
+    fn portal_ticket_response_requires_downloads_scope() {
+        let ok = br#"{"url":"https://gw.example/join#invite=abc123","expires_in":900,"scope":"downloads"}"#;
+        assert_eq!(
+            parse_portal_ticket_response(ok, "https://gw.example").unwrap(),
+            "https://gw.example/join#invite=abc123"
+        );
+        let legacy_unscoped =
+            br#"{"url":"https://gw.example/join#invite=abc123","expires_in":900}"#;
+        assert_eq!(
+            parse_portal_ticket_response(legacy_unscoped, "https://gw.example").unwrap_err(),
+            "unsupported"
+        );
+        let wrong_scope = br#"{"url":"https://gw.example/join#invite=abc123","scope":"client"}"#;
+        assert_eq!(
+            parse_portal_ticket_response(wrong_scope, "https://gw.example").unwrap_err(),
+            "unsupported"
+        );
+        let wrong_origin =
+            br#"{"url":"https://evil.example/join#invite=abc123","scope":"downloads"}"#;
+        assert!(parse_portal_ticket_response(wrong_origin, "https://gw.example").is_err());
     }
 }

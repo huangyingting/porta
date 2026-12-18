@@ -482,6 +482,9 @@ impl Daemon {
                         },
                     }
                 }
+                // Download-only portal tickets (`scope == "downloads"`, enforced inside
+                // `portal_account::request_portal_ticket`) never expose plaintext tokens,
+                // setup URIs, or device-management access, preserving credential isolation.
                 Ok(Request::PortalTicket { id }) => match self.portal_ticket(&id).await {
                     Ok(url) => Response {
                         url: Some(url),
@@ -1002,12 +1005,18 @@ impl Daemon {
             }
             exclude_domains = normalized;
         }
-        let local_proxy = match input.local_proxy.as_deref().map(str::trim) {
+        let raw_local_proxy = match input.local_proxy.as_deref().map(str::trim) {
             None => existing_profile
                 .as_ref()
                 .map_or_else(String::new, |p| p.local_proxy.clone()),
             Some("") => String::new(),
-            Some(raw) => crate::local_proxy::parse_bind_addr(raw)?.to_string(),
+            Some(raw) => raw.to_owned(),
+        };
+        let local_proxy = if raw_local_proxy.is_empty() {
+            String::new()
+        } else {
+            crate::local_proxy::parse_desktop_bind_addr(&raw_local_proxy, input.allow_lan)?
+                .to_string()
         };
         if let Some(raw_evasion) = input.evasion.as_deref().map(str::trim) {
             let preserve_uri_evasion = imported_from_uri
@@ -1351,13 +1360,11 @@ impl Daemon {
         let local_proxy = if profile.local_proxy.trim().is_empty() {
             None
         } else {
-            match crate::local_proxy::parse_bind_addr(&profile.local_proxy) {
+            match crate::local_proxy::parse_desktop_bind_addr(
+                &profile.local_proxy,
+                profile.allow_lan,
+            ) {
                 Ok(addr) => {
-                    if !addr.ip().is_loopback() && !profile.allow_lan {
-                        self.log(&format!(
-                            "Warning: local proxy {addr} binds a non-loopback address while Allow LAN is disabled; enable Allow LAN so LAN devices can reach it."
-                        ));
-                    }
                     match crate::local_proxy::LocalProxy::start(
                         addr,
                         proxy_gate.clone(),
@@ -1379,7 +1386,7 @@ impl Daemon {
                     }
                 }
                 Err(err) => {
-                    self.log(&format!("Ignoring invalid local proxy setting: {err}"));
+                    self.log(&format!("Refusing to start local proxy: {err}"));
                     None
                 }
             }
@@ -2382,6 +2389,53 @@ mod tests {
         .await
         .unwrap_err();
         assert!(error.contains("a relay forwards to one gateway"), "{error}");
+
+        // localProxy rejects privileged ports (< 1024) and non-loopback binds without allowLan.
+        assert!(request(
+            &socket,
+            &json!({"command": "save_profile", "input": {"id": id, "name": "Work",
+                "serverUrl": "https://vpn.example.com", "localProxy": "127.0.0.1:80"}}),
+        )
+        .await
+        .is_err());
+        assert!(request(
+            &socket,
+            &json!({"command": "save_profile", "input": {"id": id, "name": "Work",
+                "serverUrl": "https://vpn.example.com", "allowLan": true, "localProxy": "0.0.0.0:443"}}),
+        )
+        .await
+        .is_err());
+        assert!(request(
+            &socket,
+            &json!({"command": "save_profile", "input": {"id": id, "name": "Work",
+                "serverUrl": "https://vpn.example.com", "allowLan": false, "localProxy": "0.0.0.0:1080"}}),
+        )
+        .await
+        .is_err());
+        let snapshot = request(
+            &socket,
+            &json!({"command": "save_profile", "input": {"id": id, "name": "Work",
+                "serverUrl": "https://vpn.example.com", "allowLan": true, "localProxy": "0.0.0.0:1080"}}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(snapshot["profiles"][0]["localProxy"], "0.0.0.0:1080");
+        // Disabling allowLan while keeping a saved non-loopback localProxy must be rejected.
+        assert!(request(
+            &socket,
+            &json!({"command": "save_profile", "input": {"id": id, "name": "Work",
+                "serverUrl": "https://vpn.example.com", "allowLan": false}}),
+        )
+        .await
+        .is_err());
+        let snapshot = request(
+            &socket,
+            &json!({"command": "save_profile", "input": {"id": id, "name": "Work",
+                "serverUrl": "https://vpn.example.com", "allowLan": false, "localProxy": "127.0.0.1:1080"}}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(snapshot["profiles"][0]["localProxy"], "127.0.0.1:1080");
         for input in [
             json!({"name": "x", "serverUrl": "https://vpn.example.com", "relay": "relay.example.com:443", "token": "t"}),
             json!({"name": "x", "serverUrl": "http://vpn.example.com", "token": "t"}),

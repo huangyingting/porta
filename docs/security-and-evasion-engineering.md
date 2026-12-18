@@ -95,10 +95,18 @@ or the clipboard.
 
 ### Security Design (`rust/porta-server/src/web/portal.rs`, `app/lib/services/update_checker.dart`)
 
-1. **Short-lived ticket minting:** Authenticated clients call
+1. **Short-lived, download-only ticket minting:** Authenticated clients call
    `POST /v1/portal-ticket` with `Authorization: Bearer <client-token>` and
    explicit `Content-Length: 0` (avoiding `Transfer-Encoding: chunked` on empty
-   POST bodies behind reverse proxies).
+   POST bodies behind reverse proxies). The server seals a domain-separated
+   `DownloadAccessClaim` (`"portal-downloads-v1"`, containing only `client_id`,
+   `client_name`, `token_hash`, and expiry — never the plaintext token) and
+   returns `"scope": "downloads"`. Redeeming it creates a `DownloadsOnly`
+   session allowed strictly on `/portal/downloads` (without QR/setup secrets)
+   and `/download/*`, returning `403` on `/portal/api/setup`,
+   `/portal/api/account`, and `/portal/api/devices/*`. Desktop daemons and
+   clients refuse responses missing `"scope": "downloads"` so legacy servers
+   cannot break desktop credential isolation.
 2. **Fragment-only delivery (`/join#invite=<ticket>`):**
    - Tickets expire in **15 minutes** (`PORTAL_TICKET_TTL_SECS = 900`), are
      rate-limited by `AbuseGuard`, and are redeemed exclusively via the URL
