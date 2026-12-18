@@ -584,9 +584,15 @@ impl Controller {
             if raw_proxy.is_empty() {
                 profile.local_proxy.clear();
             } else {
-                profile.local_proxy =
-                    porta_client::local_proxy::parse_bind_addr(raw_proxy)?.to_string();
+                profile.local_proxy = raw_proxy.to_owned();
             }
+        }
+        if !profile.local_proxy.is_empty() {
+            profile.local_proxy = porta_client::local_proxy::parse_desktop_bind_addr(
+                &profile.local_proxy,
+                profile.allow_lan,
+            )?
+            .to_string();
         }
         match input.browser.as_deref().map(str::trim) {
             None => {}
@@ -969,18 +975,11 @@ impl Controller {
             let local_proxy = if profile.local_proxy.trim().is_empty() {
                 None
             } else {
-                match porta_client::local_proxy::parse_bind_addr(&profile.local_proxy) {
+                match porta_client::local_proxy::parse_desktop_bind_addr(
+                    &profile.local_proxy,
+                    profile.allow_lan,
+                ) {
                     Ok(addr) => {
-                        if !addr.ip().is_loopback() && !profile.allow_lan {
-                            if let Ok(mut state) = self.lock_state() {
-                                let _ = add_activity(
-                                    &mut state,
-                                    &format!(
-                                        "Warning: local proxy {addr} binds a non-loopback address while Allow LAN is disabled; enable Allow LAN so LAN devices can reach it."
-                                    ),
-                                );
-                            }
-                        }
                         match porta_client::local_proxy::LocalProxy::start(
                             addr,
                             proxy_gate.clone(),
@@ -1011,7 +1010,15 @@ impl Controller {
                             }
                         }
                     }
-                    Err(_) => None,
+                    Err(err) => {
+                        if let Ok(mut state) = self.lock_state() {
+                            let _ = add_activity(
+                                &mut state,
+                                &format!("Refusing to start local proxy: {err}"),
+                            );
+                        }
+                        None
+                    }
                 }
             };
             let observer_controller = Arc::clone(&self);

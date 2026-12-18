@@ -34,7 +34,7 @@ class _FakeBackend extends PortaBackend {
 
   PortaSnapshot state = const PortaSnapshot(
     platform: 'linux',
-    version: '0.1.92',
+    version: '0.1.93',
     selectedProfileId: 'p1',
     status: 'Disconnected',
     detail: 'Choose a profile to connect securely.',
@@ -1333,9 +1333,17 @@ void main() {
     expect(isValidLocalProxyAddr('0.0.0.0:1080'), isTrue);
     expect(isValidLocalProxyAddr('[::1]:1080'), isTrue);
     expect(isValidLocalProxyAddr('0'), isFalse);
+    expect(isValidLocalProxyAddr('80'), isFalse);
+    expect(isValidLocalProxyAddr('127.0.0.1:443'), isFalse);
+    expect(isValidLocalProxyAddr('0.0.0.0:1023'), isFalse);
     expect(isValidLocalProxyAddr('127.0.0.1:0'), isFalse);
     expect(isValidLocalProxyAddr('127.0.0.1:70000'), isFalse);
     expect(isValidLocalProxyAddr('bad:addr'), isFalse);
+    expect(isLoopbackLocalProxyAddr('1080'), isTrue);
+    expect(isLoopbackLocalProxyAddr('127.0.0.1:1080'), isTrue);
+    expect(isLoopbackLocalProxyAddr('[::1]:1080'), isTrue);
+    expect(isLoopbackLocalProxyAddr('0.0.0.0:1080'), isFalse);
+    expect(isLoopbackLocalProxyAddr('[::]:1080'), isFalse);
   });
 
   test('GatewayProber probes more than 12 gateways in bounded concurrent batches', () async {
@@ -1794,6 +1802,38 @@ void main() {
       ),
       throwsA(isA<ProfileBackupException>()),
     );
+
+    // Non-loopback localProxy is cleared on backup import when allowLan is false.
+    final proxyEncoded = ProfileBackupCodec.encryptProfiles(
+      profiles: const <PortaProfile>[
+        PortaProfile(
+          id: 'p_lan_off',
+          name: 'LanOff',
+          serverUrl: 'https://porta-sg.i-csu.org:443',
+          allowLan: false,
+          localProxy: '0.0.0.0:1080',
+        ),
+        PortaProfile(
+          id: 'p_lan_on',
+          name: 'LanOn',
+          serverUrl: 'https://porta-sg.i-csu.org:443',
+          allowLan: true,
+          localProxy: '0.0.0.0:1080',
+        ),
+      ],
+      passphrase: 'correct-horse-battery',
+      tokensByProfileId: const <String, String>{
+        'p_lan_off': 'tok1',
+        'p_lan_on': 'tok2',
+      },
+      iterations: 2000,
+    );
+    final proxyRestored = ProfileBackupCodec.decryptProfiles(
+      encoded: proxyEncoded,
+      passphrase: 'correct-horse-battery',
+    );
+    expect(proxyRestored[0].localProxy, '');
+    expect(proxyRestored[1].localProxy, '0.0.0.0:1080');
   });
 
   test('AppLockService persists salted PIN lock, verifies PIN, and disables cleanly', () async {

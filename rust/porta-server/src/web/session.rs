@@ -12,6 +12,7 @@ use zeroize::{Zeroize, ZeroizeOnDrop};
 
 pub const PORTAL_COOKIE_NAME: &str = "porta_session";
 pub const PORTAL_SESSION_TTL_SECS: u64 = 8 * 60 * 60;
+pub const PORTAL_DOWNLOAD_SESSION_TTL_SECS: u64 = 60 * 60;
 pub const OIDC_BINDING_COOKIE_NAME: &str = "porta_oidc_state";
 pub const OIDC_BINDING_TTL_SECS: u64 = 10 * 60;
 pub const MAX_PORTAL_SESSIONS: usize = 4096;
@@ -204,6 +205,7 @@ impl Response {
 
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub enum PortalRole {
+    DownloadsOnly,
     Client,
     Admin,
 }
@@ -316,6 +318,7 @@ impl SessionStore {
                 break;
             }
         }
+        let max_age = session.expires_at.saturating_sub(now).max(1);
         state.by_expiry.insert((session.expires_at, id.clone()));
         state
             .by_scope
@@ -323,7 +326,7 @@ impl SessionStore {
             .or_default()
             .insert((session.expires_at, id.clone()));
         state.sessions.insert(id.clone(), session);
-        Ok((id.clone(), session_cookie(&id)))
+        Ok((id.clone(), session_cookie_with_max_age(&id, max_age)))
     }
 
     pub fn get(&self, id: &str, now: u64) -> Option<PortalSession> {
@@ -386,8 +389,12 @@ fn remove_locked(state: &mut SessionState, id: &str) {
 }
 
 pub fn session_cookie(id: &str) -> String {
+    session_cookie_with_max_age(id, PORTAL_SESSION_TTL_SECS)
+}
+
+pub fn session_cookie_with_max_age(id: &str, max_age: u64) -> String {
     format!(
-        "{PORTAL_COOKIE_NAME}={id}; Path=/; Max-Age={PORTAL_SESSION_TTL_SECS}; Secure; HttpOnly; SameSite=Strict"
+        "{PORTAL_COOKIE_NAME}={id}; Path=/; Max-Age={max_age}; Secure; HttpOnly; SameSite=Strict"
     )
 }
 

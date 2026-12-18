@@ -247,7 +247,10 @@ async fn handle_pipe_client(
             }),
             // Run blocking portal HTTPS requests on the blocking threadpool so
             // `rt.block_on` never panics inside the async pipe task.
-            Some("account_overview") | Some("forget_device") => {
+            // `portal_ticket` strictly enforces `"scope": "downloads"` inside
+            // `porta_client::portal_account::request_portal_ticket` so unprivileged
+            // pipe callers never receive plaintext credentials or device-control access.
+            Some("account_overview") | Some("forget_device") | Some("portal_ticket") => {
                 let ctrl = Arc::clone(&controller);
                 let rt_clone = rt.clone();
                 tokio::task::spawn_blocking(move || ctrl.dispatch(&rt_clone, request))

@@ -382,7 +382,7 @@ mod linux {
             let local_proxy_addr = arguments
                 .local_proxy
                 .as_deref()
-                .map(porta_client::local_proxy::parse_bind_addr)
+                .map(|raw| porta_client::local_proxy::parse_cli_bind_addr(raw, arguments.allow_lan))
                 .transpose()
                 .map_err(client::RunError::Invalid)?;
             let config = build_linux_config(arguments).map_err(client::RunError::Invalid)?;
@@ -964,19 +964,46 @@ mod windows {
     fn run_windows_service_dll(foreground: bool) -> Result<(), client::RunError> {
         use std::os::windows::ffi::OsStrExt as _;
         use windows_sys::Win32::Foundation::FreeLibrary;
-        use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+        use windows_sys::Win32::System::LibraryLoader::{
+            GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR,
+            LOAD_LIBRARY_SEARCH_SYSTEM32,
+        };
 
-        let dll_path = std::env::current_exe()
-            .ok()
-            .and_then(|exe| exe.parent().map(|dir| dir.join("porta_windows.dll")))
-            .unwrap_or_else(|| PathBuf::from("porta_windows.dll"));
+        let exe = std::env::current_exe().map_err(|err| {
+            client::RunError::Invalid(format!(
+                "could not resolve current executable path for Windows service mode: {err}"
+            ))
+        })?;
+        let install_dir = exe.parent().ok_or_else(|| {
+            client::RunError::Invalid(
+                "could not locate Porta installation directory for Windows service mode".to_owned(),
+            )
+        })?;
+        let dll_path = install_dir.join("porta_windows.dll");
+        // Verify install directory, ancestors, and DLL ownership/ACLs and keep
+        // a read-only handle pinned across `LoadLibraryExW` to prevent hijacking.
+        let _pinned_dll = paths::open_validated_elevated_binary(&dll_path).map_err(|err| {
+            client::RunError::Invalid(format!(
+                "refusing to load unverified {} for Windows service mode: {err}",
+                dll_path.display()
+            ))
+        })?;
         let wide: Vec<u16> = dll_path
             .as_os_str()
             .encode_wide()
             .chain(std::iter::once(0))
             .collect();
-        // SAFETY: `wide` is NUL-terminated; handle is freed before returning.
-        let module = unsafe { LoadLibraryW(wide.as_ptr()) };
+        // SAFETY: `wide` is NUL-terminated; handle is freed before returning;
+        // search flags restrict dependency resolution to the validated install
+        // directory and System32 only.
+        let module = unsafe {
+            LoadLibraryExW(
+                wide.as_ptr(),
+                std::ptr::null_mut(),
+                LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32,
+            )
+        };
+        drop(_pinned_dll);
         if module.is_null() {
             return Err(client::RunError::Invalid(format!(
                 "could not load {} for Windows service mode",
@@ -1233,7 +1260,7 @@ mod windows {
         let local_proxy_addr = arguments
             .local_proxy
             .as_deref()
-            .map(porta_client::local_proxy::parse_bind_addr)
+            .map(|raw| porta_client::local_proxy::parse_cli_bind_addr(raw, arguments.allow_lan))
             .transpose()
             .map_err(client::RunError::Invalid)?;
         let proxy_gate = porta_client::local_proxy::LocalProxyGate::new(false);

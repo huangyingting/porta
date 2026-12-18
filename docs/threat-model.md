@@ -211,8 +211,10 @@ conceal the tunnel from network inspection.
   - By default a bare port binds loopback (`127.0.0.1:PORT`) only. Binding a
     non-loopback address (such as `0.0.0.0:1080` for LAN sharing with game
     consoles or Apple TV) exposes an unauthenticated proxy to the attached LAN
-    and requires enabling **Allow local network** (`allow_lan`); do not bind
-    non-loopback addresses on untrusted or public Wi-Fi networks.
+    and is rejected fail-closed unless **Allow local network** (`allow_lan`) is
+    enabled; desktop IPC (`porta-clientd` / `PortaClient` Service) additionally
+    rejects privileged ports below `1024`. Do not bind non-loopback addresses on
+    untrusted or public Wi-Fi networks.
   - `LocalProxyGate` refuses new proxy requests (`503` / SOCKS5 `0x02`) while
     disconnected or reconnecting and immediately cancels all live relayed
     streams when the tunnel drops. Proxy sockets follow host OS routing, so

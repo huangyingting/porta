@@ -324,6 +324,31 @@ class _ProfileEditorSheetState extends State<ProfileEditorSheet> {
 
   Future<void> _submit() async {
     if (!(_formKey.currentState?.validate() ?? false)) return;
+    if (widget.supportsLocalProxy) {
+      final rawProxy = _localProxyCtrl.text.trim();
+      if (rawProxy.isNotEmpty) {
+        final s = widget.strings;
+        String? proxyError;
+        if (!isValidLocalProxyAddr(rawProxy)) {
+          proxyError = s.t(
+            'Enter IP:PORT (port 1024-65535, e.g. 127.0.0.1:1080) or port number.',
+            '请输入 IP:端口（端口 1024-65535，如 127.0.0.1:1080）或端口号。',
+          );
+        } else if (!isLoopbackLocalProxyAddr(rawProxy) && !_allowLan) {
+          proxyError = s.t(
+            'Enable "Allow Local Network (LAN)" before binding a non-loopback proxy address.',
+            '绑定非回环代理地址前请先开启「允许局域网设备访问 (LAN)」。',
+          );
+        }
+        if (proxyError != null) {
+          setState(() {
+            _showAdvanced = true;
+            _saveError = proxyError;
+          });
+          return;
+        }
+      }
+    }
     setState(() {
       _saving = true;
       _saveError = null;
@@ -804,8 +829,14 @@ class _ProfileEditorSheetState extends State<ProfileEditorSheet> {
                       if (val == null || val.trim().isEmpty) return null;
                       if (!isValidLocalProxyAddr(val)) {
                         return s.t(
-                          'Enter IP:PORT (e.g. 127.0.0.1:1080) or port number.',
-                          '请输入 IP:端口（如 127.0.0.1:1080）或端口号。',
+                          'Enter IP:PORT (port 1024-65535, e.g. 127.0.0.1:1080) or port number.',
+                          '请输入 IP:端口（端口 1024-65535，如 127.0.0.1:1080）或端口号。',
+                        );
+                      }
+                      if (!isLoopbackLocalProxyAddr(val) && !_allowLan) {
+                        return s.t(
+                          'Enable "Allow Local Network (LAN)" before binding a non-loopback proxy address.',
+                          '绑定非回环代理地址前请先开启「允许局域网设备访问 (LAN)」。',
                         );
                       }
                       return null;

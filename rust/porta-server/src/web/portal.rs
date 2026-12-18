@@ -11,7 +11,7 @@ use super::session::{
     constant_time_eq, expired_oidc_binding_cookie, expired_session_cookie, form_urlencode,
     hash_token, html_escape, oidc_binding_cookie, parse_form, unix_time_now, CredentialCipher,
     PortalRole, PortalSession, RequestContext, Response, SessionStore, OIDC_BINDING_COOKIE_NAME,
-    PORTAL_COOKIE_NAME, PORTAL_SESSION_TTL_SECS,
+    PORTAL_COOKIE_NAME, PORTAL_DOWNLOAD_SESSION_TTL_SECS, PORTAL_SESSION_TTL_SECS,
 };
 use crate::ops::abuse::{AbuseGuard, Surface};
 use crate::ops::audit::{Actor, AuditEvent, AuditLog};
@@ -58,6 +58,19 @@ pub struct ClientAccessClaim {
     pub token: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expires_at: Option<i64>,
+}
+
+/// Strictly download-only portal ticket minted by `POST /v1/portal-ticket`.
+/// Never embeds the plaintext access token and redeems only into a
+/// `PortalRole::DownloadsOnly` session limited to `/portal/downloads` and
+/// `/download/*`.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct DownloadAccessClaim {
+    pub client_id: String,
+    pub client_name: String,
+    pub token_hash: String,
+    pub expires_at: i64,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -1265,10 +1278,11 @@ impl Portal {
         response.without_body_for_head(request)
     }
 
-    /// Mints a short-lived (15-minute) `/join#invite=<ticket>` URL for an
-    /// authenticated client presenting `Authorization: Bearer <client_token>`,
+    /// Mints a short-lived (15-minute), download-only `/join#invite=<ticket>`
+    /// URL for an authenticated client presenting `Authorization: Bearer <client_token>`,
     /// allowing native apps to open `/portal/downloads` directly in the user's
-    /// browser without embedding raw tokens in URLs or requiring manual paste.
+    /// browser without embedding raw tokens in URLs or granting credential
+    /// export / device-management privileges.
     fn serve_portal_ticket(&self, request: &RequestContext, now: u64) -> Response {
         const PORTAL_TICKET_TTL_SECS: u64 = 15 * 60;
         let Some(auth) = request.header("authorization") else {
@@ -1306,13 +1320,14 @@ impl Portal {
         };
         let expires_at =
             i64::try_from(now.saturating_add(PORTAL_TICKET_TTL_SECS)).unwrap_or(i64::MAX);
-        let ticket = match seal_client_access(
+        let ticket = match seal_download_access(
             &self.admin_token,
             &origin,
-            &ClientAccessClaim {
+            &DownloadAccessClaim {
                 client_id: identity.id,
-                token: token.to_owned(),
-                expires_at: Some(expires_at),
+                client_name: identity.name,
+                token_hash: hash_token(token),
+                expires_at,
             },
         ) {
             Ok(ticket) => ticket,
@@ -1327,6 +1342,7 @@ impl Portal {
             &serde_json::json!({
                 "url": url,
                 "expires_in": PORTAL_TICKET_TTL_SECS,
+                "scope": "downloads",
             }),
         );
         response.set_header("Cache-Control", "private, no-store");
@@ -1445,11 +1461,18 @@ impl Portal {
                 br#"{"error":"cross-origin request rejected"}"#.to_vec(),
             );
         }
-        let Some(session) = self
-            .session(request, now)
-            .filter(|s| s.role == PortalRole::Client)
-        else {
-            return Response::json(401, br#"{"error":"authentication required"}"#.to_vec());
+        let session = match self.session(request, now) {
+            Some(s) if s.role == PortalRole::Client => s,
+            Some(s) if s.role == PortalRole::DownloadsOnly => {
+                return Response::json(
+                    403,
+                    br#"{"error":"download-only session cannot access setup credentials"}"#
+                        .to_vec(),
+                );
+            }
+            _ => {
+                return Response::json(401, br#"{"error":"authentication required"}"#.to_vec());
+            }
         };
         let profile = match self.build_download_profile(request, &session, now, false) {
             Ok(profile) => profile,
@@ -1473,11 +1496,15 @@ impl Portal {
     }
 
     fn serve_portal_account(&self, request: &RequestContext, now: u64) -> Response {
-        let Some(session) = self
-            .client_status_session(request, now)
-            .filter(|s| s.role == PortalRole::Client)
-        else {
-            return Response::json(401, br#"{"error":"sign in required"}"#.to_vec());
+        let session = match self.client_status_session(request, now) {
+            Some(s) if s.role == PortalRole::Client => s,
+            Some(s) if s.role == PortalRole::DownloadsOnly => {
+                return Response::json(
+                    403,
+                    br#"{"error":"download-only session cannot access account details"}"#.to_vec(),
+                );
+            }
+            _ => return Response::json(401, br#"{"error":"sign in required"}"#.to_vec()),
         };
         let clients = match self.registry.list_clients() {
             Ok(list) => list,
@@ -1518,11 +1545,15 @@ impl Portal {
         if !same_origin_portal_request_with_proxies(request, &self.trusted_proxies) {
             return Response::json(403, br#"{"error":"cross-site request rejected"}"#.to_vec());
         }
-        let Some(session) = self
-            .session(request, now)
-            .filter(|s| s.role == PortalRole::Client)
-        else {
-            return Response::json(401, br#"{"error":"sign in required"}"#.to_vec());
+        let session = match self.session(request, now) {
+            Some(s) if s.role == PortalRole::Client => s,
+            Some(s) if s.role == PortalRole::DownloadsOnly => {
+                return Response::json(
+                    403,
+                    br#"{"error":"download-only session cannot manage devices"}"#.to_vec(),
+                );
+            }
+            _ => return Response::json(401, br#"{"error":"sign in required"}"#.to_vec()),
         };
         if self.registry.is_read_only() && self.federation_proxy.is_none() {
             return Response::json(
@@ -2632,7 +2663,7 @@ impl Portal {
     fn session(&self, request: &RequestContext, now: u64) -> Option<PortalSession> {
         let id = request.cookie(PORTAL_COOKIE_NAME)?;
         let session = self.sessions.get(id, now)?;
-        if session.role == PortalRole::Client
+        if matches!(session.role, PortalRole::Client | PortalRole::DownloadsOnly)
             && !self
                 .registry
                 .portal_client_active(&session.client_id, &session.token_hash)
@@ -2650,7 +2681,7 @@ impl Portal {
     fn client_status_session(&self, request: &RequestContext, now: u64) -> Option<PortalSession> {
         let id = request.cookie(PORTAL_COOKIE_NAME)?;
         let session = self.sessions.get(id, now)?;
-        if session.role == PortalRole::Client
+        if matches!(session.role, PortalRole::Client | PortalRole::DownloadsOnly)
             && !self
                 .registry
                 .portal_client_token_matches(&session.client_id, &session.token_hash)
@@ -2716,28 +2747,56 @@ impl Portal {
                 return response;
             }
         };
-        let claim = match open_client_access(&self.admin_token, &origin, &form[0].1) {
+        if let Ok(claim) = open_client_access(&self.admin_token, &origin, &form[0].1) {
+            if claim
+                .expires_at
+                .is_some_and(|exp| exp <= 0 || now > exp as u64)
+            {
+                return join_response(request, CLIENT_ACCESS_ERROR, 401);
+            }
+            let session = match self.client_session(&claim.token, now) {
+                Ok(session) if session.client_id == claim.client_id => session,
+                Ok(_) | Err(RegistryError::Unauthorized | RegistryError::Disabled) => {
+                    return join_response(request, CLIENT_ACCESS_ERROR, 401)
+                }
+                Err(_) => {
+                    return join_response(
+                        request,
+                        "Service unavailable. Please try again later.",
+                        503,
+                    )
+                }
+            };
+            if let Some(reservation) = reservation {
+                reservation.refund();
+            }
+            return self.start_session(session, "/portal/downloads", now);
+        }
+        let claim = match open_download_access(&self.admin_token, &origin, &form[0].1) {
             Ok(claim) => claim,
             Err(_) => return join_response(request, CLIENT_ACCESS_ERROR, 401),
         };
-        if claim
-            .expires_at
-            .is_some_and(|exp| exp <= 0 || now > exp as u64)
+        if claim.expires_at <= 0 || now > claim.expires_at as u64 {
+            return join_response(request, CLIENT_ACCESS_ERROR, 401);
+        }
+        if !self
+            .registry
+            .portal_client_active(&claim.client_id, &claim.token_hash)
         {
             return join_response(request, CLIENT_ACCESS_ERROR, 401);
         }
-        let session = match self.client_session(&claim.token, now) {
-            Ok(session) if session.client_id == claim.client_id => session,
-            Ok(_) | Err(RegistryError::Unauthorized | RegistryError::Disabled) => {
-                return join_response(request, CLIENT_ACCESS_ERROR, 401)
-            }
-            Err(_) => {
-                return join_response(request, "Service unavailable. Please try again later.", 503)
-            }
-        };
         if let Some(reservation) = reservation {
             reservation.refund();
         }
+        let session = PortalSession {
+            role: PortalRole::DownloadsOnly,
+            client_id: claim.client_id,
+            client_name: claim.client_name,
+            token_hash: claim.token_hash,
+            encrypted_token: String::new(),
+            expires_at: now.saturating_add(PORTAL_DOWNLOAD_SESSION_TTL_SECS),
+            admin_kind: "",
+        };
         self.start_session(session, "/portal/downloads", now)
     }
 }
@@ -2873,6 +2932,43 @@ pub fn open_client_access(
     let claim = ClientAccessClaim::deserialize(&mut decoder).map_err(|_| CLIENT_ACCESS_ERROR)?;
     decoder.end().map_err(|_| CLIENT_ACCESS_ERROR)?;
     if claim.client_id.is_empty() || !(16..=512).contains(&claim.token.len()) {
+        return Err(CLIENT_ACCESS_ERROR);
+    }
+    Ok(claim)
+}
+
+pub fn seal_download_access(
+    admin_token: &str,
+    origin: &str,
+    claim: &DownloadAccessClaim,
+) -> Result<String, &'static str> {
+    if admin_token.len() < 16 {
+        return Err(CLIENT_ACCESS_ERROR);
+    }
+    let value = serde_json::to_vec(claim).map_err(|_| CLIENT_ACCESS_ERROR)?;
+    CredentialCipher::derive(admin_token.as_bytes(), "portal-downloads-v1")
+        .seal(&value, &format!("portal-downloads-v1\n{origin}"))
+        .map_err(|_| CLIENT_ACCESS_ERROR)
+}
+
+pub fn open_download_access(
+    admin_token: &str,
+    origin: &str,
+    ticket: &str,
+) -> Result<DownloadAccessClaim, &'static str> {
+    if admin_token.len() < 16 {
+        return Err(CLIENT_ACCESS_ERROR);
+    }
+    let value = CredentialCipher::derive(admin_token.as_bytes(), "portal-downloads-v1")
+        .open(ticket, &format!("portal-downloads-v1\n{origin}"), 4096)
+        .map_err(|_| CLIENT_ACCESS_ERROR)?;
+    let mut decoder = serde_json::Deserializer::from_slice(&value);
+    let claim = DownloadAccessClaim::deserialize(&mut decoder).map_err(|_| CLIENT_ACCESS_ERROR)?;
+    decoder.end().map_err(|_| CLIENT_ACCESS_ERROR)?;
+    if claim.client_id.is_empty()
+        || claim.token_hash.len() != 64
+        || !claim.token_hash.bytes().all(|b| b.is_ascii_hexdigit())
+    {
         return Err(CLIENT_ACCESS_ERROR);
     }
     Ok(claim)
@@ -5399,10 +5495,19 @@ mod tests {
 
     #[tokio::test]
     async fn portal_ticket_mints_expiring_invite_and_enforces_auth_and_expiry() {
+        let dir = tempfile::tempdir().unwrap();
+        let artifact = "porta-client-linux-amd64";
+        std::fs::write(dir.path().join(artifact), b"release-binary").unwrap();
         let token = "client-token-0123456789abcdef0123456789abcdef";
-        let registry: Arc<dyn ClientRegistry> = Arc::new(Registry::new(token));
-        let portal =
-            Portal::new(Arc::clone(&registry), "admin-token-0123456789", "", false).unwrap();
+        let reg = Arc::new(Registry::new(token));
+        let registry: Arc<dyn ClientRegistry> = reg.clone();
+        let portal = Portal::new(
+            Arc::clone(&registry),
+            "admin-token-0123456789",
+            dir.path().to_str().unwrap(),
+            false,
+        )
+        .unwrap();
 
         // Missing or wrong bearer token is rejected.
         let unauth = portal
@@ -5421,7 +5526,7 @@ mod tests {
             .unwrap();
         assert_eq!(wrong.status, 401);
 
-        // Valid bearer token mints a 15-minute /join#invite= URL without exposing raw token.
+        // Valid bearer token mints a 15-minute, downloads-only /join#invite= URL without exposing raw token.
         let resp = portal
             .handle(
                 &RequestContext::new("POST", "/v1/portal-ticket")
@@ -5437,9 +5542,21 @@ mod tests {
         assert!(url.starts_with("https://gw.example:8443/join#invite="));
         assert!(!url.contains(token));
         assert_eq!(body["expires_in"], 900);
+        assert_eq!(body["scope"], "downloads");
+
+        // Download ticket is domain-separated from full client onboarding invites.
+        let ticket = url.split("#invite=").nth(1).unwrap();
+        assert!(
+            open_client_access("admin-token-0123456789", "https://gw.example:8443", ticket)
+                .is_err()
+        );
+        let claim =
+            open_download_access("admin-token-0123456789", "https://gw.example:8443", ticket)
+                .unwrap();
+        assert_eq!(claim.client_id, "client");
+        assert_eq!(claim.token_hash, hash_token(token));
 
         // Ticket redeems cleanly into a /portal/downloads session before expiry.
-        let ticket = url.split("#invite=").nth(1).unwrap();
         let redeem = RequestContext::new("POST", "/join/redeem")
             .with_host("gw.example:8443")
             .with_header("Origin", "https://gw.example:8443")
@@ -5447,7 +5564,73 @@ mod tests {
         let ok = portal.handle(&redeem).await.unwrap();
         assert_eq!(ok.status, 303);
         assert_eq!(ok.header("Location"), Some("/portal/downloads"));
-        assert!(ok.header("Set-Cookie").is_some());
+        let cookie = ok
+            .header("Set-Cookie")
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_owned();
+
+        // DownloadsOnly session can render /portal/downloads (without setup/QR/token) and fetch /download/*.
+        let dl_page = portal
+            .handle(
+                &RequestContext::new("GET", "/portal/downloads")
+                    .with_host("gw.example:8443")
+                    .with_header("Cookie", &cookie),
+            )
+            .await
+            .unwrap();
+        assert_eq!(dl_page.status, 200);
+        let dl_html = String::from_utf8(dl_page.body).unwrap();
+        assert!(dl_html.contains(artifact));
+        assert!(!dl_html.contains("id=\"client-setup\""));
+        assert!(!dl_html.contains("id=\"setup-qr\""));
+        assert!(!dl_html.contains("id=\"setup-token\""));
+        assert!(!dl_html.contains(token));
+
+        let dl_file = portal
+            .handle(
+                &RequestContext::new("GET", format!("/download/{artifact}"))
+                    .with_host("gw.example:8443")
+                    .with_header("Cookie", &cookie),
+            )
+            .await
+            .unwrap();
+        assert_eq!(dl_file.status, 200);
+
+        // DownloadsOnly session is strictly denied setup credential export, account read, and device revocation.
+        let setup_denied = portal
+            .handle(
+                &RequestContext::new("POST", "/portal/api/setup")
+                    .with_host("gw.example:8443")
+                    .with_header("Origin", "https://gw.example:8443")
+                    .with_header("Cookie", &cookie),
+            )
+            .await
+            .unwrap();
+        assert_eq!(setup_denied.status, 403);
+
+        let account_denied = portal
+            .handle(
+                &RequestContext::new("GET", "/portal/api/account")
+                    .with_host("gw.example:8443")
+                    .with_header("Cookie", &cookie),
+            )
+            .await
+            .unwrap();
+        assert_eq!(account_denied.status, 403);
+
+        let forget_denied = portal
+            .handle(
+                &RequestContext::new("DELETE", "/portal/api/devices/dev-1")
+                    .with_host("gw.example:8443")
+                    .with_header("Origin", "https://gw.example:8443")
+                    .with_header("Cookie", &cookie),
+            )
+            .await
+            .unwrap();
+        assert_eq!(forget_denied.status, 403);
 
         // Expired ticket is rejected by redeem_client_access.
         let expired_now = std::time::SystemTime::now()
@@ -5458,6 +5641,20 @@ mod tests {
         let expired = portal.redeem_client_access(&redeem, expired_now);
         assert_eq!(expired.status, 401);
         assert!(expired.header("Set-Cookie").is_none());
+
+        // Disabling the client immediately revokes both active DownloadsOnly sessions and pending tickets.
+        *reg.enabled.lock().unwrap() = false;
+        let revoked_dl = portal
+            .handle(
+                &RequestContext::new("GET", format!("/download/{artifact}"))
+                    .with_host("gw.example:8443")
+                    .with_header("Cookie", &cookie),
+            )
+            .await
+            .unwrap();
+        assert_eq!(revoked_dl.status, 404);
+        let revoked_redeem = portal.handle(&redeem).await.unwrap();
+        assert_eq!(revoked_redeem.status, 401);
     }
 
     #[tokio::test]

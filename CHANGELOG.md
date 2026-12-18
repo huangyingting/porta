@@ -4,6 +4,34 @@ All notable production milestones of **Porta** are documented here.
 Every release is signed with Porta's pinned offline signing certificate and
 verified via `SHA256SUMS.sig`.
 
+## [0.1.93] — Security Hardening: Scoped Portal Tickets, Windows Service ACLs & Local Proxy Gates
+
+- **Download-Only `/v1/portal-ticket` & Credential Isolation:** Separated
+  `POST /v1/portal-ticket` onto a dedicated `DownloadAccessClaim`
+  (`portal-downloads-v1`, containing only `client_id`, `client_name`,
+  `token_hash`, and expiry — never the plaintext client token) returning
+  `"scope": "downloads"` and redeeming into a 1-hour `PortalRole::DownloadsOnly`
+  session restricted to `/portal/downloads` (without setup/QR secrets) and
+  `/download/*`, while denying `/portal/api/setup`, `/portal/api/account`, and
+  `/portal/api/devices/*` with `403`. Desktop clients (`portal_account.rs`,
+  `UpdateChecker`) require `"scope": "downloads"` so unprivileged local IPC
+  never leaks legacy full-access links, and `porta-windows/src/service.rs`
+  executes `portal_ticket` on `spawn_blocking` to prevent nested `block_on`
+  service aborts.
+- **Windows Service Install Directory & DLL Hardening:** Hardened
+  `scripts/install-windows-service.ps1` to validate non-reparse ancestors,
+  privileged owner SIDs, and NTFS write/modify ACLs across the install
+  directory and every `.exe`/`.dll` (including Hidden/System binaries) before
+  registering `PortaClient` as `LocalSystem`, and hardened
+  `porta-client`'s Windows service launcher to validate the install directory
+  and pin `porta_windows.dll` (`FILE_READ_DATA` + `FILE_SHARE_READ`) across
+  `LoadLibraryExW(..., LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32)`.
+- **Fail-Closed `localProxy` `allow_lan` Gate & Unprivileged Ports:** Enforced
+  `allow_lan` fail-closed on non-loopback `localProxy` binds and rejected
+  privileged ports (`< 1024`) over desktop IPC across Linux `porta-clientd`,
+  Windows `PortaClient` Service, macOS `MainFlutterWindow.swift`, CLI, Flutter
+  `ProfileEditorSheet`, and encrypted `.porta-backup` import.
+
 ## [0.1.92] — Platform-Native Selectors, Full Slate Theme Overhaul & Engineering Playbooks
 
 - **Platform-Native Selectors (`PortaSelectField`) (#197):** Replaced all 6 raw

@@ -90,7 +90,9 @@ class UpdateChecker {
       final decoded = jsonDecode(utf8.decode(bytes));
       if (decoded is Map<String, dynamic>) {
         final rawUrl = decoded['url'];
-        if (rawUrl is String && rawUrl.trim().isNotEmpty) {
+        if (decoded['scope'] == 'downloads' &&
+            rawUrl is String &&
+            rawUrl.trim().isNotEmpty) {
           return rawUrl.trim();
         }
       }
