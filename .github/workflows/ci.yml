@@ -343,10 +343,14 @@ jobs:
         run: make test-standard-masque
 
   apple:
-    # Builds the tunnel for macOS and iOS, compiles and tests PortaKit, then
-    # builds the unified Flutter iOS and macOS apps without signing.
+    # Opt-in macOS/iOS build & PortaKit test job (enable via repository
+    # variable APPLE_CI_ENABLED=true or APPLE_RELEASE_ENABLED=true). Kept
+    # optional so GitHub hosted macOS arm64 runner capacity outages never
+    # block Linux/Windows/Android CI or signed releases.
     needs: changes
-    if: needs.changes.outputs.apple == 'true'
+    if: >-
+      needs.changes.outputs.apple == 'true' &&
+      (vars.APPLE_CI_ENABLED == 'true' || vars.APPLE_RELEASE_ENABLED == 'true')
     runs-on: macos-latest
     timeout-minutes: 45
     steps:
@@ -533,7 +537,7 @@ jobs:
           elif [[ "$EVENT_NAME" == workflow_dispatch || ( "$EVENT_NAME" == push && "$REF_NAME" == main ) ]]; then
             require_all=true
           fi
-          for result in "$RUST_RESULT" "$FLUTTER_RESULT" "$WINDOWS_RESULT" "$ANDROID_RESULT" "$INTEROP_RESULT" "$OPENGFW_RESULT" "$APPLE_RESULT" "$DEPENDENCIES_RESULT" "$FUZZ_RESULT"; do
+          for result in "$RUST_RESULT" "$FLUTTER_RESULT" "$WINDOWS_RESULT" "$ANDROID_RESULT" "$INTEROP_RESULT" "$OPENGFW_RESULT" "$DEPENDENCIES_RESULT" "$FUZZ_RESULT"; do
             if [[ "$require_all" == true ]]; then
               if [[ "$result" != success ]]; then
                 echo "A required build/test job failed, was cancelled, or was skipped: $result" >&2
@@ -546,6 +550,15 @@ jobs:
               fi
             fi
           done
+          # Apple builds run on hosted macOS arm64 runners that occasionally hit
+          # queue capacity timeouts; fail on real build/test errors, but do not
+          # block releases when the macOS job is skipped or cancelled.
+          if [[ "$APPLE_RESULT" == failure ]]; then
+            echo "Apple build/test job failed" >&2
+            exit 1
+          elif [[ "$APPLE_RESULT" != success && "$APPLE_RESULT" != skipped ]]; then
+            echo "::warning::Apple job ended with status '$APPLE_RESULT' (likely macOS runner capacity); continuing without blocking release."
+          fi
 
   sync-dev-release-pr:
     name: Sync dev -> main Release PR

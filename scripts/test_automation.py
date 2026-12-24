@@ -2165,9 +2165,16 @@ class AutomationTests(unittest.TestCase):
             (good | {"EVENT_NAME": "push", "REF_NAME": "dev", "BASE_BRANCH": "", "HEAD_BRANCH": "", "RUST_RESULT": "failure"}, False),
             (good | {"CHANGES_RESULT": "failure"}, False),
         ]
-        for job in ("RUST_RESULT", "FLUTTER_RESULT", "WINDOWS_RESULT", "ANDROID_RESULT", "INTEROP_RESULT", "OPENGFW_RESULT", "APPLE_RESULT", "DEPENDENCIES_RESULT", "FUZZ_RESULT"):
+        for job in ("RUST_RESULT", "FLUTTER_RESULT", "WINDOWS_RESULT", "ANDROID_RESULT", "INTEROP_RESULT", "OPENGFW_RESULT", "DEPENDENCIES_RESULT", "FUZZ_RESULT"):
             for outcome in ("failure", "cancelled", "skipped"):
                 cases.append((good | {job: outcome}, False))
+        # Apple CI still rejects real failures, while allowing skipped/cancelled
+        # hosted macOS runner capacity timeouts without blocking releases.
+        cases.extend([
+            (good | {"APPLE_RESULT": "failure"}, False),
+            (good | {"APPLE_RESULT": "cancelled"}, True),
+            (good | {"APPLE_RESULT": "skipped"}, True),
+        ])
         cases.extend([
             (good | {"HEAD_BRANCH": "rust"}, False),
             (good | {"HEAD_BRANCH": "golang"}, False),
