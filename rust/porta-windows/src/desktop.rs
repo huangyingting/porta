@@ -2479,7 +2479,10 @@ fn activity_line(message: &str) -> Option<String> {
     if message.is_empty() {
         return None;
     }
-    Some(format!("{}  {message}", Local::now().format("%H:%M:%S")))
+    Some(format!(
+        "{}  {message}",
+        Local::now().format("%Y-%m-%d %H:%M:%S")
+    ))
 }
 
 fn sanitize_activity(message: &str) -> String {
@@ -2554,6 +2557,9 @@ mod tests {
         let line = activity_line(message).unwrap();
         assert_eq!(line.lines().count(), 1);
         assert!(!line.chars().any(char::is_control));
+        assert!(
+            line.len() > 21 && &line[4..5] == "-" && &line[7..8] == "-" && &line[10..11] == " "
+        );
         assert!(activity_line("\r\n\t\0").is_none());
         let mut activity = Vec::new();
         push_activity(&mut activity, message);

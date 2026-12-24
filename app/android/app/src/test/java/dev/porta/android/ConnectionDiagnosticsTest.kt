@@ -101,4 +101,40 @@ class ConnectionDiagnosticsTest {
         assertEquals("dial [redacted URL]", message)
     }
 
+    @Test
+    fun formatAndroidStatusPresentationSplitsLongErrorsIntoHeadlineAndDetail() {
+        val rejected = formatAndroidStatusPresentation(
+            rawStatus = "Connection rejected: intercepted: TLS handshake failed: invalid peer certificate: revoked",
+            connected = false,
+            running = false,
+            storageNeedsRecovery = false,
+            hasProfiles = true,
+        )
+        assertEquals("Connection rejected", rejected.headline)
+        assertEquals(
+            "intercepted: TLS handshake failed: invalid peer certificate: revoked",
+            rejected.detail,
+        )
+
+        val retrying = formatAndroidStatusPresentation(
+            rawStatus = "Connection lost; retrying in 5s",
+            connected = false,
+            running = true,
+            storageNeedsRecovery = false,
+            hasProfiles = true,
+        )
+        assertEquals("Connection lost", retrying.headline)
+        assertEquals("Retrying in 5s", retrying.detail)
+
+        val connected = formatAndroidStatusPresentation(
+            rawStatus = "Connected over HTTP/3 MASQUE",
+            connected = true,
+            running = true,
+            storageNeedsRecovery = false,
+            hasProfiles = true,
+        )
+        assertEquals("Connected", connected.headline)
+        assertEquals("Connected over HTTP/3 MASQUE", connected.detail)
+    }
+
 }

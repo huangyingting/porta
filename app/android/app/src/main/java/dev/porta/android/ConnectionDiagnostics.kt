@@ -94,6 +94,74 @@ internal fun formatConnectedEvents(telemetry: ConnectionTelemetry): List<String>
     },
 )
 
+internal data class AndroidStatusPresentation(
+    val headline: String,
+    val detail: String,
+)
+
+/**
+ * Splits a raw [TunnelService] status line (such as
+ * `"Connection rejected: intercepted: TLS handshake failed: ..."` or
+ * `"Connection lost; retrying in 5s"`) into a concise headline for the hero
+ * card header / profile pill and a secondary detail string.
+ */
+internal fun formatAndroidStatusPresentation(
+    rawStatus: String,
+    connected: Boolean,
+    running: Boolean,
+    storageNeedsRecovery: Boolean,
+    hasProfiles: Boolean,
+): AndroidStatusPresentation {
+    val trimmed = rawStatus.trim()
+    if (connected) {
+        val isPlainConnected =
+            trimmed.equals("Connected", ignoreCase = true) ||
+                trimmed.equals("Connected (Power Save)", ignoreCase = true)
+        return AndroidStatusPresentation(
+            headline = if (trimmed.equals("Connected (Power Save)", ignoreCase = true)) {
+                "Connected (Power Save)"
+            } else {
+                "Connected"
+            },
+            detail = if (isPlainConnected) "" else trimmed,
+        )
+    }
+    if (!running && storageNeedsRecovery) {
+        return AndroidStatusPresentation(
+            headline = "Action required",
+            detail = "Saved profile storage needs recovery; tap Restore Network to archive damaged entries.",
+        )
+    }
+    val colonIdx = trimmed.indexOf(": ")
+    if (colonIdx in 1..40) {
+        return AndroidStatusPresentation(
+            headline = trimmed.substring(0, colonIdx).trim(),
+            detail = trimmed.substring(colonIdx + 2).trim(),
+        )
+    }
+    val semiIdx = trimmed.indexOf("; ")
+    if (semiIdx in 1..40) {
+        val remainder = trimmed.substring(semiIdx + 2).trim()
+        val detail = remainder.replaceFirstChar { ch ->
+            if (ch.isLowerCase()) ch.titlecase(Locale.US) else ch.toString()
+        }
+        return AndroidStatusPresentation(
+            headline = trimmed.substring(0, semiIdx).trim(),
+            detail = detail,
+        )
+    }
+    if (trimmed.length > 48) {
+        return AndroidStatusPresentation(
+            headline = if (running) "Reconnecting" else "Connection error",
+            detail = trimmed,
+        )
+    }
+    return AndroidStatusPresentation(
+        headline = trimmed.ifEmpty { "Disconnected" },
+        detail = if (!hasProfiles) "Add a profile to connect securely." else "",
+    )
+}
+
 internal fun diagnosticFailureDetail(error: Exception, token: String): String {
     val base = redactDiagnosticMessage(error.message.orEmpty(), token)
         .ifBlank { error.javaClass.simpleName }

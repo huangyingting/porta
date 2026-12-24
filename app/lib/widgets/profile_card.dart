@@ -239,24 +239,29 @@ class ProfileCard extends StatelessWidget {
                       ),
                     )
                   else
-                    Container(
-                      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
-                      decoration: BoxDecoration(
-                        color: isConnected
-                            ? palette.accentSoft
-                            : palette.warning.withValues(alpha: 0.16),
-                        borderRadius: BorderRadius.circular(999),
-                      ),
-                      child: Text(
-                        isConnected
-                            ? strings.connected
-                            : (activeStatusLabel?.isNotEmpty == true
-                                ? activeStatusLabel!
-                                : strings.connecting),
-                        style: TextStyle(
-                          fontSize: 11.5,
-                          fontWeight: FontWeight.w600,
-                          color: isConnected ? palette.accent : palette.warning,
+                    ConstrainedBox(
+                      constraints: const BoxConstraints(maxWidth: 148),
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                        decoration: BoxDecoration(
+                          color: isConnected
+                              ? palette.accentSoft
+                              : palette.warning.withValues(alpha: 0.16),
+                          borderRadius: BorderRadius.circular(999),
+                        ),
+                        child: Text(
+                          isConnected
+                              ? strings.connected
+                              : (activeStatusLabel?.isNotEmpty == true
+                                  ? activeStatusLabel!
+                                  : strings.connecting),
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            fontSize: 11.5,
+                            fontWeight: FontWeight.w600,
+                            color: isConnected ? palette.accent : palette.warning,
+                          ),
                         ),
                       ),
                     ),

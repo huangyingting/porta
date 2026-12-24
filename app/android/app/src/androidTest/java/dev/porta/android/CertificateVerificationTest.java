@@ -50,14 +50,22 @@ public final class CertificateVerificationTest extends InstrumentationTestCase {
         }
         Verification result = verify(server.getHost(), certificates, System.currentTimeMillis());
         assertEquals("Android platform verification failed: " + result.message, 0, result.code);
+        Verification portaResult =
+                verifyPorta(server.getHost(), certificates, System.currentTimeMillis());
+        assertEquals("Porta AndroidCertVerifier failed: " + portaResult.message, 0, portaResult.code);
 
         X509Certificate leaf = (X509Certificate) chain[0];
         Verification expired = verify(server.getHost(), certificates, leaf.getNotAfter().getTime() + 1_000);
         assertEquals("Expired certificates must still be rejected", 2, expired.code);
+        Verification portaExpired =
+                verifyPorta(server.getHost(), certificates, leaf.getNotAfter().getTime() + 1_000);
+        assertEquals("Porta AndroidCertVerifier must reject expired certs", 2, portaExpired.code);
         certificates[0] = certificates[0].clone();
         certificates[0][certificates[0].length - 1] ^= 1;
         assertFalse("Invalid certificate signatures must still be rejected",
                 verify(server.getHost(), certificates, System.currentTimeMillis()).code == 0);
+        assertFalse("Porta AndroidCertVerifier must reject invalid certificate signatures",
+                verifyPorta(server.getHost(), certificates, System.currentTimeMillis()).code == 0);
     }
 
     public void testLiveRustTransportCompletesTlsBeforeRequestingDeviceProof() throws Exception {
@@ -115,6 +123,21 @@ public final class CertificateVerificationTest extends InstrumentationTestCase {
         Object result = method(verifier, "verifyCertificateChain", Context.class, String.class,
                 String.class, String[].class, byte[].class, long.class, byte[][].class)
                 .invoke(null, context, host, "RSA", new String[]{"1.3.6.1.5.5.7.3.1"},
+                        null, time, certificates);
+        Field code = result.getClass().getDeclaredField("code");
+        code.setAccessible(true);
+        Field message = result.getClass().getDeclaredField("message");
+        message.setAccessible(true);
+        return new Verification(code.getInt(result), (String) message.get(result));
+    }
+
+    private Verification verifyPorta(String host, byte[][] certificates, long time) throws Exception {
+        Context context = getInstrumentation().getTargetContext();
+        Class<?> verifier = Class.forName("portamobile.AndroidCertVerifier",
+                true, context.getClassLoader());
+        Object result = method(verifier, "verifyCertificateChain", String.class,
+                String.class, String[].class, byte[].class, long.class, byte[][].class)
+                .invoke(null, host, "RSA", new String[]{"1.3.6.1.5.5.7.3.1"},
                         null, time, certificates);
         Field code = result.getClass().getDeclaredField("code");
         code.setAccessible(true);

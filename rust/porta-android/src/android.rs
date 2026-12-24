@@ -8,7 +8,8 @@ use std::time::{Duration, Instant};
 
 use base64::Engine;
 use bytes::BytesMut;
-use jni::objects::{Global, JByteArray, JClass, JObject, JString, Reference};
+use jni::objects::{Global, JByteArray, JClass, JObject, JObjectArray, JString, Reference};
+use jni::signature::MethodSignature;
 use jni::sys::{jboolean, jbyteArray, jint, jlong, jstring, JNI_FALSE, JNI_TRUE};
 use jni::{jni_sig, jni_str, Env, EnvUnowned, JValue, JavaVM};
 use porta_client::tls;
@@ -16,6 +17,12 @@ use porta_client::tunnel::{
     ClientConfig, ClientError, Connection, DeliveryMode, ProofProvider, SocketProtector, Transport,
 };
 use porta_wire::device_auth::{device_id_from_encoded, signature_payload, Proof};
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::crypto::{verify_tls12_signature, verify_tls13_signature, CryptoProvider};
+use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+use rustls::{
+    CertificateError, DigitallySignedStruct, Error as RustlsError, OtherError, SignatureScheme,
+};
 use serde::Deserialize;
 use tokio::io::unix::AsyncFd;
 use tokio::runtime::{Builder, Runtime};
@@ -29,6 +36,192 @@ const TUN_SLAB_BYTES: usize = 64 * 1024;
 static INITIALIZED: AtomicBool = AtomicBool::new(false);
 static RUNTIME: OnceLock<Result<Runtime, String>> = OnceLock::new();
 static HANDLES: OnceLock<Handles> = OnceLock::new();
+static CERT_VERIFIER_JNI: OnceLock<AndroidCertVerifierJni> = OnceLock::new();
+
+struct AndroidCertVerifierJni {
+    vm: Arc<JavaVM>,
+    class: Global<JClass<'static>>,
+}
+
+#[derive(Debug)]
+struct AndroidEkuError;
+
+impl std::fmt::Display for AndroidEkuError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("certificate does not permit TLS server authentication")
+    }
+}
+
+impl std::error::Error for AndroidEkuError {}
+
+#[derive(Debug)]
+struct AndroidPlatformCertVerifier {
+    provider: Arc<CryptoProvider>,
+}
+
+fn create_android_platform_verifier(
+    provider: Arc<CryptoProvider>,
+) -> Result<Arc<dyn ServerCertVerifier>, RustlsError> {
+    if CERT_VERIFIER_JNI.get().is_none() {
+        return Err(RustlsError::General(
+            "Android certificate verifier is not initialized".to_owned(),
+        ));
+    }
+    Ok(Arc::new(AndroidPlatformCertVerifier { provider }))
+}
+
+impl ServerCertVerifier for AndroidPlatformCertVerifier {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        server_name: &ServerName<'_>,
+        ocsp_response: &[u8],
+        now: UnixTime,
+    ) -> Result<ServerCertVerified, RustlsError> {
+        let jni_ctx = CERT_VERIFIER_JNI.get().ok_or_else(|| {
+            RustlsError::General("Android certificate verifier is not initialized".to_owned())
+        })?;
+        let now_millis = i64::try_from(now.as_secs().saturating_mul(1000))
+            .map_err(|_| RustlsError::FailedToGetCurrentTime)?;
+        let raw_name = server_name.to_str();
+        let trimmed_name = raw_name.strip_suffix('.').unwrap_or(&raw_name);
+
+        let (code, message) = jni_ctx
+            .vm
+            .attach_current_thread(|env| -> jni::errors::Result<(i32, Option<String>)> {
+                const VERIFY_SIG: MethodSignature<'static, 'static> = jni_sig!(
+                    (
+                        JString,
+                        JString,
+                        JString[],
+                        byte[],
+                        jlong,
+                        byte[][]
+                    ) -> portamobile.CertVerificationResult
+                );
+
+                let cert_list = JObjectArray::<JByteArray>::new(
+                    env,
+                    intermediates.len() + 1,
+                    &JByteArray::null(),
+                )?;
+                for (idx, cert) in std::iter::once(end_entity).chain(intermediates).enumerate() {
+                    let buf = env.byte_array_from_slice(cert.as_ref())?;
+                    cert_list.set_element(env, idx, buf)?;
+                }
+
+                let allowed_ekus = JObjectArray::<JString>::new(env, 1, &JString::null())?;
+                let server_auth = JString::from_str(env, "1.3.6.1.5.5.7.3.1")?;
+                allowed_ekus.set_element(env, 0, server_auth)?;
+
+                let ocsp = if ocsp_response.is_empty() {
+                    JByteArray::null()
+                } else {
+                    env.byte_array_from_slice(ocsp_response)?
+                };
+
+                let host = JString::from_str(env, trimmed_name)?;
+                let auth_method = JString::from_str(env, "RSA")?;
+
+                let result = env
+                    .call_static_method(
+                        &jni_ctx.class,
+                        jni_str!("verifyCertificateChain"),
+                        VERIFY_SIG,
+                        &[
+                            JValue::Object(&host),
+                            JValue::Object(&auth_method),
+                            JValue::Object(&JObject::from(allowed_ekus)),
+                            JValue::Object(&ocsp),
+                            JValue::Long(now_millis),
+                            JValue::Object(&JObject::from(cert_list)),
+                        ],
+                    )?
+                    .l()?;
+
+                let status_code = env
+                    .get_field(&result, jni_str!("code"), jni_sig!(jint))?
+                    .i()?;
+                let msg_obj = env
+                    .get_field(&result, jni_str!("message"), jni_sig!(JString))?
+                    .l()?;
+                let msg = if msg_obj.is_null() {
+                    None
+                } else {
+                    env.cast_local::<JString>(msg_obj)
+                        .ok()
+                        .and_then(|s| s.try_to_string(env).ok())
+                };
+                Ok((status_code, msg))
+            })
+            .map_err(|error| {
+                RustlsError::General(format!("Android certificate verifier JNI error: {error}"))
+            })?;
+
+        match code {
+            0 => {
+                rustls::client::verify_server_name(
+                    &rustls::server::ParsedCertificate::try_from(end_entity)?,
+                    server_name,
+                )?;
+                Ok(ServerCertVerified::assertion())
+            }
+            1 => Err(RustlsError::General(message.unwrap_or_else(|| {
+                "No system trust stores available".to_owned()
+            }))),
+            2 => Err(RustlsError::InvalidCertificate(CertificateError::Expired)),
+            3 => Err(RustlsError::InvalidCertificate(
+                CertificateError::UnknownIssuer,
+            )),
+            4 => Err(RustlsError::InvalidCertificate(CertificateError::Revoked)),
+            5 => Err(RustlsError::InvalidCertificate(
+                CertificateError::BadEncoding,
+            )),
+            6 => Err(RustlsError::InvalidCertificate(CertificateError::Other(
+                OtherError(Arc::new(AndroidEkuError)),
+            ))),
+            other => Err(RustlsError::General(format!(
+                "unexpected Android verifier status {other}: {}",
+                message.unwrap_or_default()
+            ))),
+        }
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, RustlsError> {
+        verify_tls12_signature(
+            message,
+            cert,
+            dss,
+            &self.provider.signature_verification_algorithms,
+        )
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, RustlsError> {
+        verify_tls13_signature(
+            message,
+            cert,
+            dss,
+            &self.provider.signature_verification_algorithms,
+        )
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.provider
+            .signature_verification_algorithms
+            .supported_schemes()
+    }
+}
 
 #[derive(Debug, thiserror::Error)]
 enum BridgeError {
@@ -370,6 +563,16 @@ pub extern "system" fn Java_portamobile_Portamobile_nativeInitialize(
 ) -> jboolean {
     env.with_env(|env| -> Result<jboolean, BridgeError> {
         rustls_platform_verifier::android::init_with_env(env, context)?;
+        if CERT_VERIFIER_JNI.get().is_none() {
+            let vm = Arc::new(env.get_java_vm()?);
+            let cls = env.find_class(jni_str!("portamobile/AndroidCertVerifier"))?;
+            let global_cls = env.new_global_ref(cls)?;
+            let _ = CERT_VERIFIER_JNI.set(AndroidCertVerifierJni {
+                vm,
+                class: global_cls,
+            });
+        }
+        tls::register_android_platform_verifier(create_android_platform_verifier);
         runtime()?;
         INITIALIZED.store(true, Ordering::Release);
         Ok(JNI_TRUE)

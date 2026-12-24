@@ -2543,7 +2543,8 @@ class AutomationTests(unittest.TestCase):
 
     def test_android_jni_entrypoints_are_not_obfuscated(self):
         rules = (ROOT / "app/android/app/proguard-rules.pro").read_text()
-        for symbol in ("portamobile.Portamobile", "portamobile.ProofProvider",
+        for symbol in ("portamobile.Portamobile", "portamobile.AndroidCertVerifier",
+                       "portamobile.CertVerificationResult", "portamobile.ProofProvider",
                        "portamobile.Protector", "native <methods>"):
             self.assertIn(symbol, rules)
 

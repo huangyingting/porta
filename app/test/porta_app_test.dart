@@ -34,7 +34,7 @@ class _FakeBackend extends PortaBackend {
 
   PortaSnapshot state = const PortaSnapshot(
     platform: 'linux',
-    version: '0.1.93',
+    version: '0.1.94',
     selectedProfileId: 'p1',
     status: 'Disconnected',
     detail: 'Choose a profile to connect securely.',
@@ -2420,6 +2420,77 @@ void main() {
     await tester.tap(find.text('HTTP/3 (QUIC)'));
     await tester.pumpAndSettle();
     expect(pickedDesktop, 'h3');
+  });
+
+  testWidgets('StatusHeroCard and ProfileCard split long error strings without overflow on narrow screens',
+      (WidgetTester tester) async {
+    const longError =
+        'Connection rejected: intercepted: TLS handshake failed: invalid peer certificate: revoked; if this network has a sign-in page, sign in to it first';
+    const profile = PortaProfile(
+      id: 'jp',
+      name: 'Japan',
+      serverUrl: 'https://porta-jp.i-csu.org:443',
+      active: true,
+      selected: true,
+    );
+    const snap = PortaSnapshot(
+      platform: 'android',
+      version: '1.0.0',
+      profiles: <PortaProfile>[profile],
+      selectedProfileId: 'jp',
+      activeProfileId: 'jp',
+      status: longError,
+      tone: PortaTone.danger,
+      running: true,
+      connected: false,
+    );
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: buildPortaTheme(Brightness.dark),
+        home: Scaffold(
+          body: SizedBox(
+            width: 320,
+            child: SingleChildScrollView(
+              child: Column(
+                children: <Widget>[
+                  StatusHeroCard(
+                    snapshot: snap,
+                    strings: const PortaStrings(PortaLocale.en),
+                    sessionDuration: null,
+                    busy: false,
+                    onToggleConnect: () {},
+                    onRestoreNetwork: () {},
+                    onSignInNetwork: () {},
+                    onAddProfile: () {},
+                  ),
+                  const SizedBox(height: 12),
+                  ProfileCard(
+                    profile: profile,
+                    strings: const PortaStrings(PortaLocale.en),
+                    isConnected: false,
+                    activeStatusLabel: longError,
+                    onSelect: () {},
+                    onConnect: () {},
+                    onEdit: () {},
+                    onDelete: () {},
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pump();
+    expect(tester.takeException(), isNull);
+    final headline = tester.widget<Text>(find.text('Connection rejected'));
+    expect(headline.style?.fontSize, 20);
+    final detail = tester.widget<Text>(
+      find.text(
+        'intercepted: TLS handshake failed: invalid peer certificate: revoked; if this network has a sign-in page, sign in to it first',
+      ),
+    );
+    expect(detail.style?.fontSize, 12.5);
   });
 }
 

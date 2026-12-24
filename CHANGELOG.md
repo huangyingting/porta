@@ -4,6 +4,29 @@ All notable production milestones of **Porta** are documented here.
 Every release is signed with Porta's pinned offline signing certificate and
 verified via `SHA256SUMS.sig`.
 
+## [0.1.94] — Android TLS Revocation False-Positive Fix, Error Display Polish & Dated Client Logs
+
+- **Android TLS Verification (`portamobile.AndroidCertVerifier`):** Replaced
+  `rustls-platform-verifier-android`'s blocking cleartext HTTP CRL fallback
+  (which mapped any `CertPathValidatorException` on CRL-only Let's Encrypt
+  certificates to a false `invalid peer certificate: revoked`, stalled Tokio
+  workers during VPN reconnects, and leaked gateway CRL shard URLs in
+  cleartext) with a dedicated Android system `X509TrustManagerExtensions`
+  verifier (`AndroidCAStore` + `rustls` RFC 6125 hostname verification) that
+  validates server-stapled OCSP locally with `NO_FALLBACK` and classifies only
+  explicit `BasicReason.REVOKED` / `CertificateRevokedException` as revoked.
+- **Error Headline & Overflow Fix Across Clients:** Split Android's raw
+  `TunnelService` error strings into concise headlines (`status`) and secondary
+  explanations (`detail`) in `MainActivity.kt` / `ConnectionDiagnostics.kt` so
+  long connection errors no longer render at 20pt bold or overflow
+  `ProfileCard` status pills; added defensive headline/detail splitting, styled
+  `12.5pt` alert detail boxes, constrained status pills, and bounded banner
+  wrapping across shared Flutter widgets (`StatusHeroCard`, `ProfileCard`,
+  `HomeScreen`).
+- **Date + Time in Client Tracing Logs:** Updated client activity log
+  timestamps from `HH:mm:ss` to `yyyy-MM-dd HH:mm:ss` across Android, iOS,
+  macOS, Linux, and Windows for easier multi-day troubleshooting.
+
 ## [0.1.93] — Security Hardening: Scoped Portal Tickets, Windows Service ACLs & Local Proxy Gates
 
 - **Download-Only `/v1/portal-ticket` & Credential Isolation:** Separated

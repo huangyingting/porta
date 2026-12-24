@@ -812,6 +812,14 @@ class MainActivity : FlutterActivity() {
             else -> "offline"
         }
 
+        val statusPresentation = formatAndroidStatusPresentation(
+            rawStatus = rawStatus,
+            connected = connected,
+            running = running,
+            storageNeedsRecovery = storageNeedsRecovery,
+            hasProfiles = profiles.isNotEmpty(),
+        )
+
         val profilesArray = JSONArray()
         for (p in profiles) {
             val isActive = p.id == activeId
@@ -840,11 +848,11 @@ class MainActivity : FlutterActivity() {
                     .put("browser", "auto")
                     .put("selected", p.id == selectedId)
                     .put("active", isActive)
-                    .put("status", if (isActive) rawStatus else ""),
+                    .put("status", if (isActive) statusPresentation.headline else ""),
             )
         }
 
-        val timeFormat = SimpleDateFormat("HH:mm:ss", Locale.US)
+        val timeFormat = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US)
         val activityArray = JSONArray()
         for (entry in logStore.entries()) {
             activityArray.put("${timeFormat.format(Date(entry.timestampMillis))} ${entry.message}")
@@ -860,22 +868,13 @@ class MainActivity : FlutterActivity() {
         val versionName = try {
             packageManager.getPackageInfo(packageName, 0).versionName.orEmpty()
         } catch (_: Exception) {
-            "0.1.93"
+            "0.1.94"
         }
 
         val evasionTelemetry = runCatching { JSONObject(Portamobile.evasionTelemetry()) }.getOrNull()
 
-        val effectiveStatus = when {
-            connected -> "Connected"
-            !running && storageNeedsRecovery -> "Action required"
-            else -> rawStatus
-        }
-        val effectiveDetail = when {
-            connected -> rawStatus
-            !running && storageNeedsRecovery -> "Saved profile storage needs recovery; tap Restore Network to archive damaged entries."
-            profiles.isEmpty() -> "Add a profile to connect securely."
-            else -> ""
-        }
+        val effectiveStatus = statusPresentation.headline
+        val effectiveDetail = statusPresentation.detail
 
         return JSONObject()
             .put("platform", "android")
