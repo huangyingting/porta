@@ -1,7 +1,7 @@
 name: porta_app
 description: "Porta — Unified Cross-Platform VPN Client"
 publish_to: 'none'
-version: 0.1.94+1091
+version: 0.1.95+1092
 
 environment:
   sdk: ^3.14.0
