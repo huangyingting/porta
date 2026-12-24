@@ -4,7 +4,7 @@ All notable production milestones of **Porta** are documented here.
 Every release is signed with Porta's pinned offline signing certificate and
 verified via `SHA256SUMS.sig`.
 
-## [0.1.94] — Android TLS Revocation False-Positive Fix, Error Display Polish & Dated Client Logs
+## [0.1.95] — Android TLS Revocation False-Positive Fix, Error Display Polish, Dated Client Logs & Optional Apple Release
 
 - **Android TLS Verification (`portamobile.AndroidCertVerifier`):** Replaced
   `rustls-platform-verifier-android`'s blocking cleartext HTTP CRL fallback
@@ -26,6 +26,11 @@ verified via `SHA256SUMS.sig`.
 - **Date + Time in Client Tracing Logs:** Updated client activity log
   timestamps from `HH:mm:ss` to `yyyy-MM-dd HH:mm:ss` across Android, iOS,
   macOS, Linux, and Windows for easier multi-day troubleshooting.
+- **Optional Non-Blocking Apple CI/Release Builds:** Made `apple` CI and
+  Release workflow jobs opt-in (`APPLE_RELEASE_ENABLED=true` /
+  `APPLE_CI_ENABLED=true`) and non-blocking for `release.yml`, so GitHub hosted
+  macOS arm64 runner capacity timeouts never stall signed Linux, Windows, and
+  Android releases.
 
 ## [0.1.93] — Security Hardening: Scoped Portal Tickets, Windows Service ACLs & Local Proxy Gates
 
