@@ -1889,7 +1889,7 @@ fn add_activity(activity: &mut Vec<String>, message: &str) {
     }
 }
 
-/// The local wall-clock time as `HH:MM:SS`.
+/// The local wall-clock date and time as `YYYY-MM-DD HH:MM:SS`.
 fn local_clock() -> String {
     let seconds = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1897,11 +1897,16 @@ fn local_clock() -> String {
     // SAFETY: localtime_r writes only into the provided zeroed struct.
     let mut parts: libc::tm = unsafe { std::mem::zeroed() };
     if unsafe { libc::localtime_r(&seconds, &mut parts) }.is_null() {
-        return "--:--:--".to_owned();
+        return "0000-00-00 --:--:--".to_owned();
     }
     format!(
-        "{:02}:{:02}:{:02}",
-        parts.tm_hour, parts.tm_min, parts.tm_sec
+        "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
+        parts.tm_year + 1900,
+        parts.tm_mon + 1,
+        parts.tm_mday,
+        parts.tm_hour,
+        parts.tm_min,
+        parts.tm_sec
     )
 }
 
@@ -2194,6 +2199,13 @@ mod tests {
             rfc3339(UNIX_EPOCH + Duration::from_secs(951_782_400)),
             "2000-02-29T00:00:00Z"
         );
+        let stamp = local_clock();
+        assert_eq!(stamp.len(), 19, "expected YYYY-MM-DD HH:MM:SS, got {stamp}");
+        assert_eq!(&stamp[4..5], "-");
+        assert_eq!(&stamp[7..8], "-");
+        assert_eq!(&stamp[10..11], " ");
+        assert_eq!(&stamp[13..14], ":");
+        assert_eq!(&stamp[16..17], ":");
     }
 
     #[tokio::test]

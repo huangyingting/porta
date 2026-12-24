@@ -59,6 +59,13 @@ class StatusHeroCard extends StatelessWidget {
                 : palette.border;
 
     final pills = _buildMetadataPills(profile, palette);
+    final (:headline, :detail) = _resolveStatusText(
+      snapshot.status,
+      snapshot.detail,
+      snapshot.tone,
+    );
+    final isAlertDetail = detail.isNotEmpty &&
+        (snapshot.tone == PortaTone.danger || snapshot.tone == PortaTone.warning);
 
     return Container(
       decoration: BoxDecoration(
@@ -76,7 +83,9 @@ class StatusHeroCard extends StatelessWidget {
               const SizedBox(width: 10),
               Expanded(
                 child: Text(
-                  strings.statusLabel(snapshot.status),
+                  strings.statusLabel(headline),
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis,
                   style: TextStyle(
                     fontSize: 20,
                     fontWeight: FontWeight.w700,
@@ -121,16 +130,41 @@ class StatusHeroCard extends StatelessWidget {
                 ),
             ],
           ),
-          if (snapshot.detail.isNotEmpty) ...<Widget>[
-            const SizedBox(height: 6),
-            Text(
-              snapshot.detail,
-              style: TextStyle(
-                fontSize: 13,
-                color: palette.textSecondary,
-                height: 1.35,
+          if (detail.isNotEmpty) ...<Widget>[
+            const SizedBox(height: 8),
+            if (isAlertDetail)
+              Container(
+                width: double.infinity,
+                padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 8),
+                decoration: BoxDecoration(
+                  color: toneColor.withValues(alpha: 0.1),
+                  borderRadius: BorderRadius.circular(10),
+                  border: Border.all(color: toneColor.withValues(alpha: 0.35)),
+                ),
+                child: Text(
+                  detail,
+                  maxLines: 4,
+                  overflow: TextOverflow.ellipsis,
+                  softWrap: true,
+                  style: TextStyle(
+                    fontSize: 12.5,
+                    color: palette.textPrimary,
+                    height: 1.4,
+                  ),
+                ),
+              )
+            else
+              Text(
+                detail,
+                maxLines: 4,
+                overflow: TextOverflow.ellipsis,
+                softWrap: true,
+                style: TextStyle(
+                  fontSize: 13,
+                  color: palette.textSecondary,
+                  height: 1.35,
+                ),
               ),
-            ),
           ],
           if (profile != null) ...<Widget>[
             const SizedBox(height: 12),
@@ -316,6 +350,42 @@ class StatusHeroCard extends StatelessWidget {
       snapshot.quotaBytes > 0 ||
       snapshot.rateLimitKbps > 0 ||
       snapshot.accountExpiresAt > 0;
+
+  static String splitStatusHeadline(String rawStatus, PortaTone tone) =>
+      _resolveStatusText(rawStatus, '', tone).headline;
+
+  static ({String headline, String detail}) _resolveStatusText(
+    String rawStatus,
+    String rawDetail,
+    PortaTone tone,
+  ) {
+    final status = rawStatus.trim();
+    final detail = rawDetail.trim();
+    if (detail.isNotEmpty) {
+      return (headline: status, detail: detail);
+    }
+    final colonIdx = status.indexOf(': ');
+    if (colonIdx > 0 && colonIdx <= 40) {
+      return (
+        headline: status.substring(0, colonIdx).trim(),
+        detail: status.substring(colonIdx + 2).trim(),
+      );
+    }
+    final semiIdx = status.indexOf('; ');
+    if (semiIdx > 0 && semiIdx <= 40) {
+      return (
+        headline: status.substring(0, semiIdx).trim(),
+        detail: status.substring(semiIdx + 2).trim(),
+      );
+    }
+    if (status.length > 44) {
+      return (
+        headline: tone == PortaTone.danger ? 'Connection error' : 'Status',
+        detail: status,
+      );
+    }
+    return (headline: status, detail: '');
+  }
 
   String _signInButtonLabel() {
     final rem = snapshot.signInRemaining;

@@ -611,7 +611,9 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
       profile: profile,
       strings: _ctrl.strings,
       isConnected: snap.connected,
-      activeStatusLabel: snap.status,
+      activeStatusLabel: _ctrl.strings.statusLabel(
+        StatusHeroCard.splitStatusHeadline(snap.status, snap.tone),
+      ),
       probeResult: probe,
       onManageExits: profile.backupServers.isNotEmpty
           ? () => _openGatewayPicker(profile)
@@ -1908,7 +1910,14 @@ class _ErrorBanner extends StatelessWidget {
                   ),
                 Text(
                   message,
-                  style: TextStyle(fontSize: 12, color: palette.textPrimary),
+                  maxLines: 4,
+                  overflow: TextOverflow.ellipsis,
+                  softWrap: true,
+                  style: TextStyle(
+                    fontSize: 12,
+                    height: 1.35,
+                    color: palette.textPrimary,
+                  ),
                 ),
               ],
             ),
@@ -2042,6 +2051,9 @@ class _NoticeBanner extends StatelessWidget {
                 ),
                 Text(
                   notice.body,
+                  maxLines: 4,
+                  overflow: TextOverflow.ellipsis,
+                  softWrap: true,
                   style: TextStyle(
                     fontSize: 11.5,
                     color: palette.textSecondary,

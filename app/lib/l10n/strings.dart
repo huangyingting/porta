@@ -278,6 +278,16 @@ class PortaStrings {
         return '就绪';
       case 'reconnecting':
         return '正在重连';
+      case 'connection error':
+        return '连接异常';
+      case 'connection failed':
+        return '连接失败';
+      case 'connection rejected':
+        return '连接被拒绝';
+      case 'connection blocked':
+        return '连接已拦截';
+      case 'connection lost':
+        return '连接中断';
       case 'signing in to network':
         return '网络认证暂停中';
       case 'network recovery available':

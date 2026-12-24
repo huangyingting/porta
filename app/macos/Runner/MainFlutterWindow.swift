@@ -397,7 +397,7 @@ private final class PortaMacBridge: NSObject, FlutterStreamHandler, NSMenuDelega
   private let logTimeFormatter: DateFormatter = {
     let f = DateFormatter()
     f.locale = Locale(identifier: "en_US_POSIX")
-    f.dateFormat = "HH:mm:ss"
+    f.dateFormat = "yyyy-MM-dd HH:mm:ss"
     return f
   }()
   private let isoFormatter: ISO8601DateFormatter = {
@@ -1723,7 +1723,7 @@ private final class PortaMacBridge: NSObject, FlutterStreamHandler, NSMenuDelega
     let disconnecting = activeStatus == .disconnecting
     let hasError = !connected && !running && !disconnecting && (!lastDisconnectDetail.isEmpty || !lastAccountDenial.isEmpty)
     let tone = connected ? "connected" : (hasError ? "danger" : (running || disconnecting ? "working" : "offline"))
-    let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.1.93"
+    let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.1.94"
     let connectedAt = (connected ? activeConnectedDate : nil).map { isoFormatter.string(from: $0) } ?? ""
     let reportInfo = connected ? latestReportInfo : nil
     let accountInfo = reportInfo?["account"] as? [String: Any]

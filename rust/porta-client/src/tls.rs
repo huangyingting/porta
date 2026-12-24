@@ -93,11 +93,29 @@ pub fn config(
     Ok(Arc::new(config))
 }
 
+#[cfg(target_os = "android")]
+pub type AndroidVerifierFactory =
+    fn(Arc<CryptoProvider>) -> Result<Arc<dyn ServerCertVerifier>, RustlsError>;
+
+#[cfg(target_os = "android")]
+static ANDROID_VERIFIER_FACTORY: OnceLock<AndroidVerifierFactory> = OnceLock::new();
+
+/// Registers the Android platform certificate verifier factory used when no
+/// custom CA file is configured. Called once during `nativeInitialize`.
+#[cfg(target_os = "android")]
+pub fn register_android_platform_verifier(factory: AndroidVerifierFactory) {
+    let _ = ANDROID_VERIFIER_FACTORY.set(factory);
+}
+
 fn platform_verifier(
     ca_path: Option<&Path>,
     provider: Arc<CryptoProvider>,
 ) -> Result<Arc<dyn ServerCertVerifier>, TlsConfigError> {
     let Some(path) = ca_path else {
+        #[cfg(target_os = "android")]
+        if let Some(factory) = ANDROID_VERIFIER_FACTORY.get() {
+            return Ok(factory(provider)?);
+        }
         return Ok(Arc::new(Verifier::new(provider)?));
     };
     let data = fs::read(path).map_err(TlsConfigError::ReadCa)?;
