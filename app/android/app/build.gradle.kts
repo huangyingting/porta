@@ -217,8 +217,8 @@ flutter {
 
 dependencies {
     implementation(files(rustlsPlatformVerifierAar()))
-    implementation("com.squareup.okio:okio:3.18.2")
-    implementation("com.google.zxing:core:3.5.4")
+    implementation("com.squareup.okio:okio:3.19.0")
+    implementation("com.google.zxing:core:3.6.0")
     implementation("androidx.activity:activity:1.9.3")
     implementation("androidx.camera:camera-camera2:1.7.0")
     implementation("androidx.camera:camera-lifecycle:1.7.0")
